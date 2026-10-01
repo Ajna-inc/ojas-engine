@@ -16,12 +16,13 @@ fn main() -> anyhow::Result<()> {
     let load = |p: &str, s: &str, set: &str| -> Option<Value> { serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{p}.{set}.{s}.json"))).ok()?.replace("NaN", "null")).ok() };
     let f = |v: &Option<Value>, k: &str| v.as_ref().and_then(|v| v[k].as_f64()).map_or("—".into(), |x| format!("{x:.3}"));
 
-    println!("| model | size | day | night | new cameras | **Field mean** | UVH-26 val |\n|---|---:|---:|---:|---:|---:|---:|");
+    println!("| model | size | day | night | new cameras | **Field mean** | UVH-26 ST val | UVH-26 MV val | ST val de-leaked |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|");
     for m in &a[2..] {
         let (p, s) = m.split_once('@').unwrap();
         let g: Vec<Option<Value>> = SETS.iter().map(|set| load(p, s, set)).collect();
         let mean = g.iter().map(|v| v.as_ref().and_then(|v| v["mAP"].as_f64())).collect::<Option<Vec<f64>>>().map(|v| v.iter().sum::<f64>() / v.len() as f64);
-        println!("| {p} | {s} | {} | {} | {} | **{}** | {} |", f(&g[0], "mAP"), f(&g[1], "mAP"), f(&g[2], "mAP"), mean.map_or("—".into(), |x| format!("{x:.3}")), f(&load(p, s, "uvh"), "mAP"));
+        println!("| {p} | {s} | {} | {} | {} | **{}** | {} | {} | {} |", f(&g[0], "mAP"), f(&g[1], "mAP"), f(&g[2], "mAP"), mean.map_or("—".into(), |x| format!("{x:.3}")), f(&load(p, s, "uvh"), "mAP"), f(&load(p, s, "mv"), "mAP"), f(&load(p, s, "stclean"), "mAP"));
     }
     for set in SETS {
         println!("\n**{set}** — detail\n\n| model | size | mAP | AP50 | AP75 | small | medium | large | AR100 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|");
