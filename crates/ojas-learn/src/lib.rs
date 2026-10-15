@@ -10,6 +10,7 @@ pub mod backend;
 pub mod check;
 pub mod cpu;
 pub mod data;
+pub mod decision_rl;
 pub mod eval;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -19,6 +20,8 @@ pub mod models;
 pub mod tape;
 pub mod train;
 pub mod passenger;
+pub mod sgemm;
+pub mod rl;
 
 pub use backend::{Backend, Binary, Unary};
 pub use tape::{AdamW, BnRunning, Param, Tape, Var};
