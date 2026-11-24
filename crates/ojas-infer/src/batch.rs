@@ -15,6 +15,10 @@
 //! When every slot is busy, the waiting request whose prompt the prefix cache can
 //! restore furthest goes next; one that has waited `max_wait` goes first instead,
 //! oldest first, so none starves.
+//!
+//! A request marked `background` yields to the others: none is admitted while a
+//! foreground request waits, and with several slots the last free one is kept for
+//! foreground work, so bulk requests never fill the model.
 
 use crate::{FinishReason, Generation, LogitProcessor, Picker, SampleOpts};
 use ojas_core::Model;
@@ -41,6 +45,16 @@ pub struct Request {
     pub docs: Vec<(usize, usize)>,
     /// Whether the prompt may be restored from the prefix cache.
     pub reuse: bool,
+    /// The prompt's images, when it has any.
+    pub images: Option<crate::image::PromptImages>,
+    /// Bulk work that someone is not waiting on: admitted after every foreground
+    /// request, and never into the last free slot of several.
+    pub background: bool,
+}
+
+impl Request {
+    /// The prompt as the prefix cache knows it: by key where it holds images.
+    fn cache_ids(&self) -> &[u32] { self.images.as_ref().map_or(&self.prompt, |i| &i.keys) }
 }
 
 /// What happens to a request, reported as it happens.
@@ -130,18 +144,26 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     fn admit(&mut self, sink: &mut Sink<'_>) {
         while let Some(slot) = self.slots.iter().position(Option::is_none) {
             let Some(i) = self.next_waiting() else { return };
+            let free = self.slots.iter().filter(|s| s.is_none()).count();
+            if self.waiting[i].req.background && self.slots.len() > 1 && free == 1 { return; }
             let w = self.waiting.remove(i).unwrap();
             self.start(slot, w, sink);
         }
     }
 
-    /// The waiting request to admit next: the oldest one past `max_wait`, else the
-    /// one the prefix cache can restore furthest, earliest first among equals.
+    /// The waiting request to admit next, foreground requests before background
+    /// ones: within a class the oldest one past `max_wait`, else the one the prefix
+    /// cache can restore furthest, earliest first among equals.
     fn next_waiting(&self) -> Option<usize> {
         let now = Instant::now();
-        if let Some(i) = self.waiting.iter().position(|w| now - w.arrived >= self.max_wait) { return Some(i); }
-        let cached = |w: &Waiting| self.model.cached_prefix_len(&w.req.prompt[..w.req.prompt.len().saturating_sub(1)]);
-        (0..self.waiting.len()).rev().max_by_key(|&i| cached(&self.waiting[i]))
+        let background = self.waiting.iter().all(|w| w.req.background);
+        let class = |w: &Waiting| w.req.background == background;
+        if let Some(i) = self.waiting.iter().position(|w| class(w) && now - w.arrived >= self.max_wait) { return Some(i); }
+        let cached = |w: &Waiting| {
+            let ids = w.req.cache_ids();
+            self.model.cached_prefix_len(&ids[..ids.len().min(w.req.prompt.len()).saturating_sub(1)])
+        };
+        (0..self.waiting.len()).rev().filter(|&i| class(&self.waiting[i])).max_by_key(|&i| cached(&self.waiting[i]))
     }
 
     fn start(&mut self, slot: usize, w: Waiting, sink: &mut Sink<'_>) {
@@ -161,7 +183,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             if !req.reuse { model.reset_session(); }
             model.set_prefix_marks(&req.marks);
             model.set_prefix_docs(&req.docs, req.reuse);
-            start = model.reuse_prefix_len(pre).min(pre.len());
+            start = crate::image::reuse_start(model, req.images.as_ref(), pre);
             prompt_cache = model.prefix_cache_stats().map(|s| s.last);
             if pre.is_empty() { model.prefill(&[], 0); }
         });
@@ -193,11 +215,14 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         let total = r.req.prompt.len() - 1;
         let end = (done + PREFILL_CHUNK).min(total);
         let chunk = &r.req.prompt[done..end];
-        model.with_slot(slot, &mut || model.prefill(chunk, done));
+        let mut taken = true;
+        model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, r.req.images.as_ref(), chunk, done));
         r.phase = if end == total { Phase::Decode } else { Phase::Prompt(end) };
         let id = r.id;
         if ojas_core::device_fault::is_faulted() {
             self.finish(slot, FinishReason::Fault, sink);
+        } else if !taken {
+            self.finish(slot, FinishReason::Refused, sink);
         } else if !sink(id, Event::Prefill(end, total)) {
             self.finish(slot, FinishReason::Caller, sink);
         }
@@ -335,7 +360,49 @@ mod tests {
 
     fn request(prompt: Vec<u32>, max_tokens: usize) -> Request {
         Request { prompt, max_tokens, opts: None, processor: None, stop: vec![STOP], banned: Vec::new(),
-                  marks: Vec::new(), docs: Vec::new(), reuse: true }
+                  marks: Vec::new(), docs: Vec::new(), reuse: true, images: None, background: false }
+    }
+
+    #[test]
+    fn background_requests_wait_for_foreground_ones_and_leave_a_slot_free() {
+        // One slot: the foreground request goes first although it arrived last.
+        let model = Mock::new(1);
+        let mut batch = Batch::new(&model, Duration::ZERO);
+        batch.submit(0, Request { background: true, ..request(vec![5; 4], 1) });
+        batch.submit(1, Request { background: true, ..request(vec![6; 4], 1) });
+        batch.submit(2, request(vec![7; 4], 1));
+        let mut order = Vec::new();
+        while !batch.is_idle() {
+            batch.step(&mut |id, e| {
+                if matches!(e, Event::Prefill(..)) && !order.contains(&id) { order.push(id); }
+                true
+            });
+        }
+        assert_eq!(order, vec![2, 0, 1]);
+
+        // Two slots: background work takes one and never the other.
+        let model = Mock::new(2);
+        let mut batch = Batch::new(&model, Duration::ZERO);
+        batch.submit(0, Request { background: true, ..request(vec![5; 4], 50) });
+        batch.submit(1, Request { background: true, ..request(vec![6; 4], 50) });
+        batch.step(&mut |_, _| true);
+        assert_eq!(batch.load(), (1, 1), "the second background request waits though a slot is free");
+        batch.submit(2, request(vec![7; 4], 50));
+        batch.step(&mut |_, _| true);
+        assert_eq!(batch.load(), (2, 1), "a foreground request takes the slot kept for it");
+    }
+
+    #[test]
+    fn the_load_counts_what_runs_and_what_waits() {
+        let model = Mock::new(2);
+        let mut batch = Batch::new(&model, Duration::from_secs(3600));
+        for id in 0..2 { batch.submit(id, request(vec![5; 4], 1000)); }
+        batch.step(&mut |_, _| true);
+        assert_eq!(batch.load(), (2, 0));
+        for id in 2..66 { batch.submit(id, Request { background: id % 2 == 0, ..request(vec![6; 4], 1) }); }
+        batch.step(&mut |_, _| true);
+        assert_eq!(batch.load(), (2, 64), "a full batch admits no one, bulk or not");
+        assert_eq!(batch.free_slot(), None);
     }
 
     /// Run `reqs` to completion and return each one's generation by id.

@@ -22,6 +22,7 @@ pub enum Device {
     Metal,
     Cpu,
     /// NVIDIA via `ojas-cuda`. Only parses in a build with the `cuda` feature.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     Cuda,
 }
 
@@ -62,6 +63,7 @@ pub struct ModelInfo {
 pub const CPU_ARCHS: &[&str] = &["qwen2", "qwen3", "llama", "glm-dsa", "deepseek2", "qwen35"];
 
 /// Architectures the CUDA decoders accept (`ojas_cuda::CudaSsm`: qwen35 / surya-2, F16).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub const CUDA_ARCHS: &[&str] = &["qwen35"];
 
 /// Load the CUDA decoder for `arch`, with the vision tower attached when an mmproj sits beside

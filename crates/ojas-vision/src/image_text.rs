@@ -398,6 +398,8 @@ impl TextTower {
 
 /// Both towers of one file.
 pub struct ImageText {
+    /// `general.name`, when the file has one.
+    name: Option<String>,
     image: ImageTower,
     text: TextTower,
     threads: usize,
@@ -413,11 +415,19 @@ impl ImageText {
         ensure!(has_both_towers(&g), "{path} is not a two-tower image-text model (clip.has_text_encoder and clip.has_vision_encoder)");
         let scalar = |k: &str| g.meta_f32(k).with_context(|| format!("no {k}"));
         let (logit_scale, logit_bias) = (scalar("clip.logit_scale")?, scalar("clip.logit_bias")?);
+        let name = match g.meta.get("general.name") {
+            Some(Meta::Str(s)) if !s.is_empty() => Some(s.clone()),
+            _ => None,
+        };
         let image = ImageTower::load(&mut g).with_context(|| format!("loading the image tower of {path}"))?;
         let text = TextTower::load(g).with_context(|| format!("loading the text tower of {path}"))?;
         ensure!(image.patch.outputs == text.head.outputs,
                 "{path}: image embeddings are {} wide, text embeddings {}", image.patch.outputs, text.head.outputs);
-        Ok(ImageText { image, text, threads: threads.max(1), logit_scale, logit_bias })
+        Ok(ImageText { name, image, text, threads: threads.max(1), logit_scale, logit_bias })
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 
     /// Width of every embedding, image or text.
@@ -456,8 +466,9 @@ impl ImageText {
         Ok(self.image.embed(chw, self.threads))
     }
 
-    /// The unit embedding of an image, the whole frame stretched to the input.
-    pub fn embed_image(&self, frame: &Frame) -> Result<Vec<f32>> {
+    /// An image as the image tower's input: the whole frame stretched to it, normalised,
+    /// planar `[3, size, size]`.
+    pub fn place(&self, frame: &Frame) -> Result<Vec<f32>> {
         let spec = self.spec();
         let (w, h) = frame.dims();
         ensure!(w > 0 && h > 0, "an image of {w}x{h} has no pixels");
@@ -465,7 +476,12 @@ impl ImageText {
         let geom = window_geom([0.0, 0.0, w as f32, h as f32], w, h, spec.width, spec.height, spec.window);
         let mut chw = vec![0.0; 3 * spec.height * spec.width];
         window_into(frame.packed(&mut scratch)?, w, h, &geom, spec.width, spec.height, &spec.chan_norm(), spec.fill_u8, spec.bgr, &mut chw);
-        self.embed_pixels(&chw)
+        Ok(chw)
+    }
+
+    /// The unit embedding of an image.
+    pub fn embed_image(&self, frame: &Frame) -> Result<Vec<f32>> {
+        self.embed_pixels(&self.place(frame)?)
     }
 
     /// The probability the towers were trained to give an image and a text whose embeddings
