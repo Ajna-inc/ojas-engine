@@ -1,5 +1,7 @@
 //! The ANPR chain on one GPU, device-resident end to end:
 //! vehicle detector → vehicle crops → plate detector → plate crops → OCR.
+//! An image–text embedding of each vehicle crop is an opt-in lane beside it
+//! (`with_embedder`), for finding a vehicle by a description of it.
 //!
 //! Frames are uploaded once as u8 RGB. Every model input is produced on the
 //! device by `gpu_pre` (cv2-exact crops/resizes straight from the frames, the
@@ -8,15 +10,17 @@
 //! Crop rules (paddings, clipping, minimum sizes) are those of
 //! `examples/anpr.rs`, so results match the CPU chain.
 
+use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{ensure, Result};
-
+use anyhow::{ensure, Context, Result};
 
 use crate::exec_gpu::{ArenaOf, GpuExecutor};
 use crate::gpu::GpuDev;
-use crate::gpu_pre::{descriptors, launch, DevFrame, PixFmt, Placement, Roi};
-use crate::plate_ocr::{ctc_greedy, Dictionary, PlateRead};
+use crate::gpu_pre::{descriptors, frame_thumbs, launch, DevFrame, PixFmt, Placement, Roi, Thumb, ThumbSpec};
+use crate::model::{Output, TensorHead, TensorSpec};
+use crate::person::{box_roi, plan_execs, Lane};
+use crate::plate_ocr::{ctc_greedy_topk, Dictionary, PlateRead};
 use crate::pre::OcrNorm;
 use crate::yolo::{self, DecodeCfg, Detection};
 
@@ -35,6 +39,8 @@ pub struct PipelineCfg {
     pub min_plate_h: usize,
     pub ocr_norm: OcrNorm,
     pub ocr_bgr: bool,
+    /// Keep each CTC timestep's top-k classes in `PlateRead::steps` (0 = off).
+    pub ocr_top_k: usize,
 }
 
 impl Default for PipelineCfg {
@@ -51,6 +57,7 @@ impl Default for PipelineCfg {
             min_plate_h: 8,
             ocr_norm: OcrNorm::Signed,
             ocr_bgr: true,
+            ocr_top_k: 0,
         }
     }
 }
@@ -98,6 +105,9 @@ pub struct OcrReq {
 pub struct FrameResult {
     pub vehicles: Vec<Detection>,
     pub plates: Vec<PlateHit>,
+    /// Each vehicle's image–text embedding, L2-normalised (`None`: the box is below
+    /// `min_vehicle`). Empty unless the embedding lane is loaded (`with_embedder`).
+    pub embeddings: Vec<Option<Vec<f32>>>,
 }
 
 /// Wall time per stage of the last `run` (ms), and the work counts.
@@ -107,9 +117,11 @@ pub struct StageTimes {
     pub vehicle: f64,
     pub plate: f64,
     pub ocr: f64,
+    pub embed: f64,
     pub vehicles: usize,
     pub plate_crops: usize,
     pub ocr_crops: usize,
+    pub embed_crops: usize,
 }
 
 /// A frame to process: interleaved RGB8, `w * h * 3` bytes.
@@ -242,8 +254,12 @@ pub struct PlatePipelineOf<G: GpuDev> {
     ocr_steps: usize,
     ocr_classes: usize,
     dict: Dictionary,
+    /// The opt-in vehicle embedding lane.
+    embed: Option<Lane<G>>,
     pub cfg: PipelineCfg,
     frames: Option<G::Buf>,
+    /// thumbnail download scratch
+    thumbs: Option<G::Buf>,
     pub times: StageTimes,
 }
 
@@ -264,10 +280,47 @@ impl<G: GpuDev> PlatePipelineOf<G> {
             ocr_classes: os[2],
             ocr,
             dict,
+            embed: None,
             cfg,
             frames: None,
+            thumbs: None,
             times: StageTimes::default(),
         })
+    }
+
+    /// Opt in to the vehicle embedding lane: the image tower at `path` (an ONNX export
+    /// whose last output is the pooled vector, as the person lane's) placed by `spec`,
+    /// planned at `batches` on device `ordinal`. With `arena` the lane shares that
+    /// activation arena, which must already be large enough for it; without, it has its
+    /// own. Nothing else of the pipeline changes: plates are found and read as before.
+    pub fn with_embedder(mut self, path: &str, spec: TensorSpec, batches: &[usize], ordinal: usize, arena: Option<&Arc<ArenaOf<G>>>) -> Result<Self> {
+        ensure!(spec.head == TensorHead::Embed, "{path}: the vehicle lane needs an embedding head, not {:?}", spec.head);
+        let own = ArenaOf::<G>::new();
+        let plans = plan_execs(path, batches, Some((spec.width, spec.height)), ordinal, arena.unwrap_or(&own))?;
+        self.embed = Some(Lane::new(path, spec, plans)?);
+        Ok(self)
+    }
+
+    /// The embedding of each requested vehicle's crop (the box clipped to its frame),
+    /// batched across the requests; `None` for a box below `min_vehicle` either way.
+    /// With a tracker in between, call it for the tracks a gate selects
+    /// (`PersonGateCfg::vehicle_clip`: once per track).
+    pub fn embed_vehicles(&mut self, dev: &[DevFrame], reqs: &[PlateReq]) -> Result<Vec<Option<Vec<f32>>>> {
+        let t = Instant::now();
+        let min = self.cfg.min_vehicle;
+        let lane = self.embed.as_mut().context("the vehicle embedding lane is not loaded (with_embedder)")?;
+        let (idx, rois): (Vec<usize>, Vec<Roi>) = reqs.iter().enumerate()
+            .filter_map(|(i, r)| box_roi(dev, r.frame, &r.vehicle).filter(|roi| roi.w >= min && roi.h >= min).map(|roi| (i, roi)))
+            .unzip();
+        let mut out = vec![None; reqs.len()];
+        for (i, o) in idx.into_iter().zip(lane.run(dev, &rois)?) {
+            if let Output::Vector(v) = o {
+                out[i] = Some(v);
+            }
+        }
+        self.times.embed_crops = rois.len();
+        self.times.embed = t.elapsed().as_secs_f64() * 1e3;
+        Ok(out)
     }
 
     pub fn run(&mut self, frames: &[RgbFrame]) -> Result<Vec<FrameResult>> {
@@ -294,7 +347,10 @@ impl<G: GpuDev> PlatePipelineOf<G> {
             .flat_map(|(fi, vs)| vs.iter().map(move |v| PlateReq { frame: fi, vehicle: *v }))
             .collect();
         let found = self.read_plates(dev, &reqs)?;
-        let mut out: Vec<FrameResult> = vehicles.into_iter().map(|v| FrameResult { vehicles: v, plates: vec![] }).collect();
+        let mut embeddings = if self.embed.is_some() { self.embed_vehicles(dev, &reqs)? } else { vec![] }.into_iter();
+        let mut out: Vec<FrameResult> = vehicles.into_iter()
+            .map(|v| FrameResult { embeddings: embeddings.by_ref().take(v.len()).collect(), vehicles: v, plates: vec![] })
+            .collect();
         let mut vi = vec![0usize; out.len()];
         for (req, plates) in reqs.iter().zip(found) {
             for p in plates {
@@ -308,13 +364,34 @@ impl<G: GpuDev> PlatePipelineOf<G> {
     /// Stage 1 alone: vehicles on whole frames (frame pixels). With a tracker
     /// in between, follow with `read_plates` for the vehicles worth reading.
     pub fn detect_vehicles(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
+        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f)).collect();
+        self.detect_vehicles_in(dev, &whole)
+    }
+
+    /// Stage 1 on regions of the frames: each ROI alone is letterboxed to the
+    /// detector input, so the detector sees only that part of the camera
+    /// frame. One list per ROI, boxes in frame pixels (clipped to the ROI) —
+    /// `read_plates` takes them as it takes whole-frame vehicles.
+    pub fn detect_vehicles_in(&mut self, dev: &[DevFrame], rois: &[Roi]) -> Result<Vec<Vec<Detection>>> {
         let t = Instant::now();
-        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi { frame: i, x0: 0, y0: 0, w: f.w, h: f.h }).collect();
         let vcfg = DecodeCfg { conf: self.cfg.vehicle_conf, iou: self.cfg.iou, classes: Some(self.cfg.vehicle_classes.clone()), ..Default::default() };
-        let vehicles = detect(&mut self.vehicle, dev, &whole, &vcfg)?;
+        let mut vehicles = detect(&mut self.vehicle, dev, rois, &vcfg)?;
+        for (r, dets) in rois.iter().zip(vehicles.iter_mut()) {
+            r.to_frame(dets);
+        }
         self.times.vehicle = t.elapsed().as_secs_f64() * 1e3;
         self.times.vehicles = vehicles.iter().map(|v| v.len()).sum();
         Ok(vehicles)
+    }
+
+    /// `detect_vehicles_in`, plus a small host copy of every frame of `dev` (one per frame,
+    /// whole frame; none when `thumb` is `None`): resized on the device and downloaded
+    /// once, for host consumers such as a tracker's colour signature. `Thumb::geom` maps
+    /// the returned boxes onto it.
+    pub fn detect_vehicles_with(&mut self, dev: &[DevFrame], rois: &[Roi], thumb: Option<ThumbSpec>) -> Result<(Vec<Vec<Detection>>, Vec<Thumb>)> {
+        let vehicles = self.detect_vehicles_in(dev, rois)?;
+        let thumbs = frame_thumbs(self.vehicle.plans.largest().gpu(), dev, thumb, &mut self.thumbs)?;
+        Ok((vehicles, thumbs))
     }
 
     /// Stages 2-3 for chosen vehicles: plate detection inside each vehicle
@@ -395,7 +472,7 @@ impl<G: GpuDev> PlatePipelineOf<G> {
             let probs = exec.read_output(0, chunk.len())?;
             let per = self.ocr_steps * self.ocr_classes;
             for (k, &i) in owners.iter().enumerate() {
-                out[i] = Some(ctc_greedy(&probs[k * per..(k + 1) * per], self.ocr_steps, self.ocr_classes, &self.dict)?);
+                out[i] = Some(ctc_greedy_topk(&probs[k * per..(k + 1) * per], self.ocr_steps, self.ocr_classes, &self.dict, self.cfg.ocr_top_k)?);
             }
         }
         self.times.ocr_crops = orois.len();

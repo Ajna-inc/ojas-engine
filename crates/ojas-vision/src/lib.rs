@@ -33,6 +33,8 @@ pub mod gpu_pre;
 pub mod pipeline;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod person;
+pub mod person_gate;
+pub mod image_text;
 pub mod import;
 pub mod ir;
 pub mod model;
@@ -47,9 +49,10 @@ use std::collections::HashMap;
 use anyhow::{bail, ensure, Context, Result};
 use ojas_formats::onnx::{OnnxDim, OnnxModel};
 
+pub use image_text::{is_image_text, ImageText};
 pub use import::import;
-pub use plate_ocr::{Dictionary, PlateRead};
-pub use pre::{ChanNorm, Letterbox, OcrNorm, Window, WindowGeom};
+pub use plate_ocr::{CtcSteps, Dictionary, PlateRead, CTC_BLANK};
+pub use pre::{ChanNorm, Letterbox, OcrNorm, Thumb, ThumbGeom, ThumbSpec, Window, WindowGeom};
 pub use yolo::{Detection, DecodeCfg};
 pub use model::{Model, ModelKind, Output, TensorHead, TensorModel, TensorSpec};
 
@@ -238,6 +241,11 @@ impl Runtime {
 
     pub fn detector(&self, model_path: &str, cfg: DetectorCfg) -> Result<Detector> {
         Detector::load(model_path, cfg, self.threads, self.device)
+    }
+
+    /// Both towers of a two-tower image–text file, on the CPU whatever the device.
+    pub fn image_text(&self, model_path: &str) -> Result<ImageText> {
+        ImageText::load(model_path, self.threads)
     }
 
     pub fn plate_ocr(&self, model_path: &str, dict_path: &str, cfg: OcrCfg) -> Result<PlateOcr> {
@@ -577,11 +585,14 @@ pub struct OcrCfg {
     pub norm: pre::OcrNorm,
     /// Feed planes in BGR order (Paddle-native exports trained on cv2 BGR).
     pub bgr: bool,
+    /// Keep each CTC timestep's `top_k` classes in `PlateRead::steps` (0 = off),
+    /// for callers that vote per character across frames of one plate.
+    pub top_k: usize,
 }
 
 impl Default for OcrCfg {
     fn default() -> Self {
-        OcrCfg { height: 48, width: 320, norm: pre::OcrNorm::Signed, bgr: false }
+        OcrCfg { height: 48, width: 320, norm: pre::OcrNorm::Signed, bgr: false, top_k: 0 }
     }
 }
 
@@ -748,11 +759,12 @@ impl PlateOcr {
             self.input_buf = input;
             let step = self.t_steps * self.classes;
             for slot in 0..chunk.len() {
-                out.push(plate_ocr::ctc_greedy(
+                out.push(plate_ocr::ctc_greedy_topk(
                     &outs[0][slot * step..(slot + 1) * step],
                     self.t_steps,
                     self.classes,
                     &self.dict,
+                    self.cfg.top_k,
                 )?);
             }
         }
