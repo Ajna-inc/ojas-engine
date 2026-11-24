@@ -407,6 +407,15 @@ pub(crate) fn blocks(n: usize, b: usize) -> u32 {
     n.div_ceil(b).max(1) as u32
 }
 
+/// The part of each `(first row, rows)` run of `d`-wide rows that lies in `chunk`, at
+/// its row within the chunk.
+fn given_inside<'a>(given: &[(usize, &'a [f32])], d: usize, chunk: std::ops::Range<usize>) -> Vec<(usize, &'a [f32])> {
+    given.iter().filter_map(|&(at, x)| {
+        let (lo, hi) = (at.max(chunk.start), (at + x.len() / d).min(chunk.end));
+        (lo < hi).then(|| (lo - chunk.start, &x[(lo - at) * d..(hi - at) * d]))
+    }).collect()
+}
+
 impl CudaSsm {
     /// Load with default options and the given context.
     pub fn load(g: &mut Gguf, context: usize) -> Result<CudaSsm> {
@@ -866,6 +875,18 @@ impl CudaSsm {
         Ok(out)
     }
 
+    /// The post-`output_norm` hidden state of the last of `ids`, prefilled as a fresh
+    /// sequence in slot 0: what a decoder trained as an embedder pools. No logits are made.
+    pub fn last_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "last_hidden: empty token sequence");
+        self.reset_slot(0);
+        let prompt = ojas_decision::PromptRows { ids, embedded: &[], positions: None };
+        let read = [ids.len() - 1];
+        let job = ojas_decision::SlotPrefill { prompt: &prompt, span: 0..ids.len(), slot: 0, read: &read };
+        let mut rows = self.prefill_hidden_slots(&[job])?;
+        rows.pop().and_then(|mut r| r.pop()).context("the prefill returned no hidden row")
+    }
+
     /// One chunk of several sequences: `tokens` tile the chunk's rows, `segs` are
     /// `(rows, slot, base)` runs of one sequence each, `given` are rows written as
     /// embeddings instead of gathered, `pos3` the rotary coordinate of every row. Returns
@@ -907,10 +928,12 @@ impl CudaSsm {
     // ------------------------------------------------------------- forward
 
     /// Forward `n` rows (ids or injected residual rows) at cache rows `base..base+n`, in
-    /// internal chunks. `pos3 = None` ropes from the scalar cache row. Returns the last row's
-    /// logits when asked.
-    fn forward(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, n: usize, pos3: Option<&[[u32; 4]]>, base: usize,
-               want: Want) -> Result<Option<Vec<f32>>> {
+    /// internal chunks. `given` are `(first row, rows)` runs that replace the gathered
+    /// embedding of id rows. `pos3 = None` ropes from the scalar cache row. Returns the last
+    /// row's logits when asked.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, given: &[(usize, &[f32])], n: usize,
+               pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
         ensure!(base + n <= self.opts.context,
             "rows {base}..{} exceed the CUDA context of {} (raise -c)", base + n, self.opts.context);
         let t0 = std::time::Instant::now();
@@ -922,9 +945,11 @@ impl CudaSsm {
                 return Ok(None);
             }
             let c1 = (c0 + c).min(n);
+            let inside = given_inside(given, self.d, c0..c1);
             let r = self.forward_chunk(
                 ids.map(|v| &v[c0..c1]),
                 rows.map(|v| &v[c0 * self.d..c1 * self.d]),
+                &inside,
                 c1 - c0,
                 pos3.map(|p| &p[c0..c1]),
                 base + c0,
@@ -947,8 +972,9 @@ impl CudaSsm {
         Ok(out)
     }
 
-    fn forward_chunk(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, m: usize, pos3: Option<&[[u32; 4]]>, base: usize,
-                     want: Want) -> Result<Option<Vec<f32>>> {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, given: &[(usize, &[f32])], m: usize,
+                     pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
         let d = self.d;
         let st = &mut *self.st.borrow_mut();
         // positions: (t,h,w,e) per row; mode 0 (plain partial rope from t) without coordinates
@@ -962,6 +988,9 @@ impl CudaSsm {
             (Some(ids), _) => {
                 self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(ids))?;
                 self.embed(st, m)?;
+                for &(row, x) in given {
+                    self.gpu.write_bytes(&mut st.x, row * d * 4, &f32_bytes(x))?;
+                }
             }
             (None, Some(x)) => self.gpu.write_bytes(&mut st.x, 0, &f32_bytes(x))?,
             _ => bail!("forward_chunk needs ids or rows"),
@@ -1167,7 +1196,7 @@ impl CudaSsm {
     pub fn decode_id(&self, token: u32, pos: usize) -> Result<u32> {
         let graphs = std::env::var("OJAS_CUDA_GRAPH").map_or(true, |v| v != "0");
         if !graphs || self.tracer.borrow().is_some() {
-            self.forward(Some(&[token]), None, 1, None, pos, Want::Head)?;
+            self.forward(Some(&[token]), None, &[], 1, None, pos, Want::Head)?;
             return self.argmax_last();
         }
         ensure!(pos < self.opts.context, "position {pos} is past the CUDA context of {}", self.opts.context);
@@ -1208,14 +1237,14 @@ impl CudaSsm {
 
     /// Forward one token at cache row / scalar position `pos` and return its logits.
     pub fn step_logits(&self, token: u32, pos: usize) -> Result<Vec<f32>> {
-        Ok(self.forward(Some(&[token]), None, 1, None, pos, Want::Logits)?.expect("last logits"))
+        Ok(self.forward(Some(&[token]), None, &[], 1, None, pos, Want::Logits)?.expect("last logits"))
     }
 
     /// Forward injected rows at explicit coordinates into cache rows `base..`; returns the
     /// last row's logits (the CUDA twin of `CpuSsm::forward_embeds_logits`).
     pub fn forward_embeds_logits(&self, x: &[f32], pos3: Option<&[[u32; 4]]>, base: usize) -> Result<Vec<f32>> {
         let n = x.len() / self.d;
-        Ok(self.forward(None, Some(x), n, pos3, base, Want::Logits)?.expect("last logits"))
+        Ok(self.forward(None, Some(x), &[], n, pos3, base, Want::Logits)?.expect("last logits"))
     }
 
     /// Encode an image and also return the per-block residual (`layer_out[l]` = `[n_pos, d_v]`
@@ -1237,7 +1266,7 @@ impl Model for CudaSsm {
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
         if tokens.is_empty() { return; }
         if base_pos == 0 { self.reset(); }
-        self.forward(Some(tokens), None, tokens.len(), None, base_pos, Want::Nothing).expect("CUDA qwen35 prefill");
+        self.forward(Some(tokens), None, &[], tokens.len(), None, base_pos, Want::Nothing).expect("CUDA qwen35 prefill");
     }
 
     fn prefill_embeds(&self, tokens: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
@@ -1248,7 +1277,25 @@ impl Model for CudaSsm {
         if tokens.is_empty() { return true; }
         assert_eq!(x.len(), tokens.len() * self.d, "prefill_embeds: x must be tokens.len() * hidden_dim");
         if base_pos == 0 { self.reset(); }
-        self.forward(None, Some(x), tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_embeds");
+        self.forward(None, Some(x), &[], tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_embeds");
+        true
+    }
+
+    /// Rows gathered from their ids with the `given` runs written over them, in the chunks
+    /// a prompt of text takes. This decoder keeps no prefix cache, so `keys` name nothing
+    /// here and `set_prefix_keys` stays unanswered: a prompt with images starts at row 0.
+    fn prefill_rows(&self, tokens: &[u32], keys: &[u32], base_pos: usize, given: &[(usize, &[f32])],
+                    pos3: Option<&[[u32; 4]]>) -> bool {
+        let d = self.d;
+        assert!(keys.len() == tokens.len() && pos3.is_none_or(|p| p.len() == tokens.len()),
+            "prefill_rows: one key and one (t,h,w,e) per row");
+        assert!(given.iter().all(|&(at, x)| x.len().is_multiple_of(d) && at + x.len() / d <= tokens.len()),
+            "prefill_rows: given rows must be whole and inside the span");
+        assert!(tokens.iter().all(|&t| (t as usize) < self.vocab), "prefill_rows: a token id is outside the vocabulary");
+        if pos3.is_some() && self.mrope_sections.iter().all(|&s| s == 0) { return false; }
+        if tokens.is_empty() { return true; }
+        if base_pos == 0 { self.reset(); }
+        self.forward(Some(tokens), None, given, tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_rows");
         true
     }
 
@@ -1576,5 +1623,21 @@ impl CudaVit {
         let mut b = vec![0u8; n_mm * pd * 4];
         gpu.read_bytes(&outb, 0, &mut b)?;
         Ok(VitOut { grid: (pw, ph), post_ln, layer_out, out: bytes_f32(&b) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_run_is_cut_at_chunk_boundaries() {
+        // Rows 3..7 of width 2: row r holds [r, -r].
+        let x: Vec<f32> = (3..7).flat_map(|r| [r as f32, -(r as f32)]).collect();
+        let given = [(3usize, x.as_slice())];
+        assert_eq!(given_inside(&given, 2, 0..4), vec![(3, &[3.0, -3.0][..])]);
+        assert_eq!(given_inside(&given, 2, 4..8), vec![(0, &[4.0, -4.0, 5.0, -5.0, 6.0, -6.0][..])]);
+        assert_eq!(given_inside(&given, 2, 2..12), vec![(1, x.as_slice())]);
+        assert!(given_inside(&given, 2, 7..9).is_empty() && given_inside(&given, 2, 0..3).is_empty());
     }
 }

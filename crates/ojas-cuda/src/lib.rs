@@ -14,9 +14,11 @@ pub mod expert_cache;
 pub mod kernels;
 pub mod nvdec;
 pub mod qwen35;
+pub mod speech;
 
 pub use bert::CudaBert;
 pub use decision::CudaDecision;
 pub use device::{CuBuf, CudaGpu, KernelProfile, Recorded};
 pub use expert_cache::{ExpertCache, GatherStats};
 pub use qwen35::{CudaSsm, CudaSsmOpts, CudaVit, GemmMode, VitAttn};
+pub use speech::CudaSpeechEncoder;
