@@ -6,9 +6,19 @@
 //! drafting deeper cannot help, however good the draft head is.
 //!
 //! usage: verify_cost <gguf> [prec]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("verify_cost runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: verify_cost <gguf> [prec]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(4);

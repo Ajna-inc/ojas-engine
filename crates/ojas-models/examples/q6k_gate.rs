@@ -14,9 +14,18 @@
 //!
 //! usage: cargo run -p ojas-models --example q6k_gate <gguf>
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("q6k_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{bail, Result};
+#[cfg(unix)]
 use ojas_core::Device;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: q6k_gate <gguf>");
     let mut g = ojas_formats::gguf::Gguf::open(&path)?;

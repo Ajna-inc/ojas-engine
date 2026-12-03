@@ -307,19 +307,6 @@ pub struct SparseOptions {
     pub local: usize,
 }
 
-/// The block size of `ink_rmsnorm4` and `ink_mix4`, a thread to four elements, when rows of `d`
-/// floats at these byte offsets suit their 16-byte loads.
-fn wide_rows(d: usize, offsets: &[u64]) -> Option<u32> {
-    (d % 4 == 0 && offsets.iter().all(|o| o % 16 == 0)).then(|| (d / 4).next_multiple_of(32).clamp(32, 1024) as u32)
-}
-
-/// `ink_moe_q4k` loads its activations 16 bytes at a time: a view `offset` bytes into a buffer,
-/// with experts `stride` floats apart, must keep every one of those loads aligned.
-fn ensure_expert_x(offset: u64, stride: usize) -> Result<()> {
-    ensure!(offset % 16 == 0 && stride % 4 == 0, "expert activations at byte {offset}, stride {stride}: not 16-byte aligned");
-    Ok(())
-}
-
 impl SparseOptions {
     pub fn from_env() -> Result<SparseOptions> {
         let var = |k: &str, d: usize| -> Result<usize> {
@@ -1195,9 +1182,7 @@ impl CudaInkling {
         let nr = f.nr0 as usize;
         // the Q8_0 body splits K across the block's warps; the others give each warp its rows
         let rows_per_block = if f.fast_body == Some("NAT_GEMV_Q80") { nr } else { 4 * nr };
-        // Inkling's own Q4_K body, when the activations suit its 16-byte loads
-        let name = if w.ty == 12 && x.1 % 16 == 0 { "ink_gemv_q4k".to_string() } else { format!("gemv_nat_{}", f.tag) };
-        self.k(&name, &[x, (&w.buf, 0), y], &[w.k as u32, w.n as u32],
+        self.k(&format!("gemv_nat_{}", f.tag), &[x, (&w.buf, 0), y], &[w.k as u32, w.n as u32],
                [groups(w.n, rows_per_block), 1, 1], [128, 1, 1])
     }
 
@@ -1205,7 +1190,6 @@ impl CudaInkling {
         let f = FORMATS.iter().find(|f| f.ty == e.ty).expect("format checked at load");
         let nr = f.nr0 as usize;
         let rows_per_block = if f.fast_body == Some("NAT_GEMV_Q80") { nr } else { 4 * nr };
-        ensure_expert_x(0, xstride)?;
         self.k(kern::moe_entry(e.ty).unwrap(), &[(x, 0), (&e.buf, 0), (y, 0), (ids, 0)],
                &[e.k as u32, e.n as u32, e.ebytes as u32, xstride as u32],
                [groups(e.n, rows_per_block), self.n_used as u32, 1], [128, 1, 1])
@@ -1214,8 +1198,7 @@ impl CudaInkling {
     fn rmsnorm(&self, x: (&CuBuf, u64), w: Option<&CuBuf>, y: (&CuBuf, u64), rows: usize, eps: f32) -> Result<()> {
         let use_w = w.is_some() as u32;
         let w = w.unwrap_or(x.0);
-        let (name, threads) = wide_rows(self.d, &[x.1, y.1]).map_or(("ink_rmsnorm", 256), |t| ("ink_rmsnorm4", t));
-        self.k(name, &[x, (w, 0), y], &[self.d as u32, eps.to_bits(), use_w], [rows as u32, 1, 1], [threads, 1, 1])
+        self.k("ink_rmsnorm", &[x, (w, 0), y], &[self.d as u32, eps.to_bits(), use_w], [rows as u32, 1, 1], [256, 1, 1])
     }
 
     fn copy(&self, a: &CuBuf, b: &CuBuf) -> Result<()> {
@@ -1234,10 +1217,9 @@ impl CudaInkling {
         ensure!(rows.len() <= 4 && rows.iter().all(|&r| r < 16), "depth mix over more than 4 blocks");
         let packed = rows.iter().enumerate().fold(0u32, |p, (i, &r)| p | ((r as u32) << (4 * i)));
         let scale = 1.0f32 / (self.d as f32).sqrt();
-        let (name, threads) = wide_rows(self.d, &[stack.1, cur.1, out.1]).map_or(("ink_mix", 256), |t| ("ink_mix4", t));
-        self.k(name, &[stack, cur, (query, 0), out],
+        self.k("ink_mix", &[stack, cur, (query, 0), out],
                &[self.d as u32, packed, rows.len() as u32, scale.to_bits(), mstride as u32],
-               [q as u32, tokens as u32, 1], [threads, 1, 1])
+               [q as u32, tokens as u32, 1], [256, 1, 1])
     }
 
     /// `out[j] = control(cur + j cur_stride, msg[c0 + j])` for `n` controllers.
@@ -1414,7 +1396,6 @@ impl CudaInkling {
         self.k("ink_topk", &[(&st.router, 0), (&l.router_bias, 0), (&st.ids, 0), (&st.wts, 0)],
                &[self.n_expert as u32, self.n_used as u32, self.w_scale.to_bits()], [1, 1, 1], [32, 1, 1])?;
         // the expert input is row 3 of st.inputs: pass it through a view at that offset
-        ensure_expert_x(xin.1, 0)?;
         self.k(kern::moe_entry(l.gate_up.ty).unwrap(), &[xin, (&l.gate_up.buf, 0), (&st.gu, 0), (&st.ids, 0)],
                &[l.gate_up.k as u32, l.gate_up.n as u32, l.gate_up.ebytes as u32, 0],
                [groups(l.gate_up.n, self.rows_per_block(l.gate_up.ty)), self.n_used as u32, 1], [128, 1, 1])?;
@@ -1491,7 +1472,8 @@ impl CudaInkling {
         let mut g = self.graph.borrow_mut();
         if g.is_none() {
             let st = self.st.borrow();
-            *g = Some(self.gpu.capture(&mut |_| self.step_body(&st))?.context("CUDA graph capture produced no graph")?);
+            let rec = self.gpu.capture(&mut |_s| self.step_body(&st))?;
+            *g = Some(rec.context("CUDA graph capture produced no graph")?);
         }
         self.gpu.replay(g.as_ref().unwrap())
     }
@@ -1523,7 +1505,7 @@ impl CudaInkling {
     /// reads only rows written in this sequence.
     pub fn reset(&self) {
         let st = &mut *self.st.borrow_mut();
-        let len = st.conv.len();
+        let len = st.conv.bytes.len();
         self.gpu.zero_bytes(&st.conv, 0, len).expect("cuda memset");
     }
 }
@@ -1667,7 +1649,7 @@ impl CudaInkling {
             out.push(Section::Device(true, s.v_off as usize, dev * vrow));
             if spilled > 0 { out.push(Section::Spill(s.spill_v, spilled * vrow)); }
         }
-        out.push(Section::Conv(st.conv.len()));
+        out.push(Section::Conv(st.conv.bytes.len()));
         out
     }
 

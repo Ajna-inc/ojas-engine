@@ -6,11 +6,22 @@
 //!
 //! usage: decision_gate <model.gguf> <request.json> <reference.json> [tolerance]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("decision_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{bail, ensure, Result};
+#[cfg(unix)]
 use ojas_decision::json::Json;
+#[cfg(unix)]
 use ojas_decision::parity::{compare, CHOICE_MARGIN, MAX_PROBABILITY_DIFF};
+#[cfg(unix)]
 use ojas_decision::{DecisionModel, QuestionKind};
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(args.len() == 4 || args.len() == 5, "usage: decision_gate <model.gguf> <request.json> <reference.json> [tolerance]");

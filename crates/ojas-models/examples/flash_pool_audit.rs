@@ -13,10 +13,21 @@
 //!   neither          -> the bytes are right, so look at addressing or
 //!                       synchronisation instead (command-buffer status, the
 //!                       address tables, or the kernel's own indexing)
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_pool_audit runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(args.len() >= 2, "usage: flash_pool_audit model [tokens]");

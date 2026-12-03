@@ -19,7 +19,7 @@
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 
-use crate::{CuBuf, CudaGpu, StagingBuf};
+use crate::{CuBuf, CudaGpu};
 
 /// What a gather did, so a caller can report hit rate without threading counters through.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct GatherStats {
 /// Bounded VRAM arena of fixed-size expert slots with LRU eviction.
 pub struct ExpertCache {
     arena: CuBuf,
-    staging: StagingBuf,
+    staging: cudarc::driver::PinnedHostSlice<u8>,
     expert_bytes: usize,
     slots: usize,
     /// expert id -> slot

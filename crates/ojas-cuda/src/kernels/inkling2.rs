@@ -318,91 +318,6 @@ extern "C" __global__ void ink_mix(const float* stack, const float* curs, const 
     }
 }
 
-// `ink_rmsnorm` and `ink_mix` for n a multiple of 4 and 16-byte aligned rows. A thread takes four
-// elements at a time and the block has about n / 4 threads, so that a row's loads are all in
-// flight at once (one load of one element at a time, nine rounds of them for n = 2304, is what the
-// 256-thread forms do), and all of a kernel's block sums share one barrier.
-template <int N>
-__device__ __forceinline__ void ink_block_sums(float (&v)[N], float (*sh)[N]) {
-    const unsigned int w = threadIdx.x >> 5, l = threadIdx.x & 31u, nw = blockDim.x >> 5;
-    #pragma unroll
-    for (int j = 0; j < N; j++) v[j] = warp_all_sum(v[j]);
-    if (l == 0u) {
-        #pragma unroll
-        for (int j = 0; j < N; j++) sh[w][j] = v[j];
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int j = 0; j < N; j++) v[j] = warp_all_sum(l < nw ? sh[l][j] : 0.0f);
-}
-
-__device__ __forceinline__ float ink_dot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
-
-extern "C" __global__ void ink_rmsnorm4(const float* x, const float* w, float* y, unsigned int n,
-                                        unsigned int eps_bits, unsigned int use_w) {
-    __shared__ float sh[32][1];
-    const float4* xr = (const float4*)(x + (unsigned long long)blockIdx.x * n);
-    float4* yr = (float4*)(y + (unsigned long long)blockIdx.x * n);
-    const float4* w4 = (const float4*)w;
-    const unsigned int m = n / 4u;
-    float ss[1] = { 0.0f };
-    for (unsigned int i = threadIdx.x; i < m; i += blockDim.x) { const float4 v = xr[i]; ss[0] += ink_dot4(v, v); }
-    ink_block_sums<1>(ss, sh);
-    const float r = rsqrtf(ss[0] / (float)n + __uint_as_float(eps_bits));
-    for (unsigned int i = threadIdx.x; i < m; i += blockDim.x) {
-        const float4 v = xr[i];
-        const float4 g = use_w ? w4[i] : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
-        yr[i] = make_float4(v.x * r * g.x, v.y * r * g.y, v.z * r * g.z, v.w * r * g.w);
-    }
-}
-
-extern "C" __global__ void ink_mix4(const float* stack, const float* curs, const float* query,
-                                    float* out, unsigned int n, unsigned int packed,
-                                    unsigned int nrows, unsigned int scale_bits, unsigned int mstride) {
-    __shared__ float sh[32][6];
-    const unsigned int q = blockIdx.x, t = blockIdx.y, m = n / 4u;
-    const float4* qv = (const float4*)(query + (unsigned long long)q * n);
-    const float4* cur = (const float4*)(curs + (unsigned long long)t * n);
-    const float4* rows[4];
-    for (unsigned int r = 0; r < 4u; r++)
-        rows[r] = (const float4*)(stack + ((unsigned long long)((packed >> (4u * r)) & 15u) * mstride + t) * n);
-    // acc[0..4] the rows against the query, then cur against it and cur against itself
-    float s[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (unsigned int i = threadIdx.x; i < m; i += blockDim.x) {
-        const float4 qi = qv[i], xi = cur[i];
-        float4 v[4];
-        #pragma unroll
-        for (unsigned int r = 0; r < 4u; r++) v[r] = r < nrows ? rows[r][i] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        #pragma unroll
-        for (unsigned int r = 0; r < 4u; r++) s[r] += ink_dot4(v[r], qi);
-        s[4] += ink_dot4(xi, qi);
-        s[5] += ink_dot4(xi, xi);
-    }
-    ink_block_sums<6>(s, sh);
-    const float scale = __uint_as_float(scale_bits);
-    const float sc = rsqrtf(s[5] / (float)n + 1e-6f);
-    float mx = scale * (sc * s[4]);
-    #pragma unroll
-    for (unsigned int r = 0; r < 4u; r++) if (r < nrows) { s[r] *= scale; mx = fmaxf(mx, s[r]); }
-    float pc = expf(scale * (sc * s[4]) - mx), sum = pc;
-    #pragma unroll
-    for (unsigned int r = 0; r < 4u; r++) { s[r] = r < nrows ? expf(s[r] - mx) : 0.0f; sum += s[r]; }
-    const float inv = 1.0f / sum;
-    pc *= inv * sc;
-    float4* o = (float4*)(out + ((unsigned long long)q * mstride + t) * n);
-    for (unsigned int i = threadIdx.x; i < m; i += blockDim.x) {
-        const float4 xi = cur[i];
-        float4 a = make_float4(pc * xi.x, pc * xi.y, pc * xi.z, pc * xi.w);
-        #pragma unroll
-        for (unsigned int r = 0; r < 4u; r++) if (r < nrows) {
-            const float4 v = rows[r][i];
-            const float p = s[r] * inv;
-            a.x += p * v.x; a.y += p * v.y; a.z += p * v.z; a.w += p * v.w;
-        }
-        o[i] = a;
-    }
-}
-
 // ---- loop controllers -----------------------------------------------------------------------
 
 // gate[j][r] = rms_norm(cur_j) . down_c[r][:n] + rms_norm(msg_c) . down_c[r][n:], c = c0 + j.
@@ -1545,157 +1460,6 @@ extern "C" __global__ void ink_argmax(const float* x, unsigned int* out, unsigne
 }
 "#;
 
-/// The Q5_0 expert matvec, written for CUDA; same arguments and launch shape as the generated
-/// ones. The generic body has a thread decode a whole 32-weight block byte by byte, and with 36
-/// blocks to a warp's 32 threads (K = 1152) its second pass runs nearly empty. Here a thread's
-/// unit is eight weights of one of the warp's two rows, read as halfwords (blocks are 22 bytes,
-/// so nothing wider is aligned): K = 1152 is exactly nine passes of all 32 threads.
-///
-/// A block is `{ half d; u8 qh[4]; u8 qs[16] }`: weight j < 16 is the low nibble of qs[j],
-/// weight 16 + j the high one, bit w of qh is the fifth bit of weight w, value d * (q - 16).
-const MOE_Q50: &str = r#"// what one item (eight weights of a row) needs from memory
-struct ink_q50_item { float4 x0, x1; uint high, lo, hi; float d; };
-
-__device__ __forceinline__ void ink_q50_load(const float* x, const uchar* wr, uint t, uint items, uint first, ink_q50_item* it) {
-    const bool live = t < items;
-    const uint q = (live ? t : first) >> 1, blk = q >> 2, part = q & 3u;
-    const ushort* b = (const ushort*)(wr + blk * 22u);
-    const uint at = 3u + (part & 1u) * 4u, shift = (part >> 1) * 4u;
-    const float4* xb = (const float4*)(x + blk * 32u + part * 8u);
-    const uint d = b[0], h = b[1u + (part >> 1)];
-    const uint l0 = b[at], l1 = b[at + 1u], h0 = b[at + 2u], h1 = b[at + 3u];
-    it->x0 = xb[0]; it->x1 = xb[1];
-    it->d = live ? __half2float(__ushort_as_half((ushort)d)) : 0.0f;
-    it->high = h >> ((part & 1u) * 8u);
-    it->lo = (l0 | (l1 << 16)) >> shift;
-    it->hi = (h0 | (h1 << 16)) >> shift;
-}
-
-__device__ __forceinline__ float ink_q50_weight(uint nibble, uint high) { return (float)((int)((nibble & 15u) | ((high & 1u) << 4)) - 16); }
-
-__device__ __forceinline__ float ink_q50_dot(const ink_q50_item* it) {
-    const uint lo = it->lo, hi = it->hi, f = it->high;
-    float s = ink_q50_weight(lo, f) * it->x0.x + ink_q50_weight(lo >> 8, f >> 1) * it->x0.y
-            + ink_q50_weight(lo >> 16, f >> 2) * it->x0.z + ink_q50_weight(lo >> 24, f >> 3) * it->x0.w;
-    s += ink_q50_weight(hi, f >> 4) * it->x1.x + ink_q50_weight(hi >> 8, f >> 5) * it->x1.y
-       + ink_q50_weight(hi >> 16, f >> 6) * it->x1.z + ink_q50_weight(hi >> 24, f >> 7) * it->x1.w;
-    return s * it->d;
-}
-
-extern "C" __global__ void ink_moe_q50(const float* xa, const uchar* wa, float* ya, const int* ids, uint K, uint N, uint ebytes, uint xstride) {
-    const uint lane = threadIdx.x & 31u;
-    const uint row0 = (blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5)) * 2u;
-    if (row0 >= N) { return; }
-    const float* x = xa + (unsigned long long)blockIdx.y * xstride;
-    const uchar* w = wa + (unsigned long long)ids[blockIdx.y] * ebytes;
-    float* y = ya + (unsigned long long)blockIdx.y * N;
-    const uint nb = K / 32u, items = nb * 8u;
-    // item t is (quarter block t / 2, row t % 2): stepping by 32 keeps a lane on one row
-    const uint r = lane & 1u;
-    // an odd last row's partner repeats it, and is not stored
-    const uint own = row0 + r < N ? row0 + r : row0;
-    const uchar* wr = w + (unsigned long long)own * nb * 22u;
-    float sum = 0.0f;
-    for (uint t = lane; t < items; t += 96u) {
-        // three items' loads are all issued before any arithmetic, so that they are in flight
-        // together; one past the end repeats the first and is weighted by zero
-        ink_q50_item i0, i1, i2;
-        ink_q50_load(x, wr, t, items, t, &i0);
-        ink_q50_load(x, wr, t + 32u, items, t, &i1);
-        ink_q50_load(x, wr, t + 64u, items, t, &i2);
-        sum += ink_q50_dot(&i0);
-        sum += ink_q50_dot(&i1);
-        sum += ink_q50_dot(&i2);
-    }
-    const float even = warp_sum(r == 0u ? sum : 0.0f);
-    const float odd = warp_sum(r == 1u ? sum : 0.0f);
-    if (lane == 0u) {
-        y[row0] = even;
-        if (row0 + 1u < N) { y[row0 + 1u] = odd; }
-    }
-}
-
-"#;
-
-/// The Q4_K matvecs with wide loads, written for CUDA: `ink_moe_q4k` (same arguments and launch
-/// shape as the generated expert entries) and `ink_gemv_q4k` (as `gemv_nat_q4k`). A block is `{ half d; half dmin; u8 scales[12]; u8 qs[128] }`, 144 bytes
-/// and 16-byte aligned throughout (as is every expert's offset). Eight lanes share a block: lane
-/// (c, h) = (lane % 8 / 2, lane % 2) owns the sixteen bytes `qs[32c + 16h ..]`, whose low nibbles
-/// are weights of sub-block 2c and high nibbles of sub-block 2c + 1; four blocks are in flight in
-/// a warp, two rows each. A lane's loads for a block (two headers, two lots of weights, eight of
-/// activations, all 16 bytes) are issued together ahead of the arithmetic; the shared body's
-/// 2- and 4-byte loads, a row at a time, left it at under half this rate on a 3090 Ti.
-///
-/// Activations and weights must be 16-byte aligned, for every expert: the host checks the views.
-const MOE_Q4K: &str = r#"// scale and minimum of sub-block j from header words y, z, w; no branches
-__device__ __forceinline__ uint2 ink_q4k_sc(uint4 h, uint j) {
-    const uint sh = 8u * (j & 3u), a = (h.y >> sh) & 255u, b = (h.z >> sh) & 255u, t = (h.w >> sh) & 255u;
-    const uint lower = 0u - (uint)(j < 4u);
-    return make_uint2(((a & 63u) & lower) | (((t & 15u) | ((a >> 6) << 4)) & ~lower),
-                      ((b & 63u) & lower) | (((t >> 4) | ((b >> 6) << 4)) & ~lower));
-}
-
-// rows 2 * (warp's index in blockIdx.x) of y = W x, for the calling warp
-__device__ __forceinline__ void ink_q4k_rows(const float* x, const uchar* w, float* y, uint K, uint N) {
-    const uint lane = threadIdx.x & 31u;
-    const uint row0 = (blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5)) * 2u;
-    if (row0 >= N) { return; }
-    const uint nb = K / 256u, ix = lane / 8u, c = (lane % 8u) / 2u, h = lane % 2u;
-    const uint at = 64u * c + 16u * h;
-    // an odd last row repeats the one before it, and is not stored
-    const uint rows[2] = { row0, row0 + 1u < N ? row0 + 1u : row0 };
-    float sum0 = 0.0f, sum1 = 0.0f;
-    for (uint ib = ix; ib < nb; ib += 4u) {
-        const uchar* b0 = w + ((unsigned long long)rows[0] * nb + ib) * 144u;
-        const uchar* b1 = w + ((unsigned long long)rows[1] * nb + ib) * 144u;
-        const float4* xb = (const float4*)(x + (unsigned long long)ib * 256u + at);
-        // every load first, so that they are all in flight together
-        const uint4 head0 = *(const uint4*)b0, head1 = *(const uint4*)b1;
-        const uint4 q0 = *(const uint4*)(b0 + 16u + 32u * c + 16u * h), q1 = *(const uint4*)(b1 + 16u + 32u * c + 16u * h);
-        const float4 xl0 = xb[0], xl1 = xb[1], xl2 = xb[2], xl3 = xb[3];
-        const float4 xh0 = xb[8], xh1 = xb[9], xh2 = xb[10], xh3 = xb[11];
-        const float sl = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w)
-                       + (xl2.x + xl2.y + xl2.z + xl2.w) + (xl3.x + xl3.y + xl3.z + xl3.w);
-        const float sh = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w)
-                       + (xh2.x + xh2.y + xh2.z + xh2.w) + (xh3.x + xh3.y + xh3.z + xh3.w);
-        // a masked nibble converts to its value times a power of two, undone once per sum
-#define INK_Q4K_WORD(V, XL, XH) { const uint _v = (V); \
-        l0 += XL.x * (float)(_v & 0x0000000Fu); u0 += XH.x * (float)(_v & 0x000000F0u); \
-        l1 += XL.y * (float)(_v & 0x00000F00u); u1 += XH.y * (float)(_v & 0x0000F000u); \
-        l2 += XL.z * (float)(_v & 0x000F0000u); u2 += XH.z * (float)(_v & 0x00F00000u); \
-        l3 += XL.w * (float)(_v & 0x0F000000u); u3 += XH.w * (float)(_v & 0xF0000000u); }
-#define INK_Q4K_ROW(HEAD, Q, SUM) { \
-        float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f; \
-        INK_Q4K_WORD(Q.x, xl0, xh0) INK_Q4K_WORD(Q.y, xl1, xh1) INK_Q4K_WORD(Q.z, xl2, xh2) INK_Q4K_WORD(Q.w, xl3, xh3) \
-        const float lo = l0 + l1 * (1.0f / 256.0f) + l2 * (1.0f / 65536.0f) + l3 * (1.0f / 16777216.0f); \
-        const float up = (u0 + u1 * (1.0f / 256.0f) + u2 * (1.0f / 65536.0f) + u3 * (1.0f / 16777216.0f)) * (1.0f / 16.0f); \
-        const uint2 a = ink_q4k_sc(HEAD, 2u * c), b = ink_q4k_sc(HEAD, 2u * c + 1u); \
-        SUM += __half2float(*(const __half*)&HEAD.x) * (lo * (float)a.x + up * (float)b.x) \
-             - __half2float(*((const __half*)&HEAD.x + 1)) * (sl * (float)a.y + sh * (float)b.y); }
-        INK_Q4K_ROW(head0, q0, sum0)
-        INK_Q4K_ROW(head1, q1, sum1)
-#undef INK_Q4K_ROW
-#undef INK_Q4K_WORD
-    }
-    const float even = warp_sum(sum0);
-    const float odd = warp_sum(sum1);
-    if (lane == 0u) {
-        y[row0] = even;
-        if (row0 + 1u < N) { y[row0 + 1u] = odd; }
-    }
-}
-
-extern "C" __global__ void ink_moe_q4k(const float* xa, const uchar* wa, float* ya, const int* ids, uint K, uint N, uint ebytes, uint xstride) {
-    ink_q4k_rows(xa + (unsigned long long)blockIdx.y * xstride, wa + (unsigned long long)ids[blockIdx.y] * ebytes,
-                 ya + (unsigned long long)blockIdx.y * N, K, N);
-}
-
-extern "C" __global__ void ink_gemv_q4k(const float* x, const uchar* w, float* y, uint K, uint N) {
-    ink_q4k_rows(x, w, y, K, N);
-}
-
-"#;
-
 /// Expert formats with an `ink_moe_<tag>` entry: the gate/up projection (Q4_K) and the down
 /// projections the Inkling files carry.
 const MOE_TYPES: &[u32] = &[12, 14, 6, 8];
@@ -1708,14 +1472,6 @@ pub fn moe_entries() -> String {
     for f in FORMATS.iter().filter(|f| MOE_TYPES.contains(&f.ty)) {
         let (t, w, bb, wp, sb) = (f.tag, f.walker, f.block_bytes, f.weights, f.subs);
         let (sw, nr) = (f.sub_weights(), f.nr0);
-        if f.ty == 6 {
-            s.push_str(MOE_Q50);
-            continue;
-        }
-        if f.ty == 12 {
-            s.push_str(MOE_Q4K);
-            continue;
-        }
         let body = f.fast_body.unwrap_or("NAT_GEMV_BODY");
         s.push_str(&format!(
             "extern \"C\" __global__ void ink_moe_{t}(const float* xa, const uchar* wa, float* ya, const int* ids, \
@@ -1742,10 +1498,10 @@ pub fn moe_entry(ty: u32) -> Option<&'static str> {
 }
 
 pub const NAMES: &[&str] = &[
-    "ink_embed_q4k", "ink_rmsnorm", "ink_rmsnorm3", "ink_copy", "ink_mix", "ink_rmsnorm4", "ink_mix4",
+    "ink_embed_q4k", "ink_rmsnorm", "ink_rmsnorm3", "ink_copy", "ink_mix",
     "ink_ctrl_down", "ink_ctrl_up", "ink_prep", "ink_attn", "ink_conv_res",
     "ink_gemv_f32", "ink_topk", "ink_situ", "ink_ffn_out", "ink_softcap", "ink_argmax",
-    "ink_gemv_q4k", "ink_moe_q4k", "ink_moe_q6k", "ink_moe_q50", "ink_moe_q80",
+    "ink_moe_q4k", "ink_moe_q6k", "ink_moe_q50", "ink_moe_q80",
     "ink_conv_m", "ink_conv_state", "ink_moe_combine", "ink_kv_fin", "ink_attn_tc", "ink_attn_merge", "ink_unrot", "ink_ctrl_cat",
     "ink_ctrl_mix", "ink_gemm_f32", "ink_moe_count", "ink_moe_scan", "ink_moe_assign", "ink_moe_gather", "ink_summ", "ink_bound_dec", "ink_sel_dec", "ink_sel_pf",
 ];

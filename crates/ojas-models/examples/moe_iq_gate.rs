@@ -16,11 +16,22 @@
 //!
 //! usage: moe_iq_gate <gguf> [layer] [rows]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("moe_iq_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::MTLResourceOptions;
+#[cfg(unix)]
 use ojas_core::Device as _;
+#[cfg(unix)]
 use std::ffi::c_void;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: moe_iq_gate <gguf> [layer] [rows]");
     let layer: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(0);

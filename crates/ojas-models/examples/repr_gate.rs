@@ -17,8 +17,16 @@
 //!
 //! usage: repr_gate <gguf> [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("repr_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: repr_gate <gguf> [prec]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1);

@@ -124,21 +124,25 @@ fn errs(got: &[f32], want: &[f32]) -> (f32, f32) {
     (e_abs / rms.max(1e-30), e_rel)
 }
 
-/// Seconds per call, timed launch by launch with GPU events: the minimum over `iters`
+/// Seconds per call, timed launch by launch with CUDA events: the minimum over `iters`
 /// launches after a warm-up. Sharing the GPU only ever makes a launch slower, so the fastest
 /// is closest to the kernel alone; the median is returned too, as the contended figure.
 fn time(g: &CudaGpu, iters: usize, mut f: impl FnMut(&CudaGpu, &<CudaGpu as Device>::Enc, usize)) -> (f64, f64) {
+    use cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
     let enc = g.begin();
     for i in 0..2 {
         f(g, &enc, i);
     }
-    let (mut e0, mut e1) = (g.new_event().unwrap(), g.new_event().unwrap());
+    let ctx = enc.context().clone();
+    let (e0, e1) = (ctx.new_event(Some(CU_EVENT_DEFAULT)).unwrap(),
+                    ctx.new_event(Some(CU_EVENT_DEFAULT)).unwrap());
     let mut ts: Vec<f64> = (0..iters)
         .map(|i| {
-            g.record(&mut e0).unwrap();
+            e0.record(&enc).unwrap();
             f(g, &enc, i);
-            g.record(&mut e1).unwrap();
-            g.elapsed_ms(&e0, &e1).unwrap() * 1e-3
+            e1.record(&enc).unwrap();
+            e1.synchronize().unwrap();
+            e0.elapsed_ms(&e1).unwrap() as f64 * 1e-3
         })
         .collect();
     g.submit(enc).unwrap();

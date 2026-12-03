@@ -16,10 +16,20 @@
 //!
 //! usage: decode_gate <gguf> [n_tokens] [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("decode_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use std::path::PathBuf;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: decode_gate <gguf> [n] [prec]");
     let n_tok: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(32);

@@ -98,7 +98,10 @@ impl CpuWhisper {
         let (lang_en, transcribe) = (tok(g, "lang_en"), tok(g, "transcribe"));
         let (no_timestamps, ts_begin) = (tok(g, "no_timestamps"), tok(g, "ts_begin"));
 
-        let dotprod = crate::cpu_math::fast_i8();
+        #[cfg(target_arch = "aarch64")]
+        let dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        #[cfg(not(target_arch = "aarch64"))]
+        let dotprod = false;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
         tracing::info!(target: "cpu:whisper", "d={d} enc={n_enc} dec={n_dec} heads={n_head} mel={n_mel} vocab={vocab} | q8 sdot={dotprod}");
 
@@ -252,15 +255,8 @@ impl CpuWhisper {
 
     /// Encode 30 s of log-mel; fills the per-layer cross K/V.
     pub fn encode(&self, mel: &[f32]) {
-        self.encode_by(mel, None);
-    }
-
-    /// [`Self::encode`], abandoned when `deadline` passes between two layers: a
-    /// large encoder takes long enough to matter. False when it was abandoned.
-    pub fn encode_by(&self, mel: &[f32], deadline: Option<std::time::Instant>) -> bool {
-        let Some(x) = self.encoder_layers(mel, deadline) else { return false };
+        let x = self.encoder_forward(mel);
         self.attach_encoded(&x);
-        true
     }
 
     /// Conv stem + sinusoidal positions (CPU, threaded):
@@ -317,11 +313,6 @@ impl CpuWhisper {
 
     /// Full CPU encoder: mel → final LN'd frames [out_frames × d].
     pub fn encoder_forward(&self, mel: &[f32]) -> Vec<f32> {
-        self.encoder_layers(mel, None).expect("an encoder without a deadline runs to its end")
-    }
-
-    /// The encoder, `None` when `deadline` passed before one of its layers.
-    pub(crate) fn encoder_layers(&self, mel: &[f32], deadline: Option<std::time::Instant>) -> Option<Vec<f32>> {
         let (d, hd, nh) = (self.d, self.hd, self.n_head);
         let mut x = self.conv_stem(mel);
         let out_frames = x.len() / d;
@@ -330,7 +321,6 @@ impl CpuWhisper {
         let n_layers = ojas_core::config::var("OJAS_WHISPER_LAYERS").ok()
             .and_then(|v| v.parse().ok()).unwrap_or(self.enc.len());
         for ly in self.enc.iter().take(n_layers) {
-            if deadline.is_some_and(|d| std::time::Instant::now() >= d) { return None; }
             let hs: Vec<Vec<f32>> = (0..out_frames)
                 .map(|t| layernorm(&x[t * d..(t + 1) * d], &ly.attn_ln.0, &ly.attn_ln.1, WHISPER_EPS))
                 .collect();
@@ -384,7 +374,7 @@ impl CpuWhisper {
             let n = layernorm(&x[t * d..(t + 1) * d], &self.enc_ln.0, &self.enc_ln.1, WHISPER_EPS);
             x[t * d..(t + 1) * d].copy_from_slice(&n);
         }
-        Some(x)
+        x
     }
 
     /// Precompute the decoder's cross K/V from encoder output frames
@@ -411,35 +401,6 @@ impl CpuWhisper {
     /// One greedy decode step (suppresses timestamp tokens; v1 has
     /// <|notimestamps|> in the prefix anyway).
     pub fn decode_step(&self, tok: u32, pos: usize) -> u32 {
-        let mut logits = self.logits(&self.step_hidden(tok, pos));
-        // suppress timestamps + sot-class specials that derail greedy decode.
-        // Guard: a missing whisper.token.ts_begin resolves to 0 (meta unwrap_or(0)),
-        // which would mask the entire vocab → argmax collapses to token 0. Only
-        // suppress a valid timestamp range.
-        let ts0 = self.ts_begin as usize;
-        if ts0 > 0 && ts0 < self.vocab {
-            for t in ts0..self.vocab { logits[t] = f32::MIN; }
-        }
-        for t in [self.sot, self.lang_en, self.transcribe, self.no_timestamps] {
-            logits[t as usize] = f32::MIN;
-        }
-        crate::cpu_math::argmax(&logits) as u32
-    }
-
-    /// Forget the decoded tokens but keep the encoded audio, so the same
-    /// window can be decoded again.
-    pub fn reset_decoder(&self) {
-        let (kc, vc) = &mut *self.kv.borrow_mut();
-        for l in 0..self.n_dec { kc[l].clear(); vc[l].clear(); }
-    }
-
-    /// Unmasked vocabulary logits of a decoder state from `step_hidden`.
-    pub fn logits(&self, h: &[f32]) -> Vec<f32> {
-        mv(&self.tok_embd, self.vocab, self.d, h, None, self.threads, self.dotprod)
-    }
-
-    /// Feed one token at `pos`; returns the final-LN'd decoder state [d].
-    pub fn step_hidden(&self, tok: u32, pos: usize) -> Vec<f32> {
         let (d, hd, nh) = (self.d, self.hd, self.n_head);
         let frames = *self.enc_frames.borrow();
         let scale = 1.0 / (hd as f32).sqrt();
@@ -508,7 +469,20 @@ impl CpuWhisper {
             let f2 = mv(&ly.fc2.0, d, ffn, &a, Some(&ly.fc2.1), self.threads, self.dotprod);
             for i in 0..d { x[i] += f2[i]; }
         }
-        layernorm(&x, &self.dec_ln.0, &self.dec_ln.1, WHISPER_EPS)
+        let xn = layernorm(&x, &self.dec_ln.0, &self.dec_ln.1, WHISPER_EPS);
+        let mut logits = mv(&self.tok_embd, self.vocab, d, &xn, None, self.threads, self.dotprod);
+        // suppress timestamps + sot-class specials that derail greedy decode.
+        // Guard: a missing whisper.token.ts_begin resolves to 0 (meta unwrap_or(0)),
+        // which would mask the entire vocab → argmax collapses to token 0. Only
+        // suppress a valid timestamp range.
+        let ts0 = self.ts_begin as usize;
+        if ts0 > 0 && ts0 < self.vocab {
+            for t in ts0..self.vocab { logits[t] = f32::MIN; }
+        }
+        for t in [self.sot, self.lang_en, self.transcribe, self.no_timestamps] {
+            logits[t as usize] = f32::MIN;
+        }
+        crate::cpu_math::argmax(&logits) as u32
     }
 
     /// Full greedy transcription of 16 kHz mono PCM: standard chunked decode.

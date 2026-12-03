@@ -1,12 +1,24 @@
 //! Check the serving frontend's chunked prefill and cross-request reuse.
 //! usage: OJAS_SNAP=256 serving_reuse_gate model [precision]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("serving_reuse_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
 
 // Keep access to reset_session while exercising the real EngineCore prefill loop.
 // Compare an MTP-enabled reused request against a fresh plain-decode request.
+#[cfg(unix)]
 struct Borrowed<'a>(&'a DecoderGpu<'a>, bool, &'a std::cell::Cell<usize>);
+#[cfg(unix)]
 impl Model for Borrowed<'_> {
     fn context_capacity(&self) -> usize { self.0.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.0.mtp_verify_width() }
@@ -20,6 +32,7 @@ impl Model for Borrowed<'_> {
     fn reuse_prefix_len(&self, t: &[u32]) -> usize { self.0.reuse_prefix_len(t) }
     fn forward_id(&self, t: u32, p: usize) -> u32 { self.0.forward_id(t, p) }
 }
+#[cfg(unix)]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(args.len() >= 2, "usage: serving_reuse_gate model [precision]");

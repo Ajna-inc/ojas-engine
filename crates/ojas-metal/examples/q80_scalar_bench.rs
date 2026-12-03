@@ -1,9 +1,22 @@
 //! Isolated scalar Q8 geometry sweep. Synthetic weights; production code unchanged.
+
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("q80_scalar_bench needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions as Opt, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device as _;
+#[cfg(any(target_os = "macos", feature = "device"))]
 use std::ffi::c_void;
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> Result<()> {
     ensure!(
         std::env::var_os("OJAS_NO_FAST").is_none(),

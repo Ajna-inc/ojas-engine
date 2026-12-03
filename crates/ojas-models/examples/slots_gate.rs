@@ -49,8 +49,17 @@
 //!
 //! usage: slots_gate <gguf> [n_tokens] [prec] [rounds]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("slots_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use std::time::Instant;
 
 /// Four prompts that must decode to four different token streams on the model under test.
@@ -60,6 +69,7 @@ use std::time::Instant;
 ///
 /// Low ids only. The Qwen2.5 chat ids used elsewhere (77091 "assistant") exceed surya-2's
 /// 65425 vocabulary and would trip the prefill bounds check.
+#[cfg(unix)]
 const PROMPTS: [&[u32]; 4] = [
     &[14, 15, 16, 17, 18, 19],
     &[220, 33, 44, 55, 66, 77, 88, 99],
@@ -73,12 +83,14 @@ const PROMPTS: [&[u32]; 4] = [
 /// directly; above it takes flash-decoding, which stages per-head partials through
 /// `st.attn_part` — the one buffer in the whole arena that slot batching had to widen. A
 /// short-only gate would leave that stride, and the long-context KV base, untested.
+#[cfg(unix)]
 const LONG: usize = 700;
 
 /// A deterministic pseudo-random prompt of `n` ids for slot `s`, all in range.
 ///
 /// Distinct per slot so the slots diverge, and generated rather than literal because it is
 /// 700 ids x 4 slots. The LCG keeps it reproducible across runs and machines.
+#[cfg(unix)]
 fn long_prompt(s: usize, n: usize, vocab: usize) -> Vec<u32> {
     let mut x = 0x2545_F491_4F6C_DD1Du64 ^ ((s as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
     (0..n).map(|_| {
@@ -90,6 +102,7 @@ fn long_prompt(s: usize, n: usize, vocab: usize) -> Vec<u32> {
 }
 
 /// First index at which `a` and `b` differ, or `None` if the compared prefix agrees.
+#[cfg(unix)]
 fn first_diff(a: &[u32], b: &[u32]) -> Option<usize> {
     a.iter().zip(b).position(|(x, y)| x != y)
         .or(if a.len() == b.len() { None } else { Some(a.len().min(b.len())) })
@@ -101,6 +114,7 @@ fn first_diff(a: &[u32], b: &[u32]) -> Option<usize> {
 /// driven past that point samples a region no training signal covers. `decode_gate` stops
 /// generating here for the same reason, and records that three quantizations of Qwen2.5-0.5B
 /// once "failed" purely past it while agreeing on every real token.
+#[cfg(unix)]
 fn turn_end(v: &[u32], eos: Option<u32>) -> usize {
     eos.and_then(|e| v.iter().position(|&t| t == e)).unwrap_or(v.len())
 }
@@ -108,6 +122,7 @@ fn turn_end(v: &[u32], eos: Option<u32>) -> usize {
 /// Decode `n` tokens from `prompt` the ordinary single-sequence way: the reference every slot
 /// answer is compared against, over the public path a normal caller uses (`prefill` +
 /// `forward_id`) rather than an internal one.
+#[cfg(unix)]
 fn solo(m: &ojas_models::decoder::DecoderGpu, prompt: &[u32], n: usize) -> Vec<u32> {
     m.reset_session();
     m.prefill(&prompt[..prompt.len() - 1], 0);
@@ -125,6 +140,7 @@ fn solo(m: &ojas_models::decoder::DecoderGpu, prompt: &[u32], n: usize) -> Vec<u
 /// steps — the negative control.
 ///
 /// Returns one token stream per slot, in slot order.
+#[cfg(unix)]
 fn batched(m: &ojas_models::decoder::DecoderGpu, prompts: &[&[u32]], n: usize,
            corrupt: Option<(usize, usize)>) -> Vec<Vec<u32>> {
     let k = prompts.len();
@@ -154,10 +170,12 @@ fn batched(m: &ojas_models::decoder::DecoderGpu, prompts: &[&[u32]], n: usize,
     out
 }
 
+#[cfg(unix)]
 fn show(v: &[u32]) -> String {
     v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: slots_gate <gguf> [n] [prec] [rounds]");
     let n_tok: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(16);

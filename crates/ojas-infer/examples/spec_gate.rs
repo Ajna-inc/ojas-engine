@@ -6,10 +6,19 @@
 //! it has already seen, so a novel prompt would exercise only the fallback path.
 //!
 //! usage: spec_gate <gguf> [n_tokens]
+//!
+//! Needs a Metal device; on other platforms it reports that and exits.
 
 use anyhow::Result;
+#[cfg(target_os = "macos")]
 use ojas_core::Model;
 
+#[cfg(not(target_os = "macos"))]
+fn main() -> Result<()> {
+    anyhow::bail!("spec_gate runs the Metal decoder and runs only on macOS")
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: spec_gate <gguf> [n]");
     let n: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(96);

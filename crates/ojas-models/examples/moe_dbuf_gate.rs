@@ -22,17 +22,28 @@
 //!
 //! usage: moe_dbuf_gate [gguf] [n_tokens]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("moe_dbuf_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use std::ffi::c_void;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
 
 /// Packing plan mirroring `ExpertCache::dbuf_stage_jobs`: assign each (key,len) a byte
 /// offset inside the staging buffer via a running cursor, no two overlapping.
+#[cfg(unix)]
 fn pack(jobs: &[(u64, usize)]) -> Vec<(u64, usize, usize)> {
     let mut cur = 0usize;
     jobs.iter().map(|&(key, len)| { let off = cur; cur += len; (key, off, len) }).collect()
 }
 
+#[cfg(unix)]
 fn structural_gate() -> Result<()> {
     use std::io::Write;
     // Deterministic pseudo-random file standing in for a GGUF expert shard.
@@ -95,6 +106,7 @@ fn structural_gate() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn model_gate(gguf: &str, n_tok: usize) -> Result<()> {
     let g = ojas_formats::gguf::Gguf::open(gguf)?;
     let arch = g.arch();
@@ -135,6 +147,7 @@ fn model_gate(gguf: &str, n_tok: usize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     structural_gate()?;
     let n_tok: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(16);

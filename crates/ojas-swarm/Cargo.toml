@@ -7,6 +7,10 @@ rust-version.workspace = true
 [dependencies]
 tracing = { workspace = true }
 ojas-core = { path = "../ojas-core" }
+anyhow = "1"
+
+# The workers train and serve on a Metal device, so the crate is macOS-only (`src/lib.rs` is
+# empty elsewhere), like `ojas-train` beneath it.
+[target.'cfg(target_os = "macos")'.dependencies]
 ojas-metal = { path = "../ojas-metal" }
 ojas-train = { path = "../ojas-train" }
-anyhow = "1"

@@ -300,17 +300,6 @@ impl KernelRuntime for MetalGpu {
     }
 }
 
-impl MetalGpu {
-    /// End `enc`'s encoding, commit it and wait, reporting a failed command buffer as an
-    /// error (see [`commit_and_wait_checked`]) instead of returning as if it had run.
-    /// For callers that batch many dispatches into one command buffer and flush it at
-    /// their own sync points.
-    pub fn finish_checked(&self, enc: MetalEnc, context: &str) -> Result<(), ojas_core::device_fault::DeviceError> {
-        enc.enc.end_encoding();
-        commit_and_wait_checked(&enc.cb, context)
-    }
-}
-
 /// Commit a command buffer, wait for it, and report whether it actually succeeded.
 ///
 /// `wait_until_completed` returns the same for a failed buffer as for a completed one;
@@ -370,14 +359,6 @@ pub fn wait_checked(
     };
     ojas_core::device_fault::set(err.clone());
     Err(err)
-}
-
-/// GPU execution time of a completed command buffer in seconds (`GPUEndTime - GPUStartTime`),
-/// excluding the host's commit and wait. Zero for a buffer that has not run.
-pub fn gpu_seconds(cb: &metal::CommandBufferRef) -> f64 {
-    let start: f64 = unsafe { msg_send![cb, GPUStartTime] };
-    let end: f64 = unsafe { msg_send![cb, GPUEndTime] };
-    (end - start).max(0.0)
 }
 
 /// Compatibility boundary for call sites that cannot yet return a `Result`.

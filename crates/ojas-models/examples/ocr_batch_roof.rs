@@ -29,15 +29,27 @@
 //!
 //! usage: ocr_batch_roof [f16|q4l|both] [roof|shapes|step|all]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("ocr_batch_roof runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::{Buffer, ComputePipelineState, MTLResourceOptions, MTLSize};
+#[cfg(unix)]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::ffi::c_void;
 
 /// Pure streaming read. `acc ^= src[i]` over uint4 so the compiler cannot drop
 /// the loads, one write per simdgroup so the store traffic is ~0.1% of the read.
 /// Consecutive lanes take consecutive uint4 => fully coalesced 512 B per simdgroup.
+#[cfg(unix)]
 const ROOF_SRC: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -65,6 +77,7 @@ kernel void nullk(device uint* out [[buffer(0)]], uint gid [[thread_position_in_
 
 /// The 2-D weights a surya-2 SSM (gated-DeltaNet) layer reads per decoded token.
 /// (K, N) in ggml order: the GGUF stores [ne0=K, ne1=N], one N-row of K values.
+#[cfg(unix)]
 const SSM_SHAPES: &[(&str, u32, u32)] = &[
     ("attn_qkv", 1024, 6144),
     ("attn_gate", 1024, 2048),
@@ -76,6 +89,7 @@ const SSM_SHAPES: &[(&str, u32, u32)] = &[
     ("ffn_down", 3584, 1024),
 ];
 /// Layers 3, 7, 11, 15, 19, 23 (full_attention_interval = 4).
+#[cfg(unix)]
 const ATTN_SHAPES: &[(&str, u32, u32)] = &[
     ("attn_q", 1024, 4096),
     ("attn_k", 1024, 512),
@@ -85,10 +99,14 @@ const ATTN_SHAPES: &[(&str, u32, u32)] = &[
     ("ffn_up", 1024, 3584),
     ("ffn_down", 3584, 1024),
 ];
+#[cfg(unix)]
 const HEAD: (&str, u32, u32) = ("lm_head", 1024, 65425);
+#[cfg(unix)]
 const N_SSM: usize = 18;
+#[cfg(unix)]
 const N_ATTN: usize = 6;
 
+#[cfg(unix)]
 struct Mat {
     label: &'static str,
     k: u32,
@@ -100,11 +118,13 @@ struct Mat {
     qb: Option<Buffer>,
 }
 
+#[cfg(unix)]
 impl Mat {
     fn weights(&self) -> f64 { self.k as f64 * self.n as f64 }
     fn bytes(&self, q4l: bool) -> f64 { self.weights() * if q4l { 0.625 } else { 2.0 } }
 }
 
+#[cfg(unix)]
 fn mk(dev: &metal::Device, bytes: usize, fill: u8) -> Buffer {
     let b = dev.new_buffer(bytes.max(4) as u64, MTLResourceOptions::StorageModeShared);
     unsafe { std::ptr::write_bytes(b.contents() as *mut u8, fill, bytes.max(4)) };
@@ -114,6 +134,7 @@ fn mk(dev: &metal::Device, bytes: usize, fill: u8) -> Buffer {
 /// One weight set. Fill bytes are chosen so every f16 they decode to is a small normal
 /// number: 0x3030 ~ 0.131, 0x1c1c ~ 0.00401. Denormals and NaNs are not a correctness
 /// problem here (outputs are discarded) but could perturb timing.
+#[cfg(unix)]
 fn make(dev: &metal::Device, label: &'static str, k: u32, n: u32, q4l: bool) -> Mat {
     let kn = k as usize * n as usize;
     if q4l {
@@ -131,6 +152,7 @@ fn make(dev: &metal::Device, label: &'static str, k: u32, n: u32, q4l: bool) -> 
 /// Mirrors `dispatch.rs::mm` (M=1) and the `m <= mrow_max()` / GEMM branches of
 /// `gemm_named` (M > 1). Returns the kernel name so the report can show which kernel
 /// produced each number; the routing is shape-dependent.
+#[cfg(unix)]
 fn kernel_for(q4l: bool, k: u32, n: u32, m: u32) -> (String, u32, u32) {
     // -> (name, threads_per_tg, rows_per_tg); rows_per_tg 0 means "2-D tile grid"
     if !q4l {
@@ -157,6 +179,7 @@ fn kernel_for(q4l: bool, k: u32, n: u32, m: u32) -> (String, u32, u32) {
     ("gemv_m_q4l".into(), 256, 8)
 }
 
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn encode(e: &metal::ComputeCommandEncoderRef, p: &HashMap<String, ComputePipelineState>,
           mat: &Mat, x: &Buffer, y: &Buffer, m: u32, q4l: bool) {
@@ -198,6 +221,7 @@ fn encode(e: &metal::ComputeCommandEncoderRef, p: &HashMap<String, ComputePipeli
 
 /// Best-of-`reps` GPU time (GPUStartTime/GPUEndTime, so a busy CPU perturbs it
 /// far less than wall clock) for one command buffer built by `f`.
+#[cfg(unix)]
 fn time_cb(gpu: &ojas_metal::MetalGpu, warm: usize, reps: usize,
            f: &dyn Fn(&metal::ComputeCommandEncoderRef)) -> f64 {
     for _ in 0..warm {
@@ -218,6 +242,7 @@ fn time_cb(gpu: &ojas_metal::MetalGpu, warm: usize, reps: usize,
     best
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let which = std::env::args().nth(1).unwrap_or_else(|| "both".into());
     let part = std::env::args().nth(2).unwrap_or_else(|| "all".into());

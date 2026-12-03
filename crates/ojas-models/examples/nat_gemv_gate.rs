@@ -18,12 +18,24 @@
 //!
 //! usage: nat_gemv_gate [K] [N]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("nat_gemv_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::{MTLResourceOptions, MTLSize};
+#[cfg(unix)]
 use ojas_core::Device as _;
+#[cfg(unix)]
 use ojas_formats::synth;
+#[cfg(unix)]
 use std::ffi::c_void;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let k: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(1280);
     let n: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(64);

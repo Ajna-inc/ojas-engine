@@ -62,7 +62,6 @@ fn rows_match_the_full_tensor_for_float_and_quantized_tables() {
         let full = as_f32(ty, &bytes);
         let rows = g.read_rows(name, &[2, 0]).unwrap();
         assert_eq!(rows, vec![full[2 * width..3 * width].to_vec(), full[..width].to_vec()], "{name}");
-        assert_eq!(g.read_f32(name).unwrap(), full, "{name}");
     }
     let _ = std::fs::remove_file(path);
 }

@@ -11,9 +11,18 @@
 //!
 //! usage: vram_report <gguf> [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("vram_report runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Device as _;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: vram_report <gguf> [prec]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1);

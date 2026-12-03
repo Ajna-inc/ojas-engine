@@ -15,11 +15,22 @@
 //!
 //! usage: iq3_probe [K] [N]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("iq3_probe runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::{MTLResourceOptions, MTLSize};
+#[cfg(unix)]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(unix)]
 use std::ffi::c_void;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let k: u32 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(11008);
     let n: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(2048);

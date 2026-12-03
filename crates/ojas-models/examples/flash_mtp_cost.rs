@@ -1,9 +1,21 @@
 //! Fixed-reference oracle verification and forced-MTP cost/acceptance diagnostics.
 //! usage: flash_mtp_cost model reference.ids oracle|maintained|draft [repetitions=3]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_mtp_cost runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
+#[cfg(unix)]
 use std::time::Instant;
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a:Vec<_>=std::env::args().collect();
     ensure!(a.len()>=4,"usage: flash_mtp_cost model reference.ids oracle|maintained|draft [reps]");

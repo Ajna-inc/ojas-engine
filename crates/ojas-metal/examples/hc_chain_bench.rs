@@ -1,17 +1,35 @@
 //! Production-shaped qwen4exp HC chain: seven-dispatch baseline vs three passes.
 //! Synthetic Q8_0/F32 weights; no production dispatch changes.
+
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("hc_chain_bench needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions as Opt, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device as _;
+#[cfg(any(target_os = "macos", feature = "device"))]
 use std::ffi::c_void;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 const D: usize = 2560;
+#[cfg(any(target_os = "macos", feature = "device"))]
 const HC: usize = 4;
+#[cfg(any(target_os = "macos", feature = "device"))]
 const K: usize = D * HC;
+#[cfg(any(target_os = "macos", feature = "device"))]
 const LR: usize = 320;
+#[cfg(any(target_os = "macos", feature = "device"))]
 const Q8_BLOCK: usize = 34;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 const FUSED: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -102,6 +120,7 @@ kernel void hc_up_gate_collapse(device const float * lo [[buffer(0)]],
 }
 "#;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> Result<()> {
     ensure!(
         std::env::var_os("OJAS_NO_FAST").is_none(),

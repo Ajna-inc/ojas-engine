@@ -1,6 +1,15 @@
 //! Teacher-forced draft accuracy at the same token positions, independent of scheduling.
 //! usage: flash_draft_accuracy model reference.ids
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_draft_accuracy runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(

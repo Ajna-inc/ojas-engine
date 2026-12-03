@@ -1,12 +1,26 @@
 //! Repeated real-serving measurements with fresh recurrent state and output checks.
 //! usage: flash_serving_ab model prompt-file plain|mtp [tokens=32] [reps=3]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_serving_ab runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
+#[cfg(unix)]
 use std::{cell::Cell, time::Instant};
+#[cfg(unix)]
 use std::io::Write;
 
+#[cfg(unix)]
 struct Observed<'a> { m: &'a DecoderGpu<'a>, calls: &'a Cell<usize>, accepted: &'a Cell<usize> }
+#[cfg(unix)]
 impl Model for Observed<'_> {
     fn context_capacity(&self) -> usize { self.m.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.m.mtp_verify_width() }
@@ -23,6 +37,7 @@ impl Model for Observed<'_> {
         Some(out)
     }
 }
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a:Vec<_>=std::env::args().collect();
     ensure!(a.len()>=4,"usage: flash_serving_ab model prompt-file plain|mtp [tokens] [reps]");

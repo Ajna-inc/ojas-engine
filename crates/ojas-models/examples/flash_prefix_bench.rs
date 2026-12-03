@@ -1,10 +1,22 @@
 //! Interleaved Flash prefix-acceptance and snapshot-cost experiment.
 //! usage: OJAS_MTP_PREFIX=1 OJAS_MTP_DRAFT=3 flash_prefix_bench model reference.ids [draft|oracle] [reps=3] [widths=2,3,4]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_prefix_bench runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(a.len() >= 3, "need model and reference.ids");

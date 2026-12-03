@@ -1,8 +1,19 @@
 //! Replays an independent reference's token sequence and emits comparable logits.
 //! usage: release_probe model reference.ids output.f32 [precision] [prefill]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("release_probe runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 4, "usage: release_probe model reference.ids output.f32 [precision] [prefill]");

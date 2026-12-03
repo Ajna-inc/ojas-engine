@@ -113,14 +113,9 @@ __device__ __forceinline__ void bidir_cp16(unsigned dst, const void* src, bool v
 // QX2: Q enters as an f16 pair (hi + lo, the residual of the rounding) and S = Q K^T is two
 // MMAs per k-chunk, so the scores carry Q to f32 precision at the cost of the QK^T half of
 // the MMA work; the text encoder's probabilities need it (Julia-1 moves 1e-2 without).
-__device__ __forceinline__ float2 bidir_load2(const float* p) { return *reinterpret_cast<const float2*>(p); }
-__device__ __forceinline__ float2 bidir_load2(const __half* p) { return __half22float2(*reinterpret_cast<const __half2*>(p)); }
-__device__ __forceinline__ void bidir_store2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
-__device__ __forceinline__ void bidir_store2(__half* p, float2 v) { *reinterpret_cast<__half2*>(p) = __float22half2_rn(v); }
-
-template <int HD, int BKV, int NW, bool SPAN, bool QX2, class QT = float, class OT = float>
-__device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
-    const __half* __restrict__ kc, const __half* __restrict__ vc, OT* __restrict__ out,
+template <int HD, int BKV, int NW, bool SPAN, bool QX2>
+__device__ __forceinline__ void mma_bidir_core(const float* __restrict__ q,
+    const __half* __restrict__ kc, const __half* __restrict__ vc, float* __restrict__ out,
     const uint4* __restrict__ tiles, const uint2* __restrict__ span,
     unsigned kvdim, unsigned total, unsigned group, float scale, unsigned n_head,
     unsigned mtok) {
@@ -174,15 +169,15 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
     unsigned ql[QX2 ? KC : 1][4];
     {
         const unsigned r0 = qrow0 + g, r1 = qrow0 + g + 8;
-        const QT* qp0 = q + (unsigned long long)r0 * R + head * HD;
-        const QT* qp1 = q + (unsigned long long)r1 * R + head * HD;
+        const float* qp0 = q + (unsigned long long)r0 * R + head * HD;
+        const float* qp1 = q + (unsigned long long)r1 * R + head * HD;
         #pragma unroll
         for (int kk = 0; kk < KC; kk++) {
             int col = kk * 16 + c * 2;
-            float2 x00 = r0 < qend ? bidir_load2(qp0 + col) : make_float2(0.f, 0.f);
-            float2 x10 = r1 < qend ? bidir_load2(qp1 + col) : make_float2(0.f, 0.f);
-            float2 x01 = r0 < qend ? bidir_load2(qp0 + col + 8) : make_float2(0.f, 0.f);
-            float2 x11 = r1 < qend ? bidir_load2(qp1 + col + 8) : make_float2(0.f, 0.f);
+            float2 x00 = r0 < qend ? *reinterpret_cast<const float2*>(qp0 + col) : make_float2(0.f, 0.f);
+            float2 x10 = r1 < qend ? *reinterpret_cast<const float2*>(qp1 + col) : make_float2(0.f, 0.f);
+            float2 x01 = r0 < qend ? *reinterpret_cast<const float2*>(qp0 + col + 8) : make_float2(0.f, 0.f);
+            float2 x11 = r1 < qend ? *reinterpret_cast<const float2*>(qp1 + col + 8) : make_float2(0.f, 0.f);
             qa[kk][0] = bidir_pack_h2(x00.x, x00.y);
             qa[kk][1] = bidir_pack_h2(x10.x, x10.y);
             qa[kk][2] = bidir_pack_h2(x01.x, x01.y);
@@ -322,12 +317,12 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
     l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
     const float i0 = 1.f / l0, i1 = 1.f / l1;
     const unsigned r0 = qrow0 + g, r1 = qrow0 + g + 8;
-    OT* o0 = out + (unsigned long long)r0 * R + head * HD + c * 2;
-    OT* o1 = out + (unsigned long long)r1 * R + head * HD + c * 2;
+    float* o0 = out + (unsigned long long)r0 * R + head * HD + c * 2;
+    float* o1 = out + (unsigned long long)r1 * R + head * HD + c * 2;
     #pragma unroll
     for (int n = 0; n < NO; n++) {
-        if (r0 < qend) bidir_store2(o0 + n * 8, make_float2(o[n][0] * i0, o[n][1] * i0));
-        if (r1 < qend) bidir_store2(o1 + n * 8, make_float2(o[n][2] * i1, o[n][3] * i1));
+        if (r0 < qend) *reinterpret_cast<float2*>(o0 + n * 8) = make_float2(o[n][0] * i0, o[n][1] * i0);
+        if (r1 < qend) *reinterpret_cast<float2*>(o1 + n * 8) = make_float2(o[n][2] * i1, o[n][3] * i1);
     }
 }
 
@@ -337,29 +332,6 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_64(const
     unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
     (void)hd;
     mma_bidir_core<64, 64, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
-}
-
-// As attention_m_mma_batch_64 for hd 32: q and out [batch, mtok, n_head*32], k and v
-// [batch, seq, n_head*32].
-extern "C" __global__ void __launch_bounds__(256) attention_m_mma_batch_32(const __half* q,
-    const __half* kc, const __half* vc, __half* out, unsigned seq, unsigned mtok,
-    unsigned n_head, float scale) {
-    const unsigned long long R = n_head * 32u, z = blockIdx.z;
-    mma_bidir_core<32, 64, 8, false, false, __half, __half>(q + z * mtok * R, kc + z * seq * R,
-        vc + z * seq * R, out + z * mtok * R, nullptr, nullptr, (unsigned)R, seq, 1u, scale,
-        n_head, mtok);
-}
-
-// A batch of equal sequences in half precision, hd 64: q and out [batch, mtok, n_head*64],
-// k and v [batch, seq, n_head*64]; 8 warps (128 query rows / block), grid
-// [ceil(mtok/128), n_head, batch], block 256. What a vision model's attention is.
-extern "C" __global__ void __launch_bounds__(256) attention_m_mma_batch_64(const __half* q,
-    const __half* kc, const __half* vc, __half* out, unsigned seq, unsigned mtok,
-    unsigned n_head, float scale) {
-    const unsigned long long R = n_head * 64u, z = blockIdx.z;
-    mma_bidir_core<64, 64, 8, false, false, __half, __half>(q + z * mtok * R, kc + z * seq * R,
-        vc + z * seq * R, out + z * mtok * R, nullptr, nullptr, (unsigned)R, seq, 1u, scale,
-        n_head, mtok);
 }
 
 // Packed sequences with per-row key spans, hd 64: one block per `tiles` entry (q0, nq,
@@ -395,8 +367,6 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_128(const
 pub const NAMES: &[&str] = &[
     "attention_m_bidir",
     "attention_m_mma_bidir_64",
-    "attention_m_mma_batch_64",
-    "attention_m_mma_batch_32",
     "attention_m_mma_bidir_128",
     "attention_m_mma_span_64",
     "attention_m_mma_span_128",

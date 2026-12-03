@@ -77,14 +77,6 @@ extern "C" __global__ void q35_embed_f16(const __half* emb, const unsigned* ids,
 
 // lo = x - f16(x): the residual the f16 tensor-core tile drops. gemm(x) + gemm(lo) carries
 // ~22 bits of every activation instead of 11.
-// dst[r, off + c] = src[r, c] for src of ni columns, dst of nt
-extern "C" __global__ void q35_scatter_cols(const float* src, float* dst, unsigned total,
-    unsigned ni, unsigned nt, unsigned off) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    dst[(unsigned long long)(i / ni) * nt + off + i % ni] = src[i];
-}
-
 extern "C" __global__ void q35_split_lo(const float* x, float* lo, unsigned n) {
     unsigned long long g = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= n) return;
@@ -282,7 +274,7 @@ __device__ __forceinline__ void q35_attn_core(const float* q, const KVT* kc, con
     __shared__ __align__(16) float sm[QA_BK * SROW];
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned kvh = blockIdx.y, z = blockIdx.z, nsplit = gridDim.z;
-    const unsigned rpt = (QA_NW * QA_PPW) / group;          // query rows per block (pairs past rpt*group idle)
+    const unsigned rpt = (QA_NW * QA_PPW) / group;          // query rows per block
     const unsigned q0 = blockIdx.x * rpt;
     const unsigned qdim = n_head * HD;
 
@@ -290,7 +282,7 @@ __device__ __forceinline__ void q35_attn_core(const float* q, const KVT* kc, con
     #pragma unroll
     for (int j = 0; j < QA_PPW; j++) {
         unsigned p = j * QA_NW + warp, r = q0 + p / group, h = kvh * group + p % group;
-        bool ok = r < M && p / group < rpt;
+        bool ok = r < M;
         const float* qp = q + (unsigned long long)(ok ? r : 0u) * qdim + h * HD;
         #pragma unroll
         for (int i = 0; i < DPL; i++) { qr[j][i] = ok ? qp[lane + 32 * i] : 0.0f; acc[j][i] = 0.0f; }
@@ -385,7 +377,7 @@ __device__ __forceinline__ void q35_attn_core(const float* q, const KVT* kc, con
         float lj = __shfl_sync(0xffffffffu, lrun, 4 * j);
         float mj = __shfl_sync(0xffffffffu, mrun, 4 * j);
         unsigned p = j * QA_NW + warp, r = q0 + p / group, h = kvh * group + p % group;
-        if (r >= M || p / group >= rpt) continue;
+        if (r >= M) continue;
         if (nsplit == 1u) {
             float* op = out + (unsigned long long)r * qdim + h * HD;
             #pragma unroll
@@ -654,7 +646,6 @@ extern "C" __global__ void q35_attn_merge(const float* po, const float* pml, flo
 pub const NAMES: &[&str] = &[
     "q35_embed_f16", "q35_embed_q4k",
     "q35_split_lo",
-    "q35_scatter_cols",
     "q35_qk_prep",
     "q35_qk_prep_h",
     "q35_attn_256",

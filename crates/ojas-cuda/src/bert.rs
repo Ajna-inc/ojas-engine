@@ -21,10 +21,6 @@
 //! finishes, and the scorer's LayerNorm, first linear and GELU run, on those rows alone.
 //! The scorer's final `d -> 1` projection finishes on the host (`ojas_decision`).
 //!
-//! A file that declares a pooling gives one vector per sequence
-//! ([`CudaBert::embed_text`]): the rows it pools are read back and averaged on the host
-//! ([`mean_rows`]), and its dense maps run on the device over the pooled rows.
-//!
 //! Weights are the file's own f16 (quantized tensors are dequantized to f16 on load):
 //! every token goes through the batched `gemm_mm_f16`, one tensor-core pass unless
 //! `OJAS_CUDA_GEMM` asks for another precision.
@@ -33,14 +29,11 @@ use crate::kernels::attn_bidir::{mma_span_tiles, MMA_SPAN_BQ};
 use crate::qwen35::{blocks, bytes_f32, f32_bytes, read_f32_tensor, u32s_bytes, GemmMode, Lin, Repr};
 use crate::{CuBuf, CudaGpu};
 use anyhow::{bail, ensure, Context, Result};
-use ojas_arch::text_encoder::{Layout, MarkerHeadSpec, TextEncoderSpec};
+use ojas_arch::text_encoder::{MarkerHeadSpec, TextEncoderSpec};
 use ojas_core::KernelRuntime;
 use ojas_decision::MarkerHeadOut;
 use ojas_formats::gguf::Gguf;
 use std::cell::RefCell;
-
-/// Which files this encoder is for, and how one pools: what a host needs to choose it.
-pub use ojas_arch::text_encoder::{is_text_encoder, Pooling};
 
 /// `ffn_act` codes.
 const ACT_GELU_ERF: u32 = 3;
@@ -107,29 +100,6 @@ struct Arena {
     n_tiles: usize,
     tokens: CuBuf,
     keep: CuBuf,
-    /// Pooled vectors and the dense maps after them, ping-ponged (`[cap, widest]`);
-    /// `None` when the file has no dense map.
-    pooled: Option<[CuBuf; 2]>,
-}
-
-/// The rows of a sequence at packed rows `start..start + len` that `pooling` reads.
-pub fn pooled_rows(pooling: Pooling, start: usize, len: usize) -> std::ops::Range<usize> {
-    match pooling {
-        // A classification head reads the first token's state.
-        Pooling::Cls | Pooling::Rank => start..start + 1,
-        Pooling::Last => start + len - 1..start + len,
-        Pooling::Mean | Pooling::None => start..start + len,
-    }
-}
-
-/// The column means of `x`, rows of `d`, summed in row order.
-pub fn mean_rows(x: &[f32], d: usize) -> Vec<f32> {
-    let n = (x.len() / d) as f32;
-    let mut acc = vec![0f32; d];
-    for row in x.chunks_exact(d) {
-        for (a, v) in acc.iter_mut().zip(row) { *a += v; }
-    }
-    acc.iter().map(|a| a / n).collect()
 }
 
 pub struct CudaBert {
@@ -143,8 +113,6 @@ pub struct CudaBert {
     out_norm: CuBuf,
     blocks: Vec<Block>,
     head: Option<Head>,
-    /// The maps applied to a pooled vector, in order.
-    dense: Vec<Lin>,
     /// `d` zeros: the bias slot of a LayerNorm without one.
     zero: CuBuf,
     arena: RefCell<Option<Arena>>,
@@ -155,9 +123,8 @@ pub struct CudaBert {
 
 impl CudaBert {
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaBert> {
+        ensure!(g.arch() == "modern-bert", "CudaBert runs modern-bert; got {}", g.arch());
         let spec = TextEncoderSpec::from_gguf(g)?;
-        ensure!(matches!(spec.layout, Layout::Fused),
-            "{}: the CUDA text encoder runs fused-projection blocks; this file projects Q, K and V separately", g.arch());
         let mut gpu = CudaGpu::new(ordinal)?;
         // One tensor-core pass per matmul: with Q carried at f32 precision through the
         // attention the encoders hold parity with it (Julia-1 within 8e-3), and the
@@ -216,12 +183,6 @@ impl CudaBert {
                 })
             }
         };
-        let mut dense = Vec::with_capacity(spec.dense.len());
-        for map in &spec.dense {
-            let w = lin(g, &map.tensor)?;
-            ensure!((w.k, w.n) == (map.n_in as usize, map.n_out as usize), "{} is [{}, {}], expected [{}, {}]", map.tensor, w.k, w.n, map.n_in, map.n_out);
-            dense.push(w);
-        }
         let embd = lin(g, "token_embd.weight")?;
         ensure!(embd.k == d, "token_embd.weight is [{}, {}], expected [*, {d}]", embd.n, embd.k);
         let Repr::F16(table) = embd.w else { unreachable!("lin uploads f16") };
@@ -229,7 +190,7 @@ impl CudaBert {
             vocab: embd.n, embd: table,
             embd_norm: vf(g, "token_embd_norm.weight")?, out_norm: vf(g, "output_norm.weight")?,
             zero: gpu.upload_bytes(&vec![0u8; d * 4])?,
-            gemm, blocks: blocks_v, head, dense, spec, gpu,
+            gemm, blocks: blocks_v, head, spec, gpu,
             arena: RefCell::new(None), gpu_s: std::cell::Cell::new(0.0), profile: crate::KernelProfile::from_env(),
         };
         bert.gpu.sync()?;
@@ -241,9 +202,6 @@ impl CudaBert {
 
     pub fn has_marker_head(&self) -> bool { self.head.is_some() }
     pub fn width(&self) -> usize { self.spec.d as usize }
-    /// Width of the vectors [`CudaBert::embed_text`] returns.
-    pub fn embedding_width(&self) -> usize { self.spec.output_width() as usize }
-    pub fn pooling(&self) -> Pooling { self.spec.pooling }
     pub fn max_positions(&self) -> usize { self.spec.max_positions as usize }
     /// Wall time of the passes so far, seconds.
     pub fn gpu_seconds(&self) -> f64 { self.gpu_s.get() }
@@ -396,8 +354,6 @@ impl CudaBert {
         let te = &self.spec;
         let d = te.d as usize;
         let ffn = self.head.as_ref().map_or(te.ffn, |h| h.spec.ffn.max(te.ffn)).max(te.d) as usize;
-        // the widest row a dense map reads or writes; 0 without one
-        let wide = te.dense.iter().map(|m| m.n_in.max(m.n_out)).max().unwrap_or(0) as usize;
         let f = |n: usize| self.gpu.alloc_bytes(n * 4);
         // tiles: at most one per MMA_SPAN_BQ rows of each sequence, so cap/BQ + one per sequence
         let tiled = self.gpu.has_kernel(&format!("attention_m_mma_span_{}", te.hd));
@@ -410,10 +366,9 @@ impl CudaBert {
             x: f(cap * d)?, h: f(cap * d)?, qkv: f(cap * 3 * d)?, q: f(cap * d)?, kb: f(cap * d)?, vb: f(cap * d)?,
             kh: self.gpu.alloc_bytes((cap + 64) * d * 2)?, vh: self.gpu.alloc_bytes((cap + 64) * d * 2)?,
             ffn: f(cap * ffn)?, ffn_wide: f(cap * 2 * te.ffn as usize)?,
-            lo: if self.gemm == GemmMode::Split { Some(f(cap * ffn.max(wide))?) } else { None },
+            lo: if self.gemm == GemmMode::Split { Some(f(cap * ffn)?) } else { None },
             tmp: if self.gemm == GemmMode::Exact { Some(f(cap * ffn)?) } else { None },
             pos: f(cap)?, span_global: f(2 * cap)?, span_local: f(2 * cap)?, tokens: f(cap)?, keep: f(cap)?,
-            pooled: if wide > 0 { Some([f(cap * wide)?, f(cap * wide)?]) } else { None },
         })
     }
 
@@ -456,45 +411,6 @@ impl CudaBert {
             start += s.len();
         }
         Ok(out)
-    }
-
-    /// One vector per sequence: the final hidden states pooled as the file declares
-    /// (`pooling_type`: the mean over every token, the first or the last), then through
-    /// its dense maps. Not normalized; a sentence embedding is this divided by its length.
-    pub fn embed_text(&self, seqs: &[Vec<u32>]) -> Result<Vec<Vec<f32>>> {
-        let pooling = self.spec.pooling;
-        ensure!(pooling != Pooling::None, "this encoder declares no pooling (pooling_type); use encode_text");
-        let d = self.spec.d as usize;
-        let mut a = self.arena(seqs)?;
-        self.run_text(&a, seqs, |_, _| Ok(()))?;
-        let mut pooled = Vec::with_capacity(seqs.len() * d);
-        let mut start = 0usize;
-        for s in seqs {
-            let rows = pooled_rows(pooling, start, s.len());
-            let mut b = vec![0u8; rows.len() * d * 4];
-            self.gpu.read_bytes(&a.x, rows.start * d * 4, &mut b)?;
-            pooled.extend(mean_rows(&bytes_f32(&b), d));
-            start += s.len();
-        }
-        let n = seqs.len();
-        let mut width = d;
-        if !self.dense.is_empty() {
-            let t0 = std::time::Instant::now();
-            let bufs = a.pooled.as_mut().expect("allocated with the dense maps");
-            self.gpu.write_bytes(&mut bufs[0], 0, &f32_bytes(&pooled))?;
-            let bufs = a.pooled.as_ref().expect("allocated with the dense maps");
-            let mut cur = 0usize;
-            for w in &self.dense {
-                self.mm(&a, (&bufs[cur], 0), w, (&bufs[1 - cur], 0), n, false)?;
-                cur = 1 - cur;
-                width = w.n;
-            }
-            let mut b = vec![0u8; n * width * 4];
-            self.gpu.read_bytes(&bufs[cur], 0, &mut b)?;
-            pooled = bytes_f32(&b);
-            self.gpu_s.set(self.gpu_s.get() + t0.elapsed().as_secs_f64());
-        }
-        Ok(pooled.chunks_exact(width).map(<[f32]>::to_vec).collect())
     }
 
     /// The encoder, then the marker head, over `seqs`. `qtypes[i]` selects the row of
@@ -567,24 +483,5 @@ impl CudaBert {
         self.bias((&a.ffn, 0), Some(&head.cls_b), d, n_keep)?;
         let t = d * n_keep;
         self.k("act_m", &[(&a.ffn, 0), (&a.ffn, 0)], &[t as u32, ACT_GELU_ERF], [blocks(t, 256), 1, 1], [256, 1, 1])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pooling_reads_every_row_the_first_or_the_last() {
-        assert_eq!(pooled_rows(Pooling::Mean, 5, 3), 5..8);
-        assert_eq!(pooled_rows(Pooling::Cls, 5, 3), 5..6);
-        assert_eq!(pooled_rows(Pooling::Last, 5, 3), 7..8);
-        assert_eq!(pooled_rows(Pooling::Last, 0, 1), 0..1);
-    }
-
-    #[test]
-    fn the_mean_is_taken_per_column() {
-        assert_eq!(mean_rows(&[1.0, 10.0, 3.0, 20.0, 5.0, 60.0], 2), [3.0, 30.0]);
-        assert_eq!(mean_rows(&[4.0, -2.0], 2), [4.0, -2.0], "one row is its own mean");
     }
 }

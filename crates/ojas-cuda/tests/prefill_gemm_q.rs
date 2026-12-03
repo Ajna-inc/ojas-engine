@@ -260,17 +260,21 @@ fn errs(got: &[f32], want: &[f32]) -> (f32, f32) {
 }
 
 fn time(g: &CudaGpu, iters: usize, mut f: impl FnMut(&CudaGpu, &Enc)) -> (f64, f64) {
+    use cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT;
     let enc = g.begin();
     for _ in 0..2 {
         f(g, &enc);
     }
-    let (mut e0, mut e1) = (g.new_event().unwrap(), g.new_event().unwrap());
+    let ctx = enc.context().clone();
+    let (e0, e1) = (ctx.new_event(Some(CU_EVENT_DEFAULT)).unwrap(),
+                    ctx.new_event(Some(CU_EVENT_DEFAULT)).unwrap());
     let mut ts: Vec<f64> = (0..iters)
         .map(|_| {
-            g.record(&mut e0).unwrap();
+            e0.record(&enc).unwrap();
             f(g, &enc);
-            g.record(&mut e1).unwrap();
-            g.elapsed_ms(&e0, &e1).unwrap() * 1e-3
+            e1.record(&enc).unwrap();
+            e1.synchronize().unwrap();
+            e0.elapsed_ms(&e1).unwrap() as f64 * 1e-3
         })
         .collect();
     g.submit(enc).unwrap();
