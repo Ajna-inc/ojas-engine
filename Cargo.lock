@@ -594,6 +594,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-gpu-rm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+]
+
+[[package]]
 name = "ojas-grammar"
 version = "0.1.0"
 dependencies = [

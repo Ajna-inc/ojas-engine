@@ -1,0 +1,240 @@
+//! A CUDA binary for one architecture (`nvcc -cubin`): an ELF whose sections hold each kernel's
+//! machine code, its constant banks, and attributes saying how to launch it. Anything this
+//! loader does not handle (relocations against loaded sections, module globals) is refused.
+
+use anyhow::{bail, ensure, Context, Result};
+use std::collections::BTreeMap;
+
+const EM_CUDA: u16 = 190;
+const SHT_SYMTAB: u32 = 2;
+const SHT_RELA: u32 = 4;
+const SHT_REL: u32 = 9;
+const SECTION_ALIGN: usize = 256;
+
+// .nv.info attributes
+const EIATTR_PARAM_CBANK: u8 = 0x0a;
+const EIATTR_MIN_STACK_SIZE: u8 = 0x12;
+const EIATTR_KPARAM_INFO: u8 = 0x17;
+const EIATTR_REGCOUNT: u8 = 0x2f;
+const FORMAT_SIZED: u8 = 0x04;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Param {
+    pub offset: usize,
+    pub size: usize,
+}
+
+#[derive(Debug)]
+pub struct Kernel {
+    /// Where the code starts in the image, and its length.
+    pub code: (usize, usize),
+    pub registers: u32,
+    /// Stack bytes per thread the compiler asks for.
+    pub stack: u32,
+    /// Static shared memory in bytes.
+    pub shared: usize,
+    /// Bytes of constant bank 0: the driver area, then the arguments from `param_base`.
+    pub bank0: usize,
+    pub param_base: usize,
+    /// The arguments in declaration order.
+    pub params: Vec<Param>,
+    /// Other constant banks the code reads: bank number to (offset in the image, length).
+    pub banks: BTreeMap<u32, (usize, usize)>,
+}
+
+#[derive(Debug)]
+pub struct Cubin {
+    /// What has to be in GPU memory: code and constant data.
+    pub image: Vec<u8>,
+    pub kernels: BTreeMap<String, Kernel>,
+}
+
+struct Section<'a> {
+    name: String,
+    kind: u32,
+    link: u32,
+    info: u32,
+    size: usize,
+    data: &'a [u8],
+}
+
+fn bytes(b: &[u8], at: usize, n: usize) -> Result<&[u8]> {
+    at.checked_add(n).and_then(|end| b.get(at..end)).with_context(|| format!("truncated at {at:#x}+{n:#x}"))
+}
+fn u16_at(b: &[u8], at: usize) -> Result<u16> { Ok(u16::from_le_bytes(bytes(b, at, 2)?.try_into()?)) }
+fn u32_at(b: &[u8], at: usize) -> Result<u32> { Ok(u32::from_le_bytes(bytes(b, at, 4)?.try_into()?)) }
+fn u64_at(b: &[u8], at: usize) -> Result<u64> { Ok(u64::from_le_bytes(bytes(b, at, 8)?.try_into()?)) }
+
+fn string(table: &[u8], at: usize) -> Result<String> {
+    let rest = table.get(at..).context("string offset out of range")?;
+    let end = rest.iter().position(|&c| c == 0).context("unterminated string")?;
+    Ok(String::from_utf8_lossy(&rest[..end]).into_owned())
+}
+
+fn sections(elf: &[u8]) -> Result<Vec<Section<'_>>> {
+    ensure!(bytes(elf, 0, 6)? == b"\x7fELF\x02\x01", "not a little-endian ELF64");
+    ensure!(u16_at(elf, 18)? == EM_CUDA, "not a CUDA binary (machine {})", u16_at(elf, 18)?);
+    let table = u64_at(elf, 0x28)? as usize;
+    let entry = u16_at(elf, 0x3a)? as usize;
+    let count = u16_at(elf, 0x3c)? as usize;
+    let names = u16_at(elf, 0x3e)? as usize;
+    ensure!(entry >= 64 && count > names, "unusable section table");
+    let header = |i: usize| bytes(elf, table + i * entry, 64);
+    let data = |h: &[u8]| -> Result<&[u8]> {
+        // SHT_NOBITS occupies no file bytes
+        if u32_at(h, 4)? == 8 { return Ok(&[]); }
+        bytes(elf, u64_at(h, 0x18)? as usize, u64_at(h, 0x20)? as usize)
+    };
+    let strings = data(header(names)?)?;
+    (0..count)
+        .map(|i| {
+            let h = header(i)?;
+            Ok(Section {
+                name: string(strings, u32_at(h, 0)? as usize)?,
+                kind: u32_at(h, 4)?,
+                size: u64_at(h, 0x20)? as usize,
+                link: u32_at(h, 0x28)?,
+                info: u32_at(h, 0x2c)?,
+                data: data(h)?,
+            })
+        })
+        .collect()
+}
+
+/// The records of a `.nv.info` section: (attribute, payload).
+fn attributes(mut b: &[u8]) -> Result<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let head = bytes(b, 0, 4)?;
+        let (format, attribute) = (head[0], head[1]);
+        let (payload, used) = if format == FORMAT_SIZED {
+            let n = u16_at(head, 2)? as usize;
+            (bytes(b, 4, n)?, 4 + n)
+        } else {
+            (&head[2..4], 4)
+        };
+        out.push((attribute, payload));
+        b = &b[used..];
+    }
+    Ok(out)
+}
+
+fn symbol_names(sections: &[Section]) -> Result<Vec<String>> {
+    let table = sections.iter().find(|s| s.kind == SHT_SYMTAB).context("no symbol table")?;
+    let strings = sections.get(table.link as usize).context("symbol table without strings")?.data;
+    table.data.chunks_exact(24).map(|s| string(strings, u32_at(s, 0)? as usize)).collect()
+}
+
+fn place(image: &mut Vec<u8>, data: &[u8]) -> usize {
+    let at = image.len().next_multiple_of(SECTION_ALIGN);
+    image.resize(at, 0);
+    image.extend_from_slice(data);
+    at
+}
+
+impl Cubin {
+    pub fn parse(elf: &[u8]) -> Result<Self> {
+        let sections = sections(elf)?;
+        let symbols = symbol_names(&sections)?;
+        let named = |name: &str| sections.iter().find(|s| s.name == name);
+        ensure!(!sections.iter().any(|s| s.name.starts_with(".nv.global") && s.size > 0), "module globals are not supported");
+
+        // Module-wide records, keyed by the symbol they describe.
+        let mut registers = BTreeMap::new();
+        let mut stacks = BTreeMap::new();
+        if let Some(info) = named(".nv.info") {
+            for (attribute, payload) in attributes(info.data)? {
+                if attribute == EIATTR_REGCOUNT || attribute == EIATTR_MIN_STACK_SIZE {
+                    let name = symbols.get(u32_at(payload, 0)? as usize).context("symbol index out of range")?.clone();
+                    let map = if attribute == EIATTR_REGCOUNT { &mut registers } else { &mut stacks };
+                    map.insert(name, u32_at(payload, 4)?);
+                }
+            }
+        }
+
+        let mut image = Vec::new();
+        let mut shared_banks = BTreeMap::new();
+        for s in &sections {
+            // `.nv.constant<N>` without a kernel suffix is read by every kernel.
+            if let Some(Ok(bank)) = s.name.strip_prefix(".nv.constant").map(str::parse::<u32>) {
+                shared_banks.insert(bank, (place(&mut image, s.data), s.data.len()));
+            }
+        }
+
+        let mut kernels = BTreeMap::new();
+        for (index, text) in sections.iter().enumerate() {
+            let Some(name) = text.name.strip_prefix(".text.") else { continue };
+            for r in sections.iter().filter(|r| (r.kind == SHT_REL || r.kind == SHT_RELA) && r.info as usize == index) {
+                bail!("{}: relocations are not supported yet", r.name);
+            }
+            let bank0 = named(&format!(".nv.constant0.{name}")).with_context(|| format!("{name}: no constant bank 0"))?.size;
+            let info = named(&format!(".nv.info.{name}")).with_context(|| format!("{name}: no attributes"))?;
+            let mut param_base = None;
+            let mut params = BTreeMap::new();
+            for (attribute, payload) in attributes(info.data)? {
+                match attribute {
+                    EIATTR_PARAM_CBANK => param_base = Some(u16_at(payload, 4)? as usize),
+                    EIATTR_KPARAM_INFO => {
+                        // index u32, ordinal u16, offset u16, then size in bits 31:18
+                        let ordinal = u16_at(payload, 4)?;
+                        params.insert(ordinal, Param { offset: u16_at(payload, 6)? as usize, size: (u32_at(payload, 8)? >> 18) as usize });
+                    }
+                    _ => {}
+                }
+            }
+            ensure!(params.keys().enumerate().all(|(i, &o)| i == o as usize), "{name}: parameter ordinals have gaps");
+            let params: Vec<Param> = params.into_values().collect();
+            let param_base = param_base.with_context(|| format!("{name}: no parameter bank"))?;
+            ensure!(params.iter().all(|p| param_base + p.offset + p.size <= bank0), "{name}: a parameter lies outside constant bank 0");
+
+            let mut banks = shared_banks.clone();
+            for s in &sections {
+                let Some(rest) = s.name.strip_prefix(".nv.constant") else { continue };
+                if let Some((bank, kernel)) = rest.split_once('.') {
+                    let bank: u32 = bank.parse().with_context(|| format!("section {}", s.name))?;
+                    if kernel == name && bank != 0 {
+                        banks.insert(bank, (place(&mut image, s.data), s.data.len()));
+                    }
+                }
+            }
+            for r in sections.iter().filter(|r| r.kind == SHT_REL || r.kind == SHT_RELA) {
+                let target = sections.get(r.info as usize).map_or("", |s| s.name.as_str());
+                ensure!(!target.starts_with(".nv.constant"), "{}: relocations are not supported yet", r.name);
+            }
+            kernels.insert(
+                name.to_string(),
+                Kernel {
+                    code: (place(&mut image, text.data), text.data.len()),
+                    registers: *registers.get(name).with_context(|| format!("{name}: no register count"))?,
+                    stack: stacks.get(name).copied().unwrap_or(0),
+                    shared: named(&format!(".nv.shared.{name}")).map_or(0, |s| s.size),
+                    bank0,
+                    param_base,
+                    params,
+                    banks,
+                },
+            );
+        }
+        ensure!(!kernels.is_empty(), "no kernels");
+        // The instruction fetcher reads past the end of the last kernel.
+        image.resize(image.len().next_multiple_of(4096) + 4096, 0);
+        Ok(Cubin { image, kernels })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fill_kernel() {
+        let c = Cubin::parse(include_bytes!("../kernels/fill_sm86.cubin")).unwrap();
+        let k = &c.kernels["fill"];
+        assert_eq!((k.registers, k.stack, k.shared), (18, 0, 0));
+        assert_eq!((k.bank0, k.param_base), (0x174, 0x160));
+        let params: Vec<(usize, usize)> = k.params.iter().map(|p| (p.offset, p.size)).collect();
+        assert_eq!(params, [(0, 8), (8, 8), (16, 4)]);
+        assert_eq!(k.code.1, 0x280);
+        assert!(k.banks.is_empty());
+    }
+}

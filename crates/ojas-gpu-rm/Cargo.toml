@@ -1,0 +1,10 @@
+[package]
+name = "ojas-gpu-rm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1"
+libc = { workspace = true }
