@@ -1,4 +1,8 @@
 //! ojas-train — Metal training: Kit/Flce/MoeFfn + Trainer (ojas_core::Learner).
+//!
+//! macOS-only: every type here drives a Metal device. Elsewhere the crate is empty, so a
+//! workspace build on Linux or Windows does not need the Apple frameworks.
+#![cfg(target_os = "macos")]
 #![allow(unexpected_cfgs)] // objc msg_send! expands cfg(cargo-clippy)
 pub mod checks;
 pub mod flce;

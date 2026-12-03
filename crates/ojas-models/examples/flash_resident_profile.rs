@@ -1,6 +1,15 @@
 //! GPU-time attribution for one real Qwen4Exp resident scalar token.
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_resident_profile runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args()
         .nth(1)

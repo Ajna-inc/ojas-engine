@@ -17,12 +17,24 @@
 //!
 //! usage: OJAS_TUNE_KERNELS=1 nat_tune [K] [N] [format-tag]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("nat_tune runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::{MTLResourceOptions, MTLSize};
+#[cfg(unix)]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(unix)]
 use ojas_core::Device as _;
+#[cfg(unix)]
 use std::ffi::c_void;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     if std::env::var("OJAS_TUNE_KERNELS").is_err() {
         eprintln!("set OJAS_TUNE_KERNELS=1 (the _r* variants are not emitted otherwise)");

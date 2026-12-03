@@ -10,8 +10,16 @@
 //!
 //! usage: profile_decode <gguf> [pos] [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("profile_decode runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: profile_decode <gguf> [pos] [prec]");
     let pos: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(64);

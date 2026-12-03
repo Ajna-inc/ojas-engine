@@ -42,6 +42,11 @@ ojas-models = { path = "../ojas-models" }
 ojas-metal = { path = "../ojas-metal" }
 ojas-swarm = { path = "../ojas-swarm" }
 
+# The server's hang-up check (`serve::completion::peer_closed`) polls the socket through
+# Winsock on Windows.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
 [features]
 # `vision-serve` on an NVIDIA GPU, and the CUDA text/vision decoders (qwen35 / surya-2)
 cuda = ["ojas-vision/cuda", "dep:ojas-cuda"]

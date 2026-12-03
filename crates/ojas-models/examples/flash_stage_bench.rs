@@ -1,8 +1,19 @@
 //! Reference-checked target verification profiling; GPU time is inside wait time.
 //! usage: OJAS_NO_SPEC=1 flash_stage_bench model reference.ids [reps=3] [widths=2,4]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_stage_bench runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::{DecoderGpu, FlashTargetTiming};
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(

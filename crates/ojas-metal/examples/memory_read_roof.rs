@@ -1,8 +1,20 @@
 //! Sustained read-bandwidth probe, not an inference throughput benchmark.
+
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("memory_read_roof needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions as Opt, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device as _;
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> Result<()> {
     let gpu = ojas_metal::MetalGpu::new()?;
     println!("device={}", gpu.device.name());

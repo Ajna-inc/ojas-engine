@@ -1,9 +1,21 @@
 //! Isolated IQ3_S gate/up experiment. Production kernels remain unchanged.
+
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("iq3s_variant_bench needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions as Opt, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device as _;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn variant_source(src: &str, activation: bool, table: bool, split: bool, id: usize) -> String {
     let begin = src.find("inline float iq3s_group(").unwrap();
     let end = begin + src[begin..].find("// ---- IQ4_XS").unwrap();
@@ -74,6 +86,7 @@ fn variant_source(src: &str, activation: bool, table: bool, split: bool, id: usi
     format!("{src}\n{body}")
 }
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn row_source(src: &str, rows: u32) -> String {
     let begin = src.find("inline float iq3s_group_cached(").unwrap();
     let end = begin + src[begin..].find("// ---- IQ4_XS").unwrap();
@@ -99,6 +112,7 @@ fn row_source(src: &str, rows: u32) -> String {
     format!("{src}\n{body}")
 }
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> Result<()> {
     let gpu = ojas_metal::MetalGpu::new()?;
     let src = ojas_metal::kernels::family_source("moe_iq").unwrap();

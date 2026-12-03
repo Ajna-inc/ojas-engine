@@ -6,9 +6,18 @@
 //!
 //! usage: profile_prefill <gguf> [m] [pos] [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("profile_prefill runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: profile_prefill <gguf> [m] [pos] [prec]");
     let m: u32 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(256);

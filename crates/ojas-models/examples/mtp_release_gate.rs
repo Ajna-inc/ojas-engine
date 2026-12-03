@@ -1,16 +1,29 @@
 //! Full MTP protocol and serving checks; missing draft weights are reported explicitly.
 //! usage: mtp_release_gate model [precision] [output_tokens]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("mtp_release_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
+#[cfg(unix)]
 use std::cell::Cell;
 
+#[cfg(unix)]
 struct Observed<'a> {
     model: &'a DecoderGpu<'a>,
     enabled: bool,
     calls: &'a Cell<usize>,
     accepted: &'a Cell<usize>,
 }
+#[cfg(unix)]
 impl Model for Observed<'_> {
     fn context_capacity(&self) -> usize { self.model.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.model.mtp_verify_width() }
@@ -28,6 +41,7 @@ impl Model for Observed<'_> {
         Some(v)
     }
 }
+#[cfg(unix)]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     ensure!(args.len()>=2,"usage: mtp_release_gate model [precision] [output_tokens]");

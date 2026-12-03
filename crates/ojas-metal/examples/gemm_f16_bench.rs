@@ -10,18 +10,31 @@
 //!
 //! Run: cargo run --release -p ojas-metal --example gemm_f16_bench [-- --accum]
 
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("gemm_f16_bench needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device;
+#[cfg(any(target_os = "macos", feature = "device"))]
 use std::ffi::c_void;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 const REPS: usize = 20;
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn lcg(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
     (*seed >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0
 }
 
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> anyhow::Result<()> {
     let accum = std::env::args().any(|a| a == "--accum") as u32;
     let gpu = ojas_metal::MetalGpu::new()?;
@@ -110,6 +123,7 @@ fn main() -> anyhow::Result<()> {
 
 /// The simdgroup-matrix ceiling: the GEMM inner step (four A and four B fragments
 /// from cache into sixteen float accumulators) with no tile fills or barriers.
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn peak(gpu: &ojas_metal::MetalGpu) -> anyhow::Result<()> {
     const SRC: &str = r#"
 #include <metal_stdlib>

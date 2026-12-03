@@ -1,6 +1,15 @@
 //! Verify EngineCore::generate is token-identical on a fixed greedy sequence
 //! (Qwen3-0.6B-f16: open GGUF → DecoderGpu → generate).
 //! usage: infer_gate <gguf>
+//!
+//! Needs a Metal device; on other platforms it reports that and exits.
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("infer_gate runs the Metal decoder and runs only on macOS")
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let gguf = std::env::args().nth(1).expect("gguf path");
     let prompt: Vec<u32> = vec![151644, 872, 198, 9707, 0, 151645, 198, 151644, 77091, 198];

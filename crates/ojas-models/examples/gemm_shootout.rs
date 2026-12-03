@@ -12,10 +12,21 @@
 //! real layer.
 //!
 //! usage: gemm_shootout
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("gemm_shootout runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(unix)]
 use ojas_core::Device;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gpu = ojas_metal::MetalGpu::new()?;
     let (k, n, m) = (2048usize, 11008usize, 256u32);

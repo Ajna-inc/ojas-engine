@@ -10,14 +10,24 @@
 //!        request.json is `{"state": ..., "questions": {...}}`; without one the example
 //!        runs `decision::BENCH_REQUEST`, the 7-question email case.
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("decision_bench runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Context, Result};
+#[cfg(unix)]
 use ojas_decision::{json::Json, DecisionModel, Request, BENCH_REQUEST};
 
+#[cfg(unix)]
 fn stats(mut v: Vec<f64>) -> (f64, f64) {
     v.sort_by(f64::total_cmp);
     (v[v.len() / 2], v[0])
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let profile = std::env::args().any(|a| a == "--profile");
     let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--profile").collect();

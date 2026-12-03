@@ -57,10 +57,19 @@
 //!        96x96,768x768,160x96); prec defaults to 4, the CLI default, which is the
 //!        precision that keeps the mmproj in f16.
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("vision_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{Context, Result};
+#[cfg(unix)]
 use ojas_cpu::{cpu_vit::CpuVit, VitPreproc};
 
 /// Cosine similarity and RMSE of two equal-length vectors.
+#[cfg(unix)]
 fn cos_rmse(a: &[f32], b: &[f32]) -> (f64, f64) {
     let (mut dot, mut na, mut nb, mut se) = (0f64, 0f64, 0f64, 0f64);
     for (&x, &y) in a.iter().zip(b) {
@@ -80,6 +89,7 @@ fn cos_rmse(a: &[f32], b: &[f32]) -> (f64, f64) {
 /// Per row, not pooled: the projector output is what the decoder reads one token at a time, and
 /// a whole-buffer cosine is dominated by the high-norm tokens and would hide one badly wrong
 /// embedding among 576 good ones.
+#[cfg(unix)]
 fn worst_row(a: &[f32], b: &[f32], row: usize) -> (f64, f64, usize, f64) {
     let rows = a.len() / row;
     let (mut cmin, mut crm, mut at, mut rmax) = (f64::INFINITY, 0.0f64, 0usize, 0.0f64);
@@ -97,6 +107,7 @@ fn worst_row(a: &[f32], b: &[f32], row: usize) -> (f64, f64, usize, f64) {
 /// order are observable), a per-channel offset (so a channel-major/row-major patch row
 /// transpose shows up) and a high-frequency checker (so a patch that reads its neighbour's
 /// pixels does not average out). Pure LCG, no seed crate.
+#[cfg(unix)]
 fn synth_rgb(w: usize, h: usize, seed: u64) -> Vec<u8> {
     let mut s = seed | 1;
     let mut out = vec![0u8; w * h * 3];
@@ -115,6 +126,7 @@ fn synth_rgb(w: usize, h: usize, seed: u64) -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1)
         .or_else(|| std::env::var("OJAS_TEST_GGUF").ok()

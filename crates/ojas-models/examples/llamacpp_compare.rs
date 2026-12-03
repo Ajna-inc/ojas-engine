@@ -6,9 +6,19 @@
 //! are synthetic — because llama-bench does not either.
 //!
 //! usage: llamacpp_compare <gguf> [n_prompt] [n_gen] [prec]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("llamacpp_compare runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: llamacpp_compare <gguf> [pp] [tg] [prec]");
     let pp: usize = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(512);

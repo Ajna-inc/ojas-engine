@@ -9,14 +9,27 @@
 //!
 //! usage: OJAS_SLOTS=4 batch_gate <gguf> [prec]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("batch_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_infer::batch::{Batch, Event, Request};
+#[cfg(unix)]
 use ojas_infer::Generation;
+#[cfg(unix)]
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 /// A system prompt several cache blocks long, as a copilot's is.
+#[cfg(unix)]
 fn system_prompt() -> String {
     let rules = "You are a careful assistant inside a web browser. Answer questions about the page accurately, \
 quote numbers exactly, and say so when the page does not contain the answer.";
@@ -26,6 +39,7 @@ quote numbers exactly, and say so when the page does not contain the answer.";
     format!("{rules}\n\nTools:\n{tools}")
 }
 
+#[cfg(unix)]
 fn page(topic: &str, seed: usize) -> String {
     (0..40).map(|i| format!(
         "Section {i}: the {topic} report lists item {} at {} units, up {}% on the prior period.\n",
@@ -33,6 +47,7 @@ fn page(topic: &str, seed: usize) -> String {
 }
 
 /// Run `prompts` through one batch and return each generation and the wall time.
+#[cfg(unix)]
 fn run(model: &dyn Model, prompts: &[(Vec<u32>, Vec<usize>)], stop: &[u32]) -> (Vec<Generation>, f64) {
     let mut batch = Batch::new(model, Duration::from_secs(60));
     for (id, (ids, marks)) in prompts.iter().enumerate() {
@@ -53,6 +68,7 @@ fn run(model: &dyn Model, prompts: &[(Vec<u32>, Vec<usize>)], stop: &[u32]) -> (
     (gens, t0.elapsed().as_secs_f64())
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: OJAS_SLOTS=4 batch_gate <gguf> [prec]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3);

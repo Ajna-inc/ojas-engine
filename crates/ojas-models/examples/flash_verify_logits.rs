@@ -1,8 +1,19 @@
 //! Capture batched verification logits along an independent token sequence.
 //! usage: OJAS_NO_SPEC=1 flash_verify_logits model reference.ids output.f32 width
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("flash_verify_logits runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<_> = std::env::args().collect();
     ensure!(

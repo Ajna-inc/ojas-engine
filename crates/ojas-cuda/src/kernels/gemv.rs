@@ -10,8 +10,8 @@ extern "C" __global__ void gemv_q4(const float* x, const unsigned char* w4,
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
     int nblk = K >> 5;
-    const unsigned char* row = w4 + (long)n * (K / 2);
-    const __half* rsc = scale + (long)n * nblk;
+    const unsigned char* row = w4 + (long long)n * (K / 2);
+    const __half* rsc = scale + (long long)n * nblk;
     float p = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
         const unsigned char* bl = row + b * 16;
@@ -57,8 +57,8 @@ extern "C" __global__ void quantize_q8_1(const float* x, signed char* q8,
 extern "C" __global__ void quantize_q8_pertoken(const float* x, signed char* q8,
                                                 float* d8, int K) {
     int tok = blockIdx.x, tid = threadIdx.x;   // block_dim = 256
-    const float* xr = x + (long)tok * K;
-    signed char* qr = q8 + (long)tok * K;
+    const float* xr = x + (long long)tok * K;
+    signed char* qr = q8 + (long long)tok * K;
     __shared__ float sm[256];
     float a = 0.f;
     for (int i = tid; i < K; i += 256) a = fmaxf(a, fabsf(xr[i]));
@@ -85,8 +85,8 @@ gemv_q4_dp4a(const int* w, const __half* scale,
     int row = blockIdx.x;
     if (row >= N) return;
     int tid = threadIdx.x, nblk = K >> 5;
-    const int* wrow = w + (long)row * (K / 8);   // K/8 int32 per row
-    const __half* srow = scale + (long)row * nblk;
+    const int* wrow = w + (long long)row * (K / 8);   // K/8 int32 per row
+    const __half* srow = scale + (long long)row * nblk;
     int sub = tid & 1;                           // 0 → weight words 0,1 ; 1 → 2,3
     float tmp = 0.0f;
     for (int blk = tid >> 1; blk < nblk; blk += 64) {
@@ -123,8 +123,8 @@ gemv_q4_dp4a_t(const int* w, const __half* scale,
     int row = blockIdx.x;
     if (row >= N) return;
     int tid = threadIdx.x, nblk = K >> 5, nthr = blockDim.x;
-    const int* wrow = w + (long)row * (K / 8);
-    const __half* srow = scale + (long)row * nblk;
+    const int* wrow = w + (long long)row * (K / 8);
+    const __half* srow = scale + (long long)row * nblk;
     int sub = tid & 1;
     float tmp = 0.0f;
     for (int blk = tid >> 1; blk < nblk; blk += nthr >> 1) {
@@ -161,8 +161,8 @@ extern "C" __global__ void gemm_q4_dp4a(const int* w, const __half* scale,
     if (row >= N) return;
     int lane = threadIdx.x & 31;                 // one warp per row (block_dim=32)
     int nblk = K >> 5;
-    const int* wrow = w + (long)row * (K / 8);
-    const __half* srow = scale + (long)row * nblk;
+    const int* wrow = w + (long long)row * (K / 8);
+    const __half* srow = scale + (long long)row * nblk;
     float acc[PREFILL_MAXM];
     #pragma unroll
     for (int m = 0; m < PREFILL_MAXM; m++) acc[m] = 0.0f;
@@ -173,18 +173,18 @@ extern "C" __global__ void gemm_q4_dp4a(const int* w, const __half* scale,
         #pragma unroll
         for (int i = 0; i < 4; i++) { int v = wq[i]; vi0[i] = (v >> 0) & 0x0f0f0f0f; vi1[i] = (v >> 4) & 0x0f0f0f0f; }
         for (int m = 0; m < M; m++) {            // reuse the loaded weight across M tokens
-            const int* q8b = (const int*)(q8 + (long)m * K + b * 32);
+            const int* q8b = (const int*)(q8 + (long long)m * K + b * 32);
             int sumi = 0;
             #pragma unroll
             for (int i = 0; i < 4; i++) { sumi = __dp4a(vi0[i], q8b[i], sumi); sumi = __dp4a(vi1[i], q8b[i + 4], sumi); }
-            acc[m] += wsc * ((float)sumi * d8[(long)m * nblk + b] - 8.0f * d8sum[(long)m * nblk + b]);
+            acc[m] += wsc * ((float)sumi * d8[(long long)m * nblk + b] - 8.0f * d8sum[(long long)m * nblk + b]);
         }
     }
     for (int m = 0; m < M; m++) {
         float t = acc[m];
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) t += __shfl_down_sync(0xffffffffu, t, o);
-        if (lane == 0) y[(long)m * N + row] = t;
+        if (lane == 0) y[(long long)m * N + row] = t;
     }
 }
 
@@ -214,21 +214,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma18(
         int kc = (ci) * KC2; int* dA = sA + (buf) * SZA; float* dS = sSA + (buf) * (128 * KC2); \
         for (int idx = tid; idx < 128 * KC2 * 4; idx += 256) { \
             int rr = idx / (KC2 * 4), bb = (idx / 4) % KC2, kqsx = idx & 3; \
-            int qs0 = ((const int*)(w + (long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
+            int qs0 = ((const int*)(w + (long long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
             int base = rr * ST + bb * 8 + kqsx; \
             dA[base]     = __vsubss4((qs0 >> 0) & 0x0f0f0f0f, 0x08080808); \
             dA[base + 4] = __vsubss4((qs0 >> 4) & 0x0f0f0f0f, 0x08080808); \
         } \
         for (int idx = tid; idx < 128 * KC2; idx += 256) { \
             int rr = idx / KC2, bb = idx % KC2; \
-            dS[idx] = __half2float(scale[(long)(rowbase + rr) * nblk + kc + bb]); \
+            dS[idx] = __half2float(scale[(long long)(rowbase + rr) * nblk + kc + bb]); \
         } \
     } while (0)
     #define STB18(ci, buf) do { \
         int kc = (ci) * KC2; int* dB = sB + (buf) * SZB; \
         for (int idx = tid; idx < 64 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, tok = unit / KC2, bb = unit % KC2; \
-            const signed char* src = q8 + (long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = q8 + (long long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dB + tok * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
@@ -275,10 +275,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma18(
         int gilo = lane / 4, gihi = 8 + lane / 4, gj0 = (lane % 4) * 2, gj1 = gj0 + 1;
         float dB0 = d8[tokbase + tt * 8 + gj0];
         float dB1 = d8[tokbase + tt * 8 + gj1];
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
     }
 }
 
@@ -307,21 +307,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma19(
         int kc = (ci) * KC2; int* dA = sA + (buf) * SZA; float* dS = sSA + (buf) * (128 * KC2); \
         for (int idx = tid; idx < 128 * KC2 * 4; idx += 256) { \
             int rr = idx / (KC2 * 4), bb = (idx / 4) % KC2, kqsx = idx & 3; \
-            int qs0 = ((const int*)(w + (long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
+            int qs0 = ((const int*)(w + (long long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
             int base = rr * ST + bb * 8 + kqsx; \
             dA[base]     = __vsubss4((qs0 >> 0) & 0x0f0f0f0f, 0x08080808); \
             dA[base + 4] = __vsubss4((qs0 >> 4) & 0x0f0f0f0f, 0x08080808); \
         } \
         for (int idx = tid; idx < 128 * KC2; idx += 256) { \
             int rr = idx / KC2, bb = idx % KC2; \
-            dS[idx] = __half2float(scale[(long)(rowbase + rr) * nblk + kc + bb]); \
+            dS[idx] = __half2float(scale[(long long)(rowbase + rr) * nblk + kc + bb]); \
         } \
     } while (0)
     #define STB19(ci, buf) do { \
         int kc = (ci) * KC2; int* dB = sB + (buf) * SZB; \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, tok = unit / KC2, bb = unit % KC2; \
-            const signed char* src = q8 + (long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = q8 + (long long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dB + tok * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
@@ -368,10 +368,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma19(
         int gilo = lane / 4, gihi = 8 + lane / 4, gj0 = (lane % 4) * 2, gj1 = gj0 + 1;
         float dB0 = d8[tokbase + tt * 8 + gj0];
         float dB1 = d8[tokbase + tt * 8 + gj1];
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
     }
 }
 
@@ -404,21 +404,21 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma19_sk(
         int kc = (ci) * KC2; int* dA = sA + (buf) * SZA; float* dS = sSA + (buf) * (128 * KC2); \
         for (int idx = tid; idx < 128 * KC2 * 4; idx += 256) { \
             int rr = idx / (KC2 * 4), bb = (idx / 4) % KC2, kqsx = idx & 3; \
-            int qs0 = ((const int*)(w + (long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
+            int qs0 = ((const int*)(w + (long long)(rowbase + rr) * (K / 8)))[(kc + bb) * 4 + kqsx]; \
             int base = rr * ST + bb * 8 + kqsx; \
             dA[base]     = __vsubss4((qs0 >> 0) & 0x0f0f0f0f, 0x08080808); \
             dA[base + 4] = __vsubss4((qs0 >> 4) & 0x0f0f0f0f, 0x08080808); \
         } \
         for (int idx = tid; idx < 128 * KC2; idx += 256) { \
             int rr = idx / KC2, bb = idx % KC2; \
-            dS[idx] = __half2float(scale[(long)(rowbase + rr) * nblk + kc + bb]); \
+            dS[idx] = __half2float(scale[(long long)(rowbase + rr) * nblk + kc + bb]); \
         } \
     } while (0)
     #define STB19S(ci, buf) do { \
         int kc = (ci) * KC2; int* dB = sB + (buf) * SZB; \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, tok = unit / KC2, bb = unit % KC2; \
-            const signed char* src = q8 + (long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = q8 + (long long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dB + tok * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
@@ -467,10 +467,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gemm_q4_s8_mma19_sk(
         int gilo = lane / 4, gihi = 8 + lane / 4, gj0 = (lane % 4) * 2, gj1 = gj0 + 1;
         float dB0 = d8[tokbase + tt * 8 + gj0];
         float dB1 = d8[tokbase + tt * 8 + gj1];
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj0) * N + trow + gilo], acc[tt * 4 + 0] * dB0);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj1) * N + trow + gilo], acc[tt * 4 + 1] * dB1);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj0) * N + trow + gihi], acc[tt * 4 + 2] * dB0);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj1) * N + trow + gihi], acc[tt * 4 + 3] * dB1);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gilo], acc[tt * 4 + 0] * dB0);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gilo], acc[tt * 4 + 1] * dB1);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gihi], acc[tt * 4 + 2] * dB0);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gihi], acc[tt * 4 + 3] * dB1);
     }
 }
 
@@ -497,20 +497,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_s8_s8_mma19(
         int kc = (ci) * KC2; int* dA = sA + (buf) * SZA; float* dS = sSA + (buf) * (128 * KC2); \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, rr = unit / KC2, bb = unit % KC2; \
-            const signed char* src = w8 + (long)(rowbase + rr) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = w8 + (long long)(rowbase + rr) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dA + rr * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
         for (int idx = tid; idx < 128 * KC2; idx += 256) { \
             int rr = idx / KC2, bb = idx % KC2; \
-            dS[idx] = __half2float(scale[(long)(rowbase + rr) * nblk + kc + bb]); \
+            dS[idx] = __half2float(scale[(long long)(rowbase + rr) * nblk + kc + bb]); \
         } \
     } while (0)
     #define STB_S8(ci, buf) do { \
         int kc = (ci) * KC2; int* dB = sB + (buf) * SZB; \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, tok = unit / KC2, bb = unit % KC2; \
-            const signed char* src = q8 + (long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = q8 + (long long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dB + tok * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
@@ -556,10 +556,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_s8_s8_mma19(
     for (int tt = 0; tt < 16; tt++) {
         int gilo = lane / 4, gihi = 8 + lane / 4, gj0 = (lane % 4) * 2, gj1 = gj0 + 1;
         float dB0 = d8[tokbase + tt * 8 + gj0], dB1 = d8[tokbase + tt * 8 + gj1];
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
-        y[(long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
-        y[(long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gilo] = acc[tt * 4 + 0] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gilo] = acc[tt * 4 + 1] * dB1;
+        y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gihi] = acc[tt * 4 + 2] * dB0;
+        y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gihi] = acc[tt * 4 + 3] * dB1;
     }
 }
 
@@ -588,20 +588,20 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_s8_mma19_sk(
         int kc = (ci) * KC2; int* dA = sA + (buf) * SZA; float* dS = sSA + (buf) * (128 * KC2); \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, rr = unit / KC2, bb = unit % KC2; \
-            const signed char* src = w8 + (long)(rowbase + rr) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = w8 + (long long)(rowbase + rr) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dA + rr * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
         for (int idx = tid; idx < 128 * KC2; idx += 256) { \
             int rr = idx / KC2, bb = idx % KC2; \
-            dS[idx] = __half2float(scale[(long)(rowbase + rr) * nblk + kc + bb]); \
+            dS[idx] = __half2float(scale[(long long)(rowbase + rr) * nblk + kc + bb]); \
         } \
     } while (0)
     #define STB_SK(ci, buf) do { \
         int kc = (ci) * KC2; int* dB = sB + (buf) * SZB; \
         for (int idx = tid; idx < 128 * KC2 * 2; idx += 256) { \
             int unit = idx >> 1, half = idx & 1, tok = unit / KC2, bb = unit % KC2; \
-            const signed char* src = q8 + (long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
+            const signed char* src = q8 + (long long)(tokbase + tok) * K + (kc + bb) * 32 + half * 16; \
             unsigned dst = (unsigned)__cvta_generic_to_shared(dB + tok * ST + bb * 8 + half * 4); \
             asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" :: "r"(dst), "l"(src)); \
         } \
@@ -649,10 +649,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemm_s8_mma19_sk(
     for (int tt = 0; tt < 16; tt++) {
         int gilo = lane / 4, gihi = 8 + lane / 4, gj0 = (lane % 4) * 2, gj1 = gj0 + 1;
         float dB0 = d8[tokbase + tt * 8 + gj0], dB1 = d8[tokbase + tt * 8 + gj1];
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj0) * N + trow + gilo], acc[tt * 4 + 0] * dB0);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj1) * N + trow + gilo], acc[tt * 4 + 1] * dB1);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj0) * N + trow + gihi], acc[tt * 4 + 2] * dB0);
-        atomicAdd(&y[(long)(tokbase + tt * 8 + gj1) * N + trow + gihi], acc[tt * 4 + 3] * dB1);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gilo], acc[tt * 4 + 0] * dB0);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gilo], acc[tt * 4 + 1] * dB1);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj0) * N + trow + gihi], acc[tt * 4 + 2] * dB0);
+        atomicAdd(&y[(long long)(tokbase + tt * 8 + gj1) * N + trow + gihi], acc[tt * 4 + 3] * dB1);
     }
 }
 
@@ -664,9 +664,9 @@ extern "C" __global__ void gemv_q4_batched(const unsigned char* w4, const __half
     int m = warp / N, n = warp % N;
     if (m >= M) return;
     int nblk = K >> 5;
-    const unsigned char* row = w4 + (long)n * (K / 2);
-    const __half* rsc = scale + (long)n * nblk;
-    const signed char* qr = q8 + (long)m * K;
+    const unsigned char* row = w4 + (long long)n * (K / 2);
+    const __half* rsc = scale + (long long)n * nblk;
+    const signed char* qr = q8 + (long long)m * K;
     float p = 0.0f;
     for (int b = lane; b < nblk; b += 32) {
         const unsigned char* bl = row + b * 16;
@@ -682,7 +682,7 @@ extern "C" __global__ void gemv_q4_batched(const unsigned char* w4, const __half
         p += __half2float(rsc[b]) * (float)(axq - 8 * sx);
     }
     p = warp_all_sum(p);
-    if (lane == 0) y[(long)m * N + n] = p * d8[m];
+    if (lane == 0) y[(long long)m * N + n] = p * d8[m];
 }
 "#;
 

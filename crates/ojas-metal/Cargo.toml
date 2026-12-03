@@ -10,16 +10,21 @@ anyhow = "1"
 half = "2"
 
 # `metal`'s default features enable `link`, which asks rustc to link Apple frameworks and is
-# a hard error on any other target. Off macOS the crate is taken without that feature: every
-# type and signature is still there, so `device` type-checks and `ojas-models` can be checked
-# on a Linux box, while nothing tries to link a framework that does not exist.
+# a hard error on any other target. Off macOS the crate is taken without that feature, and
+# only when the `device` feature asks for it: every type and signature is then present, so
+# `device` type-checks and `ojas-models` can be checked on a Linux box, while nothing tries
+# to link a framework that does not exist.
+#
+# Without `device`, nothing outside macOS pulls `metal` in at all. That matters on Windows,
+# where `metal`'s `core-foundation` dependency does not compile: the kernel source table
+# (`kernels`) is all the CUDA parity tools and tests need, and it has no Apple dependency.
 [target.'cfg(target_os = "macos")'.dependencies]
 metal = "0.32"
 objc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-metal = { version = "0.32", default-features = false }
-objc = "0.2"
+metal = { version = "0.32", default-features = false, optional = true }
+objc = { version = "0.2", optional = true }
 
 [features]
 default = []
@@ -27,8 +32,8 @@ default = []
 # `cargo check -p ojas-models` works on a Linux box; linking a binary with it on fails on
 # undefined Apple framework symbols, which is correct — there is no Metal there. Consumers
 # that only need the kernel source table (the parity audit, the CUDA tests) leave it off and
-# link cleanly.
-device = []
+# build and link cleanly on Linux and Windows.
+device = ["dep:metal", "dep:objc"]
 
 # Tests only. `tests/vision_kernels.rs` gates the ViT kernels against the CPU oracle
 # (`cpu_math::layernorm`/`gelu`, `cpu_vit::patchify`) rather than a hand-written

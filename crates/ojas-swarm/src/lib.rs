@@ -1,4 +1,8 @@
 //! ojas-swarm — decentralized pipeline workers over the ojas wire protocol.
+//!
+//! macOS-only: the workers run on a Metal device through `ojas-train`. Elsewhere the crate
+//! is empty, so a workspace build on Linux or Windows does not need the Apple frameworks.
+#![cfg(target_os = "macos")]
 use anyhow::Result;
 use ojas_core::{diloco, wire, Gate, Learner};
 use ojas_metal::MetalGpu;

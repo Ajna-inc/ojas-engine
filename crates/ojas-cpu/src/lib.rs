@@ -6,6 +6,8 @@
 pub mod cpu_cnn;
 pub mod cpu_deepseek;
 pub mod cpu_glm;
+pub mod cpu_inkling;
+mod cpu_qdot;
 pub mod cpu_math;
 pub mod cpu_qwen;
 pub mod cpu_ssm;
@@ -15,6 +17,7 @@ pub mod vit_preprocess;
 
 pub use cpu_deepseek::CpuDeepseek;
 pub use cpu_glm::CpuGlm;
+pub use cpu_inkling::CpuInkling;
 pub use cpu_qwen::CpuQwen;
 pub use cpu_ssm::CpuSsm;
 pub use cpu_vit::CpuVit;

@@ -17,11 +17,22 @@
 //!
 //! usage: iq_gpu_gate <ggml_type> <blocks.bin> <rows>
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("iq_gpu_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use metal::MTLResourceOptions;
+#[cfg(unix)]
 use ojas_core::Device as _;
+#[cfg(unix)]
 use std::ffi::c_void;
 
+#[cfg(unix)]
 fn spec(t: u32) -> (&'static str, usize) {
     match t {
         16 => ("requant_iq2xxs_q8", 66),
@@ -42,6 +53,7 @@ fn spec(t: u32) -> (&'static str, usize) {
     }
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let ty: u32 = std::env::args().nth(1).expect("usage: iq_gpu_gate <type> <bin> <rows>").parse()?;
     let bin = std::env::args().nth(2).unwrap();

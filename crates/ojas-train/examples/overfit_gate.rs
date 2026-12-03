@@ -1,8 +1,18 @@
 //! Overfit gate: 40 training steps on a small dataset; loss must collapse.
 //! usage: overfit_gate <model_dir> <data.bin>
+//!
+//! Needs a Metal device; on other platforms it reports that and exits.
+#[cfg(target_os = "macos")]
 use ojas_metal::MetalGpu;
+#[cfg(target_os = "macos")]
 use ojas_train::Trainer;
 
+#[cfg(not(target_os = "macos"))]
+fn main() -> anyhow::Result<()> {
+    anyhow::bail!("overfit_gate trains on a Metal device and runs only on macOS")
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> anyhow::Result<()> {
     let model = std::env::args().nth(1).expect("model_dir");
     let data = std::env::args().nth(2).expect("data.bin");

@@ -1,7 +1,17 @@
 //! Deterministic MTP state checks, independent of the runtime's timing gate.
 //! usage: mtp_state_gate model [precision]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("mtp_state_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     ensure!(a.len() >= 2, "usage: mtp_state_gate model [precision]");

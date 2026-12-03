@@ -19,6 +19,10 @@
 //! | `gemm_mm_q6k`      | GGML Q6_K super-blocks, 210 B / 256 weights, row-major              |
 //! | `gemm_mm_q8`       | per-row symmetric int8 `w8[N][K]`, f32 `scale[N]`. The int8 values are exact in f16, so the scale is applied in f32 to the accumulator (Metal rounds it to half first) |
 //! | `gemm_mm_q8_0`     | GGML Q8_0 blocks, 34 B / 32 weights (half scale, 32 int8), row-major: a GGUF's own Q8_0 tensors, read in place |
+//! | `gemm_mm_q4k`      | GGML Q4_K super-blocks, 144 B / 256 weights, read in place          |
+//! | `gemm_mm_q5_0`     | GGML Q5_0 blocks, 22 B / 32 weights, read in place                  |
+//! | `gemm_mm_f16w`     | f16 rows `w[N][K]`                                                  |
+//! | `gemm_moe_<fmt>`   | one of the formats above per expert, `ebytes` apart; rows grouped by expert (`offs`) |
 //!
 //! Launch geometry: a 64-token x 128-output tile per block of 256 threads. Pointers come
 //! first, then the u32 constants in Metal's buffer order:
@@ -36,6 +40,8 @@
 //! | `gemm_mm_q6k_sk`   | xh(f16), w6, y, K, N, M, nsplit                    | `[ceil(N/128), ceil(M/64), nsplit]`      |
 //! | `gemm_mm_f16_sk`   | x, w(f16), y, K, N, M, nsplit                      | `[ceil(N/128), ceil(M/64), nsplit]`      |
 //! | `gemm_mm_{q4l,q8_0}{,_sk}_h` | as the entry without `_h`                | same                                     |
+//! | `gemm_mm_{q4k,q5_0,f16w}` | x, w, y, K, N, accum, M                      | `[ceil(N/128), ceil(M/64), 1]`           |
+//! | `gemm_moe_<fmt>{,_h}` | x, w, y, offs, K, N, ebytes                     | `[ceil(N/128), ceil(max rows/64), experts]` |
 //!
 //! The `_h` entries sum each 32 products in f16 on the tensor core (full rate on GeForce
 //! parts) before accumulating in f32: 10-20 % faster, 1e-3 of relative error on a hidden
@@ -55,6 +61,20 @@
 //! require. `_sk`'s partition is Metal's: `kper = ((K / nsplit) / 32) · 32`, the last one
 //! takes the remainder.
 pub const BODY: &str = r#"
+
+// With OJAS_WATCHDOG defined (env OJAS_CUDA_WATCHDOG at compile time), a loop that has run for
+// about a second of SM clocks aborts its launch, so a kernel that would hang reports an error
+// instead of tripping the display driver's timeout.
+#ifndef OJAS_WD_DEFINED
+#define OJAS_WD_DEFINED
+#ifdef OJAS_WATCHDOG
+#define OJAS_WD_START const long long ojas_wd0 = clock64();
+#define OJAS_WD_TICK if (clock64() - ojas_wd0 > 1500000000LL) __trap();
+#else
+#define OJAS_WD_START
+#define OJAS_WD_TICK
+#endif
+#endif
 #define GQ_BN 128
 #define GQ_BK 64
 #define GQ_SROW 72
@@ -87,8 +107,8 @@ struct GqQ4 {
     const unsigned char* w; const __half* s; int K;
     uint4 b; float sc;
     __device__ __forceinline__ void fetch(int n, int k) {
-        b = *(const uint4*)(w + (long)n * (K >> 1) + (k >> 1));
-        sc = __half2float(s[(long)n * (K >> 5) + (k >> 5)]);
+        b = *(const uint4*)(w + (long long)n * (K >> 1) + (k >> 1));
+        sc = __half2float(s[(long long)n * (K >> 5) + (k >> 5)]);
     }
     __device__ __forceinline__ void put(__half* d) const {
         unsigned o[16];
@@ -125,8 +145,8 @@ struct GqQ4L {
     const unsigned char* w; const __half* qa; const __half* qb; int K;
     uint4 b; __half2 a2, c2;
     __device__ __forceinline__ void fetch(int n, int k) {
-        b = *(const uint4*)(w + (long)n * (K >> 1) + (k >> 1));
-        long bi = (long)n * (K >> 5) + (k >> 5);
+        b = *(const uint4*)(w + (long long)n * (K >> 1) + (k >> 1));
+        long long bi = (long long)n * (K >> 5) + (k >> 5);
         a2 = __half2half2(qa[bi]);
         c2 = __half2half2(qb[bi]);
     }
@@ -157,7 +177,7 @@ struct GqQ8 {
     const signed char* w; const float* s; int K;
     uint4 b0, b1;
     __device__ __forceinline__ void fetch(int n, int k) {
-        const uint4* p = (const uint4*)(w + (long)n * K + k);
+        const uint4* p = (const uint4*)(w + (long long)n * K + k);
         b0 = p[0]; b1 = p[1];
     }
     __device__ __forceinline__ void put(__half* d) const {
@@ -178,10 +198,11 @@ struct GqQ80 {
     const unsigned char* w; int K;
     unsigned wv[9]; int sh; __half2 d2;
     __device__ __forceinline__ void fetch(int n, int k) {
-        const unsigned char* b = w + ((long)n * (K >> 5) + (k >> 5)) * 34;
+        const unsigned char* b = w + ((long long)n * (K >> 5) + (k >> 5)) * 34;
         d2 = __half2half2(*(const __half*)b);
-        const unsigned long a = (unsigned long)(b + 2);
-        const unsigned* p = (const unsigned*)(a & ~3ul);
+        // a 64-bit integer on every host: `unsigned long` is 32 bits on Windows (LLP64)
+        const unsigned long long a = (unsigned long long)(b + 2);
+        const unsigned* p = (const unsigned*)(a & ~3ull);
         sh = (a & 2) ? 16 : 0;
         #pragma unroll
         for (int i = 0; i < 8; i++) wv[i] = p[i];
@@ -211,7 +232,7 @@ struct GqF16 {
     const __half* w; int K;
     uint4 b[4];
     __device__ __forceinline__ void fetch(int n, int k) {
-        const uint4* p = (const uint4*)(w + (long)n * K + k);
+        const uint4* p = (const uint4*)(w + (long long)n * K + k);
         #pragma unroll
         for (int i = 0; i < 4; i++) b[i] = p[i];
     }
@@ -229,7 +250,7 @@ struct GqQ6K {
     const unsigned char* w; int K;
     unsigned ql[8], qh[8]; float sc0, sc1; int shl, shh;
     __device__ __forceinline__ void fetch(int n, int k) {
-        const unsigned char* b = w + ((long)n * (K >> 8) + (k >> 8)) * 210;
+        const unsigned char* b = w + ((long long)n * (K >> 8) + (k >> 8)) * 210;
         int io = k & 255, h = io >> 7, q = (io & 127) >> 5;
         float dq = __half2float(*(const __half*)(b + 208));
         const signed char* sc = (const signed char*)b + 192 + h * 8 + 2 * q;
@@ -265,6 +286,76 @@ struct GqQ6K {
             }
         }
         gq_put32(d, o);
+    }
+    __device__ __forceinline__ float cs(int) const { return 1.f; }
+};
+
+
+// GGML Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
+// of 32 is one sub-block: one 6-bit scale and min, and one nibble of each of 32 consecutive
+// bytes (low nibbles for even sub-blocks, high for odd). v = (d * sc) * q - dmin * m.
+struct GqQ4K {
+    const unsigned char* w; int K;
+    uint4 b0, b1; float a, c; int sh;
+    __device__ __forceinline__ void fetch(int n, int k) {
+        const unsigned char* b = w + ((long long)n * (K >> 8) + (k >> 8)) * 144;
+        const int sub = (k & 255) >> 5;
+        const unsigned char* sc = b + 4;
+        unsigned s, m;
+        if (sub < 4) { s = sc[sub] & 63u; m = sc[sub + 4] & 63u; }
+        else { s = (sc[sub + 4] & 0xFu) | ((sc[sub - 4] >> 6) << 4); m = (sc[sub + 4] >> 4) | ((sc[sub] >> 6) << 4); }
+        a = __half2float(*(const __half*)b) * (float)s;
+        c = -__half2float(*(const __half*)(b + 2)) * (float)m;
+        const uint4* q = (const uint4*)(b + 16 + 32 * (sub >> 1));
+        b0 = q[0]; b1 = q[1];
+        sh = (sub & 1) * 4;
+    }
+    __device__ __forceinline__ void put(__half* d) const {
+        const unsigned u[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+        unsigned o[16];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            #pragma unroll
+            for (int j = 0; j < 2; j++) {
+                const unsigned q0 = (u[i] >> (16 * j + sh)) & 15u, q1 = (u[i] >> (16 * j + 8 + sh)) & 15u;
+                __half2 h = __floats2half2_rn(fmaf(a, (float)q0, c), fmaf(a, (float)q1, c));
+                o[2 * i + j] = *(unsigned*)&h;
+            }
+        }
+        gq_put32(d, o);
+    }
+    __device__ __forceinline__ float cs(int) const { return 1.f; }
+};
+
+// GGML Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
+// Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of qs[j - 16]; bit j of
+// qh is its fifth bit. v = d * (q - 16).
+struct GqQ50 {
+    const unsigned char* w; int K;
+    unsigned qs[4], qh; float d;
+    __device__ __forceinline__ void fetch(int n, int k) {
+        const unsigned short* b = (const unsigned short*)(w + ((long long)n * (K >> 5) + (k >> 5)) * 22);
+        d = __half2float(*(const __half*)b);
+        qh = (unsigned)b[1] | ((unsigned)b[2] << 16);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) qs[i] = (unsigned)b[3 + 2 * i] | ((unsigned)b[4 + 2 * i] << 16);
+    }
+    __device__ __forceinline__ void put(__half* dst) const {
+        unsigned o[16];
+        #pragma unroll
+        for (int p = 0; p < 16; p++) {
+            float v[2];
+            #pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const int j = 2 * p + e, byte = j & 15;
+                const unsigned bv = (qs[byte >> 2] >> (8 * (byte & 3))) & 0xFFu;
+                const unsigned q = (j < 16 ? (bv & 15u) : (bv >> 4)) | (((qh >> j) & 1u) << 4);
+                v[e] = d * (float)((int)q - 16);
+            }
+            __half2 h = __floats2half2_rn(v[0], v[1]);
+            o[p] = *(unsigned*)&h;
+        }
+        gq_put32(dst, o);
     }
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
@@ -307,6 +398,8 @@ __device__ __forceinline__ void gq_core(const void* xv, const WF& wf0, float* y,
     const int in_g = lin % per_group;
     const int m0 = (first_m + in_g % gsz) * BM;
     const int n0 = (in_g / gsz) * GQ_BN;
+    // a grid sized for the largest M serves smaller ones (the expert GEMMs): no tokens, no work
+    if (m0 >= M) return;
     // warps wm = 0 are warps 0..WN-1: one per SM sub-partition, so when the rows of
     // wm = 1 are all padding and those warps skip the MMAs, every sub-partition is relieved
     const int wm = warp / WN, wn = warp % WN;
@@ -347,12 +440,12 @@ __device__ __forceinline__ void gq_core(const void* xv, const WF& wf0, float* y,
             if (XH) {
                 int r = idx >> 3, c = (idx & 7) * 8, m = m0 + r;
                 uint4 v = make_uint4(0u, 0u, 0u, 0u);
-                if (m < M && k0 + c < kend) v = *(const uint4*)((const __half*)xv + (long)m * K + k0 + c);
+                if (m < M && k0 + c < kend) v = *(const uint4*)((const __half*)xv + (long long)m * K + k0 + c);
                 xq[i] = v;
             } else {
                 int r = idx >> 4, c = (idx & 15) * 4, m = m0 + r;
                 float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                if (m < M && k0 + c < kend) v = *(const float4*)((const float*)xv + (long)m * K + k0 + c);
+                if (m < M && k0 + c < kend) v = *(const float4*)((const float*)xv + (long long)m * K + k0 + c);
                 xa[i] = v;
             }
         }
@@ -453,7 +546,9 @@ __device__ __forceinline__ void gq_core(const void* xv, const WF& wf0, float* y,
     };
 
     if (nk > 0) { fetch_w(kbeg); load_x(kbeg); }
+    OJAS_WD_START
     for (int kt = 0; kt < nk; kt++) {
+        OJAS_WD_TICK
         put_w();
         store_x();
         __syncthreads();
@@ -474,7 +569,7 @@ __device__ __forceinline__ void gq_core(const void* xv, const WF& wf0, float* y,
             for (int hh = 0; hh < 2; hh++) {
                 int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
                 if (m >= M) continue;
-                float* yr = y + (long)m * N;
+                float* yr = y + (long long)m * N;
                 float v0 = acc[mi][ni][hh * 2] * s0, v1 = acc[mi][ni][hh * 2 + 1] * s1;
                 if (ATOMIC) {
                     if (n < N)     atomicAdd(yr + n, v0);
@@ -589,6 +684,39 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_q8_0_sk_h(const __half
     GQ_SPLIT
     gq_core<GqQ80, 64, true, true, true, 8>(x, wf, y, K, N, M, 1, kbeg, kend);
 }
+// GGUF Q4_K and Q5_0 read in place, and f16 weights, each with f32 or f16 (`_h`) partial sums.
+#define GQ_PLAIN(NAME, WF, HACC) \
+extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, const unsigned char* w, float* y, \
+    int K, int N, int accum, int M) { \
+    WF wf; wf.w = (decltype(wf.w))w; wf.K = K; \
+    gq_core<WF, 64, false, false, HACC, 8>(x, wf, y, K, N, M, accum, 0, K); \
+}
+GQ_PLAIN(gemm_mm_q4k, GqQ4K, false)
+GQ_PLAIN(gemm_mm_q4k_h, GqQ4K, true)
+GQ_PLAIN(gemm_mm_q5_0, GqQ50, false)
+GQ_PLAIN(gemm_mm_q5_0_h, GqQ50, true)
+GQ_PLAIN(gemm_mm_q6k_h, GqQ6K, true)
+GQ_PLAIN(gemm_mm_f16w, GqF16, false)
+
+// Expert-grouped GEMMs. The rows of x and y are grouped by expert: expert e owns rows
+// offs[e]..offs[e+1], multiplies them by its matrix (ebytes past the previous one), and
+// grid.z = expert. grid.y covers the largest group; blocks past a group's rows return.
+#define GQ_MOE(NAME, WF, HACC) \
+extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, const unsigned char* w, float* y, \
+    const int* offs, int K, int N, unsigned ebytes) { \
+    const int e = blockIdx.z, r0 = offs[e], m = offs[e + 1] - r0; \
+    if (m <= 0) return; \
+    WF wf; wf.w = (decltype(wf.w))(w + (unsigned long long)e * ebytes); wf.K = K; \
+    gq_core<WF, 64, false, false, HACC, 8>(x + (long long)r0 * K, wf, y + (long long)r0 * N, K, N, m, 0, 0, K); \
+}
+GQ_MOE(gemm_moe_q4k, GqQ4K, false)
+GQ_MOE(gemm_moe_q4k_h, GqQ4K, true)
+GQ_MOE(gemm_moe_q5_0, GqQ50, false)
+GQ_MOE(gemm_moe_q5_0_h, GqQ50, true)
+GQ_MOE(gemm_moe_q6k, GqQ6K, false)
+GQ_MOE(gemm_moe_q6k_h, GqQ6K, true)
+GQ_MOE(gemm_moe_q8_0, GqQ80, false)
+GQ_MOE(gemm_moe_q8_0_h, GqQ80, true)
 "#;
 
 pub const NAMES: &[&str] = &[
@@ -606,4 +734,18 @@ pub const NAMES: &[&str] = &[
     "gemm_mm_q8_0_h",
     "gemm_mm_q4l_sk_h",
     "gemm_mm_q8_0_sk_h",
+    "gemm_mm_q4k",
+    "gemm_mm_q4k_h",
+    "gemm_mm_q5_0",
+    "gemm_mm_q5_0_h",
+    "gemm_mm_q6k_h",
+    "gemm_mm_f16w",
+    "gemm_moe_q4k",
+    "gemm_moe_q4k_h",
+    "gemm_moe_q5_0",
+    "gemm_moe_q5_0_h",
+    "gemm_moe_q6k",
+    "gemm_moe_q6k_h",
+    "gemm_moe_q8_0",
+    "gemm_moe_q8_0_h",
 ];

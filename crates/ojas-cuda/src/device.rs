@@ -151,6 +151,14 @@ impl CudaGpu {
             include_paths: self.include_paths.clone(),
             ..Default::default()
         };
+        // with OJAS_CUDA_WATCHDOG set, kernel loops that check it abort after about a second
+        let watched;
+        let source = if std::env::var_os("OJAS_CUDA_WATCHDOG").is_some() {
+            watched = format!("#define OJAS_WATCHDOG 1\n{source}");
+            watched.as_str()
+        } else {
+            source
+        };
         let ptx = compile_ptx_with_opts(source, opts)
             .map_err(|e| anyhow!("NVRTC compile failed: {e:?}"))?;
         self.ctx.load_module(ptx).map_err(|e| anyhow!("module load failed: {e:?}"))
@@ -224,6 +232,60 @@ impl CudaGpu {
         self.ctx.bind_to_thread().map_err(|e| anyhow!("cuda bind_to_thread: {e:?}"))
     }
 
+    /// `len` bytes of page-locked host memory that copies reach at full link speed and in
+    /// stream order, and kernels address directly ([`Self::host_device_ptr`]). Unlike
+    /// [`Self::alloc_pinned`] it is cached, not write-combined, so the host reads it back at
+    /// memory speed.
+    pub fn alloc_host_pinned(&self, len: usize) -> Result<PinnedBuf> {
+        self.bind_thread()?;
+        // SAFETY: a plain page-locked allocation, mapped into the device's address space;
+        // PinnedBuf frees it.
+        let ptr = unsafe { cudarc::driver::result::malloc_host(len.max(1), cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) }
+            .map_err(|e| anyhow!("cuda malloc_host({len}): {e:?}"))? as *mut u8;
+        Ok(PinnedBuf { ptr, len, ctx: self.ctx.clone() })
+    }
+
+    /// The address kernels reach `buf` at.
+    pub fn host_device_ptr(&self, buf: &PinnedBuf) -> Result<u64> {
+        self.bind_thread()?;
+        let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+        // SAFETY: buf came from alloc_host_pinned with CU_MEMHOSTALLOC_DEVICEMAP.
+        let rc = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, buf.ptr as *mut std::ffi::c_void, 0) };
+        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {rc:?}");
+        Ok(d)
+    }
+
+    /// Copy `len` bytes of `src` at `src_off` into `dst` at `dst_off`, in stream order.
+    pub fn copy_h2d(&self, dst: &CuBuf, dst_off: usize, src: &PinnedBuf, src_off: usize, len: usize) -> Result<()> {
+        ensure!(src_off + len <= src.len && dst_off + len <= dst.bytes.len(), "host-to-device copy out of bounds");
+        // SAFETY: both ranges are in bounds; the pinned memory outlives the copy because the
+        // caller synchronizes before freeing or rewriting it.
+        let rc = unsafe {
+            cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.device_ptr(dst) + dst_off as u64,
+                src.ptr.add(src_off) as *const std::ffi::c_void, len, self.stream.cu_stream())
+        };
+        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyHtoDAsync: {rc:?}");
+        Ok(())
+    }
+
+    /// Copy `len` bytes of `src` at `src_off` into `dst` at `dst_off`, in stream order.
+    pub fn copy_d2h(&self, dst: &mut PinnedBuf, dst_off: usize, src: &CuBuf, src_off: usize, len: usize) -> Result<()> {
+        ensure!(dst_off + len <= dst.len && src_off + len <= src.bytes.len(), "device-to-host copy out of bounds");
+        // SAFETY: as in copy_h2d.
+        let rc = unsafe {
+            cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst.ptr.add(dst_off) as *mut std::ffi::c_void,
+                self.device_ptr(src) + src_off as u64, len, self.stream.cu_stream())
+        };
+        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoHAsync: {rc:?}");
+        Ok(())
+    }
+
+    /// `(free, total)` device memory in bytes.
+    pub fn mem_info(&self) -> Result<(usize, usize)> {
+        self.bind_thread()?;
+        cudarc::driver::result::mem_get_info().map_err(|e| anyhow!("cuda mem_get_info: {e:?}"))
+    }
+
     /// Raw bytes to a new device buffer (u8 frames, u32 tables, packed f16).
     pub fn upload_bytes(&self, data: &[u8]) -> Result<CuBuf> {
         let bytes = self.stream.memcpy_stod(data).map_err(|e| anyhow!("cuda upload_bytes: {e:?}"))?;
@@ -280,33 +342,57 @@ impl CudaGpu {
         let start = self.record_event()?;
         self.dispatch(&self.stream, name, bufs, consts, grid, block)?;
         let end = self.record_event()?;
-        prof.launches.borrow_mut().as_mut().expect("on").push((name.to_string(), start, end));
+        let full = {
+            let mut guard = prof.launches.borrow_mut();
+            let launches = guard.as_mut().expect("on");
+            launches.push((name.to_string(), start, end));
+            launches.len() >= PROFILE_EVENTS
+        };
+        if full {
+            prof.fold(self);
+        }
         Ok(())
     }
 }
+
+/// Launches whose timing events are held before they are folded into the totals. Every event
+/// is a driver resource: holding one pair per launch over a long run exhausts the driver.
+const PROFILE_EVENTS: usize = 4096;
 
 /// GPU time per kernel name, from stream events around every launch; on with
 /// `OJAS_CUDA_PROFILE=1`, reported and cleared by [`KernelProfile::report`].
 pub struct KernelProfile {
     launches: std::cell::RefCell<Option<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>>,
+    /// Milliseconds and launches per kernel name, of the launches already folded.
+    totals: std::cell::RefCell<HashMap<String, (f64, usize)>>,
 }
 
 impl KernelProfile {
     pub fn from_env() -> Self {
-        KernelProfile { launches: std::cell::RefCell::new(std::env::var("OJAS_CUDA_PROFILE").is_ok().then(Vec::new)) }
+        KernelProfile {
+            launches: std::cell::RefCell::new(std::env::var("OJAS_CUDA_PROFILE").is_ok().then(Vec::new)),
+            totals: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Wait for the held launches, add their times to the totals and release their events.
+    fn fold(&self, gpu: &CudaGpu) {
+        let mut guard = self.launches.borrow_mut();
+        let Some(launches) = guard.as_mut() else { return };
+        let _ = gpu.sync();
+        let mut totals = self.totals.borrow_mut();
+        for (name, start, end) in launches.drain(..) {
+            let e = totals.entry(name).or_insert((0.0, 0));
+            e.0 += start.elapsed_ms(&end).unwrap_or(0.0) as f64;
+            e.1 += 1;
+        }
     }
 
     /// Print the time per kernel since the last report, most first, to stderr.
     pub fn report(&self, gpu: &CudaGpu, what: &str) {
-        let mut guard = self.launches.borrow_mut();
-        let Some(launches) = guard.as_mut() else { return };
-        let _ = gpu.sync();
-        let mut by_name: HashMap<String, (f64, usize)> = HashMap::new();
-        for (name, start, end) in launches.drain(..) {
-            let e = by_name.entry(name).or_insert((0.0, 0));
-            e.0 += start.elapsed_ms(&end).unwrap_or(0.0) as f64;
-            e.1 += 1;
-        }
+        if self.launches.borrow().is_none() { return; }
+        self.fold(gpu);
+        let by_name = std::mem::take(&mut *self.totals.borrow_mut());
         let mut rows: Vec<(String, (f64, usize))> = by_name.into_iter().collect();
         rows.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
         let total: f64 = rows.iter().map(|r| r.1 .0).sum();
@@ -551,5 +637,40 @@ impl CudaGpu {
     pub fn replay(&self, g: &Recorded) -> Result<()> {
         g.0.launch().map_err(|e| anyhow!("graph launch: {e:?}"))?;
         self.stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
+    }
+}
+
+/// Page-locked host memory from [`CudaGpu::alloc_host_pinned`].
+pub struct PinnedBuf {
+    ptr: *mut u8,
+    len: usize,
+    ctx: Arc<CudaContext>,
+}
+
+// SAFETY: the allocation is plain host memory owned by this value.
+unsafe impl Send for PinnedBuf {}
+
+impl PinnedBuf {
+    pub fn len(&self) -> usize { self.len }
+
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+
+    /// The bytes; the caller synchronizes the stream before reading what a copy wrote.
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: ptr holds len bytes for the life of self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: as in as_slice, and &mut self makes the access exclusive on the host.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        let _ = self.ctx.bind_to_thread();
+        // SAFETY: ptr came from malloc_host and is freed once.
+        let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut std::ffi::c_void) };
     }
 }

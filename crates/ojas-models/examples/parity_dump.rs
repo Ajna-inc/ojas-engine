@@ -16,11 +16,21 @@
 //!
 //! usage: parity_dump <gguf> <dump_dir> <csv_tokens> [<csv_tokens> ...]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("parity_dump runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use std::io::Write;
 
+#[cfg(unix)]
 use anyhow::{bail, Result};
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 4 {
@@ -89,6 +99,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn write_f32(path: &str, v: &[f32]) -> Result<()> {
     let bytes =
         unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) };

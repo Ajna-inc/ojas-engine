@@ -174,7 +174,7 @@ extern "C" __global__ void store_kv2_g(__half* kdst, __half* vdst, const float* 
                                        const float* vsrc, const int* ctl, int n, int kvdim) {
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= n) return;
-    long off = (long)ctl[1] * kvdim + g;
+    long long off = (long long)ctl[1] * kvdim + g;
     kdst[off] = __float2half(ksrc[g]);
     vdst[off] = __float2half(vsrc[g]);
 }
@@ -186,10 +186,10 @@ extern "C" __global__ void embed_q4(const unsigned char* emb, float* x, const __
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= d) return;
     int nblk = d / 32;
-    const unsigned char* row = emb + (long)token * (d / 2);
+    const unsigned char* row = emb + (long long)token * (d / 2);
     int b = gid / 32, within = gid % 32;
     int byte = within < 16 ? within : within - 16;   // block_q4_0: low=first16, high=last16
-    float sc = __half2float(scale[(long)token * nblk + b]);
+    float sc = __half2float(scale[(long long)token * nblk + b]);
     unsigned char by = row[b * 16 + byte];
     int nib = within < 16 ? (by & 0xF) : (by >> 4);
     x[gid] = sc * ((float)nib - 8.0f);
@@ -215,10 +215,10 @@ extern "C" __global__ void embed_q4_g(const unsigned char* emb, float* x, const 
     if (gid >= d) return;
     int token = ctl[0];
     int nblk = d / 32;
-    const unsigned char* row = emb + (long)token * (d / 2);
+    const unsigned char* row = emb + (long long)token * (d / 2);
     int b = gid / 32, within = gid % 32;
     int byte = within < 16 ? within : within - 16;
-    float sc = __half2float(scale[(long)token * nblk + b]);
+    float sc = __half2float(scale[(long long)token * nblk + b]);
     unsigned char by = row[b * 16 + byte];
     int nib = within < 16 ? (by & 0xF) : (by >> 4);
     x[gid] = sc * ((float)nib - 8.0f);
@@ -244,7 +244,7 @@ extern "C" __global__ void qgate_split(const float* qfull, float* q,
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= M * qdim) return;
     int m = g / qdim, r = g % qdim, h = r / hd, i = r % hd;
-    q[g] = qfull[(long)m * (2 * qdim) + h * 2 * hd + i];
+    q[g] = qfull[(long long)m * (2 * qdim) + h * 2 * hd + i];
 }
 
 // attn[g] *= sigmoid(gate), gate = second hd of each 2*hd chunk of qfull.
@@ -253,7 +253,7 @@ extern "C" __global__ void gate_mul_sigmoid(float* attn, const float* qfull,
     int g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= M * qdim) return;
     int m = g / qdim, r = g % qdim, h = r / hd, i = r % hd;
-    float z = qfull[(long)m * (2 * qdim) + h * 2 * hd + hd + i];
+    float z = qfull[(long long)m * (2 * qdim) + h * 2 * hd + hd + i];
     attn[g] *= 1.0f / (1.0f + expf(-z));
 }
 
@@ -289,7 +289,7 @@ extern "C" __global__ void qk_rmsnorm(float* vq, float* vk, const float* qw,
     const float* w = isq ? qw : kw;
     int h = isq ? head : (head - nq);
     int rowdim = isq ? nq * hd : nk * hd;
-    long base = (long)tok * rowdim + (long)h * hd;
+    long long base = (long long)tok * rowdim + (long long)h * hd;
     float ss = 0.0f;
     for (int i = lane; i < hd; i += 32) { float x = v[base + i]; ss += x * x; }
     ss = warp_all_sum(ss);
@@ -302,7 +302,7 @@ extern "C" __global__ void qk_rmsnorm(float* vq, float* vk, const float* qw,
 extern "C" __global__ void gated_rmsnorm(float* x, const float* w, const float* z,
                                          int hd, float eps, int rs) {
     int head = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x;  // 32 threads
-    long base = (long)tok * rs + (long)head * hd;
+    long long base = (long long)tok * rs + (long long)head * hd;
     float ss = 0.0f;
     for (int i = lane; i < hd; i += 32) { float v = x[base + i]; ss += v * v; }
     ss = warp_all_sum(ss);
@@ -319,7 +319,7 @@ extern "C" __global__ void gated_rmsnorm(float* x, const float* w, const float* 
 extern "C" __global__ void gated_rmsnorm_q8(const float* x, const float* w, const float* z,
     signed char* q8, float* d8, float* d8sum, int hd, float eps, int rs) {
     int head = blockIdx.x, tok = blockIdx.y, lane = threadIdx.x;
-    long base = (long)tok * rs + (long)head * hd;
+    long long base = (long long)tok * rs + (long long)head * hd;
     float ss = 0.0f;
     for (int i = lane; i < hd; i += 32) { float v = x[base + i]; ss += v * v; }
     #pragma unroll
@@ -372,15 +372,15 @@ extern "C" __global__ void silu_mul_q8(const float* gate, const float* up,
 // Embed M tokens: x[m*d + i] = dequant row tokens[m] of token_embd (Q4).
 extern "C" __global__ void embed_m_q4(const unsigned char* emb, const int* tokens,
     float* x, const __half* scale, int d, int M) {
-    long gid = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid >= (long)M * d) return;
+    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= (long long)M * d) return;
     int m = gid / d, col = gid % d;
     int token = tokens[m];
     int nblk = d / 32;
-    const unsigned char* row = emb + (long)token * (d / 2);
+    const unsigned char* row = emb + (long long)token * (d / 2);
     int b = col / 32, within = col % 32;
     int byte = within < 16 ? within : within - 16;
-    float sc = __half2float(scale[(long)token * nblk + b]);
+    float sc = __half2float(scale[(long long)token * nblk + b]);
     unsigned char by = row[b * 16 + byte];
     int nib = within < 16 ? (by & 0xF) : (by >> 4);
     x[gid] = sc * ((float)nib - 8.0f);
@@ -391,8 +391,8 @@ extern "C" __global__ void rmsnorm_m(const float* x, const float* w,
     float* out, int d, float eps) {
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
-    const float* xr = x + (long)m * d;
-    float* outr = out + (long)m * d;
+    const float* xr = x + (long long)m * d;
+    float* outr = out + (long long)m * d;
     float s = 0.0f;
     for (int i = lid; i < d; i += ts) { float v = xr[i]; s += v * v; }
     #pragma unroll
@@ -409,14 +409,14 @@ extern "C" __global__ void rmsnorm_m(const float* x, const float* w,
 // Partial NeoX RoPE over M tokens; token m uses pos = pos_base + m.
 extern "C" __global__ void rope_partial_m(float* v, int hd, int n_rot,
     int pos_base, float base, int n_heads, int rowdim, int M) {
-    long gid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int rf = n_rot / 2;
-    long total = (long)M * n_heads * rf;
+    long long total = (long long)M * n_heads * rf;
     if (gid >= total) return;
     int per = n_heads * rf;
     int m = gid / per, rem = gid % per, head = rem / rf, j = rem % rf;
     int pos = pos_base + m;
-    long b = (long)m * rowdim + (long)head * hd;
+    long long b = (long long)m * rowdim + (long long)head * hd;
     float freq = 1.0f / powf(base, 2.0f * (float)j / (float)n_rot);
     float ang = (float)pos * freq, s = sinf(ang), c = cosf(ang);
     float x0 = v[b + j], x1 = v[b + rf + j];
@@ -427,14 +427,14 @@ extern "C" __global__ void rope_partial_m(float* v, int hd, int n_rot,
 // Device-position variants (pos_base from pctl[0]) for graph-captured prefill.
 extern "C" __global__ void rope_partial_m_g(float* v, const int* pctl, int hd, int n_rot,
     float base, int n_heads, int rowdim, int M) {
-    long gid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long gid = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int rf = n_rot / 2;
-    long total = (long)M * n_heads * rf;
+    long long total = (long long)M * n_heads * rf;
     if (gid >= total) return;
     int per = n_heads * rf;
     int m = gid / per, rem = gid % per, head = rem / rf, j = rem % rf;
     int pos = pctl[0] + m;
-    long b = (long)m * rowdim + (long)head * hd;
+    long long b = (long long)m * rowdim + (long long)head * hd;
     float freq = 1.0f / powf(base, 2.0f * (float)j / (float)n_rot);
     float ang = (float)pos * freq, s = sinf(ang), c = cosf(ang);
     float x0 = v[b + j], x1 = v[b + rf + j];
@@ -449,9 +449,9 @@ extern "C" __global__ void gate_mul_sigmoid_q8pt(const float* attn, const float*
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
     __shared__ float bc;
-    const float* ar = attn + (long)m * qdim;
-    const float* qf = qfull + (long)m * 2 * qdim;
-    signed char* qr = q8 + (long)m * qdim;
+    const float* ar = attn + (long long)m * qdim;
+    const float* qf = qfull + (long long)m * 2 * qdim;
+    signed char* qr = q8 + (long long)m * qdim;
     float amax = 0.f;
     for (int i = lid; i < qdim; i += ts) {
         int h = i / hd, ii = i % hd;
@@ -485,7 +485,7 @@ extern "C" __global__ void gated_rmsnorm_q8pt(const float* x, const float* w, co
     int m = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     extern __shared__ float sh[];   // rs floats (normed+gated), + Hv for warp-maxes at [rs..]
     float* wmax = sh + rs;
-    long base = (long)m * rs + (long)warp * hd;
+    long long base = (long long)m * rs + (long long)warp * hd;
     float ss = 0.f;
     for (int i = lane; i < hd; i += 32) { float v = x[base + i]; ss += v * v; }
     #pragma unroll
@@ -505,7 +505,7 @@ extern "C" __global__ void gated_rmsnorm_q8pt(const float* x, const float* w, co
     for (int j = 0; j < Hv; j++) gmax = fmaxf(gmax, wmax[j]);
     float dd = gmax / 127.0f, id = dd > 0.f ? 1.0f / dd : 0.f;
     if (threadIdx.x == 0) d8[m] = dd;
-    signed char* qr = q8 + (long)m * rs;
+    signed char* qr = q8 + (long long)m * rs;
     for (int i = threadIdx.x; i < rs; i += blockDim.x)
         qr[i] = (signed char)max(-127, min(127, __float2int_rn(sh[i] * id)));
 }
@@ -517,8 +517,8 @@ extern "C" __global__ void rmsnorm_q8pt(const float* x, const float* w,
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
     __shared__ float bc;   // broadcast 1/scale
-    const float* xr = x + (long)m * d;
-    signed char* qr = q8 + (long)m * d;
+    const float* xr = x + (long long)m * d;
+    signed char* qr = q8 + (long long)m * d;
     float s = 0.f;
     for (int i = lid; i < d; i += ts) { float v = xr[i]; s += v * v; }
     #pragma unroll
@@ -554,9 +554,9 @@ extern "C" __global__ void silu_mul_q8pt(const float* gate, const float* up,
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
     __shared__ float bc;
-    const float* gr = gate + (long)m * ffn;
-    const float* ur = up + (long)m * ffn;
-    signed char* qr = q8 + (long)m * ffn;
+    const float* gr = gate + (long long)m * ffn;
+    const float* ur = up + (long long)m * ffn;
+    signed char* qr = q8 + (long long)m * ffn;
     float amax = 0.f;
     for (int i = lid; i < ffn; i += ts) { float g = gr[i]; float a = (g / (1.0f + expf(-g))) * ur[i]; amax = fmaxf(amax, fabsf(a)); }
     #pragma unroll

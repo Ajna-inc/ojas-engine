@@ -23,12 +23,23 @@
 //!
 //! usage: prefix_reuse_gate <gguf> [prec]   (prec default 1 = dequant→Q8, safe)
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("prefix_reuse_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{bail, Result};
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 const N_TURNS: usize = 3;
+#[cfg(unix)]
 const DECODE_N: usize = 24; // tokens generated per turn (fixed; eos ignored)
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: prefix_reuse_gate <gguf> [prec]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(1);
@@ -163,6 +174,7 @@ fn main() -> Result<()> {
 }
 
 /// Full transcript token stream for a turn: shared system prefix, prior turns, new user.
+#[cfg(unix)]
 fn build_full(sys: &[u32], history: &[u32], user: &[u32]) -> Vec<u32> {
     let mut v = Vec::with_capacity(sys.len() + history.len() + user.len());
     v.extend_from_slice(sys);
@@ -172,6 +184,7 @@ fn build_full(sys: &[u32], history: &[u32], user: &[u32]) -> Vec<u32> {
 }
 
 /// Greedy decode `n` tokens starting from `cur` at `pos` (eos ignored — fixed length).
+#[cfg(unix)]
 fn decode(m: &ojas_models::decoder::DecoderGpu, mut cur: u32, mut pos: usize, n: usize) -> Vec<u32> {
     let mut out = Vec::with_capacity(n);
     for _ in 0..n {

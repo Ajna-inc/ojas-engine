@@ -98,10 +98,19 @@ fn shard_files_are_independent_descriptors() {
         let b = g.shard_files().unwrap();
         assert_eq!(a.len(), by_path.data_offsets.len(), "shard count differs for {path}");
         assert_eq!(b.len(), a.len());
-        use std::os::unix::io::AsRawFd;
+        #[cfg(unix)]
+        let raw = |f: &std::fs::File| {
+            use std::os::unix::io::AsRawFd;
+            f.as_raw_fd() as i64
+        };
+        #[cfg(windows)]
+        let raw = |f: &std::fs::File| {
+            use std::os::windows::io::AsRawHandle;
+            f.as_raw_handle() as i64
+        };
         assert_ne!(
-            a[0].as_raw_fd(),
-            b[0].as_raw_fd(),
+            raw(&a[0]),
+            raw(&b[0]),
             "shard_files must hand out distinct descriptors"
         );
     });

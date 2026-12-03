@@ -7,9 +7,19 @@
 //! streaming loader dequantizes the skeleton to.
 //!
 //! usage: param_census <gguf>
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("param_census runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use std::collections::BTreeMap;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: param_census <gguf>");
     let g = ojas_formats::gguf::Gguf::open(&path)?;

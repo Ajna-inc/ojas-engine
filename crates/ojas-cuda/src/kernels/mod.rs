@@ -2,7 +2,7 @@
 //! Entry names are Metal-canonical wherever a counterpart op exists.
 //!
 //! Families here: ops / gemv / gemv_iq / gemv_q8 / moe / moe_iq / attn_core / attn / ssm / cnn /
-//! learn (training) / bert (the text encoder). Metal-only families (mla) have no CUDA dialect yet — `family_source`
+//! learn (training) / bert (the text encoder) / qwen35 / inkling2 (the Inkling 2 decoder). Metal-only families (mla) have no CUDA dialect yet — `family_source`
 //! returns None.
 //!
 //! `gemv_iq` is split out for the reason Metal splits `requant_iq`: the IQ codebooks are ~41 KB
@@ -16,6 +16,7 @@ pub mod gemm_f16;
 pub mod gemm_q;
 pub mod gemv;
 pub mod gemv_q8;
+pub mod inkling2;
 pub mod learn;
 pub mod moe;
 pub mod moe_iq;
@@ -51,6 +52,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("vision", vision::BODY, vision::NAMES),
     ("bert", bert::BODY, bert::NAMES),
     ("qwen35", qwen35::BODY, qwen35::NAMES),
+    ("inkling2", inkling2::BODY, inkling2::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded
@@ -93,6 +95,8 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
                         ojas_core::iq_grids::grids(ojas_core::iq_grids::Dialect::Cuda,
                                                    &["iq3s_grid", "kmask_iq2xs"]))
             } else { body };
+            // the expert matvecs are generated from the shared native-quant table
+            let body = if *f == "inkling2" { format!("{body}\n{}", inkling2::moe_entries()) } else { body };
             let src: &'static str =
                 Box::leak(format!("{}\n{}\n{}\n{}", prelude::PRELUDE, nat::cuda_decoders(), body,
                                   nat_entries).into_boxed_str());

@@ -1,8 +1,20 @@
 //! Screening experiment: expose selected experts as independent GPU work.
+
+#[cfg(not(any(target_os = "macos", feature = "device")))]
+fn main() {
+    eprintln!("moe_down_parallel_bench needs a Metal device and runs only on macOS");
+    std::process::exit(2);
+}
+
+#[cfg(any(target_os = "macos", feature = "device"))]
 use anyhow::{ensure, Result};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use metal::{MTLResourceOptions as Opt, MTLSize};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use objc::{msg_send, sel, sel_impl};
+#[cfg(any(target_os = "macos", feature = "device"))]
 use ojas_core::Device as _;
+#[cfg(any(target_os = "macos", feature = "device"))]
 fn main() -> Result<()> {
     let gpu = ojas_metal::MetalGpu::new()?;
     let src = ojas_metal::kernels::family_source("moe_iq").unwrap();

@@ -34,13 +34,23 @@
 //!
 //! usage: embed_inject_gate <gguf> [prec] [n_prompt_tokens]
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("embed_inject_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
 
 /// The reuse floor in `prefill_session.rs` (REUSE_MIN_LCP). A prompt shorter than this can
 /// never be reused, so the positive control would be vacuous.
+#[cfg(unix)]
 const REUSE_MIN_LCP: usize = 256;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     // Positional path first, then OJAS_TEST_GGUF (colon-separated, as the
     // model-dependent tests in ojas-formats / ojas-tokenize use it).
@@ -349,6 +359,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn argmax(v: &[f32]) -> usize {
     v.iter().enumerate().fold((0usize, f32::MIN), |(bi, bv), (i, &x)| if x > bv { (i, x) } else { (bi, bv) }).0
 }

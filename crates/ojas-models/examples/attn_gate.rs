@@ -6,9 +6,19 @@
 //! produces coherent-but-wrong generations that parity would catch only much later.
 //!
 //! usage: attn_gate
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("attn_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{bail, Result};
+#[cfg(unix)]
 use ojas_core::Device;
 
+#[cfg(unix)]
 const FRAG_TEST: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -71,6 +81,7 @@ kernel void frag_test(device const float* a [[buffer(0)]], device const float* b
 }
 "#;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     // ---- primitive test first: constructed-fragment x loaded-fragment vs CPU
     {

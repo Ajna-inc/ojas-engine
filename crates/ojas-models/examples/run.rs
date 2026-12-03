@@ -1,9 +1,19 @@
 //! Run a model on a prompt and print what it says.
 //!
 //! usage: run <gguf> "<prompt>" [max_tokens] [prec]
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("run runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::Result;
+#[cfg(unix)]
 use ojas_core::Model;
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: run <gguf> \"<prompt>\" [n] [prec]");
     let prompt = std::env::args().nth(2).unwrap_or_else(|| "What is the capital of France?".into());

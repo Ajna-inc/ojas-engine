@@ -28,9 +28,20 @@
 //! `eos`/`eog` are left unset so every repetition decodes exactly `tokens` steps
 //! instead of stopping at end-of-generation: comparable repetitions need an identical
 //! amount of work.
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("serving_bench runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{bail, ensure, Context, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use ojas_models::decoder::DecoderGpu;
+#[cfg(unix)]
 use std::{cell::Cell, cell::RefCell, ops::Range, path::Path, time::Instant};
 
 /// Substituted for the image span while the chat template is rendered, then split on.
@@ -39,9 +50,11 @@ use std::{cell::Cell, cell::RefCell, ops::Range, path::Path, time::Instant};
 /// builder is crate-private, so the assembly is repeated here while the three things
 /// that must not drift stay shared: `VitPreproc` (pixels), `CpuVit` (rows),
 /// `chat_template` (scaffolding).
+#[cfg(unix)]
 const SPAN_MARKER: &str = "\u{0}\u{0}ojas-image-span\u{0}\u{0}";
 
 /// FNV-1a over the row bits, so two encodes differing by one ulp hash differently.
+#[cfg(unix)]
 fn rows_fnv(v: &[f32]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for x in v {
@@ -55,6 +68,7 @@ fn rows_fnv(v: &[f32]) -> u64 {
 
 /// Merged-token budget, read exactly as `ojas-cli/src/ocr.rs` reads it so the
 /// benchmark and the command agree on how many patches a page is.
+#[cfg(unix)]
 fn image_budget() -> (i32, i32) {
     let get = |k: &str, d: i32| -> i32 {
         std::env::var(k).ok().and_then(|v| v.parse().ok()).filter(|&v| v > 0).unwrap_or(d)
@@ -65,6 +79,7 @@ fn image_budget() -> (i32, i32) {
 /// The wrapped model in every respect except two: MTP calls are counted, and
 /// prefill calls landing inside an image span are served from precomputed
 /// projector rows. `span` empty = an ordinary text prompt and every call forwards.
+#[cfg(unix)]
 struct Observed<'a> {
     m: &'a DecoderGpu<'a>,
     calls: &'a Cell<usize>,
@@ -95,6 +110,7 @@ struct Observed<'a> {
     /// page transcribed with and without these forwarded emitted byte-identical ids.
     forward_spec: bool,
 }
+#[cfg(unix)]
 impl Model for Observed<'_> {
     fn context_capacity(&self) -> usize { self.m.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.m.mtp_verify_width() }
@@ -155,6 +171,7 @@ impl Model for Observed<'_> {
     }
     fn reset_session(&self) { self.m.reset_session() }
 }
+#[cfg(unix)]
 fn main() -> Result<()> {
     let a:Vec<_>=std::env::args().collect();
     ensure!(a.len()>=4,"usage: serving_bench model prompt-file plain|mtp|ocr [tokens] [reps] [page-image]");

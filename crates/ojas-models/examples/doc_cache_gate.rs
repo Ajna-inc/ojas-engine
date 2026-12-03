@@ -11,17 +11,30 @@
 //! usage: doc_cache_gate <gguf> [prec] [min agreement, default 0.95]
 //! Tune with OJAS_DOC_RECOMPUTE and OJAS_DOC_TAIL.
 
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("doc_cache_gate runs the Metal decoder: it runs on macOS and type-checks on other Unix targets");
+    std::process::exit(2);
+}
+
+#[cfg(unix)]
 use anyhow::{ensure, Result};
+#[cfg(unix)]
 use ojas_core::Model;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 type Turns = Vec<(String, String)>;
 
+#[cfg(unix)]
 const SYSTEM_A: &str = "You are a careful assistant inside a web browser. Answer questions about the page \
 accurately and briefly, quote numbers exactly, and say so when the page does not contain the answer.";
+#[cfg(unix)]
 const SYSTEM_B: &str = "You are a research assistant. Read the document the user shares and answer in plain \
 sentences. Cite the section a number comes from, and never guess a value the document does not state.";
 
+#[cfg(unix)]
 fn page(topic: &str, seed: usize) -> String {
     (0..45).map(|i| format!(
         "Section {i}: the {topic} report lists item {} at {} units, up {}% on the prior period, recorded by \
@@ -30,6 +43,7 @@ fn page(topic: &str, seed: usize) -> String {
 }
 
 /// A prompt, all but its last token processed: returns the time taken.
+#[cfg(unix)]
 fn process(model: &dyn Model, ids: &[u32], docs: &[(usize, usize)]) -> f64 {
     let t0 = Instant::now();
     let pre = &ids[..ids.len() - 1];
@@ -40,6 +54,7 @@ fn process(model: &dyn Model, ids: &[u32], docs: &[(usize, usize)]) -> f64 {
 }
 
 /// Greedy continuation of a processed prompt.
+#[cfg(unix)]
 fn continue_greedy(model: &dyn Model, ids: &[u32], n: usize, stop: &[u32]) -> Vec<u32> {
     let (mut cur, mut pos, mut out) = (*ids.last().unwrap(), ids.len() - 1, Vec::new());
     while out.len() < n {
@@ -53,6 +68,7 @@ fn continue_greedy(model: &dyn Model, ids: &[u32], n: usize, stop: &[u32]) -> Ve
 
 /// Share of `answer`'s tokens the processed prompt predicts as its argmax, feeding
 /// the answer itself.
+#[cfg(unix)]
 fn agreement(model: &dyn Model, ids: &[u32], answer: &[u32]) -> f64 {
     let (mut cur, mut pos, mut same) = (*ids.last().unwrap(), ids.len() - 1, 0);
     for &want in answer {
@@ -65,6 +81,7 @@ fn agreement(model: &dyn Model, ids: &[u32], answer: &[u32]) -> f64 {
     same as f64 / answer.len().max(1) as f64
 }
 
+#[cfg(unix)]
 fn main() -> Result<()> {
     let gguf = std::env::args().nth(1).expect("usage: doc_cache_gate <gguf> [prec] [min agreement]");
     let prec: u8 = std::env::args().nth(2).and_then(|s| s.parse().ok()).unwrap_or(3);

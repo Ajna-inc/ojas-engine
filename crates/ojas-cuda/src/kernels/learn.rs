@@ -69,7 +69,7 @@ __device__ __forceinline__ float learn_binary_d(float a, float b, int op, int wh
     }
 }
 
-__device__ __forceinline__ void learn_store(float* y, long i, float v, int accum) {
+__device__ __forceinline__ void learn_store(float* y, long long i, float v, int accum) {
     if (accum) y[i] += v; else y[i] = v;
 }
 
@@ -106,8 +106,8 @@ extern "C" __global__ void learn_unary_bwd(const float* x, const float* y, const
     int dims[6] = {d0, d1, d2, d3, d4, d5}; \
     int sa[6] = {sa0, sa1, sa2, sa3, sa4, sa5}; \
     int sb[6] = {sb0, sb1, sb2, sb3, sb4, sb5}; \
-    long oa = 0, ob = 0; int rem = i; \
-    for (int d = 5; d >= 0; d--) { int c = rem % dims[d]; rem /= dims[d]; oa += (long)c * sa[d]; ob += (long)c * sb[d]; }
+    long long oa = 0, ob = 0; int rem = i; \
+    for (int d = 5; d >= 0; d--) { int c = rem % dims[d]; rem /= dims[d]; oa += (long long)c * sa[d]; ob += (long long)c * sb[d]; }
 
 extern "C" __global__ void learn_binary(const float* a, const float* b, float* y, LEARN_BCAST_ARGS) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -134,20 +134,20 @@ extern "C" __global__ void learn_reduce_to(const float* t, float* g, int m, int 
     int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= m) return;
     int dims[6] = {d0, d1, d2, d3, d4, d5};
-    long fs[6];
-    long s = 1;
+    long long fs[6];
+    long long s = 1;
     for (int d = 5; d >= 0; d--) { fs[d] = s; s *= dims[d]; }
-    long base = 0; int rem = o; long R = 1;
+    long long base = 0; int rem = o; long long R = 1;
     for (int d = 5; d >= 0; d--) {
         if (red >> d & 1) { R *= dims[d]; continue; }
-        int c = rem % dims[d]; rem /= dims[d]; base += (long)c * fs[d];
+        int c = rem % dims[d]; rem /= dims[d]; base += (long long)c * fs[d];
     }
     float acc = 0.0f;
-    for (long r = 0; r < R; r++) {
-        long rr = r, off = base;
+    for (long long r = 0; r < R; r++) {
+        long long rr = r, off = base;
         for (int d = 5; d >= 0; d--) {
             if (!(red >> d & 1)) continue;
-            int c = (int)(rr % dims[d]); rr /= dims[d]; off += (long)c * fs[d];
+            int c = (int)(rr % dims[d]); rr /= dims[d]; off += (long long)c * fs[d];
         }
         acc += t[off];
     }
@@ -163,8 +163,8 @@ extern "C" __global__ void learn_reduce_rows_partial(const float* t, float* part
     int s = blockIdx.y;
     int r0 = s * chunk, r1 = min(R, r0 + chunk);
     float acc = 0.0f;
-    for (int r = r0; r < r1; r++) acc += t[(long)r * C + c];
-    part[(long)s * C + c] = acc;
+    for (int r = r0; r < r1; r++) acc += t[(long long)r * C + c];
+    part[(long long)s * C + c] = acc;
 }
 
 // g[c] (+)= Σ_s part[s][c], splits in order (deterministic)
@@ -172,7 +172,7 @@ extern "C" __global__ void learn_reduce_rows_final(const float* part, float* g, 
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float acc = 0.0f;
-    for (int s = 0; s < splits; s++) acc += part[(long)s * C + c];
+    for (int s = 0; s < splits; s++) acc += part[(long long)s * C + c];
     learn_store(g, c, acc, accum);
 }
 
@@ -188,8 +188,8 @@ extern "C" __global__ void learn_copy_strided(const float* x, float* y, int n, i
     int dims[6] = {d0, d1, d2, d3, d4, d5};
     int xs[6] = {xs0, xs1, xs2, xs3, xs4, xs5};
     int ys[6] = {ys0, ys1, ys2, ys3, ys4, ys5};
-    long ox = xoff, oy = yoff; int rem = i;
-    for (int d = 5; d >= 0; d--) { int c = rem % dims[d]; rem /= dims[d]; ox += (long)c * xs[d]; oy += (long)c * ys[d]; }
+    long long ox = xoff, oy = yoff; int rem = i;
+    for (int d = 5; d >= 0; d--) { int c = rem % dims[d]; rem /= dims[d]; ox += (long long)c * xs[d]; oy += (long long)c * ys[d]; }
     learn_store(y, oy, x[ox], accum);
 }
 
@@ -201,7 +201,7 @@ extern "C" __global__ void __launch_bounds__(256) learn_gemm(const float* A, con
     __shared__ float As[16][68];
     __shared__ float Bs[16][68];
     int z = blockIdx.z;
-    A += (long)z * sa; B += (long)z * sb; C += (long)z * sc;
+    A += (long long)z * sa; B += (long long)z * sb; C += (long long)z * sc;
     int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
     int row0 = blockIdx.y * 64, col0 = blockIdx.x * 64;
     float acc[4][4];
@@ -217,7 +217,7 @@ extern "C" __global__ void __launch_bounds__(256) learn_gemm(const float* A, con
             if (ta) { kk = e >> 6; r = e & 63; } else { r = e >> 4; kk = e & 15; }
             int gr = row0 + r, gk = k0 + kk;
             float v = 0.0f;
-            if (gr < M && gk < K) v = ta ? A[(long)gk * M + gr] : A[(long)gr * K + gk];
+            if (gr < M && gk < K) v = ta ? A[(long long)gk * M + gr] : A[(long long)gr * K + gk];
             As[kk][r] = v;
         }
         #pragma unroll
@@ -227,7 +227,7 @@ extern "C" __global__ void __launch_bounds__(256) learn_gemm(const float* A, con
             if (tb) { c = e >> 4; kk = e & 15; } else { kk = e >> 6; c = e & 63; }
             int gc = col0 + c, gk = k0 + kk;
             float v = 0.0f;
-            if (gc < N && gk < K) v = tb ? B[(long)gc * K + gk] : B[(long)gk * N + gc];
+            if (gc < N && gk < K) v = tb ? B[(long long)gc * K + gk] : B[(long long)gk * N + gc];
             Bs[kk][c] = v;
         }
         __syncthreads();
@@ -253,7 +253,7 @@ extern "C" __global__ void __launch_bounds__(256) learn_gemm(const float* A, con
         for (int j = 0; j < 4; j++) {
             int c = col0 + tx * 4 + j;
             if (c >= N) continue;
-            long o = (long)r * N + c;
+            long long o = (long long)r * N + c;
             float v = alpha * acc[i][j];
             C[o] = beta == 0.0f ? v : v + beta * C[o];
         }
@@ -286,7 +286,7 @@ __device__ float learn_block_max(float v, float* sh) {
 // Row softmax over the last axis. grid rows, block 256.
 extern "C" __global__ void learn_softmax(const float* x, float* y, int rows, int cols) {
     __shared__ float sh[32];
-    long r = blockIdx.x;
+    long long r = blockIdx.x;
     const float* xr = x + r * cols;
     float* yr = y + r * cols;
     float m = __int_as_float(0xff800000);
@@ -303,7 +303,7 @@ extern "C" __global__ void learn_softmax(const float* x, float* y, int rows, int
 extern "C" __global__ void learn_softmax_bwd(const float* y, const float* dy, float* dx, int rows,
                                              int cols, int accum) {
     __shared__ float sh[32];
-    long r = blockIdx.x;
+    long long r = blockIdx.x;
     const float* yr = y + r * cols;
     const float* dr = dy + r * cols;
     float s = 0.0f;
@@ -316,7 +316,7 @@ extern "C" __global__ void learn_softmax_bwd(const float* y, const float* dy, fl
 extern "C" __global__ void learn_layernorm(const float* x, const float* g, const float* b, float* y,
                                            float* mean, float* rstd, int rows, int cols, float eps) {
     __shared__ float sh[32];
-    long r = blockIdx.x;
+    long long r = blockIdx.x;
     const float* xr = x + r * cols;
     float s = 0.0f;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) s += xr[c];
@@ -333,7 +333,7 @@ extern "C" __global__ void learn_layernorm_bwd(const float* x, const float* g, c
                                                const float* rstd, const float* dy, float* dx,
                                                int rows, int cols, int accum) {
     __shared__ float sh[32];
-    long r = blockIdx.x;
+    long long r = blockIdx.x;
     const float* xr = x + r * cols;
     const float* dr = dy + r * cols;
     float mu = mean[r], rs = rstd[r];
@@ -357,7 +357,7 @@ extern "C" __global__ void learn_layernorm_wgrad(const float* x, const float* me
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= cols) return;
     float sg = 0.0f, sb = 0.0f;
-    for (long r = 0; r < rows; r++) {
+    for (long long r = 0; r < rows; r++) {
         float d = dy[r * cols + c];
         sg += d * (x[r * cols + c] - mean[r]) * rstd[r];
         sb += d;
@@ -419,24 +419,24 @@ extern "C" __global__ void learn_adamw(float* p, const float* g, float* m, float
 // col[(c·kh + ky)·kw + kx][oy·OW + ox] = x[c][oy·sh − pt + ky][ox·sw − pl + kx] (0 outside)
 extern "C" __global__ void learn_im2col(const float* x, float* col, int C, int H, int W, int kh, int kw,
                                         int sh, int sw, int pt, int pl, int OH, int OW) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    long ohw = (long)OH * OW, n = (long)C * kh * kw * ohw;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long ohw = (long long)OH * OW, n = (long long)C * kh * kw * ohw;
     if (i >= n) return;
     int p = (int)(i % ohw);
-    long row = i / ohw;
-    int kx = (int)(row % kw), ky = (int)(row / kw % kh), c = (int)(row / ((long)kw * kh));
+    long long row = i / ohw;
+    int kx = (int)(row % kw), ky = (int)(row / kw % kh), c = (int)(row / ((long long)kw * kh));
     int oy = p / OW, ox = p % OW;
     int iy = oy * sh - pt + ky, ix = ox * sw - pl + kx;
-    col[i] = (iy >= 0 && iy < H && ix >= 0 && ix < W) ? x[((long)c * H + iy) * W + ix] : 0.0f;
+    col[i] = (iy >= 0 && iy < H && ix >= 0 && ix < W) ? x[((long long)c * H + iy) * W + ix] : 0.0f;
 }
 
 // dx[c][iy][ix] (+)= Σ col entries that read it (gather: deterministic)
 extern "C" __global__ void learn_col2im(const float* col, float* dx, int C, int H, int W, int kh, int kw,
                                         int sh, int sw, int pt, int pl, int OH, int OW, int accum) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)C * H * W) return;
-    int ix = (int)(i % W), iy = (int)(i / W % H), c = (int)(i / ((long)W * H));
-    long ohw = (long)OH * OW;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)C * H * W) return;
+    int ix = (int)(i % W), iy = (int)(i / W % H), c = (int)(i / ((long long)W * H));
+    long long ohw = (long long)OH * OW;
     float acc = 0.0f;
     for (int ky = 0; ky < kh; ky++) {
         int ty = iy + pt - ky;
@@ -448,7 +448,7 @@ extern "C" __global__ void learn_col2im(const float* col, float* dx, int C, int 
             if (tx < 0 || tx % sw) continue;
             int ox = tx / sw;
             if (ox >= OW) continue;
-            acc += col[(((long)c * kh + ky) * kw + kx) * ohw + (long)oy * OW + ox];
+            acc += col[(((long long)c * kh + ky) * kw + kx) * ohw + (long long)oy * OW + ox];
         }
     }
     learn_store(dx, i, acc, accum);
@@ -460,7 +460,7 @@ extern "C" __global__ void learn_channel_sum(const float* dy, float* db, int N, 
     int c = blockIdx.x;
     float s = 0.0f;
     for (int n = 0; n < N; n++) {
-        const float* p = dy + ((long)n * C + c) * HW;
+        const float* p = dy + ((long long)n * C + c) * HW;
         for (int i = threadIdx.x; i < HW; i += blockDim.x) s += p[i];
     }
     s = learn_block_sum(s, sh);
@@ -474,13 +474,13 @@ extern "C" __global__ void learn_bn_stats(const float* x, float* mean, float* rs
     float m = (float)N * HW;
     float s = 0.0f;
     for (int n = 0; n < N; n++) {
-        const float* p = x + ((long)n * C + c) * HW;
+        const float* p = x + ((long long)n * C + c) * HW;
         for (int i = threadIdx.x; i < HW; i += blockDim.x) s += p[i];
     }
     float mu = learn_block_sum(s, sh) / m;
     float v = 0.0f;
     for (int n = 0; n < N; n++) {
-        const float* p = x + ((long)n * C + c) * HW;
+        const float* p = x + ((long long)n * C + c) * HW;
         for (int i = threadIdx.x; i < HW; i += blockDim.x) { float d = p[i] - mu; v += d * d; }
     }
     v = learn_block_sum(v, sh) / m;
@@ -504,7 +504,7 @@ extern "C" __global__ void learn_bn_wgrad(const float* x, const float* mean, con
     float mu = mean[c], rs = rstd[c];
     float sg = 0.0f, sb = 0.0f;
     for (int n = 0; n < N; n++) {
-        long o = ((long)n * C + c) * HW;
+        long long o = ((long long)n * C + c) * HW;
         for (int i = threadIdx.x; i < HW; i += blockDim.x) {
             float d = dy[o + i];
             sg += d * (x[o + i] - mu) * rs;
@@ -541,10 +541,10 @@ extern "C" __global__ void learn_bn_running(const float* mean, const float* rstd
 // idx = the argmax's in-plane index, as float (exact below 2^24).
 extern "C" __global__ void learn_maxpool(const float* x, float* y, float* idx, int planes, int H, int W,
                                          int OH, int OW, int kh, int kw, int sh, int sw, int pt, int pl) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)planes * OH * OW) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)planes * OH * OW) return;
     int ox = (int)(i % OW), oy = (int)(i / OW % OH);
-    long pbase = i / ((long)OW * OH) * H * W;
+    long long pbase = i / ((long long)OW * OH) * H * W;
     float best = __int_as_float(0xff800000);
     int bi = -1;
     for (int ky = 0; ky < kh; ky++) {
@@ -553,7 +553,7 @@ extern "C" __global__ void learn_maxpool(const float* x, float* y, float* idx, i
         for (int kx = 0; kx < kw; kx++) {
             int ix = ox * sw - pl + kx;
             if (ix < 0 || ix >= W) continue;
-            float v = x[pbase + (long)iy * W + ix];
+            float v = x[pbase + (long long)iy * W + ix];
             if (v > best || bi < 0) { best = v; bi = iy * W + ix; }
         }
     }
@@ -564,10 +564,10 @@ extern "C" __global__ void learn_maxpool(const float* x, float* y, float* idx, i
 // dx[p][q] (+)= Σ dy over the output windows whose argmax is q (gather)
 extern "C" __global__ void learn_maxpool_bwd(const float* dy, const float* idx, float* dx, int planes, int H, int W,
                                              int OH, int OW, int kh, int kw, int sh, int sw, int pt, int pl, int accum) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)planes * H * W) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)planes * H * W) return;
     int ix = (int)(i % W), iy = (int)(i / W % H);
-    long plane = i / ((long)W * H), obase = plane * OH * OW;
+    long long plane = i / ((long long)W * H), obase = plane * OH * OW;
     int q = iy * W + ix;
     float acc = 0.0f;
     for (int ky = 0; ky < kh; ky++) {
@@ -580,7 +580,7 @@ extern "C" __global__ void learn_maxpool_bwd(const float* dy, const float* idx, 
             if (tx < 0 || tx % sw) continue;
             int ox = tx / sw;
             if (ox >= OW) continue;
-            long o = obase + (long)oy * OW + ox;
+            long long o = obase + (long long)oy * OW + ox;
             if ((int)idx[o] == q) acc += dy[o];
         }
     }
@@ -603,17 +603,17 @@ __device__ __forceinline__ int learn_avg_div(int oy, int ox, int H, int W, int k
 
 extern "C" __global__ void learn_avgpool(const float* x, float* y, int planes, int H, int W, int OH, int OW,
                                          int kh, int kw, int sh, int sw, int pt, int pl, int cip) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)planes * OH * OW) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)planes * OH * OW) return;
     int ox = (int)(i % OW), oy = (int)(i / OW % OH);
-    long pbase = i / ((long)OW * OH) * H * W;
+    long long pbase = i / ((long long)OW * OH) * H * W;
     float s = 0.0f;
     for (int ky = 0; ky < kh; ky++) {
         int iy = oy * sh - pt + ky;
         if (iy < 0 || iy >= H) continue;
         for (int kx = 0; kx < kw; kx++) {
             int ix = ox * sw - pl + kx;
-            if (ix >= 0 && ix < W) s += x[pbase + (long)iy * W + ix];
+            if (ix >= 0 && ix < W) s += x[pbase + (long long)iy * W + ix];
         }
     }
     y[i] = s / (float)learn_avg_div(oy, ox, H, W, kh, kw, sh, sw, pt, pl, cip);
@@ -621,10 +621,10 @@ extern "C" __global__ void learn_avgpool(const float* x, float* y, int planes, i
 
 extern "C" __global__ void learn_avgpool_bwd(const float* dy, float* dx, int planes, int H, int W, int OH, int OW,
                                              int kh, int kw, int sh, int sw, int pt, int pl, int cip, int accum) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)planes * H * W) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)planes * H * W) return;
     int ix = (int)(i % W), iy = (int)(i / W % H);
-    long obase = i / ((long)W * H) * OH * OW;
+    long long obase = i / ((long long)W * H) * OH * OW;
     float acc = 0.0f;
     for (int ky = 0; ky < kh; ky++) {
         int ty = iy + pt - ky;
@@ -636,7 +636,7 @@ extern "C" __global__ void learn_avgpool_bwd(const float* dy, float* dx, int pla
             if (tx < 0 || tx % sw) continue;
             int ox = tx / sw;
             if (ox >= OW) continue;
-            acc += dy[obase + (long)oy * OW + ox] / (float)learn_avg_div(oy, ox, H, W, kh, kw, sh, sw, pt, pl, cip);
+            acc += dy[obase + (long long)oy * OW + ox] / (float)learn_avg_div(oy, ox, H, W, kh, kw, sh, sw, pt, pl, cip);
         }
     }
     learn_store(dx, i, acc, accum);
@@ -644,25 +644,25 @@ extern "C" __global__ void learn_avgpool_bwd(const float* dy, float* dx, int pla
 
 // Nearest upsample by integer factors: y[p][oy][ox] = x[p][oy/fy][ox/fx]
 extern "C" __global__ void learn_upsample(const float* x, float* y, int planes, int H, int W, int fy, int fx) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     int OH = H * fy, OW = W * fx;
-    if (i >= (long)planes * OH * OW) return;
+    if (i >= (long long)planes * OH * OW) return;
     int ox = (int)(i % OW), oy = (int)(i / OW % OH);
-    long p = i / ((long)OW * OH);
+    long long p = i / ((long long)OW * OH);
     y[i] = x[(p * H + oy / fy) * W + ox / fx];
 }
 
 extern "C" __global__ void learn_upsample_bwd(const float* dy, float* dx, int planes, int H, int W, int fy, int fx,
                                               int accum) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)planes * H * W) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)planes * H * W) return;
     int ix = (int)(i % W), iy = (int)(i / W % H);
-    long p = i / ((long)W * H);
+    long long p = i / ((long long)W * H);
     int OW = W * fx;
     const float* d = dy + p * H * fy * OW;
     float acc = 0.0f;
     for (int a = 0; a < fy; a++)
-        for (int b = 0; b < fx; b++) acc += d[(long)(iy * fy + a) * OW + ix * fx + b];
+        for (int b = 0; b < fx; b++) acc += d[(long long)(iy * fy + a) * OW + ix * fx + b];
     learn_store(dx, i, acc, accum);
 }
 
@@ -671,10 +671,10 @@ extern "C" __global__ void learn_upsample_bwd(const float* dy, float* dx, int pl
 // x [N,C,H,W], grid [N,Ho,Wo,2] (x, y in [-1, 1]) → y [N,C,Ho,Wo]
 extern "C" __global__ void learn_grid_sample(const float* x, const float* grid, float* y, int N, int C, int H,
                                              int W, int Ho, int Wo) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)N * Ho * Wo) return;
-    int n = (int)(i / ((long)Ho * Wo));
-    long pix = i % ((long)Ho * Wo);
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)N * Ho * Wo) return;
+    int n = (int)(i / ((long long)Ho * Wo));
+    long long pix = i % ((long long)Ho * Wo);
     float ix = ((grid[i * 2] + 1.0f) * W - 1.0f) * 0.5f;
     float iy = ((grid[i * 2 + 1] + 1.0f) * H - 1.0f) * 0.5f;
     int x0 = (int)floorf(ix), y0 = (int)floorf(iy);
@@ -685,13 +685,13 @@ extern "C" __global__ void learn_grid_sample(const float* x, const float* grid, 
     bool in_sw = x0 >= 0 && x0 < W && y0 + 1 >= 0 && y0 + 1 < H;
     bool in_se = x0 + 1 >= 0 && x0 + 1 < W && y0 + 1 >= 0 && y0 + 1 < H;
     for (int c = 0; c < C; c++) {
-        const float* p = x + ((long)n * C + c) * H * W;
+        const float* p = x + ((long long)n * C + c) * H * W;
         float acc = 0.0f;
-        if (in_nw) acc += p[(long)y0 * W + x0] * wnw;
-        if (in_ne) acc += p[(long)y0 * W + x0 + 1] * wne;
-        if (in_sw) acc += p[(long)(y0 + 1) * W + x0] * wsw;
-        if (in_se) acc += p[(long)(y0 + 1) * W + x0 + 1] * wse;
-        y[((long)n * C + c) * Ho * Wo + pix] = acc;
+        if (in_nw) acc += p[(long long)y0 * W + x0] * wnw;
+        if (in_ne) acc += p[(long long)y0 * W + x0 + 1] * wne;
+        if (in_sw) acc += p[(long long)(y0 + 1) * W + x0] * wsw;
+        if (in_se) acc += p[(long long)(y0 + 1) * W + x0 + 1] * wse;
+        y[((long long)n * C + c) * Ho * Wo + pix] = acc;
     }
 }
 
@@ -700,10 +700,10 @@ extern "C" __global__ void learn_grid_sample(const float* x, const float* grid, 
 extern "C" __global__ void learn_grid_sample_bwd(const float* x, const float* grid, const float* dy, float* dx,
                                                  float* dgrid, int N, int C, int H, int W, int Ho, int Wo,
                                                  int want_dx, int want_dgrid, int accum_dgrid) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)N * Ho * Wo) return;
-    int n = (int)(i / ((long)Ho * Wo));
-    long pix = i % ((long)Ho * Wo);
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)N * Ho * Wo) return;
+    int n = (int)(i / ((long long)Ho * Wo));
+    long long pix = i % ((long long)Ho * Wo);
     float ix = ((grid[i * 2] + 1.0f) * W - 1.0f) * 0.5f;
     float iy = ((grid[i * 2 + 1] + 1.0f) * H - 1.0f) * 0.5f;
     int x0 = (int)floorf(ix), y0 = (int)floorf(iy);
@@ -715,19 +715,19 @@ extern "C" __global__ void learn_grid_sample_bwd(const float* x, const float* gr
     bool in_se = x0 + 1 >= 0 && x0 + 1 < W && y0 + 1 >= 0 && y0 + 1 < H;
     float gix = 0.0f, giy = 0.0f;
     for (int c = 0; c < C; c++) {
-        long pb = ((long)n * C + c) * H * W;
-        float g = dy[((long)n * C + c) * Ho * Wo + pix];
-        float vnw = in_nw ? x[pb + (long)y0 * W + x0] : 0.0f;
-        float vne = in_ne ? x[pb + (long)y0 * W + x0 + 1] : 0.0f;
-        float vsw = in_sw ? x[pb + (long)(y0 + 1) * W + x0] : 0.0f;
-        float vse = in_se ? x[pb + (long)(y0 + 1) * W + x0 + 1] : 0.0f;
+        long long pb = ((long long)n * C + c) * H * W;
+        float g = dy[((long long)n * C + c) * Ho * Wo + pix];
+        float vnw = in_nw ? x[pb + (long long)y0 * W + x0] : 0.0f;
+        float vne = in_ne ? x[pb + (long long)y0 * W + x0 + 1] : 0.0f;
+        float vsw = in_sw ? x[pb + (long long)(y0 + 1) * W + x0] : 0.0f;
+        float vse = in_se ? x[pb + (long long)(y0 + 1) * W + x0 + 1] : 0.0f;
         gix += g * ((vne - vnw) * (1 - fy) + (vse - vsw) * fy);
         giy += g * ((vsw - vnw) * (1 - fx) + (vse - vne) * fx);
         if (want_dx) {
-            if (in_nw) atomicAdd(dx + pb + (long)y0 * W + x0, g * wnw);
-            if (in_ne) atomicAdd(dx + pb + (long)y0 * W + x0 + 1, g * wne);
-            if (in_sw) atomicAdd(dx + pb + (long)(y0 + 1) * W + x0, g * wsw);
-            if (in_se) atomicAdd(dx + pb + (long)(y0 + 1) * W + x0 + 1, g * wse);
+            if (in_nw) atomicAdd(dx + pb + (long long)y0 * W + x0, g * wnw);
+            if (in_ne) atomicAdd(dx + pb + (long long)y0 * W + x0 + 1, g * wne);
+            if (in_sw) atomicAdd(dx + pb + (long long)(y0 + 1) * W + x0, g * wsw);
+            if (in_se) atomicAdd(dx + pb + (long long)(y0 + 1) * W + x0 + 1, g * wse);
         }
     }
     if (want_dgrid) {
@@ -738,25 +738,25 @@ extern "C" __global__ void learn_grid_sample_bwd(const float* x, const float* gr
 
 // y[b][k][:] = x[b][idx[b][k]][:]  (idx as float, exact below 2^24)
 extern "C" __global__ void learn_gather_rows(const float* x, const float* idx, float* y, int B, int N, int K, int C) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)B * K * C) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)B * K * C) return;
     int c = (int)(i % C);
-    long bk = i / C;
+    long long bk = i / C;
     int b = (int)(bk / K);
-    long r = (long)idx[bk];
-    y[i] = x[((long)b * N + r) * C + c];
+    long long r = (long long)idx[bk];
+    y[i] = x[((long long)b * N + r) * C + c];
 }
 
 // dx[b][idx[b][k]][:] += dy[b][k][:] (atomic: indices may repeat)
 extern "C" __global__ void learn_gather_rows_bwd(const float* dy, const float* idx, float* dx, int B, int N, int K,
                                                  int C) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)B * K * C) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)B * K * C) return;
     int c = (int)(i % C);
-    long bk = i / C;
+    long long bk = i / C;
     int b = (int)(bk / K);
-    long r = (long)idx[bk];
-    atomicAdd(dx + ((long)b * N + r) * C + c, dy[i]);
+    long long r = (long long)idx[bk];
+    atomicAdd(dx + ((long long)b * N + r) * C + c, dy[i]);
 }
 
 // ------------------------------------------------------- tensor cores ---
@@ -782,7 +782,7 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
     __shared__ float As[16][72];
     __shared__ float Bs[16][72];
     int z = blockIdx.z, bz = z / splits, sp = z % splits;
-    A += (long)bz * sa; B += (long)bz * sb;
+    A += (long long)bz * sa; B += (long long)bz * sb;
     int k_begin = sp * kchunk, k_end = min(K, k_begin + kchunk);
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     int wm = warp >> 1, wn = warp & 1, g = lane >> 2, t4 = lane & 3;
@@ -801,7 +801,7 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
             if (ta) { kk = e >> 6; r = e & 63; } else { r = e >> 4; kk = e & 15; }
             int gr = row0 + r, gk = k0 + kk;
             float v = 0.0f;
-            if (gr < M && gk < k_end) v = ta ? A[(long)gk * M + gr] : A[(long)gr * K + gk];
+            if (gr < M && gk < k_end) v = ta ? A[(long long)gk * M + gr] : A[(long long)gr * K + gk];
             As[kk][r] = v;
         }
         #pragma unroll
@@ -816,9 +816,9 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
                     int row = tb ? gc : gk, pix = tb ? gk : gc;
                     int kx = row % ckw, t = row / ckw, ky = t % ckh, ch = t / ckh;
                     int iy = (pix / cOW) * csh - cpt + ky, ix = (pix % cOW) * csw - cpl + kx;
-                    if (iy >= 0 && iy < cH && ix >= 0 && ix < cW) v = B[((long)ch * cH + iy) * cW + ix];
+                    if (iy >= 0 && iy < cH && ix >= 0 && ix < cW) v = B[((long long)ch * cH + iy) * cW + ix];
                 } else {
-                    v = tb ? B[(long)gc * K + gk] : B[(long)gk * N + gc];
+                    v = tb ? B[(long long)gc * K + gk] : B[(long long)gk * N + gc];
                 }
             }
             Bs[kk][c] = v;
@@ -851,7 +851,7 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
         }
         __syncthreads();
     }
-    float* Cz = splits > 1 ? C + (long)z * M * N : C + (long)bz * sc;
+    float* Cz = splits > 1 ? C + (long long)z * M * N : C + (long long)bz * sc;
     #pragma unroll
     for (int mi = 0; mi < 2; mi++)
         #pragma unroll
@@ -861,7 +861,7 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
                 int r = row0 + wm * 32 + mi * 16 + g + (q >> 1) * 8;
                 int c = col0 + wn * 32 + ni * 8 + t4 * 2 + (q & 1);
                 if (r >= M || c >= N) continue;
-                long o = (long)r * N + c;
+                long long o = (long long)r * N + c;
                 float v = alpha * acc[mi][ni][q];
                 if (splits > 1) Cz[o] = v;
                 else Cz[o] = beta == 0.0f ? v : v + beta * Cz[o];
@@ -894,7 +894,7 @@ __device__ __forceinline__ float learn_col_at(const float* X, int row, int pix, 
                                               int csh, int csw, int cpt, int cpl, int cOW) {
     int kx = row % ckw, t = row / ckw, ky = t % ckh, ch = t / ckh;
     int iy = (pix / cOW) * csh - cpt + ky, ix = (pix % cOW) * csw - cpl + kx;
-    return (iy >= 0 && iy < cH && ix >= 0 && ix < cW) ? X[((long)ch * cH + iy) * cW + ix] : 0.0f;
+    return (iy >= 0 && iy < cH && ix >= 0 && ix < cW) ? X[((long long)ch * cH + iy) * cW + ix] : 0.0f;
 }
 
 // TA/TB: operand stored transposed; BCOL: B is the implicit im2col of X.
@@ -911,7 +911,7 @@ __device__ __forceinline__ void lbf_body(const float* A, const float* B, float* 
     __shared__ __align__(16) unsigned short As[2][LBF_TILE];
     __shared__ __align__(16) unsigned short Bs[2][LBF_TILE];
     int z = blockIdx.z, bz = z / splits, sp = z % splits;
-    A += (long)bz * sa; B += (long)bz * sb;
+    A += (long long)bz * sa; B += (long long)bz * sb;
     int k_begin = sp * kchunk, k_end = min(K, k_begin + kchunk);
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     int wm = warp >> 2, wn = warp & 3;
@@ -936,13 +936,13 @@ __device__ __forceinline__ void lbf_body(const float* A, const float* B, float* 
             int gr = row0 + r, gk = k0 + kk;
             bool full = TA ? (gk < k_end && gr + 3 < M) : (gr < M && gk + 3 < k_end);
             if (va && full) {
-                float4 v = *(const float4*)(TA ? A + (long)gk * M + gr : A + (long)gr * K + gk);
+                float4 v = *(const float4*)(TA ? A + (long long)gk * M + gr : A + (long long)gr * K + gk);
                 ra[i * 4] = v.x; ra[i * 4 + 1] = v.y; ra[i * 4 + 2] = v.z; ra[i * 4 + 3] = v.w;
             } else {
                 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     int rr = TA ? gr + j : gr, kj = TA ? gk : gk + j;
-                    ra[i * 4 + j] = (rr < M && kj < k_end) ? (TA ? A[(long)kj * M + rr] : A[(long)rr * K + kj]) : 0.0f;
+                    ra[i * 4 + j] = (rr < M && kj < k_end) ? (TA ? A[(long long)kj * M + rr] : A[(long long)rr * K + kj]) : 0.0f;
                 }
             }
         }
@@ -961,13 +961,13 @@ __device__ __forceinline__ void lbf_body(const float* A, const float* B, float* 
             } else {
                 bool full = TB ? (gc < N && gk + 3 < k_end) : (gk < k_end && gc + 3 < N);
                 if (vb && full) {
-                    float4 v = *(const float4*)(TB ? B + (long)gc * K + gk : B + (long)gk * N + gc);
+                    float4 v = *(const float4*)(TB ? B + (long long)gc * K + gk : B + (long long)gk * N + gc);
                     rb[i * 4] = v.x; rb[i * 4 + 1] = v.y; rb[i * 4 + 2] = v.z; rb[i * 4 + 3] = v.w;
                 } else {
                     #pragma unroll
                     for (int j = 0; j < 4; j++) {
                         int cj = TB ? gc : gc + j, kj = TB ? gk + j : gk;
-                        rb[i * 4 + j] = (cj < N && kj < k_end) ? (TB ? B[(long)cj * K + kj] : B[(long)kj * N + cj]) : 0.0f;
+                        rb[i * 4 + j] = (cj < N && kj < k_end) ? (TB ? B[(long long)cj * K + kj] : B[(long long)kj * N + cj]) : 0.0f;
                     }
                 }
             }
@@ -1062,7 +1062,7 @@ __device__ __forceinline__ void lbf_body(const float* A, const float* B, float* 
         buf ^= 1;
     }
     int g = lane >> 2, t4 = lane & 3;
-    float* Cz = splits > 1 ? C + (long)z * M * N : C + (long)bz * sc;
+    float* Cz = splits > 1 ? C + (long long)z * M * N : C + (long long)bz * sc;
     #pragma unroll
     for (int mi = 0; mi < 4; mi++)
         #pragma unroll
@@ -1072,7 +1072,7 @@ __device__ __forceinline__ void lbf_body(const float* A, const float* B, float* 
                 int r = row0 + wm * 64 + mi * 16 + g + (q >> 1) * 8;
                 int c = col0 + wn * 32 + ni * 8 + t4 * 2 + (q & 1);
                 if (r >= M || c >= N) continue;
-                long o = (long)r * N + c;
+                long long o = (long long)r * N + c;
                 float v = alpha * acc[mi][ni][q];
                 if (splits > 1) Cz[o] = v;
                 else Cz[o] = beta == 0.0f ? v : v + beta * Cz[o];
@@ -1099,12 +1099,12 @@ LBF_ENTRY(0, 1, 1)
 // C[b][j] = Σ_s ws[b][s][j] + beta·C[b][j] (splits added in order)
 extern "C" __global__ void learn_splitk_reduce(const float* ws, float* C, int mn, int batch, int splits, int sc,
                                                float beta) {
-    long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= (long)batch * mn) return;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)batch * mn) return;
     int b = (int)(i / mn), j = (int)(i % mn);
     float s = 0.0f;
-    for (int k = 0; k < splits; k++) s += ws[((long)b * splits + k) * mn + j];
-    long o = (long)b * sc + j;
+    for (int k = 0; k < splits; k++) s += ws[((long long)b * splits + k) * mn + j];
+    long long o = (long long)b * sc + j;
     C[o] = beta == 0.0f ? s : s + beta * C[o];
 }
 "#;

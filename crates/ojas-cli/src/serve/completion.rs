@@ -129,7 +129,30 @@ fn peer_closed(stream: &TcpStream) -> bool {
     n == 0
 }
 
-#[cfg(not(unix))]
+/// Whether the peer closed the connection. Winsock has no per-call `MSG_DONTWAIT`, and
+/// switching the socket to non-blocking would also affect a reply being written on it, so
+/// a zero-timeout poll decides first: a hang-up or error is reported directly, and a
+/// readable socket is peeked, which then returns at once and reads end of stream as 0.
+#[cfg(windows)]
+fn peer_closed(stream: &TcpStream) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{recv, WSAPoll, MSG_PEEK, POLLERR, POLLHUP, POLLRDNORM, SOCKET, WSAPOLLFD};
+    let socket = stream.as_raw_socket() as SOCKET;
+    let mut fd = WSAPOLLFD { fd: socket, events: POLLRDNORM, revents: 0 };
+    if unsafe { WSAPoll(&mut fd, 1, 0) } <= 0 {
+        return false;
+    }
+    if fd.revents & (POLLHUP | POLLERR) != 0 {
+        return true;
+    }
+    if fd.revents & POLLRDNORM == 0 {
+        return false;
+    }
+    let mut byte = 0u8;
+    unsafe { recv(socket, &mut byte, 1, MSG_PEEK) == 0 }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn peer_closed(_stream: &TcpStream) -> bool { false }
 
 /// How a request is answered: the connection, the response format, and the text so

@@ -524,6 +524,7 @@ dependencies = [
  "ojas-vision",
  "serde_json",
  "tracing",
+ "windows-sys",
 ]
 
 [[package]]
