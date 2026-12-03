@@ -1514,6 +1514,85 @@ const MOE_Q50: &str = r#"extern "C" __global__ void ink_moe_q50(const float* xa,
 
 "#;
 
+/// The Q4_K matvecs with wide loads, written for CUDA: `ink_moe_q4k` (same arguments and launch
+/// shape as the generated expert entries) and `ink_gemv_q4k` (as `gemv_nat_q4k`). A block is `{ half d; half dmin; u8 scales[12]; u8 qs[128] }`, 144 bytes
+/// and 16-byte aligned throughout (as is every expert's offset). Eight lanes share a block: lane
+/// (c, h) = (lane % 8 / 2, lane % 2) owns the sixteen bytes `qs[32c + 16h ..]`, whose low nibbles
+/// are weights of sub-block 2c and high nibbles of sub-block 2c + 1; four blocks are in flight in
+/// a warp, two rows each. A lane's loads for a block (two headers, two lots of weights, eight of
+/// activations, all 16 bytes) are issued together ahead of the arithmetic; the shared body's
+/// 2- and 4-byte loads, a row at a time, left it at under half this rate on a 3090 Ti.
+///
+/// Activations and weights must be 16-byte aligned, for every expert: the host checks the views.
+const MOE_Q4K: &str = r#"// scale and minimum of sub-block j from header words y, z, w; no branches
+__device__ __forceinline__ uint2 ink_q4k_sc(uint4 h, uint j) {
+    const uint sh = 8u * (j & 3u), a = (h.y >> sh) & 255u, b = (h.z >> sh) & 255u, t = (h.w >> sh) & 255u;
+    const uint lower = 0u - (uint)(j < 4u);
+    return make_uint2(((a & 63u) & lower) | (((t & 15u) | ((a >> 6) << 4)) & ~lower),
+                      ((b & 63u) & lower) | (((t >> 4) | ((b >> 6) << 4)) & ~lower));
+}
+
+// rows 2 * (warp's index in blockIdx.x) of y = W x, for the calling warp
+__device__ __forceinline__ void ink_q4k_rows(const float* x, const uchar* w, float* y, uint K, uint N) {
+    const uint lane = threadIdx.x & 31u;
+    const uint row0 = (blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5)) * 2u;
+    if (row0 >= N) { return; }
+    const uint nb = K / 256u, ix = lane / 8u, c = (lane % 8u) / 2u, h = lane % 2u;
+    const uint at = 64u * c + 16u * h;
+    // an odd last row repeats the one before it, and is not stored
+    const uint rows[2] = { row0, row0 + 1u < N ? row0 + 1u : row0 };
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (uint ib = ix; ib < nb; ib += 4u) {
+        const uchar* b0 = w + ((unsigned long long)rows[0] * nb + ib) * 144u;
+        const uchar* b1 = w + ((unsigned long long)rows[1] * nb + ib) * 144u;
+        const float4* xb = (const float4*)(x + (unsigned long long)ib * 256u + at);
+        // every load first, so that they are all in flight together
+        const uint4 head0 = *(const uint4*)b0, head1 = *(const uint4*)b1;
+        const uint4 q0 = *(const uint4*)(b0 + 16u + 32u * c + 16u * h), q1 = *(const uint4*)(b1 + 16u + 32u * c + 16u * h);
+        const float4 xl0 = xb[0], xl1 = xb[1], xl2 = xb[2], xl3 = xb[3];
+        const float4 xh0 = xb[8], xh1 = xb[9], xh2 = xb[10], xh3 = xb[11];
+        const float sl = (xl0.x + xl0.y + xl0.z + xl0.w) + (xl1.x + xl1.y + xl1.z + xl1.w)
+                       + (xl2.x + xl2.y + xl2.z + xl2.w) + (xl3.x + xl3.y + xl3.z + xl3.w);
+        const float sh = (xh0.x + xh0.y + xh0.z + xh0.w) + (xh1.x + xh1.y + xh1.z + xh1.w)
+                       + (xh2.x + xh2.y + xh2.z + xh2.w) + (xh3.x + xh3.y + xh3.z + xh3.w);
+        // a masked nibble converts to its value times a power of two, undone once per sum
+#define INK_Q4K_WORD(V, XL, XH) { const uint _v = (V); \
+        l0 += XL.x * (float)(_v & 0x0000000Fu); u0 += XH.x * (float)(_v & 0x000000F0u); \
+        l1 += XL.y * (float)(_v & 0x00000F00u); u1 += XH.y * (float)(_v & 0x0000F000u); \
+        l2 += XL.z * (float)(_v & 0x000F0000u); u2 += XH.z * (float)(_v & 0x00F00000u); \
+        l3 += XL.w * (float)(_v & 0x0F000000u); u3 += XH.w * (float)(_v & 0xF0000000u); }
+#define INK_Q4K_ROW(HEAD, Q, SUM) { \
+        float l0 = 0.0f, l1 = 0.0f, l2 = 0.0f, l3 = 0.0f, u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f; \
+        INK_Q4K_WORD(Q.x, xl0, xh0) INK_Q4K_WORD(Q.y, xl1, xh1) INK_Q4K_WORD(Q.z, xl2, xh2) INK_Q4K_WORD(Q.w, xl3, xh3) \
+        const float lo = l0 + l1 * (1.0f / 256.0f) + l2 * (1.0f / 65536.0f) + l3 * (1.0f / 16777216.0f); \
+        const float up = (u0 + u1 * (1.0f / 256.0f) + u2 * (1.0f / 65536.0f) + u3 * (1.0f / 16777216.0f)) * (1.0f / 16.0f); \
+        const uint2 a = ink_q4k_sc(HEAD, 2u * c), b = ink_q4k_sc(HEAD, 2u * c + 1u); \
+        SUM += __half2float(*(const __half*)&HEAD.x) * (lo * (float)a.x + up * (float)b.x) \
+             - __half2float(*((const __half*)&HEAD.x + 1)) * (sl * (float)a.y + sh * (float)b.y); }
+        INK_Q4K_ROW(head0, q0, sum0)
+        INK_Q4K_ROW(head1, q1, sum1)
+#undef INK_Q4K_ROW
+#undef INK_Q4K_WORD
+    }
+    const float even = warp_sum(sum0);
+    const float odd = warp_sum(sum1);
+    if (lane == 0u) {
+        y[row0] = even;
+        if (row0 + 1u < N) { y[row0 + 1u] = odd; }
+    }
+}
+
+extern "C" __global__ void ink_moe_q4k(const float* xa, const uchar* wa, float* ya, const int* ids, uint K, uint N, uint ebytes, uint xstride) {
+    ink_q4k_rows(xa + (unsigned long long)blockIdx.y * xstride, wa + (unsigned long long)ids[blockIdx.y] * ebytes,
+                 ya + (unsigned long long)blockIdx.y * N, K, N);
+}
+
+extern "C" __global__ void ink_gemv_q4k(const float* x, const uchar* w, float* y, uint K, uint N) {
+    ink_q4k_rows(x, w, y, K, N);
+}
+
+"#;
+
 /// Expert formats with an `ink_moe_<tag>` entry: the gate/up projection (Q4_K) and the down
 /// projections the Inkling files carry.
 const MOE_TYPES: &[u32] = &[12, 14, 6, 8];
@@ -1528,6 +1607,10 @@ pub fn moe_entries() -> String {
         let (sw, nr) = (f.sub_weights(), f.nr0);
         if f.ty == 6 {
             s.push_str(MOE_Q50);
+            continue;
+        }
+        if f.ty == 12 {
+            s.push_str(MOE_Q4K);
             continue;
         }
         let body = f.fast_body.unwrap_or("NAT_GEMV_BODY");
@@ -1559,7 +1642,7 @@ pub const NAMES: &[&str] = &[
     "ink_embed_q4k", "ink_rmsnorm", "ink_rmsnorm3", "ink_copy", "ink_mix",
     "ink_ctrl_down", "ink_ctrl_up", "ink_prep", "ink_attn", "ink_conv_res",
     "ink_gemv_f32", "ink_topk", "ink_situ", "ink_ffn_out", "ink_softcap", "ink_argmax",
-    "ink_moe_q4k", "ink_moe_q6k", "ink_moe_q50", "ink_moe_q80",
+    "ink_gemv_q4k", "ink_moe_q4k", "ink_moe_q6k", "ink_moe_q50", "ink_moe_q80",
     "ink_conv_m", "ink_conv_state", "ink_moe_combine", "ink_kv_fin", "ink_attn_tc", "ink_attn_merge", "ink_unrot", "ink_ctrl_cat",
     "ink_ctrl_mix", "ink_gemm_f32", "ink_moe_count", "ink_moe_scan", "ink_moe_assign", "ink_moe_gather", "ink_summ", "ink_bound_dec", "ink_sel_dec", "ink_sel_pf",
 ];

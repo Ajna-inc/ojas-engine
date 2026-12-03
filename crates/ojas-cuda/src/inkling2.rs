@@ -307,6 +307,13 @@ pub struct SparseOptions {
     pub local: usize,
 }
 
+/// `ink_moe_q4k` loads its activations 16 bytes at a time: a view `offset` bytes into a buffer,
+/// with experts `stride` floats apart, must keep every one of those loads aligned.
+fn ensure_expert_x(offset: u64, stride: usize) -> Result<()> {
+    ensure!(offset % 16 == 0 && stride % 4 == 0, "expert activations at byte {offset}, stride {stride}: not 16-byte aligned");
+    Ok(())
+}
+
 impl SparseOptions {
     pub fn from_env() -> Result<SparseOptions> {
         let var = |k: &str, d: usize| -> Result<usize> {
@@ -1182,7 +1189,9 @@ impl CudaInkling {
         let nr = f.nr0 as usize;
         // the Q8_0 body splits K across the block's warps; the others give each warp its rows
         let rows_per_block = if f.fast_body == Some("NAT_GEMV_Q80") { nr } else { 4 * nr };
-        self.k(&format!("gemv_nat_{}", f.tag), &[x, (&w.buf, 0), y], &[w.k as u32, w.n as u32],
+        // Inkling's own Q4_K body, when the activations suit its 16-byte loads
+        let name = if w.ty == 12 && x.1 % 16 == 0 { "ink_gemv_q4k".to_string() } else { format!("gemv_nat_{}", f.tag) };
+        self.k(&name, &[x, (&w.buf, 0), y], &[w.k as u32, w.n as u32],
                [groups(w.n, rows_per_block), 1, 1], [128, 1, 1])
     }
 
@@ -1190,6 +1199,7 @@ impl CudaInkling {
         let f = FORMATS.iter().find(|f| f.ty == e.ty).expect("format checked at load");
         let nr = f.nr0 as usize;
         let rows_per_block = if f.fast_body == Some("NAT_GEMV_Q80") { nr } else { 4 * nr };
+        ensure_expert_x(0, xstride)?;
         self.k(kern::moe_entry(e.ty).unwrap(), &[(x, 0), (&e.buf, 0), (y, 0), (ids, 0)],
                &[e.k as u32, e.n as u32, e.ebytes as u32, xstride as u32],
                [groups(e.n, rows_per_block), self.n_used as u32, 1], [128, 1, 1])
@@ -1396,6 +1406,7 @@ impl CudaInkling {
         self.k("ink_topk", &[(&st.router, 0), (&l.router_bias, 0), (&st.ids, 0), (&st.wts, 0)],
                &[self.n_expert as u32, self.n_used as u32, self.w_scale.to_bits()], [1, 1, 1], [32, 1, 1])?;
         // the expert input is row 3 of st.inputs: pass it through a view at that offset
+        ensure_expert_x(xin.1, 0)?;
         self.k(kern::moe_entry(l.gate_up.ty).unwrap(), &[xin, (&l.gate_up.buf, 0), (&st.gu, 0), (&st.ids, 0)],
                &[l.gate_up.k as u32, l.gate_up.n as u32, l.gate_up.ebytes as u32, 0],
                [groups(l.gate_up.n, self.rows_per_block(l.gate_up.ty)), self.n_used as u32, 1], [128, 1, 1])?;
