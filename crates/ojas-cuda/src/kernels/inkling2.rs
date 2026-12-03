@@ -1460,6 +1460,60 @@ extern "C" __global__ void ink_argmax(const float* x, unsigned int* out, unsigne
 }
 "#;
 
+/// The Q5_0 expert matvec, written for CUDA; same arguments and launch shape as the generated
+/// ones. The generic body has a thread decode a whole 32-weight block byte by byte, and with 36
+/// blocks to a warp's 32 threads (K = 1152) its second pass runs nearly empty. Here a thread's
+/// unit is eight weights of one of the warp's two rows, read as halfwords (blocks are 22 bytes,
+/// so nothing wider is aligned): K = 1152 is exactly nine passes of all 32 threads.
+///
+/// A block is `{ half d; u8 qh[4]; u8 qs[16] }`: weight j < 16 is the low nibble of qs[j],
+/// weight 16 + j the high one, bit w of qh is the fifth bit of weight w, value d * (q - 16).
+const MOE_Q50: &str = r#"extern "C" __global__ void ink_moe_q50(const float* xa, const uchar* wa, float* ya, const int* ids, uint K, uint N, uint ebytes, uint xstride) {
+    const uint lane = threadIdx.x & 31u;
+    const uint row0 = (blockIdx.x * (blockDim.x / 32u) + (threadIdx.x >> 5)) * 2u;
+    if (row0 >= N) { return; }
+    const float* x = xa + (unsigned long long)blockIdx.y * xstride;
+    const uchar* w = wa + (unsigned long long)ids[blockIdx.y] * ebytes;
+    float* y = ya + (unsigned long long)blockIdx.y * N;
+    const uint nb = K / 32u, items = nb * 8u;
+    // item t is (quarter block t / 2, row t % 2): stepping by 32 keeps a lane on one row
+    const uint r = lane & 1u;
+    float sum = 0.0f;
+    if (row0 + r < N) {
+        const uchar* wr = w + (unsigned long long)(row0 + r) * nb * 22u;
+        for (uint t = lane; t < items; t += 32u) {
+            const uint q = t >> 1, blk = q >> 2, part = q & 3u;
+            const ushort* b = (const ushort*)(wr + blk * 22u);
+            const float d = __half2float(*(const __half*)b);
+            const uint high = (uint)b[1u + (part >> 1)] >> ((part & 1u) * 8u);
+            const uint at = 3u + (part & 1u) * 4u, shift = (part >> 1) * 4u;
+            const uint lo = ((uint)b[at] | ((uint)b[at + 1u] << 16)) >> shift;
+            const uint hi = ((uint)b[at + 2u] | ((uint)b[at + 3u] << 16)) >> shift;
+            const float* xb = x + blk * 32u + part * 8u;
+            float s = 0.0f;
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                const int c = (int)(((lo >> (8u * j)) & 15u) | (((high >> j) & 1u) << 4));
+                s += (float)(c - 16) * xb[j];
+            }
+            #pragma unroll
+            for (uint j = 0u; j < 4u; j++) {
+                const int c = (int)(((hi >> (8u * j)) & 15u) | (((high >> (j + 4u)) & 1u) << 4));
+                s += (float)(c - 16) * xb[4u + j];
+            }
+            sum += s * d;
+        }
+    }
+    const float even = warp_sum(r == 0u ? sum : 0.0f);
+    const float odd = warp_sum(r == 1u ? sum : 0.0f);
+    if (lane == 0u) {
+        y[row0] = even;
+        if (row0 + 1u < N) { y[row0 + 1u] = odd; }
+    }
+}
+
+"#;
+
 /// Expert formats with an `ink_moe_<tag>` entry: the gate/up projection (Q4_K) and the down
 /// projections the Inkling files carry.
 const MOE_TYPES: &[u32] = &[12, 14, 6, 8];
@@ -1472,6 +1526,10 @@ pub fn moe_entries() -> String {
     for f in FORMATS.iter().filter(|f| MOE_TYPES.contains(&f.ty)) {
         let (t, w, bb, wp, sb) = (f.tag, f.walker, f.block_bytes, f.weights, f.subs);
         let (sw, nr) = (f.sub_weights(), f.nr0);
+        if f.ty == 6 {
+            s.push_str(MOE_Q50);
+            continue;
+        }
         let body = f.fast_body.unwrap_or("NAT_GEMV_BODY");
         s.push_str(&format!(
             "extern \"C\" __global__ void ink_moe_{t}(const float* xa, const uchar* wa, float* ya, const int* ids, \
