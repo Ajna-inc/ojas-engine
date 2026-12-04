@@ -40,9 +40,6 @@ enum Op<B: Backend> {
     Upsample { x: Var, fy: usize, fx: usize },
     GridSample { x: Var, grid: Var },
     GatherRows { x: Var, idx: B::Buf, b: usize, n: usize, k: usize, c: usize },
-    LogSoftmax(Var),
-    /// y [N,C] = Σ over e with idx[e] = n of src [E,C] (the gather's transpose)
-    ScatterAddRows { x: Var, idx: B::Buf, n: usize, e: usize, c: usize },
 }
 
 /// BatchNorm running statistics (not trained; updated in training mode).
@@ -192,18 +189,6 @@ impl<'b, B: Backend> Tape<'b, B> {
     pub fn gelu(&mut self, x: Var) -> Var {
         self.unary(Unary::Gelu, x)
     }
-    pub fn tanh(&mut self, x: Var) -> Var {
-        self.unary(Unary::Tanh, x)
-    }
-    pub fn exp(&mut self, x: Var) -> Var {
-        self.unary(Unary::Exp, x)
-    }
-    pub fn log(&mut self, x: Var) -> Var {
-        self.unary(Unary::Log, x)
-    }
-    pub fn neg(&mut self, x: Var) -> Var {
-        self.unary(Unary::Neg, x)
-    }
 
     pub fn binary(&mut self, op: Binary, a: Var, b: Var) -> Result<Var> {
         let (bc, out) = Bcast::new(&self.nodes[a.0].shape, &self.nodes[b.0].shape)?;
@@ -279,17 +264,6 @@ impl<'b, B: Backend> Tape<'b, B> {
         self.push(y, s, Op::Softmax(x), &[x])
     }
 
-    /// log softmax over the last axis, on the device and numerically stable (the row
-    /// max is subtracted inside the kernel): no host round trip, no log of an underflowed 0.
-    pub fn log_softmax(&mut self, x: Var) -> Var {
-        let s = self.nodes[x.0].shape.clone();
-        let cols = *s.last().unwrap();
-        let rows = self.numel(x) / cols;
-        let y = self.be.alloc_out(rows * cols);
-        self.be.log_softmax(&self.nodes[x.0].val, &y, rows, cols);
-        self.push(y, s, Op::LogSoftmax(x), &[x])
-    }
-
     /// LayerNorm over the last axis with weight g and bias b ([cols]).
     pub fn layer_norm(&mut self, x: Var, g: Var, b: Var, eps: f32) -> Var {
         let s = self.nodes[x.0].shape.clone();
@@ -361,67 +335,6 @@ impl<'b, B: Backend> Tape<'b, B> {
         let mut out = s.clone();
         out.remove(axis);
         Ok(self.push(y, out, Op::SumAxis { x, axis }, &[x]))
-    }
-
-    /// Mean over `axis`, which is removed from the shape.
-    pub fn mean_axis(&mut self, x: Var, axis: usize) -> Result<Var> {
-        let n = *self.nodes[x.0].shape.get(axis).ok_or_else(|| anyhow::anyhow!("mean_axis {axis} of {:?}", self.nodes[x.0].shape))?;
-        let y = self.sum_axis(x, axis)?;
-        self.scale(y, 1.0 / n as f32)
-    }
-
-    /// Max over `axis`, which is removed from the shape. The argmax is found on the
-    /// device; the gradient goes to that element only (the first of equal maxima).
-    pub fn max_axis(&mut self, x: Var, axis: usize) -> Result<Var> {
-        let s = self.nodes[x.0].shape.clone();
-        ensure!(axis < s.len(), "max_axis {axis} of {s:?}");
-        // bring `axis` last, then one argmax per row and a gather of it
-        let xl = if axis + 1 == s.len() {
-            x
-        } else {
-            let mut perm: Vec<usize> = (0..s.len()).filter(|&d| d != axis).collect();
-            perm.push(axis);
-            self.permute(x, &perm)?
-        };
-        let cols = s[axis];
-        let rows = self.numel(x) / cols;
-        let idx = self.be.alloc_out(rows);
-        self.be.argmax_last(&self.nodes[xl.0].val, &idx, rows, cols);
-        let x3 = self.reshape(xl, &[rows, cols, 1])?;
-        let y = self.be.alloc_out(rows);
-        self.be.gather_rows(&self.nodes[x3.0].val, &idx, &y, rows, cols, 1, 1);
-        let g = self.push(y, vec![rows, 1, 1], Op::GatherRows { x: x3, idx, b: rows, n: cols, k: 1, c: 1 }, &[x3]);
-        let mut out = s.clone();
-        out.remove(axis);
-        self.reshape(g, &out)
-    }
-
-    /// GNN aggregation: x [E, C] → [N, C], row n the sum of the rows e with idx[e] = n
-    /// (`torch.zeros(N, C).index_add_(0, idx, x)`). Empty nodes are zero. The backward is a
-    /// gather of the output gradient by `idx`.
-    pub fn scatter_add_rows(&mut self, x: Var, idx: &[usize], n_nodes: usize) -> Result<Var> {
-        let s = self.nodes[x.0].shape.clone();
-        ensure!(s.len() == 2 && idx.len() == s[0], "scatter_add_rows of {s:?} with {} indices", idx.len());
-        ensure!(idx.iter().all(|&i| i < n_nodes), "scatter_add_rows index out of range (N {n_nodes})");
-        let (e, c) = (s[0], s[1]);
-        let iv: Vec<f32> = idx.iter().map(|&i| i as f32).collect();
-        let ib = self.be.upload(&iv);
-        let y = self.be.alloc(n_nodes * c); // zero-filled: the scatter accumulates into it
-        self.be.gather_rows_bwd(&self.nodes[x.0].val, &ib, &y, 1, n_nodes, e, c);
-        Ok(self.push(y, vec![n_nodes, c], Op::ScatterAddRows { x, idx: ib, n: n_nodes, e, c }, &[x]))
-    }
-
-    /// GNN aggregation by mean: [`Tape::scatter_add_rows`] divided by each node's in-degree
-    /// (nodes with no rows stay zero).
-    pub fn segment_mean(&mut self, x: Var, idx: &[usize], n_nodes: usize) -> Result<Var> {
-        let sum = self.scatter_add_rows(x, idx, n_nodes)?;
-        let mut cnt = vec![0f32; n_nodes];
-        for &i in idx {
-            cnt[i] += 1.0;
-        }
-        let inv: Vec<f32> = cnt.iter().map(|&c| if c > 0.0 { 1.0 / c } else { 0.0 }).collect();
-        let iv = self.input(&inv, &[n_nodes, 1]);
-        self.mul(sum, iv)
     }
 
     pub fn add_scalar(&mut self, x: Var, c: f32) -> Result<Var> {
@@ -657,8 +570,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     fn parents(&self, i: usize) -> Vec<Var> {
         match &self.nodes[i].op {
             Op::Leaf => vec![],
-            Op::Unary(_, x) | Op::Softmax(x) | Op::LogSoftmax(x) | Op::Reshape(x) | Op::Permute(x, _) => vec![*x],
-            Op::ScatterAddRows { x, .. } => vec![*x],
+            Op::Unary(_, x) | Op::Softmax(x) | Op::Reshape(x) | Op::Permute(x, _) => vec![*x],
             Op::Slice { x, .. } | Op::Sum { x, .. } | Op::SumAxis { x, .. } | Op::MaxPool { x, .. } | Op::AvgPool { x, .. } | Op::Upsample { x, .. } | Op::GatherRows { x, .. } => vec![*x],
             Op::Binary(_, a, b, _) | Op::MatMul { a, b, .. } => vec![*a, *b],
             Op::LayerNorm { x, g, b, .. } | Op::BatchNorm { x, g, b, .. } => vec![*x, *g, *b],
@@ -700,8 +612,6 @@ impl<'b, B: Backend> Tape<'b, B> {
                 self.nodes[i].val = freed;
             }
         }
-        // the freed intermediates stay alive until queued device work finishes
-        self.be.flush();
         Ok(())
     }
 
@@ -893,20 +803,6 @@ impl<'b, B: Backend> Tape<'b, B> {
             Op::GatherRows { x, idx, b, n, k, c } => {
                 if let Some(gx) = grad(*x) {
                     be.gather_rows_bwd(dy, idx, gx, *b, *n, *k, *c);
-                }
-            }
-            Op::LogSoftmax(x) => {
-                if let Some(gx) = grad(*x) {
-                    let cols = *node.shape.last().unwrap();
-                    be.log_softmax_bwd(&node.val, dy, gx, self.numel(Var(i)) / cols, cols, true);
-                }
-            }
-            Op::ScatterAddRows { x, idx, n, e, c } => {
-                if let Some(gx) = grad(*x) {
-                    // dx[e] = dy[idx[e]]: gather, then add (gather_rows overwrites)
-                    let t = be.alloc_out(e * c);
-                    be.gather_rows(dy, idx, &t, 1, *n, *e, *c);
-                    be.axpby(&t, gx, 1.0, 1.0);
                 }
             }
         }

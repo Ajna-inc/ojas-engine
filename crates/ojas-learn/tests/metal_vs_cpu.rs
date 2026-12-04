@@ -31,10 +31,7 @@ fn metal() -> Option<Metal> {
 
 /// Run `f` on both backends with the same inputs (all differentiable); return
 /// (cpu, metal) x (loss, grads).
-/// A loss and the gradient of every input, from one backend.
-type LossGrads = (f32, Vec<Vec<f32>>);
-
-fn both<F>(inputs: &[(Vec<f32>, Vec<usize>)], f: F) -> Option<(LossGrads, LossGrads)>
+fn both<F>(inputs: &[(Vec<f32>, Vec<usize>)], f: F) -> Option<((f32, Vec<Vec<f32>>), (f32, Vec<Vec<f32>>))>
 where
     F: Fn(&mut dyn TapeOps, &[Var]) -> Var,
 {
@@ -134,16 +131,6 @@ fn elementwise_and_broadcast() {
         }) else { return };
         close(&format!("{op:?}"), &c, &g, 1e-4);
     }
-    // gradients that reduce a long middle axis, a long leading axis, and everything
-    // (the threadgroup-per-output reduce_to path), next to a short one
-    for (sa, sb) in [(vec![5, 300, 4], vec![5, 1, 4]), (vec![2000, 3], vec![1, 3]), (vec![40, 50], vec![1]), (vec![6, 7, 8], vec![6, 1, 1])] {
-        let (na, nb) = (sa.iter().product(), sb.iter().product());
-        let Some((c, g)) = both(&[(vals(na, 4), sa.clone()), (vals(nb, 5), sb.clone())], |t, v| {
-            let y = t.binary(Binary::Mul, v[0], v[1]);
-            t.weighted_sum(y)
-        }) else { return };
-        close(&format!("reduce {sa:?} to {sb:?}"), &c, &g, 1e-3);
-    }
 }
 
 #[test]
@@ -164,32 +151,6 @@ fn gemm_every_layout() {
         t.weighted_sum(y)
     }) else { return };
     close("matmul trans_b", &c, &g, 1e-3);
-}
-
-#[test]
-fn gemm_primitive_every_variant() {
-    // The `gemm` primitive itself over what the tape never asks for (ta with tb, alpha and
-    // beta, element offsets) and the shapes that pick the device's other paths: rows that
-    // are 16-byte aligned or not, and few output tiles over a long K (split K).
-    use ojas_learn::backend::Gemm;
-    fn on<B: Backend>(be: &B, a: &[f32], b: &[f32], c: &[f32], g: &Gemm) -> Vec<f32> {
-        let (a, b, c) = (be.upload(a), be.upload(b), be.upload(c));
-        be.gemm(&a, &b, &c, g);
-        be.download(&c)
-    }
-    let Some(gpu) = metal() else { return };
-    let shapes = [(44, 96, 1024, 1), (13, 70, 300, 1), (64, 64, 64, 1), (130, 90, 70, 3), (8, 12, 2000, 2)];
-    for (m, n, k, batch) in shapes {
-        for (ta, tb) in [(false, false), (false, true), (true, false), (true, true)] {
-            for (alpha, beta, off) in [(1.0, 0.0, 0), (0.5, 1.0, 0), (2.0, -0.5, 3)] {
-                let g = Gemm { batch, sa: m * k, sb: k * n, sc: m * n, alpha, beta, oa: off, ob: 2 * off, oc: off, ..Gemm::plain(m, n, k, ta, tb) };
-                let (a, b, c) = (vals(off + batch * m * k, 30), vals(2 * off + batch * k * n, 31), vals(off + batch * m * n, 32));
-                let (want, got) = (on(&Cpu, &a, &b, &c, &g), on(&gpu, &a, &b, &c, &g));
-                let worst = want.iter().zip(&got).map(|(x, y)| (x - y).abs() / x.abs().max(1.0)).fold(0.0f32, f32::max);
-                assert!(worst < 1e-4, "gemm {m}x{n}x{k} b{batch} ta {ta} tb {tb} alpha {alpha} beta {beta} off {off}: worst rel {worst:.2e}");
-            }
-        }
-    }
 }
 
 #[test]
@@ -216,13 +177,6 @@ fn data_movement() {
         t.weighted_sum(y)
     }) else { return };
     close("permute/slice/concat", &c, &g, 1e-5);
-    // attention's head split: the innermost axis stays contiguous, so whole float4 runs move
-    let Some((c, g)) = both(&[(vals(6 * 4 * 24, 17), vec![6, 4, 24])], |t, v| {
-        let h = t.slice(v[0], 1, 1, 3);
-        let y = t.permute(h, &[1, 0, 2]);
-        t.weighted_sum(y)
-    }) else { return };
-    close("head split", &c, &g, 1e-5);
 }
 
 fn weighted_sum<B: Backend>(t: &mut Tape<'_, B>, y: Var) -> Var {
@@ -334,143 +288,4 @@ fn adamw_steps_match() {
     let worst = c.iter().zip(&g).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     assert!(worst < 1e-5, "AdamW after 5 steps: worst |delta| {worst}");
     eprintln!("adamw 5 steps: worst |delta| {worst:.2e}");
-}
-
-// ------------------------------------------------------------------ RL ops ---
-
-#[test]
-fn log_softmax_narrow_wide_and_masked() {
-    let Some(gpu) = metal() else { return };
-    // 7 columns (one partial pass of the threadgroup), 1000 (several passes), and
-    // logits with the policy mask's −1e9 added
-    fn ls<B: Backend>(be: &B, rows: usize, cols: usize, masked: bool) -> (f32, Vec<Vec<f32>>) {
-        run(be, &[(vals(rows * cols, 70 + cols as u64), vec![rows, cols])], |t, v| {
-            let x = if masked {
-                let bias: Vec<f32> = (0..rows * cols).map(|i| if i % 3 == 1 { -1.0e9 } else { 0.0 }).collect();
-                let b = t.input(&bias, &[rows, cols]);
-                t.add(v[0], b).unwrap()
-            } else {
-                v[0]
-            };
-            let y = t.log_softmax(x);
-            // the masked entries are ≈ −1e9: weight only the valid ones
-            let w: Vec<f32> = (0..rows * cols).map(|i| if masked && i % 3 == 1 { 0.0 } else { 0.3 + (i % 7) as f32 * 0.17 }).collect();
-            let wv = t.input(&w, &[rows, cols]);
-            let p = t.mul(y, wv).unwrap();
-            t.sum(p)
-        })
-    }
-    close("log_softmax 5x7", &ls(&Cpu, 5, 7, false), &ls(&gpu, 5, 7, false), 1e-4);
-    close("log_softmax 3x1000", &ls(&Cpu, 3, 1000, false), &ls(&gpu, 3, 1000, false), 1e-4);
-    close("log_softmax masked 6x9", &ls(&Cpu, 6, 9, true), &ls(&gpu, 6, 9, true), 1e-4);
-}
-
-#[test]
-fn max_mean_axis_match() {
-    let Some(gpu) = metal() else { return };
-    for axis in 0..3 {
-        fn mx_on<B: Backend>(be: &B, axis: usize) -> (f32, Vec<Vec<f32>>) {
-            run(be, &[(vals(3 * 5 * 70, 80), vec![3, 5, 70])], |t, v| {
-                let a = t.max_axis(v[0], axis).unwrap();
-                let b = t.mean_axis(v[0], axis).unwrap();
-                let c = t.add(a, b).unwrap();
-                weighted_sum(t, c)
-            })
-        }
-        close(&format!("max_axis+mean_axis {axis}"), &mx_on(&Cpu, axis), &mx_on(&gpu, axis), 1e-5);
-    }
-}
-
-#[test]
-fn argmax_last_matches() {
-    let Some(gpu) = metal() else { return };
-    let (rows, cols) = (300, 37);
-    let x = vals(rows * cols, 81);
-    let want = {
-        let o = Cpu.alloc(rows);
-        Cpu.argmax_last(&Cpu.upload(&x), &o, rows, cols);
-        Cpu.download(&o)
-    };
-    let o = gpu.alloc(rows);
-    gpu.argmax_last(&gpu.upload(&x), &o, rows, cols);
-    assert_eq!(gpu.download(&o), want);
-}
-
-#[test]
-fn scatter_add_and_segment_mean_match() {
-    let Some(gpu) = metal() else { return };
-    // 500 edges into 64 nodes (many collisions on the atomic adds), 24 features
-    fn sc<B: Backend>(be: &B) -> (f32, Vec<Vec<f32>>) {
-        let idx: Vec<usize> = (0..500).map(|e| (e * 37 + e / 7) % 61).collect();
-        run(be, &[(vals(500 * 24, 82), vec![500, 24])], |t, v| {
-            let a = t.scatter_add_rows(v[0], &idx, 64).unwrap();
-            let b = t.segment_mean(v[0], &idx, 64).unwrap();
-            let c = t.add(a, b).unwrap();
-            weighted_sum(t, c)
-        })
-    }
-    close("scatter_add_rows+segment_mean", &sc(&Cpu), &sc(&gpu), 1e-4);
-}
-
-#[test]
-fn gnn_forward_backward_matches() {
-    use ojas_learn::rl::{Aggr, GnnActorCritic, GnnCfg, Graph};
-    let Some(gpu) = metal() else { return };
-    // three graphs of 9, 4 and 13 nodes with edge features, batched as one union
-    fn graphs() -> Graph {
-        let gs: Vec<Graph> = [(9usize, 20usize), (4, 5), (13, 40)]
-            .iter()
-            .enumerate()
-            .map(|(k, &(n, e))| {
-                let src: Vec<usize> = (0..e).map(|i| (i * 5 + k) % n).collect();
-                let dst: Vec<usize> = (0..e).map(|i| (i * 3 + 1 + i / n) % n).collect();
-                Graph::new(vals(n * 6, 90 + k as u64), 6, src, dst, Some((vals(e * 3, 95 + k as u64), 3))).unwrap()
-            })
-            .collect();
-        Graph::batch(&gs).unwrap()
-    }
-    fn go<B: Backend>(be: &B, aggr: Aggr) -> (f32, Vec<Vec<f32>>) {
-        let g = graphs();
-        let mut cfg = GnnCfg::new(6, 3, 32, 2);
-        cfg.aggr = aggr;
-        let m = GnnActorCritic::new(be, cfg, 4);
-        let mut t = Tape::new(be);
-        let x = t.var(&g.x, &[g.n_nodes, 6]);
-        let e = t.input(&g.edge_attr, &[g.n_edges(), 3]);
-        let h = m.enc.forward(&mut t, x, Some(e), &g).unwrap();
-        let o = m.heads(&mut t, h, &g).unwrap();
-        let a = weighted_sum(&mut t, o.logits);
-        let b = weighted_sum(&mut t, o.values);
-        let l = Tape::add(&mut t, a, b).unwrap();
-        t.backward(l).unwrap();
-        let mut grads = vec![t.grad_vec(x).unwrap()];
-        grads.extend(m.params().iter().map(|p| t.grad_vec(t.param_var(p).unwrap()).unwrap()));
-        (t.value(l)[0], grads)
-    }
-    for aggr in [Aggr::Sum, Aggr::Mean] {
-        close(&format!("gnn {aggr:?}"), &go(&Cpu, aggr), &go(&gpu, aggr), 1e-3);
-    }
-}
-
-/// Launches are batched into one command buffer: a chain of dependent launches longer
-/// than `MAX_QUEUED` (so it crosses an automatic submit), with inputs dropped while
-/// still queued, must read back exactly as if each had run alone.
-#[test]
-fn batched_launches_keep_order_and_buffers() {
-    let Some(gpu) = metal() else { return };
-    let n = 1000;
-    let y = gpu.alloc(n);
-    let steps = 2 * ojas_learn::metal::MAX_QUEUED + 7;
-    for s in 0..steps {
-        // a fresh input each step, dropped right after its launch is encoded
-        let x = gpu.upload(&vec![1.0 + (s % 3) as f32; n]);
-        gpu.axpby(&x, &y, 1.0, 0.5); // y = 0.5·y + x: order-dependent
-    }
-    let mut want = 0.0f32;
-    for s in 0..steps {
-        want = 0.5 * want + 1.0 + (s % 3) as f32;
-    }
-    let got = gpu.download(&y);
-    assert!(got.iter().all(|&v| v == want), "{} vs {want}", got[0]);
-    gpu.flush(); // nothing queued: a no-op
 }

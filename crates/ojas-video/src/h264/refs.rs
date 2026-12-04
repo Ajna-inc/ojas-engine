@@ -4,12 +4,11 @@
 //! told is which earlier pictures are references, where each one is, and their numbers.
 
 use super::parser::{MaxLongTermFrameIdx, SliceHeader, Sps};
+use crate::picture::SLOTS;
 use anyhow::{bail, Context, Result};
 
 /// The most references a stream may hold.
-pub const MAX_REFS: usize = 16;
-/// Pictures the decoder keeps: every reference and the one being decoded.
-pub const SLOTS: usize = MAX_REFS + 1;
+pub const MAX_REFS: usize = SLOTS - 1;
 
 #[derive(Copy, Clone, Debug)]
 pub struct Reference {

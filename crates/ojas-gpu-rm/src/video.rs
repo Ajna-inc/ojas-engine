@@ -1,11 +1,11 @@
-//! H.264 decoding on the card's video decoder (NVDEC), one frame at a time. The stream is
-//! parsed by `ojas-video`; this holds the buffers and tells the engine where they are.
+//! H.264 and H.265 decoding on the card's video decoder (NVDEC), one frame at a time. The
+//! stream is parsed by `ojas-video`; this holds the buffers and tells the engine where they are.
 
 use crate::channel::{CopyChannel, VideoChannel};
 use crate::mem::{Gpu, HostBuffer, VramBuffer};
 use anyhow::{ensure, Context, Result};
-use ojas_video::h264::{Layout, Picture, APPLICATION_ID, MAX_SLICES, SLOTS};
-use ojas_video::tiled;
+use ojas_video::picture::{Codec, Layout, Picture, H264_SLICE_OFFSETS, H265_SCALING_LIST, H265_TILE_SIZES, SETUP_BYTES, SLOTS};
+use ojas_video::{h264, h265, tiled};
 
 // NVC7B0 methods (clc7b0.h)
 const SET_APPLICATION_ID: u32 = 0x200;
@@ -21,11 +21,14 @@ const SET_NVDEC_STATUS_OFFSET: u32 = 0x424;
 const SET_PICTURE_LUMA_OFFSET0: u32 = 0x430;
 const SET_PICTURE_CHROMA_OFFSET0: u32 = 0x474;
 const H264_SET_MBHIST_BUF_OFFSET: u32 = 0x500;
+const HEVC_SET_SCALING_LIST_OFFSET: u32 = 0x580;
+const HEVC_SET_TILE_SIZES_OFFSET: u32 = 0x584;
+const HEVC_SET_FILTER_BUFFER_OFFSET: u32 = 0x588;
+const HEVC_SET_INTRA_TOP_BUF_OFFSET: u32 = 0x4c8;
 
-// inside the setup buffer
-const SLICE_OFFSETS: usize = 0x300;
-const STATUS: usize = SLICE_OFFSETS + 4 * MAX_SLICES;
-const SETUP_BYTES: usize = 4096;
+// the engine's report goes after the setup, in the same buffer
+const STATUS: usize = SETUP_BYTES;
+const SETUP_BUFFER: usize = 2 * 4096;
 const SMALLEST_STREAM: usize = 1 << 20;
 /// Kept free past the stream, which the engine may read ahead into.
 const STREAM_SLACK: usize = 4096;
@@ -43,13 +46,13 @@ struct Buffers<'g> {
     layout: Layout,
     pictures: Vec<VramBuffer<'g>>,
     motion: VramBuffer<'g>,
-    macroblock_history: VramBuffer<'g>,
-    history: VramBuffer<'g>,
+    /// H.264: macroblock history and history. H.265: the filter buffer.
+    work: Vec<VramBuffer<'g>>,
     setup: HostBuffer<'g>,
     out: HostBuffer<'g>,
 }
 
-pub struct H264<'g> {
+pub struct Video<'g> {
     gpu: &'g Gpu,
     // the channels go before the buffers their commands name
     video: VideoChannel<'g>,
@@ -64,9 +67,14 @@ fn page(address: u64) -> Result<u32> {
     Ok((address >> 8) as u32)
 }
 
-impl<'g> H264<'g> {
+impl<'g> Video<'g> {
     pub fn new(gpu: &'g Gpu) -> Result<Self> {
-        Ok(H264 { gpu, video: VideoChannel::new(gpu)?, copy: CopyChannel::new(gpu)?, stream: None, buffers: None })
+        Ok(Video { gpu, video: VideoChannel::new(gpu)?, copy: CopyChannel::new(gpu)?, stream: None, buffers: None })
+    }
+
+    /// The card memory the current stream holds.
+    pub fn card_bytes(&self) -> usize {
+        self.buffers.as_ref().map_or(0, |b| b.pictures.iter().chain([&b.motion]).chain(&b.work).map(VramBuffer::len).sum())
     }
 
     fn buffers(&mut self, layout: Layout) -> Result<()> {
@@ -77,17 +85,19 @@ impl<'g> H264<'g> {
         let gpu = self.gpu;
         let b = Buffers {
             layout,
-            pictures: (0..SLOTS).map(|_| gpu.alloc_vram(layout.picture_bytes())).collect::<Result<_>>()?,
-            motion: gpu.alloc_vram(layout.motion_bytes(SLOTS))?,
-            macroblock_history: gpu.alloc_vram(layout.macroblock_history)?,
-            history: gpu.alloc_vram(layout.history_bytes())?,
-            setup: gpu.alloc_host(SETUP_BYTES)?,
+            pictures: (0..layout.slots).map(|_| gpu.alloc_vram(layout.picture_bytes())).collect::<Result<_>>()?,
+            motion: gpu.alloc_vram(layout.motion_bytes())?,
+            work: match layout.codec {
+                Codec::H264 => vec![gpu.alloc_vram(layout.macroblock_history_bytes())?, gpu.alloc_vram(layout.history_bytes())?],
+                Codec::H265 => vec![gpu.alloc_vram(layout.filter().bytes)?],
+            },
+            setup: gpu.alloc_host(SETUP_BUFFER)?,
             out: gpu.alloc_host(layout.picture_bytes())?,
         };
         // The engine reads nothing another process left behind.
-        let longest = b.pictures.iter().chain([&b.motion, &b.macroblock_history, &b.history]).map(VramBuffer::len).max().context("no buffers")?;
+        let longest = b.pictures.iter().chain([&b.motion]).chain(&b.work).map(VramBuffer::len).max().context("no buffers")?;
         let zeros = gpu.alloc_host(longest)?;
-        for v in b.pictures.iter().chain([&b.motion, &b.macroblock_history, &b.history]) {
+        for v in b.pictures.iter().chain([&b.motion]).chain(&b.work) {
             // SAFETY: both are live mappings at least `v.len()` long.
             unsafe { self.copy.copy(v.gpu_address(), zeros.gpu_address(), v.len())? };
         }
@@ -110,23 +120,23 @@ impl<'g> H264<'g> {
         bytes[p.stream.len()..needed].fill(0);
 
         let b = self.buffers.as_mut().context("no buffers")?;
-        ensure!(p.slices.len() <= MAX_SLICES && p.setup.len() <= SLICE_OFFSETS && usize::from(p.slot) < SLOTS, "a frame outside the decoder's limits");
+        ensure!(p.setup.len() <= SETUP_BYTES && usize::from(p.slot) < b.pictures.len(), "a frame outside the decoder's limits");
         let setup = b.setup.as_mut_slice();
         setup.fill(0);
         setup[..p.setup.len()].copy_from_slice(&p.setup);
-        for (i, &at) in p.slices.iter().enumerate() {
-            setup[SLICE_OFFSETS + 4 * i..SLICE_OFFSETS + 4 * i + 4].copy_from_slice(&at.to_le_bytes());
-        }
         // so that a status the engine never wrote cannot pass for success
         setup[STATUS..STATUS + 32].fill(0xff);
 
         let base = b.setup.gpu_address();
+        let application = match p.layout.codec {
+            Codec::H264 => h264::APPLICATION_ID,
+            Codec::H265 => h265::APPLICATION_ID,
+        };
         let mut methods = vec![
-            (SET_APPLICATION_ID, APPLICATION_ID),
+            (SET_APPLICATION_ID, application),
             (SET_CONTROL_PARAMS, p.control),
             (SET_DRV_PIC_SETUP_OFFSET, page(base)?),
             (SET_IN_BUF_BASE_OFFSET, page(stream.gpu_address())?),
-            (SET_SLICE_OFFSETS_BUF_OFFSET, page(base + SLICE_OFFSETS as u64)?),
         ];
         let current = usize::from(p.slot);
         for slot in 0..SLOTS {
@@ -139,10 +149,21 @@ impl<'g> H264<'g> {
             (SET_COLOC_DATA_OFFSET, page(b.motion.gpu_address())?),
             (SET_NVDEC_STATUS_OFFSET, page(base + STATUS as u64)?),
             (SET_PICTURE_INDEX, p.index),
-            (H264_SET_MBHIST_BUF_OFFSET, page(b.macroblock_history.gpu_address())?),
-            (SET_HISTORY_OFFSET, page(b.history.gpu_address())?),
-            (EXECUTE, 0),
         ]);
+        match p.layout.codec {
+            Codec::H264 => methods.extend([
+                (SET_SLICE_OFFSETS_BUF_OFFSET, page(base + H264_SLICE_OFFSETS as u64)?),
+                (H264_SET_MBHIST_BUF_OFFSET, page(b.work[0].gpu_address())?),
+                (SET_HISTORY_OFFSET, page(b.work[1].gpu_address())?),
+            ]),
+            Codec::H265 => methods.extend([
+                (HEVC_SET_SCALING_LIST_OFFSET, page(base + H265_SCALING_LIST as u64)?),
+                (HEVC_SET_TILE_SIZES_OFFSET, page(base + H265_TILE_SIZES as u64)?),
+                (HEVC_SET_FILTER_BUFFER_OFFSET, page(b.work[0].gpu_address())?),
+                (HEVC_SET_INTRA_TOP_BUF_OFFSET, page(b.work[0].gpu_address() + p.layout.filter().intra_top as u64)?),
+            ]),
+        }
+        methods.push((EXECUTE, 0));
         // SAFETY: the buffers are live, sized from the frame's layout by `buffers`, and the
         // channel waits for the engine before they can change.
         unsafe { self.video.run(&methods)? };
@@ -163,7 +184,7 @@ impl<'g> H264<'g> {
         // SAFETY: both are live mappings of at least a picture.
         unsafe { self.copy.copy(b.out.gpu_address(), picture.gpu_address(), p.layout.picture_bytes())? };
         let [left, top, width, height] = p.crop.map(|v| v as usize);
-        let pitch = p.layout.pitch as usize;
+        let pitch = p.layout.pitch() as usize;
         let (luma, chroma) = b.out.as_slice().split_at(p.layout.chroma_offset());
         let mut nv12 = Vec::with_capacity(width * height * 3 / 2);
         tiled::rows(luma, pitch, left, top, width, height, &mut nv12);

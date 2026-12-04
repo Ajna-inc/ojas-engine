@@ -2,17 +2,17 @@
 //! `parser` and `nalu` come from cros-codecs.
 
 #[allow(dead_code, clippy::all)]
-mod nalu;
+pub(crate) mod nalu;
 #[allow(dead_code, clippy::all)]
-mod parser;
+pub(crate) mod parser;
 mod refs;
 mod setup;
 
+use crate::picture::{Codec, Layout, Picture, H264_SLICE_OFFSETS, MAX_SLICES, SLOTS};
 use anyhow::{anyhow, bail, ensure, Result};
 use parser::{Nalu, NaluType, Parser, Pps, SliceHeader, Sps};
 use refs::References;
-pub use refs::SLOTS;
-pub use setup::{Layout, APPLICATION_ID};
+pub use setup::APPLICATION_ID;
 use std::io::Cursor;
 use std::rc::Rc;
 
@@ -23,33 +23,6 @@ pub enum Field {
     Frame,
     Top,
     Bottom,
-}
-
-/// The most slices one picture may have here.
-pub const MAX_SLICES: usize = 256;
-
-/// One frame, ready for the decoder engine.
-pub struct Picture {
-    /// The slice NAL units, each behind a three byte start code.
-    pub stream: Vec<u8>,
-    /// Where each slice starts in `stream`.
-    pub slices: Vec<u32>,
-    pub setup: Vec<u8>,
-    pub control: u32,
-    pub layout: Layout,
-    /// The slot this frame is decoded into.
-    pub slot: u8,
-    /// Which slots hold pictures this frame may refer to.
-    pub referenced: [bool; SLOTS],
-    /// Frames decoded before this one.
-    pub index: u32,
-    /// The part of the coded picture that is shown: left, top, width, height.
-    pub crop: [u32; 4],
-    /// Frames are shown in order of this.
-    pub display: (u32, i32),
-    /// How many decoded frames may have to wait for an earlier-shown one.
-    pub reorder: usize,
-    pub idr: bool,
 }
 
 struct Pending {
@@ -82,7 +55,7 @@ impl Decoder {
     pub fn decode(&mut self, stream: &[u8], mut each: impl FnMut(Picture) -> Result<()>) -> Result<()> {
         let mut cursor = Cursor::new(stream);
         while let Ok(nalu) = Nalu::next(&mut cursor) {
-            if let Some(p) = self.unit(nalu)? {
+            if let Some(p) = crate::guarded(|| self.unit(nalu))? {
                 each(p)?;
             }
         }
@@ -159,12 +132,18 @@ impl Decoder {
         }
         let order = self.references.order(h, sps, p.idr, p.reference)?;
         let slot = self.references.free_slot();
-        let layout = Layout::new(sps.width() / 16, sps.height() / 16);
+        let slots = u32::from(sps.max_num_ref_frames).clamp(1, refs::MAX_REFS as u32) + 1;
+        let layout = Layout { codec: Codec::H264, width: sps.width(), height: sps.height(), slots };
+        ensure!(u32::from(slot) < slots, "the stream keeps more pictures than it declares");
+        if p.idr {
+            // the slot an earlier sequence ended on may be past this one's pictures
+            self.last_reference_slot = 0;
+        }
         let mut referenced = [false; SLOTS];
         for r in self.references.entries.iter().flatten() {
             referenced[usize::from(r.slot)] = true;
         }
-        let setup = setup::build(&setup::Input {
+        let mut setup = setup::build(&setup::Input {
             sps,
             pps: &p.pps,
             layout,
@@ -177,6 +156,10 @@ impl Decoder {
             is_reference: p.reference,
             poc: order.poc,
         });
+        setup.resize(H264_SLICE_OFFSETS + 4 * p.slices.len(), 0);
+        for (i, at) in p.slices.iter().enumerate() {
+            setup[H264_SLICE_OFFSETS + 4 * i..H264_SLICE_OFFSETS + 4 * i + 4].copy_from_slice(&at.to_le_bytes());
+        }
         let control = setup::control_params(self.last_reference_slot);
         let reset = self.references.mark(h, sps, order, p.idr, p.reference, slot)?;
         if reset {
@@ -185,7 +168,6 @@ impl Decoder {
         let shown = sps.visible_rectangle();
         let picture = Picture {
             stream: p.stream,
-            slices: p.slices,
             setup,
             control,
             layout,
@@ -195,66 +177,13 @@ impl Decoder {
             crop: [shown.min.x, shown.min.y, shown.max.x, shown.max.y],
             display: (self.epoch, if reset { 0 } else { order.poc[0].min(order.poc[1]) }),
             reorder: sps.max_num_order_frames() as usize,
-            idr: p.idr,
+            shown: true,
+            key: p.idr,
         };
         self.pictures = self.pictures.wrapping_add(1);
         if p.reference {
             self.last_reference_slot = slot;
         }
         Ok(Some(picture))
-    }
-}
-
-/// Holds decoded frames until their turn to be shown.
-pub struct Reorder<T> {
-    waiting: Vec<((u32, i32), T)>,
-}
-
-impl<T> Default for Reorder<T> {
-    fn default() -> Self {
-        Reorder { waiting: Vec::new() }
-    }
-}
-
-impl<T> Reorder<T> {
-    /// Add a frame; returns those that are now due, earliest first.
-    pub fn push(&mut self, display: (u32, i32), reorder: usize, frame: T) -> Vec<T> {
-        let mut due = Vec::new();
-        // a new sequence starts: everything before it is due
-        while let Some(i) = self.earliest().filter(|&i| self.waiting[i].0 .0 < display.0) {
-            due.push(self.waiting.remove(i).1);
-        }
-        self.waiting.push((display, frame));
-        while self.waiting.len() > reorder {
-            let i = self.earliest().expect("not empty");
-            due.push(self.waiting.remove(i).1);
-        }
-        due
-    }
-
-    pub fn drain(&mut self) -> Vec<T> {
-        self.waiting.sort_by_key(|w| w.0);
-        self.waiting.drain(..).map(|w| w.1).collect()
-    }
-
-    fn earliest(&self) -> Option<usize> {
-        (0..self.waiting.len()).min_by_key(|&i| self.waiting[i].0)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frames_leave_in_display_order() {
-        let mut r = Reorder::default();
-        let mut shown = Vec::new();
-        for (poc, name) in [(0, 'a'), (6, 'd'), (2, 'b'), (4, 'c'), (8, 'e')] {
-            shown.extend(r.push((1, poc), 2, name));
-        }
-        shown.extend(r.push((2, 0), 2, 'f'));
-        shown.extend(r.drain());
-        assert_eq!(shown, ['a', 'b', 'c', 'd', 'e', 'f']);
     }
 }

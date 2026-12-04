@@ -4,6 +4,7 @@
 //! captures of NVIDIA's own library.
 
 use super::parser::{Pps, Sps};
+use crate::picture::Layout;
 use super::refs::{Reference, MAX_REFS};
 
 /// `SET_APPLICATION_ID` for this setup.
@@ -20,51 +21,6 @@ const ZIGZAG_8X8: [u8; 64] = [
     35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55,
     62, 63,
 ];
-
-/// How the decoder's pictures and work buffers are laid out.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct Layout {
-    pub width_mbs: u32,
-    pub height_mbs: u32,
-    /// Bytes per row of a picture plane: a multiple of 64, one block of the engine's tiling.
-    pub pitch: u32,
-    pub luma_rows: u32,
-    pub chroma_rows: u32,
-    /// Bytes of the buffer for per-macroblock-row history.
-    pub macroblock_history: usize,
-}
-
-impl Layout {
-    pub fn new(width_mbs: u32, height_mbs: u32) -> Self {
-        let (width, height) = (width_mbs * 16, height_mbs * 16);
-        Layout {
-            width_mbs,
-            height_mbs,
-            pitch: width.next_multiple_of(64),
-            luma_rows: height.next_multiple_of(64),
-            chroma_rows: (height / 2).next_multiple_of(64),
-            // the open drivers disagree on this one; the larger of their two sizes
-            macroblock_history: (width_mbs * 104).max(height_mbs * 128).next_multiple_of(256) as usize,
-        }
-    }
-
-    pub fn chroma_offset(&self) -> usize {
-        (self.pitch * self.luma_rows) as usize
-    }
-
-    pub fn picture_bytes(&self) -> usize {
-        (self.chroma_offset() + (self.pitch * self.chroma_rows) as usize).next_multiple_of(1 << 16)
-    }
-
-    /// Motion vectors kept beside each picture, for all slots.
-    pub fn motion_bytes(&self, slots: usize) -> usize {
-        (self.width_mbs * 128).next_multiple_of(256) as usize * self.height_mbs.next_multiple_of(2) as usize * slots
-    }
-
-    pub fn history_bytes(&self) -> usize {
-        (self.width_mbs * 768).next_multiple_of(512) as usize
-    }
-}
 
 pub struct Input<'a> {
     pub sps: &'a Sps,
@@ -88,19 +44,20 @@ fn put(d: &mut [u8], at: usize, value: u32) {
 pub fn build(i: &Input) -> Vec<u8> {
     let (sps, pps, l) = (i.sps, i.pps, i.layout);
     let bias = if sps.pic_order_cnt_type == 0 { ORDER_BIAS } else { 0 };
+    let (width_mbs, height_mbs, pitch) = (l.width / 16, l.height / 16, l.pitch());
     let mut d = vec![0u8; SIZE];
     d[0x34..0x44].copy_from_slice(&END_OF_STREAM);
     d[0x44] = 1; // explicitEOSPresentFlag
     put(&mut d, 0x48, i.stream_bytes);
     put(&mut d, 0x4c, i.slices);
-    put(&mut d, 0x50, l.macroblock_history as u32);
+    put(&mut d, 0x50, l.macroblock_history_bytes() as u32);
     // The engine's own watchdog: without it a wedged decode never ends.
-    put(&mut d, 0x54, (l.width_mbs * l.height_mbs).max(8100).saturating_mul(10000));
+    put(&mut d, 0x54, (width_mbs * height_mbs).max(8100).saturating_mul(10000));
     put(&mut d, 0x58, u32::from(sps.log2_max_pic_order_cnt_lsb_minus4));
     put(&mut d, 0x5c, u32::from(sps.delta_pic_order_always_zero_flag));
     put(&mut d, 0x60, u32::from(sps.frame_mbs_only_flag));
-    put(&mut d, 0x64, l.width_mbs);
-    put(&mut d, 0x68, l.height_mbs);
+    put(&mut d, 0x64, width_mbs);
+    put(&mut d, 0x68, height_mbs);
     put(&mut d, 0x6c, 1); // tileFormat KBL, GOB height 2
     put(&mut d, 0x70, u32::from(pps.entropy_coding_mode_flag));
     put(&mut d, 0x74, u32::from(pps.bottom_field_pic_order_in_frame_present_flag));
@@ -109,11 +66,11 @@ pub fn build(i: &Input) -> Vec<u8> {
     put(&mut d, 0x80, u32::from(pps.deblocking_filter_control_present_flag));
     put(&mut d, 0x84, u32::from(pps.redundant_pic_cnt_present_flag));
     put(&mut d, 0x88, u32::from(pps.transform_8x8_mode_flag));
-    put(&mut d, 0x8c, l.pitch);
-    put(&mut d, 0x90, l.pitch);
+    put(&mut d, 0x8c, pitch);
+    put(&mut d, 0x90, pitch);
     // bottom field offsets, in 256-byte units
-    put(&mut d, 0x98, l.pitch * (l.height_mbs * 8).next_multiple_of(16) / 256);
-    put(&mut d, 0xa4, l.pitch * (l.height_mbs * 4).next_multiple_of(16) / 256);
+    put(&mut d, 0x98, pitch * (height_mbs * 8).next_multiple_of(16) / 256);
+    put(&mut d, 0xa4, pitch * (height_mbs * 4).next_multiple_of(16) / 256);
     put(&mut d, 0xac, (l.history_bytes() / 256) as u32);
     let five = |v: i8| u32::from(v as u8) & 0x1f;
     let flags = u32::from(sps.direct_8x8_inference_flag) << 1
@@ -160,7 +117,7 @@ pub fn build(i: &Input) -> Vec<u8> {
         }
     }
     // end of the histogram window; the rest of the display parameters stay zero
-    put(&mut d, 0x2ec, ((l.width_mbs * 16 - 1) & 0xfff) | ((l.height_mbs * 16 - 1) & 0xfff) << 12);
+    put(&mut d, 0x2ec, ((l.width - 1) & 0xfff) | ((l.height - 1) & 0xfff) << 12);
     d
 }
 
@@ -181,13 +138,5 @@ mod tests {
         let mut eight = ZIGZAG_8X8;
         eight.sort_unstable();
         assert!(eight.iter().enumerate().all(|(i, &v)| usize::from(v) == i));
-    }
-
-    #[test]
-    fn layout_of_small_and_full_hd() {
-        let l = Layout::new(11, 9);
-        assert_eq!((l.pitch, l.luma_rows, l.chroma_rows, l.picture_bytes()), (192, 192, 128, 1 << 16));
-        let l = Layout::new(120, 68);
-        assert_eq!((l.pitch, l.luma_rows, l.chroma_rows), (1920, 1088, 576));
     }
 }

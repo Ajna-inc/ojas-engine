@@ -184,11 +184,6 @@ pub trait Backend {
     fn upload(&self, v: &[f32]) -> Self::Buf;
     fn download(&self, b: &Self::Buf) -> Vec<f32>;
     fn len(&self, b: &Self::Buf) -> usize;
-    /// Wait for every primitive queued so far. A no-op for backends whose primitives
-    /// complete before they return; a device backend that batches its launches
-    /// (Metal) submits and waits here, and also before any `download`, so callers only
-    /// need it to bound how much work (and how many retained buffers) is in flight.
-    fn flush(&self) {}
 
     fn fill(&self, y: &Self::Buf, v: f32);
     /// y = a·x + b·y
@@ -274,78 +269,4 @@ pub trait Backend {
 
     #[allow(clippy::too_many_arguments)]
     fn adamw(&self, p: &Self::Buf, g: &Self::Buf, m: &Self::Buf, v: &Self::Buf, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, step: u32);
-
-    /// Give back memory a finished workload no longer needs (cached buffers, queued
-    /// work); a backend with nothing to give back does nothing.
-    fn trim(&self) {}
-
-    // ---------------------------------------------------------------- RL ---
-    // The defaults below run on the host (download, compute, upload) so every
-    // backend has them; CPU and Metal override with device versions.
-
-    /// y = x − log Σ exp(x) over each row of `cols` (the last axis), stable (row max subtracted).
-    fn log_softmax(&self, x: &Self::Buf, y: &Self::Buf, rows: usize, cols: usize) {
-        let xv = self.download(x);
-        let mut out = vec![0.0; rows * cols];
-        log_softmax_ref(&xv, &mut out, rows, cols);
-        put_host(self, y, &out, false);
-    }
-    /// dx (+)= dy − exp(y)·Σ dy per row (y = log_softmax(x) from the forward)
-    fn log_softmax_bwd(&self, y: &Self::Buf, dy: &Self::Buf, dx: &Self::Buf, rows: usize, cols: usize, accum: bool) {
-        let (yv, dv) = (self.download(y), self.download(dy));
-        let mut out = vec![0.0; rows * cols];
-        log_softmax_bwd_ref(&yv, &dv, &mut out, rows, cols);
-        put_host(self, dx, &out, accum);
-    }
-    /// idx[r] = argmax over row r of `cols` (the first on ties), as an f32 integer
-    fn argmax_last(&self, x: &Self::Buf, idx: &Self::Buf, rows: usize, cols: usize) {
-        let xv = self.download(x);
-        let mut out = vec![0.0; rows];
-        argmax_last_ref(&xv, &mut out, rows, cols);
-        put_host(self, idx, &out, false);
-    }
-}
-
-/// Write host values into an existing device buffer (`accum`: add into it).
-/// `fill` first so an `alloc_out` buffer's unspecified contents never leak through 0·NaN.
-fn put_host<B: Backend + ?Sized>(be: &B, y: &B::Buf, v: &[f32], accum: bool) {
-    let t = be.upload(v);
-    if !accum {
-        be.fill(y, 0.0);
-    }
-    be.axpby(&t, y, 1.0, 1.0);
-}
-
-pub fn log_softmax_ref(x: &[f32], y: &mut [f32], rows: usize, cols: usize) {
-    for r in 0..rows {
-        let xr = &x[r * cols..(r + 1) * cols];
-        let m = xr.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let lse = m + xr.iter().map(|v| (v - m).exp()).sum::<f32>().ln();
-        for c in 0..cols {
-            y[r * cols + c] = xr[c] - lse;
-        }
-    }
-}
-
-pub fn log_softmax_bwd_ref(y: &[f32], dy: &[f32], dx: &mut [f32], rows: usize, cols: usize) {
-    for r in 0..rows {
-        let s: f32 = dy[r * cols..(r + 1) * cols].iter().sum();
-        for c in 0..cols {
-            let i = r * cols + c;
-            dx[i] = dy[i] - y[i].exp() * s;
-        }
-    }
-}
-
-pub fn argmax_last_ref(x: &[f32], idx: &mut [f32], rows: usize, cols: usize) {
-    for r in 0..rows {
-        let xr = &x[r * cols..(r + 1) * cols];
-        let mut best = 0;
-        for c in 1..cols {
-            if xr[c] > xr[best] {
-                best = c;
-            }
-        }
-        idx[r] = best as f32;
-    }
 }

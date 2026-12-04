@@ -1,11 +1,9 @@
 //! The CPU reference backend: plain Rust, one loop per primitive, written for
-//! clarity, not speed (except `gemm`, which runs the packed, threaded kernels in
-//! [`crate::sgemm`]). Device backends are checked against it.
+//! clarity, not speed. Device backends are checked against it.
 
 use std::cell::RefCell;
 
 use crate::backend::{pad6, strides, Backend, Bcast, Binary, Gemm, Unary, Win, MAX_RANK};
-use crate::sgemm::{self, Mat};
 
 pub struct Cpu;
 
@@ -163,26 +161,18 @@ impl Backend for Cpu {
     fn binary(&self, op: Binary, a: &CpuBuf, b: &CpuBuf, y: &CpuBuf, bc: &Bcast) {
         let (a, b) = (a.borrow(), b.borrow());
         let mut y = y.borrow_mut();
-        // index math once per innermost run, then a strided inner loop
-        let (inner, ia, ib) = (bc.dims[MAX_RANK - 1].max(1), bc.sa[MAX_RANK - 1], bc.sb[MAX_RANK - 1]);
-        for (o, yr) in y[..bc.n].chunks_mut(inner).enumerate() {
-            let (oa, ob) = offsets(o * inner, bc);
-            for (j, yv) in yr.iter_mut().enumerate() {
-                *yv = binary_f(a[oa + j * ia], b[ob + j * ib], op);
-            }
+        for i in 0..bc.n {
+            let (oa, ob) = offsets(i, bc);
+            y[i] = binary_f(a[oa], b[ob], op);
         }
     }
 
     fn binary_grad(&self, op: Binary, which: u8, a: &CpuBuf, b: &CpuBuf, dy: &CpuBuf, t: &CpuBuf, bc: &Bcast) {
         let (a, b, dy) = (a.borrow(), b.borrow(), dy.borrow());
         let mut t = t.borrow_mut();
-        let (inner, ia, ib) = (bc.dims[MAX_RANK - 1].max(1), bc.sa[MAX_RANK - 1], bc.sb[MAX_RANK - 1]);
-        for (o, tr) in t[..bc.n].chunks_mut(inner).enumerate() {
-            let (oa, ob) = offsets(o * inner, bc);
-            let dr = &dy[o * inner..o * inner + tr.len()];
-            for (j, (tv, &d)) in tr.iter_mut().zip(dr).enumerate() {
-                *tv = d * binary_d(a[oa + j * ia], b[ob + j * ib], op, which);
-            }
+        for i in 0..bc.n {
+            let (oa, ob) = offsets(i, bc);
+            t[i] = dy[i] * binary_d(a[oa], b[ob], op, which);
         }
     }
 
@@ -197,9 +187,7 @@ impl Backend for Cpu {
         }
         // every full element adds into its target element, in full index order
         let mut acc = vec![0.0f32; g.len()];
-        let (inner, step) = (f[MAX_RANK - 1].max(1), if tg[MAX_RANK - 1] != 1 { ts[MAX_RANK - 1] } else { 0 });
-        for (blk, tr) in t.chunks(inner).enumerate() {
-            let i = blk * inner;
+        for (i, &v) in t.iter().enumerate() {
             let mut o = 0;
             for d in 0..MAX_RANK {
                 let c = i / fs[d] % f[d];
@@ -207,9 +195,7 @@ impl Backend for Cpu {
                     o += c * ts[d];
                 }
             }
-            for (j, &v) in tr.iter().enumerate() {
-                acc[o + j * step] += v;
-            }
+            acc[o] += v;
         }
         for (gi, a) in g.iter_mut().zip(acc) {
             *gi += a;
@@ -220,22 +206,15 @@ impl Backend for Cpu {
         let n: usize = dims.iter().product();
         let x = x.borrow();
         let mut y = y.borrow_mut();
-        let r = dims.len();
-        if n == 0 {
-            return;
-        }
-        let (inner, ix, iy) = if r == 0 { (1, 0, 0) } else { (dims[r - 1], xs[r - 1], ys[r - 1]) };
-        for blk in 0..n / inner {
-            let (mut rem, mut ox, mut oy) = (blk * inner, xoff, yoff);
-            for d in (0..r).rev() {
+        for i in 0..n {
+            let (mut rem, mut ox, mut oy) = (i, xoff, yoff);
+            for d in (0..dims.len()).rev() {
                 let c = rem % dims[d];
                 rem /= dims[d];
                 ox += c * xs[d];
                 oy += c * ys[d];
             }
-            for j in 0..inner {
-                put(&mut y, oy + j * iy, x[ox + j * ix], accum);
-            }
+            put(&mut y, oy, x[ox], accum);
         }
     }
 
@@ -244,10 +223,18 @@ impl Backend for Cpu {
         let mut c = c.borrow_mut();
         for z in 0..g.batch {
             let (ao, bo, co) = (g.oa + z * g.sa, g.ob + z * g.sb, g.oc + z * g.sc);
-            // op(A) [m, k] and op(B) [k, n] as strided views: a transpose swaps the strides
-            let am = if g.ta { Mat { data: &a, off: ao, rs: 1, cs: g.m } } else { Mat { data: &a, off: ao, rs: g.k, cs: 1 } };
-            let bm = if g.tb { Mat { data: &b, off: bo, rs: 1, cs: g.k } } else { Mat { data: &b, off: bo, rs: g.n, cs: 1 } };
-            sgemm::gemm(g.m, g.n, g.k, am, bm, g.alpha, g.beta, &mut c[co..co + g.m * g.n]);
+            for i in 0..g.m {
+                for j in 0..g.n {
+                    let mut s = 0.0f32;
+                    for kk in 0..g.k {
+                        let av = if g.ta { a[ao + kk * g.m + i] } else { a[ao + i * g.k + kk] };
+                        let bv = if g.tb { b[bo + j * g.k + kk] } else { b[bo + kk * g.n + j] };
+                        s += av * bv;
+                    }
+                    let o = co + i * g.n + j;
+                    c[o] = if g.beta == 0.0 { g.alpha * s } else { g.alpha * s + g.beta * c[o] };
+                }
+            }
         }
     }
 
@@ -652,26 +639,6 @@ impl Backend for Cpu {
                 dx[dst + j] += dy[bk * c + j];
             }
         }
-    }
-
-    fn log_softmax(&self, x: &CpuBuf, y: &CpuBuf, rows: usize, cols: usize) {
-        crate::backend::log_softmax_ref(&x.borrow(), &mut y.borrow_mut(), rows, cols);
-    }
-
-    fn log_softmax_bwd(&self, y: &CpuBuf, dy: &CpuBuf, dx: &CpuBuf, rows: usize, cols: usize, accum: bool) {
-        let (y, dy) = (y.borrow(), dy.borrow());
-        let mut dx = dx.borrow_mut();
-        for r in 0..rows {
-            let s: f32 = dy[r * cols..(r + 1) * cols].iter().sum();
-            for c in 0..cols {
-                let i = r * cols + c;
-                put(&mut dx, i, dy[i] - y[i].exp() * s, accum);
-            }
-        }
-    }
-
-    fn argmax_last(&self, x: &CpuBuf, idx: &CpuBuf, rows: usize, cols: usize) {
-        crate::backend::argmax_last_ref(&x.borrow(), &mut idx.borrow_mut(), rows, cols);
     }
 
     fn adamw(&self, p: &CpuBuf, g: &CpuBuf, m: &CpuBuf, v: &CpuBuf, lr: f32, b1: f32, b2: f32, eps: f32, wd: f32, step: u32) {
