@@ -623,7 +623,7 @@ mod gate {
             plates: match &a.finder {
                 Some(f) => Some((
                     rt.detector(f, DetectorCfg { conf: cfg.plate.plate_conf, iou: cfg.plate.iou, ..Default::default() })?,
-                    rt.plate_ocr(a.reader.as_deref().unwrap(), a.dict.as_deref().unwrap(), OcrCfg { height: cfg.reader_height, width: cfg.reader_width, norm: cfg.plate.ocr_norm, bgr: cfg.plate.ocr_bgr, top_k: 0 })?,
+                    rt.plate_ocr(a.reader.as_deref().unwrap(), a.dict.as_deref().unwrap(), OcrCfg { height: cfg.reader_height, width: cfg.reader_width, norm: cfg.plate.ocr_norm, bgr: cfg.plate.ocr_bgr })?,
                 )),
                 None => None,
             },

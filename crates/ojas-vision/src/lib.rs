@@ -33,6 +33,9 @@ pub mod gpu_pre;
 pub mod pipeline;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod person;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub mod joined;
+pub mod geom;
 pub mod import;
 pub mod ir;
 pub mod model;
@@ -515,6 +518,15 @@ impl Detector {
         }
         self.scratch = scratch;
         Ok(out)
+    }
+
+    /// Detect on frames that are already in the GPU's memory, such as a video decoder's, with
+    /// no copy to the host and back. GPU detectors only; the frames must be of the same
+    /// device and stay valid until this returns. Dense and DETR heads alike.
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    pub fn run_device(&mut self, frames: &[gpu_pre::DevFrame]) -> Result<Vec<Vec<Detection>>> {
+        let g = self.gpu.as_mut().context("this detector runs on the CPU: it has no device frames")?;
+        g.run_device(frames)
     }
 
     /// Median wall time per forward at batch 1 (letterbox excluded).
