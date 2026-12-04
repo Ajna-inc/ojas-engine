@@ -1,7 +1,7 @@
 //! CudaGpu — the CUDA implementation of ojas_core::{Device, KernelRuntime}.
 //!
 //! It runs on one of two drivers, chosen once per process by `OJAS_CUDA_DRIVER`: `cuda` (the
-//! default) is libcuda; `own` (Linux, sm_86) is Ojas's own driver ([`crate::own`]), under which
+//! default) is libcuda; `own` (Linux; sm_86, sm_120 untried) is Ojas's own driver ([`crate::own`]), under which
 //! libcuda is never loaded and what that driver cannot do yet is an error.
 //!
 //! The libcuda driver is built on cudarc with the "dynamic-loading" feature: the crate compiles on any
@@ -13,8 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_core::overlap::{conflict, Region, Span};
-use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use ojas_core::overlap::Span;
 #[cfg(target_os = "linux")]
 use crate::own::{OwnBuf, OwnEvent, OwnGpu, OwnHost, OwnPipeline, OwnRecorded};
 use cudarc::driver::{
@@ -174,55 +173,6 @@ struct Libcuda {
     ordinal: usize,
     /// NVRTC include dirs (the PRELUDE needs `cuda_fp16.h`).
     include_paths: Vec<String>,
-    /// `OJAS_GRAPH_BRANCHES=n` (2 to 8; 4 when unset, 0 or 1 turn it off; the bytes do not depend on it once the
-    /// conv variants are fixed, `OJAS_TUNE_PICKS`): a recording runs independent launches on up to `n`
-    /// streams, so the graph has parallel branches. 0: one stream.
-    width: usize,
-    /// the extra streams, made once
-    side: Mutex<Vec<Arc<CudaStream>>>,
-    /// the stream launches go to now: 0 the device's, `k` the `k`th extra one
-    active: AtomicUsize,
-    /// while recording with branches
-    branch: Mutex<Option<BranchRec>>,
-}
-
-/// What a recording with branches knows: for each launch its regions, stream and the event
-/// that follows it, so a later launch that touches the same bytes waits for it.
-struct BranchRec {
-    main: Arc<CudaStream>,
-    side: Vec<Arc<CudaStream>>,
-    /// extra streams that have joined the recording (waited for `fork`)
-    joined: Vec<bool>,
-    fork: cudarc::driver::CudaEvent,
-    steps: Vec<BranchStep>,
-    /// per stream (0 the device's): the newest launch on it
-    last_on: Vec<Option<usize>>,
-    /// the launch whose event is not recorded yet
-    open: Option<usize>,
-    /// the newest launch of which nothing was declared: everything after waits for it
-    barrier: Option<usize>,
-}
-
-struct BranchStep {
-    regions: Option<Vec<Region>>,
-    stream: usize,
-    event: Option<cudarc::driver::CudaEvent>,
-}
-
-impl BranchRec {
-    fn stream(&self, k: usize) -> &Arc<CudaStream> {
-        if k == 0 { &self.main } else { &self.side[k - 1] }
-    }
-
-    /// Record the event that follows the launch last placed.
-    fn close(&mut self) -> Result<()> {
-        if let Some(i) = self.open.take() {
-            let ev = self.stream(self.steps[i].stream).record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
-                .map_err(|e| anyhow!("cuda event record: {e:?}"))?;
-            self.steps[i].event = Some(ev);
-        }
-        Ok(())
-    }
 }
 
 /// NVRTC has no default search path. OJAS_CUDA_INCLUDE (':'-separated)
@@ -292,12 +242,7 @@ impl CudaGpu {
         let imp = match driver()? {
             Driver::Cuda => Imp::Cuda(Libcuda::new(ordinal)?),
             #[cfg(target_os = "linux")]
-            Driver::Own => {
-                if let Ok(arch) = std::env::var("OJAS_CUDA_ARCH") {
-                    ensure!(arch == "sm_86", "OJAS_CUDA_ARCH={arch}: Ojas's own driver runs sm_86 only");
-                }
-                Imp::Own(OwnGpu::new(ordinal, include_paths())?)
-            }
+            Driver::Own => Imp::Own(OwnGpu::new(ordinal, include_paths())?),
         };
         let caps = Caps {
             tier: Tier::A,
@@ -357,9 +302,7 @@ impl Libcuda {
                 Box::leak(format!("sm_{major}{minor}").into_boxed_str())
             }
         };
-        Ok(Libcuda { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), arch, include_paths: include_paths(), ordinal,
-            width: std::env::var("OJAS_GRAPH_BRANCHES").ok().and_then(|v| v.parse::<usize>().ok()).map_or(4, |w| if (2..=8).contains(&w) { w } else { 0 }),
-            side: Mutex::new(Vec::new()), active: AtomicUsize::new(0), branch: Mutex::new(None) })
+        Ok(Libcuda { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), arch, include_paths: include_paths(), ordinal })
     }
 
     /// Compile (NVRTC) and load `source`, once per process per device: every CudaGpu on the
@@ -466,131 +409,6 @@ impl Libcuda {
         module.load_function(entry).with_context(|| format!("entry '{entry}' not in module"))
     }
 
-    /// The stream launches go to.
-    fn cur(&self) -> Arc<CudaStream> {
-        match self.active.load(AtomicOrdering::Relaxed) {
-            0 => self.stream.clone(),
-            k => self.side.lock().unwrap()[k - 1].clone(),
-        }
-    }
-
-    /// Make the extra streams (before recording starts).
-    fn branches_prepare(&self) -> Result<()> {
-        if self.width < 2 {
-            return Ok(());
-        }
-        let mut side = self.side.lock().unwrap();
-        while side.len() < self.width - 1 {
-            side.push(self.stream.fork().map_err(|e| anyhow!("cuda fork stream: {e:?}"))?);
-        }
-        Ok(())
-    }
-
-    /// Recording has begun on the device's stream.
-    fn branches_start(&self) -> Result<()> {
-        if self.width < 2 {
-            return Ok(());
-        }
-        let side = self.side.lock().unwrap().clone();
-        let fork = self.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)).map_err(|e| anyhow!("cuda event record: {e:?}"))?;
-        let n = side.len() + 1;
-        *self.branch.lock().unwrap() = Some(BranchRec {
-            main: self.stream.clone(), joined: vec![false; side.len()], side, fork, steps: Vec::new(), last_on: vec![None; n], open: None, barrier: None,
-        });
-        Ok(())
-    }
-
-    /// Recording ends: everything on the extra streams is waited for by the device's stream.
-    fn branches_finish(&self) -> Result<()> {
-        self.active.store(0, AtomicOrdering::Relaxed);
-        let Some(mut b) = self.branch.lock().unwrap().take() else { return Ok(()) };
-        b.close()?;
-        for k in 1..=b.side.len() {
-            if b.joined[k - 1] {
-                let ev = b.side[k - 1].record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DISABLE_TIMING)).map_err(|e| anyhow!("cuda event record: {e:?}"))?;
-                self.stream.wait(&ev).map_err(|e| anyhow!("cuda stream wait: {e:?}"))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The next launches touch `spans` (`None`: not known): put them on a stream where they run
-    /// beside the launches they do not conflict with, after those they do.
-    fn branches_declare(&self, spans: Option<&[Span<'_, CuBuf>]>) -> Result<()> {
-        let mut guard = self.branch.lock().unwrap();
-        let Some(b) = guard.as_mut() else { return Ok(()) };
-        b.close()?;
-        let regions = match spans {
-            None => None,
-            Some(spans) => Some(spans.iter().map(|s| {
-                let at = self.device_ptr(s.buf.cuda()?) + s.start;
-                Ok(Region { start: at, end: at + s.len, lanes: s.lanes, write: s.write })
-            }).collect::<Result<Vec<_>>>()?),
-        };
-        let i = b.steps.len();
-        let n = b.last_on.len();
-        // the newest launch each stream holds that this one must follow
-        let mut dep: Vec<Option<usize>> = vec![None; n];
-        let mut note = |dep: &mut Vec<Option<usize>>, steps: &[BranchStep], j: usize| {
-            let s = steps[j].stream;
-            dep[s] = Some(dep[s].map_or(j, |d| d.max(j)));
-        };
-        match &regions {
-            None => {
-                for s in 0..n {
-                    if let Some(j) = b.last_on[s] {
-                        note(&mut dep, &b.steps, j);
-                    }
-                }
-            }
-            Some(r) => {
-                if let Some(f) = b.barrier {
-                    note(&mut dep, &b.steps, f);
-                }
-                for j in b.barrier.map_or(0, |f| f + 1)..i {
-                    let hit = match &b.steps[j].regions {
-                        None => true,
-                        Some(o) => conflict(r, o),
-                    };
-                    if hit {
-                        note(&mut dep, &b.steps, j);
-                    }
-                }
-            }
-        }
-        let s = if regions.is_none() {
-            0
-        } else {
-            // on the stream of the newest launch it follows if that is still the newest there
-            let newest = dep.iter().enumerate().filter_map(|(s, d)| d.map(|j| (j, s))).max();
-            match newest {
-                Some((j, s)) if b.last_on[s] == Some(j) => s,
-                _ => (0..n).min_by_key(|&s| b.last_on[s].map_or(-1i64, |j| j as i64)).unwrap(),
-            }
-        };
-        let stream = b.stream(s).clone();
-        if s > 0 && !b.joined[s - 1] {
-            stream.wait(&b.fork).map_err(|e| anyhow!("cuda stream wait: {e:?}"))?;
-            b.joined[s - 1] = true;
-        }
-        for t in 0..n {
-            if t != s {
-                if let Some(j) = dep[t] {
-                    let ev = b.steps[j].event.as_ref().expect("an earlier launch has its event");
-                    stream.wait(ev).map_err(|e| anyhow!("cuda stream wait: {e:?}"))?;
-                }
-            }
-        }
-        if regions.is_none() {
-            b.barrier = Some(i);
-        }
-        b.steps.push(BranchStep { regions, stream: s, event: None });
-        b.last_on[s] = Some(i);
-        b.open = Some(i);
-        self.active.store(s, AtomicOrdering::Relaxed);
-        Ok(())
-    }
-
     fn device_ptr(&self, bytes: &CudaSlice<u8>) -> u64 {
         use cudarc::driver::DevicePtr;
         let (p, _sync) = bytes.device_ptr(&self.stream);
@@ -620,8 +438,7 @@ impl Libcuda {
             block_dim: (block[0], block[1], block[2]),
             shared_mem_bytes: shared_bytes,
         };
-        let stream = self.cur();
-        let mut lb = stream.launch_builder(f);
+        let mut lb = self.stream.launch_builder(f);
         for v in &views {
             lb.arg(v);
         }
@@ -677,7 +494,7 @@ impl CudaGpu {
     /// `OJAS_OWN_OVERLAP` set.
     pub fn declares(&self) -> bool {
         match &self.imp {
-            Imp::Cuda(c) => c.width >= 2,
+            Imp::Cuda(_) => false,
             #[cfg(target_os = "linux")]
             Imp::Own(g) => g.declares(),
         }
@@ -688,7 +505,10 @@ impl CudaGpu {
     /// Every byte a launch touches must be in a span, or results may be wrong.
     pub fn declare(&self, spans: Option<&[Span<'_, CuBuf>]>) -> Result<()> {
         match &self.imp {
-            Imp::Cuda(c) => c.branches_declare(spans),
+            Imp::Cuda(_) => {
+                let _ = spans;
+                Ok(())
+            }
             #[cfg(target_os = "linux")]
             Imp::Own(g) => {
                 let own = spans.map(|spans| {
@@ -704,7 +524,7 @@ impl CudaGpu {
         if len == 0 { return Ok(()); }
         match &self.imp {
             Imp::Cuda(c) => {
-                let rc = unsafe { cudarc::driver::sys::cuMemsetD8Async(c.device_ptr(buf.cuda()?) + off as u64, 0, len, c.cur().cu_stream()) };
+                let rc = unsafe { cudarc::driver::sys::cuMemsetD8Async(c.device_ptr(buf.cuda()?) + off as u64, 0, len, c.stream.cu_stream()) };
                 ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemsetD8Async: {rc:?}");
                 Ok(())
             }
@@ -1312,17 +1132,10 @@ impl CudaGpu {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
         match &self.imp {
             Imp::Cuda(c) => {
-                c.branches_prepare()?;
                 c.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).map_err(|e| anyhow!("begin capture: {e:?}"))?;
-                let started = c.branches_start();
-                let r = match started {
-                    Ok(()) => f(&CuEnc(Some(c.stream.clone()))),
-                    Err(e) => Err(e),
-                };
-                let finished = c.branches_finish();
+                let r = f(&CuEnc(Some(c.stream.clone())));
                 let g = c.stream.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
                 r?;
-                finished?;
                 Ok(g.map_err(|e| anyhow!("end capture: {e:?}"))?.map(|g| Recorded(Graph::Cuda(g))))
             }
             #[cfg(target_os = "linux")]

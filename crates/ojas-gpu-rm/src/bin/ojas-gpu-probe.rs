@@ -12,9 +12,12 @@ fn main() -> anyhow::Result<()> {
         println!("  TPC count (raw)   {}", g.shader_pipe_sub_count);
         println!("  VRAM              {} MiB, {} MiB free", g.vram_kb / 1024, g.vram_free_kb / 1024);
         println!("  L2                {} KiB", g.l2_bytes / 1024);
-        let has = |c: u32| if g.classes.contains(&c) { "yes" } else { "NO" };
-        for (label, class) in [("compute 0xc7c0", 0xc7c0), ("GPFIFO 0xc56f", 0xc56f), ("copy 0xc7b5", 0xc7b5), ("copy 0xc6b5", 0xc6b5), ("doorbell 0xc461", 0xc461), ("doorbell 0xc361", 0xc361), ("video dec 0xc7b0", 0xc7b0)] {
-            println!("  {label:<17} {}", has(class));
+        println!("  SM version        {:#x}", g.sm_version);
+        match ojas_gpu_rm::arch::Classes::select(&g.classes, None) {
+            Ok(c) => println!("  driven as         {:?}: GPFIFO {:#x}, doorbell {:#x}, compute {:#x}, copy {:#x}, video {}{}", c.generation, c.gpfifo, c.usermode, c.compute, c.copy,
+                              c.video.map_or("none".into(), |v| format!("{v:#x}")),
+                              if g.sm_version == c.generation.sm_version() { "" } else { " (BUT the SM version is not the one expected)" }),
+            Err(e) => println!("  driven as         nothing: {e}"),
         }
         println!("  engine types      {}", g.engines.iter().map(|e| format!("{e:x}")).collect::<Vec<_>>().join(" "));
         for (instance, caps) in &g.decoders {

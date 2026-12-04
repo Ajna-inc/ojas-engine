@@ -35,6 +35,15 @@ pub const AMPERE_CHANNEL_GPFIFO_A: u32 = 0xc56f;
 pub const AMPERE_DMA_COPY_B: u32 = 0xc7b5;
 pub const AMPERE_COMPUTE_B: u32 = 0xc7c0;
 pub const NVC7B0_VIDEO_DECODER: u32 = 0xc7b0;
+// Blackwell (GB20x): clc661.h, clc96f.h, clca6f.h, clcab5.h, clcec0.h, clcfb0.h
+pub const HOPPER_USERMODE_A: u32 = 0xc661;
+pub const BLACKWELL_CHANNEL_GPFIFO_A: u32 = 0xc96f;
+pub const BLACKWELL_CHANNEL_GPFIFO_B: u32 = 0xca6f;
+pub const BLACKWELL_DMA_COPY_B: u32 = 0xcab5;
+pub const BLACKWELL_COMPUTE_B: u32 = 0xcec0;
+pub const NVCFB0_VIDEO_DECODER: u32 = 0xcfb0;
+/// `NV_CTXSHARE_ALLOCATION_FLAGS_SUBCONTEXT_ASYNC`
+pub const CONTEXT_SHARE_SUBCONTEXT_ASYNC: u32 = 1;
 
 // methods every engine has, and the host's semaphore: clc56f.h
 pub const SET_OBJECT: u32 = 0x0;
@@ -42,6 +51,8 @@ pub const HOST_SEM_ADDR_LO: u32 = 0x5c;
 pub const HOST_SEM_RELEASE: u32 = 1;
 pub const HOST_SEM_WAIT_IDLE: u32 = 1 << 20;
 pub const HOST_SEM_64BIT: u32 = 1 << 24;
+/// With a release: 16 bytes are written, the payload and then the GPU's time in nanoseconds.
+pub const HOST_SEM_TIMESTAMP: u32 = 1 << 25;
 
 // compute engine: clc6c0.h
 pub const C_SHARED_MEMORY_WINDOW_A: u32 = 0x2a0;

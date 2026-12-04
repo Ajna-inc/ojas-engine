@@ -2,6 +2,7 @@
 //! video memory and pinned host pages mapped into it, and CPU views of video memory through
 //! BAR1. Every buffer is unmapped and freed on drop.
 
+use crate::arch::Classes;
 use crate::rm::{ioctl, Client};
 use crate::sys::*;
 use anyhow::{ensure, Context, Result};
@@ -22,6 +23,8 @@ pub struct Gpu {
     pub(crate) subdevice: u32,
     virtual_memory: u32,
     pub(crate) vaspace: u32,
+    /// What this GPU's channels are made of.
+    classes: Classes,
     /// Handles for the objects whose handle the caller chooses (host pages), well below the
     /// range RM picks its own from.
     next_handle: Cell<u32>,
@@ -38,11 +41,17 @@ impl Gpu {
         let mut da = DeviceAlloc { device_id: id.device_instance, client_share: rm.handle(), ..Default::default() };
         let device = rm.alloc(rm.handle(), NV01_DEVICE_0, &mut da)?;
         let subdevice = rm.alloc(device, NV20_SUBDEVICE_0, &mut SubdeviceAlloc { subdevice_id: id.subdevice_instance })?;
+        let mut listed = ClassList { num: 0, classes: [0; 200] };
+        rm.control(device, GPU_GET_CLASSLIST_V2, &mut listed)?;
+        let classes = Classes::select_from_env(&listed.classes[..(listed.num as usize).min(listed.classes.len())])?;
         // RM keeps the page tables: no external owner, no replayable faults.
         let vaspace = rm.alloc(device, FERMI_VASPACE_A, &mut VaSpaceAlloc { size: 1 << 40, ..Default::default() })?;
         let virtual_memory = rm.alloc(device, NV01_MEMORY_VIRTUAL, &mut VirtualAlloc { vaspace, ..Default::default() })?;
-        Ok(Gpu { dev, minor: card.minor_number, device, subdevice, virtual_memory, vaspace, next_handle: Cell::new(0x1000), rm })
+        Ok(Gpu { dev, minor: card.minor_number, device, subdevice, virtual_memory, vaspace, classes, next_handle: Cell::new(0x1000), rm })
     }
+
+    /// The classes this GPU's channels are made of, and so its generation.
+    pub fn classes(&self) -> Classes { self.classes }
 
     /// (maximum TPCs, SMs per TPC, warps per SM, SM version) of the GPU.
     pub(crate) fn shader_layout(&self) -> Result<(u32, u32, u32, u32)> {

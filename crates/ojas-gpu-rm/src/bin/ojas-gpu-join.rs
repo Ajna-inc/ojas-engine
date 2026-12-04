@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     let module = compute.load(&gpu, Cubin::parse(INC)?)?;
     let at: Vec<Arg> = buffers.iter().map(|b| Arg::Ptr(b.gpu_address())).collect();
     let args = [[at[0], at[2]], [at[1], at[3]], [at[2], at[4]], [at[3], at[5]]];
-    let nodes: Vec<Node> = args.iter().map(|a| Node::Kernel(Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: a })).collect();
+    let nodes: Vec<Node> = args.iter().map(|a| Node::Kernel(Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: a, dynamic_shared: 0 })).collect();
     let mut nodes = nodes;
     nodes.truncate(2 + waiters);
     let mut waits = vec![vec![], vec![], vec![0, 1], vec![0, 1]];

@@ -45,8 +45,11 @@ impl Client {
         let mut v = ApiVersion { cmd: NV_RM_API_VERSION_CMD_QUERY, reply: 0, version: [0; 64] };
         ioctl(&ctl, NV_ESC_CHECK_VERSION_STR, &mut v)?;
         let version = c_str(&v.version);
+        // `OJAS_GPU_RM_DRIVER=<version>` accepts one other version on the caller's word: the
+        // ioctl layouts are not checked against it.
+        let accepted = std::env::var("OJAS_GPU_RM_DRIVER").is_ok_and(|v| v == version);
         ensure!(
-            DRIVER_VERSIONS.contains(&version.as_str()),
+            accepted || DRIVER_VERSIONS.contains(&version.as_str()),
             "driver {version} is not supported (layouts are for {DRIVER_VERSIONS:?})"
         );
         let mut a = RmAlloc { root: 0, parent: 0, object: 0, class: NV01_ROOT_CLIENT, params: 0, params_size: 0, status: 0 };

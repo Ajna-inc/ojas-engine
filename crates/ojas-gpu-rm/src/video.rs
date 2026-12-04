@@ -52,6 +52,58 @@ struct Buffers<'g> {
     out: HostBuffer<'g>,
 }
 
+/// Where a frame's buffers are in the GPU's address space.
+struct Addresses {
+    setup: u64,
+    stream: u64,
+    pictures: Vec<u64>,
+    motion: u64,
+    /// As `Buffers::work`.
+    work: Vec<u64>,
+}
+
+/// The decoder methods of one frame.
+fn frame_methods(p: &Picture, a: &Addresses) -> Result<Vec<(u32, u32)>> {
+    let base = a.setup;
+    let application = match p.layout.codec {
+        Codec::H264 => h264::APPLICATION_ID,
+        Codec::H265 => h265::APPLICATION_ID,
+    };
+    let mut methods = vec![
+        (SET_APPLICATION_ID, application),
+        (SET_CONTROL_PARAMS, p.control),
+        (SET_DRV_PIC_SETUP_OFFSET, page(base)?),
+        (SET_IN_BUF_BASE_OFFSET, page(a.stream)?),
+    ];
+    let current = usize::from(p.slot);
+    for slot in 0..SLOTS {
+        // slots holding nothing this frame refers to name the frame itself
+        let picture = a.pictures[if p.referenced[slot] { slot } else { current }];
+        methods.push((SET_PICTURE_LUMA_OFFSET0 + 4 * slot as u32, page(picture)?));
+        methods.push((SET_PICTURE_CHROMA_OFFSET0 + 4 * slot as u32, page(picture + p.layout.chroma_offset() as u64)?));
+    }
+    methods.extend([
+        (SET_COLOC_DATA_OFFSET, page(a.motion)?),
+        (SET_NVDEC_STATUS_OFFSET, page(base + STATUS as u64)?),
+        (SET_PICTURE_INDEX, p.index),
+    ]);
+    match p.layout.codec {
+        Codec::H264 => methods.extend([
+            (SET_SLICE_OFFSETS_BUF_OFFSET, page(base + H264_SLICE_OFFSETS as u64)?),
+            (H264_SET_MBHIST_BUF_OFFSET, page(a.work[0])?),
+            (SET_HISTORY_OFFSET, page(a.work[1])?),
+        ]),
+        Codec::H265 => methods.extend([
+            (HEVC_SET_SCALING_LIST_OFFSET, page(base + H265_SCALING_LIST as u64)?),
+            (HEVC_SET_TILE_SIZES_OFFSET, page(base + H265_TILE_SIZES as u64)?),
+            (HEVC_SET_FILTER_BUFFER_OFFSET, page(a.work[0])?),
+            (HEVC_SET_INTRA_TOP_BUF_OFFSET, page(a.work[0] + p.layout.filter().intra_top as u64)?),
+        ]),
+    }
+    methods.push((EXECUTE, 0));
+    Ok(methods)
+}
+
 pub struct Video<'g> {
     gpu: &'g Gpu,
     // the channels go before the buffers their commands name
@@ -127,43 +179,14 @@ impl<'g> Video<'g> {
         // so that a status the engine never wrote cannot pass for success
         setup[STATUS..STATUS + 32].fill(0xff);
 
-        let base = b.setup.gpu_address();
-        let application = match p.layout.codec {
-            Codec::H264 => h264::APPLICATION_ID,
-            Codec::H265 => h265::APPLICATION_ID,
+        let addresses = Addresses {
+            setup: b.setup.gpu_address(),
+            stream: stream.gpu_address(),
+            pictures: b.pictures.iter().map(VramBuffer::gpu_address).collect(),
+            motion: b.motion.gpu_address(),
+            work: b.work.iter().map(VramBuffer::gpu_address).collect(),
         };
-        let mut methods = vec![
-            (SET_APPLICATION_ID, application),
-            (SET_CONTROL_PARAMS, p.control),
-            (SET_DRV_PIC_SETUP_OFFSET, page(base)?),
-            (SET_IN_BUF_BASE_OFFSET, page(stream.gpu_address())?),
-        ];
-        let current = usize::from(p.slot);
-        for slot in 0..SLOTS {
-            // slots holding nothing this frame refers to name the frame itself
-            let picture = b.pictures[if p.referenced[slot] { slot } else { current }].gpu_address();
-            methods.push((SET_PICTURE_LUMA_OFFSET0 + 4 * slot as u32, page(picture)?));
-            methods.push((SET_PICTURE_CHROMA_OFFSET0 + 4 * slot as u32, page(picture + p.layout.chroma_offset() as u64)?));
-        }
-        methods.extend([
-            (SET_COLOC_DATA_OFFSET, page(b.motion.gpu_address())?),
-            (SET_NVDEC_STATUS_OFFSET, page(base + STATUS as u64)?),
-            (SET_PICTURE_INDEX, p.index),
-        ]);
-        match p.layout.codec {
-            Codec::H264 => methods.extend([
-                (SET_SLICE_OFFSETS_BUF_OFFSET, page(base + H264_SLICE_OFFSETS as u64)?),
-                (H264_SET_MBHIST_BUF_OFFSET, page(b.work[0].gpu_address())?),
-                (SET_HISTORY_OFFSET, page(b.work[1].gpu_address())?),
-            ]),
-            Codec::H265 => methods.extend([
-                (HEVC_SET_SCALING_LIST_OFFSET, page(base + H265_SCALING_LIST as u64)?),
-                (HEVC_SET_TILE_SIZES_OFFSET, page(base + H265_TILE_SIZES as u64)?),
-                (HEVC_SET_FILTER_BUFFER_OFFSET, page(b.work[0].gpu_address())?),
-                (HEVC_SET_INTRA_TOP_BUF_OFFSET, page(b.work[0].gpu_address() + p.layout.filter().intra_top as u64)?),
-            ]),
-        }
-        methods.push((EXECUTE, 0));
+        let methods = frame_methods(p, &addresses)?;
         // SAFETY: the buffers are live, sized from the frame's layout by `buffers`, and the
         // channel waits for the engine before they can change.
         unsafe { self.video.run(&methods)? };
@@ -190,5 +213,44 @@ impl<'g> Video<'g> {
         tiled::rows(luma, pitch, left, top, width, height, &mut nv12);
         tiled::rows(chroma, pitch, left, top / 2, width, height / 2, &mut nv12);
         Ok(nv12)
+    }
+}
+
+/// The Ampere decoder's methods, pinned: recorded before a second GPU generation was added.
+#[cfg(test)]
+mod ampere_pins {
+    use super::*;
+
+    fn methods(codec: Codec) -> Vec<(u32, u32)> {
+        let layout = Layout { codec, width: 1920, height: 1088, slots: 3 };
+        let mut referenced = [false; SLOTS];
+        (referenced[0], referenced[2]) = (true, true);
+        let p = Picture { stream: Vec::new(), setup: Vec::new(), control: 0x52053, layout, slot: 1, referenced, index: 5, crop: [0, 0, 1920, 1080], display: (0, 0), reorder: 0, shown: true, key: false };
+        let a = Addresses { setup: 0x1_0000_0000, stream: 0x1_0010_0000, pictures: vec![0x2_0000_0000, 0x2_0040_0000, 0x2_0080_0000], motion: 0x3_0000_0000, work: vec![0x4_0000_0000, 0x4_1000_0000] };
+        frame_methods(&p, &a).unwrap()
+    }
+
+    #[test]
+    fn frames_of_both_codecs() {
+        assert_eq!(methods(Codec::H264), [
+            (0x200, 0x3), (0x400, 0x52053), (0x404, 0x1000000), (0x408, 0x1001000), (0x430, 0x2000000), (0x474, 0x2001fe0), (0x434, 0x2004000),
+            (0x478, 0x2005fe0), (0x438, 0x2008000), (0x47c, 0x2009fe0), (0x43c, 0x2004000), (0x480, 0x2005fe0), (0x440, 0x2004000),
+            (0x484, 0x2005fe0), (0x444, 0x2004000), (0x488, 0x2005fe0), (0x448, 0x2004000), (0x48c, 0x2005fe0), (0x44c, 0x2004000),
+            (0x490, 0x2005fe0), (0x450, 0x2004000), (0x494, 0x2005fe0), (0x454, 0x2004000), (0x498, 0x2005fe0), (0x458, 0x2004000),
+            (0x49c, 0x2005fe0), (0x45c, 0x2004000), (0x4a0, 0x2005fe0), (0x460, 0x2004000), (0x4a4, 0x2005fe0), (0x464, 0x2004000),
+            (0x4a8, 0x2005fe0), (0x468, 0x2004000), (0x4ac, 0x2005fe0), (0x46c, 0x2004000), (0x4b0, 0x2005fe0), (0x470, 0x2004000),
+            (0x4b4, 0x2005fe0), (0x414, 0x3000000), (0x424, 0x100000d), (0x40c, 0x5), (0x410, 0x1000003), (0x500, 0x4000000), (0x418, 0x4100000),
+            (0x300, 0x0),
+        ]);
+        assert_eq!(methods(Codec::H265), [
+            (0x200, 0x7), (0x400, 0x52053), (0x404, 0x1000000), (0x408, 0x1001000), (0x430, 0x2000000), (0x474, 0x2001fe0), (0x434, 0x2004000),
+            (0x478, 0x2005fe0), (0x438, 0x2008000), (0x47c, 0x2009fe0), (0x43c, 0x2004000), (0x480, 0x2005fe0), (0x440, 0x2004000),
+            (0x484, 0x2005fe0), (0x444, 0x2004000), (0x488, 0x2005fe0), (0x448, 0x2004000), (0x48c, 0x2005fe0), (0x44c, 0x2004000),
+            (0x490, 0x2005fe0), (0x450, 0x2004000), (0x494, 0x2005fe0), (0x454, 0x2004000), (0x498, 0x2005fe0), (0x458, 0x2004000),
+            (0x49c, 0x2005fe0), (0x45c, 0x2004000), (0x4a0, 0x2005fe0), (0x460, 0x2004000), (0x4a4, 0x2005fe0), (0x464, 0x2004000),
+            (0x4a8, 0x2005fe0), (0x468, 0x2004000), (0x4ac, 0x2005fe0), (0x46c, 0x2004000), (0x4b0, 0x2005fe0), (0x470, 0x2004000),
+            (0x4b4, 0x2005fe0), (0x414, 0x3000000), (0x424, 0x100000d), (0x40c, 0x5), (0x580, 0x1000002), (0x584, 0x1000006), (0x588, 0x4000000),
+            (0x4c8, 0x4007e92), (0x300, 0x0),
+        ]);
     }
 }

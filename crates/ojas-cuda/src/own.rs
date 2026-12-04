@@ -1,4 +1,5 @@
-//! `CudaGpu` on Ojas's own driver (`ojas-gpu-rm`, `OJAS_CUDA_DRIVER=own`, Linux, sm_86): memory
+//! `CudaGpu` on Ojas's own driver (`ojas-gpu-rm`, `OJAS_CUDA_DRIVER=own`, Linux; sm_86, and
+//! sm_120 untried on hardware): memory
 //! from the Resource Manager, copies on a copy channel, kernels from NVRTC cubins on a compute
 //! channel. libcuda is not used.
 //!
@@ -87,15 +88,18 @@ impl Overlap {
     }
 }
 
-/// The architecture the loader and the launch records are written for.
-const ARCH: &str = "sm_86";
-
 fn lock<T>(m: &Mutex<T>) -> Result<MutexGuard<'_, T>> {
     m.lock().map_err(|_| anyhow!("the own driver was left in an unknown state by an earlier panic"))
 }
 
 /// Number of GPUs the Resource Manager lists. Opens none of them.
 pub(crate) fn device_count() -> Result<usize> { ojas_gpu_rm::card_count() }
+
+/// Kernels are compiled for the card's own architecture; `OJAS_CUDA_ARCH` may only repeat it.
+fn check_arch(asked: Option<&str>, arch: &str) -> Result<()> {
+    ensure!(asked.is_none_or(|a| a == arch), "OJAS_CUDA_ARCH={}: this card runs {arch} under Ojas's own driver", asked.unwrap_or_default());
+    Ok(())
+}
 
 // ------------------------------------------------------------------ memory
 
@@ -640,6 +644,8 @@ fn stage_and_send(stage: &mut [u8], data: &[u8], threads: usize, mut send: impl 
 
 struct Core {
     ordinal: usize,
+    /// What kernels are compiled for.
+    arch: &'static str,
     state: Mutex<State>,
     props: OnceLock<DeviceProps>,
 }
@@ -659,7 +665,8 @@ impl Core {
         zeros.as_mut_slice().fill(0);
         let copies = Copies { channel: CopyChannel::new(gpu)?, stage: gpu.alloc_host(STAGE)?, zeros };
         let state = State { gpu, copies, kernels: Kernels::default(), gathered: Vec::new(), stamps: Vec::new(), slots: Slots::default(), dead: Vec::new(), pool: None, broken: None };
-        let core = Arc::new(Core { ordinal, state: Mutex::new(state), props: OnceLock::new() });
+        let arch = gpu.classes().generation.cuda_arch();
+        let core = Arc::new(Core { ordinal, arch, state: Mutex::new(state), props: OnceLock::new() });
         cores.push(core.clone());
         Ok(core)
     }
@@ -771,7 +778,9 @@ impl OwnGpu {
     pub(crate) fn new(ordinal: usize, include_paths: Vec<String>) -> Result<Self> {
         let each = std::env::var("OJAS_OWN_REPLAY").as_deref() == Ok("each");
         let overlap = Overlap::from_env()?;
-        Ok(OwnGpu { core: Core::get(ordinal)?, include_paths, each, overlap, instance: Mutex::default() })
+        let core = Core::get(ordinal)?;
+        check_arch(std::env::var("OJAS_CUDA_ARCH").ok().as_deref(), core.arch)?;
+        Ok(OwnGpu { core, include_paths, each, overlap, instance: Mutex::default() })
     }
 
     pub(crate) fn properties(&self) -> Result<DeviceProps> {
@@ -784,7 +793,7 @@ impl OwnGpu {
             memory_bytes: g.vram_kb as usize * 1024,
             // the sub-pipe count is the number of enabled TPCs (OGKM nv_gpu_ops.c)
             multiprocessors: (g.shader_pipe_sub_count * g.sm_per_tpc) as usize,
-            compute_capability: (g.sm_version >> 8, g.sm_version & 0xff),
+            compute_capability: ojas_gpu_rm::arch::compute_capability(g.sm_version),
         };
         Ok(self.core.props.get_or_init(|| p).clone())
     }
@@ -807,7 +816,7 @@ impl OwnGpu {
             return Ok(c.clone());
         }
         // compiled without the lock: it takes seconds
-        let binary = crate::kernel_cache::cubin(keep, source, ARCH, &self.include_paths)?;
+        let binary = crate::kernel_cache::cubin(keep, source, self.core.arch, &self.include_paths)?;
         let cubin = Cubin::parse(&binary).context("the own driver's loader cannot take this cubin")?;
         let mut state = lock(&self.core.state)?;
         let kernels = &mut state.kernels;
@@ -1163,6 +1172,12 @@ impl OwnGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_architecture_asked_for_must_be_the_cards() {
+        assert!(check_arch(None, "sm_120").is_ok() && check_arch(Some("sm_86"), "sm_86").is_ok());
+        assert!(check_arch(Some("sm_86"), "sm_120").is_err());
+    }
 
     #[test]
     fn staging_threads_send_every_byte_once_and_in_order() {

@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use ojas_gpu_rm::compute::{Arg, ComputeChannel, Launch, Order};
 use ojas_gpu_rm::{cubin::Cubin, mem::Gpu};
 
-const INC: &[u8] = include_bytes!("../../kernels/inc_sm86.cubin");
+const INC: [&[u8]; 2] = [include_bytes!("../../kernels/inc_sm86.cubin"), include_bytes!("../../kernels/inc_sm120.cubin")];
 
 fn main() -> Result<()> {
     let arg = |i: usize| -> Result<u32> {
@@ -30,14 +30,14 @@ fn main() -> Result<()> {
         }
     }
     let mut compute = ComputeChannel::new(&gpu, 0)?;
-    let module = compute.load(&gpu, Cubin::parse(INC)?)?;
+    let module = compute.load(&gpu, Cubin::parse(gpu.classes().generation.pick(INC))?)?;
     let args: Vec<[Arg; 2]> = (0..stages * width)
         .map(|i| {
             let (s, w) = (i / width, i % width);
             [Arg::Ptr(buffers[s % 2][(w + 1) % width].gpu_address()), Arg::Ptr(buffers[(s + 1) % 2][w].gpu_address())]
         })
         .collect();
-    let launches: Vec<Launch> = args.iter().map(|a| Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: a }).collect();
+    let launches: Vec<Launch> = args.iter().map(|a| Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: a, dynamic_shared: 0 }).collect();
     let start = |w: usize, i: usize| (w as u32 * 10_000_000).wrapping_add(i as u32);
 
     for (label, order) in [("one at a time", Order::Dependent), ("stages together", Order::Stages(width))] {

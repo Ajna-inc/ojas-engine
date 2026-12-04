@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use ojas_gpu_rm::compute::{Arg, ComputeChannel, Launch, Order};
 use ojas_gpu_rm::{cubin::Cubin, mem::Gpu};
 
-const INC: &[u8] = include_bytes!("../../kernels/inc_sm86.cubin");
+const INC: [&[u8]; 2] = [include_bytes!("../../kernels/inc_sm86.cubin"), include_bytes!("../../kernels/inc_sm120.cubin")];
 
 fn main() -> Result<()> {
     let arg = |i: usize| -> Result<u32> {
@@ -24,11 +24,11 @@ fn main() -> Result<()> {
     let mut a = gpu.alloc_vram(n * 4)?;
     let mut b = gpu.alloc_vram(n * 4)?;
     let mut compute = ComputeChannel::new(&gpu, 0)?;
-    let module = compute.load(&gpu, Cubin::parse(INC)?)?;
+    let module = compute.load(&gpu, Cubin::parse(gpu.classes().generation.pick(INC))?)?;
     let forth = [Arg::Ptr(a.gpu_address()), Arg::Ptr(b.gpu_address())];
     let back = [Arg::Ptr(b.gpu_address()), Arg::Ptr(a.gpu_address())];
     let launches: Vec<Launch> = (0..links)
-        .map(|i| Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: if i % 2 == 0 { &forth } else { &back } })
+        .map(|i| Launch { name: "inc", grid: [grid, 1, 1], block: [block, 1, 1], args: if i % 2 == 0 { &forth } else { &back }, dynamic_shared: 0 })
         .collect();
 
     for order in [Order::WaitIdle, Order::Dependent] {

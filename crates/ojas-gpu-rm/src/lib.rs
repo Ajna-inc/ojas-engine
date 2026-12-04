@@ -2,7 +2,9 @@
 //! directly: no `libcuda`, no CUDA runtime. It reads what a GPU is, manages its memory, and
 //! drives the copy and compute engines over channels of its own.
 
+pub mod arch;
 pub mod channel;
+pub mod stream;
 pub mod video;
 pub mod compute;
 pub mod cubin;
@@ -36,10 +38,16 @@ pub struct GpuInfo {
 }
 
 impl GpuInfo {
-    /// `sm_86` from SM version 0x806.
+    /// `sm_86` from SM version 0x806, `sm_120` from 0xa04.
     pub fn arch(&self) -> String {
-        format!("sm_{}{}", self.sm_version >> 8, self.sm_version & 0xff)
+        let (major, minor) = arch::compute_capability(self.sm_version);
+        format!("sm_{major}{minor}")
     }
+}
+
+/// How many GPUs the Resource Manager lists; none of them is opened.
+pub fn card_count() -> Result<usize> {
+    Ok(rm::Client::new()?.cards()?.len())
 }
 
 /// Everything about each GPU, through a client that lives only for this call.

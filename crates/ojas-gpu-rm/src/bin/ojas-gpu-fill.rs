@@ -10,7 +10,7 @@ use anyhow::{ensure, Context, Result};
 use ojas_gpu_rm::compute::{Arg, ComputeChannel};
 use ojas_gpu_rm::{cubin::Cubin, mem::Gpu};
 
-const FILL: &[u8] = include_bytes!("../../kernels/fill_sm86.cubin");
+const FILL: [&[u8]; 2] = [include_bytes!("../../kernels/fill_sm86.cubin"), include_bytes!("../../kernels/fill_sm120.cubin")];
 
 fn main() -> Result<()> {
     let arg = |i: usize| -> Result<u32> { std::env::args().nth(i).and_then(|s| s.parse().ok()).context("usage: ojas-gpu-fill <threads per block> <blocks>") };
@@ -28,7 +28,7 @@ fn main() -> Result<()> {
         dims.as_mut_slice().fill(0xff);
         let mut compute = ComputeChannel::new(&gpu, 0)?;
         println!("compute channel up");
-        let module = compute.load(&gpu, Cubin::parse(FILL)?)?;
+        let module = compute.load(&gpu, Cubin::parse(gpu.classes().generation.pick(FILL))?)?;
         let args = [Arg::Ptr(out.gpu_address()), Arg::Ptr(dims.gpu_address()), Arg::U32(base)];
         let t = std::time::Instant::now();
         // SAFETY: `out` holds `n` words, `dims` six, both alive past the call.
