@@ -609,6 +609,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-gpu-rm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "ojas-video",
+]
+
+[[package]]
 name = "ojas-grammar"
 version = "0.1.0"
 dependencies = [
@@ -714,6 +723,13 @@ dependencies = [
  "ojas-metal",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "ojas-video"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

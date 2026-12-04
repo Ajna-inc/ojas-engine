@@ -16,6 +16,8 @@ members = [
     "crates/ojas-infer",
     "crates/ojas-grammar",
     "crates/ojas-cuda",
+    "crates/ojas-gpu-rm",
+    "crates/ojas-video",
     "crates/ojas-vulkan",
     "crates/ojas-vision",
     "crates/ojas-learn",

@@ -25,7 +25,7 @@
 //! With `OJAS_KV_ROTATE` on, quantized keys and values are stored under an orthonormal
 //! Hadamard transform of each head; f16 rows are stored as they are.
 
-use crate::{CuBuf, CudaGpu, PinnedBuf};
+use crate::ink_gpu::{InkBuf, InkGpu, InkHost};
 use anyhow::{bail, ensure, Context, Result};
 use std::path::PathBuf;
 
@@ -126,13 +126,13 @@ pub struct SpillStore {
 }
 
 enum StoreKind {
-    Host(std::cell::RefCell<PinnedBuf>),
+    Host(std::cell::RefCell<InkHost>),
     /// The file, its path (removed on drop) and the pinned buffer every transfer goes through.
-    Disk(std::fs::File, PathBuf, std::cell::RefCell<PinnedBuf>),
+    Disk(std::fs::File, PathBuf, std::cell::RefCell<InkHost>),
 }
 
 impl SpillStore {
-    pub fn new(gpu: &CudaGpu, spill: &KvSpill, len: usize) -> Result<SpillStore> {
+    pub fn new(gpu: &InkGpu, spill: &KvSpill, len: usize) -> Result<SpillStore> {
         let kind = match spill {
             KvSpill::None => bail!("no spill store was asked for"),
             KvSpill::Host => StoreKind::Host(std::cell::RefCell::new(gpu.alloc_host_pinned(len).with_context(|| {
@@ -154,7 +154,7 @@ impl SpillStore {
     pub fn len(&self) -> usize { self.len }
 
     /// The address kernels read and write a host store at; `None` for a disk store.
-    pub fn device_ptr(&self, gpu: &CudaGpu) -> Result<Option<u64>> {
+    pub fn device_ptr(&self, gpu: &InkGpu) -> Result<Option<u64>> {
         match &self.kind {
             StoreKind::Host(p) => Ok(Some(gpu.host_device_ptr(&p.borrow())?)),
             StoreKind::Disk(..) => Ok(None),
@@ -171,7 +171,7 @@ impl SpillStore {
     }
 
     /// Copy `len` bytes at `off` into device `dst` at `dst_off`, in stream order.
-    pub fn to_device(&self, gpu: &CudaGpu, off: usize, dst: &CuBuf, dst_off: usize, len: usize) -> Result<()> {
+    pub fn to_device(&self, gpu: &InkGpu, off: usize, dst: &InkBuf, dst_off: usize, len: usize) -> Result<()> {
         ensure!(off + len <= self.len, "spill read past the store");
         match &self.kind {
             StoreKind::Host(p) => gpu.copy_h2d(dst, dst_off, &p.borrow(), off, len),
@@ -193,7 +193,7 @@ impl SpillStore {
 
     /// Copy `len` bytes of device `src` at `src_off` into the store at `off`. The host store
     /// receives them in stream order; the disk store has them written when this returns.
-    pub fn from_device(&self, gpu: &CudaGpu, src: &CuBuf, src_off: usize, off: usize, len: usize) -> Result<()> {
+    pub fn from_device(&self, gpu: &InkGpu, src: &InkBuf, src_off: usize, off: usize, len: usize) -> Result<()> {
         ensure!(off + len <= self.len, "spill write past the store");
         match &self.kind {
             StoreKind::Host(p) => gpu.copy_d2h(&mut p.borrow_mut(), off, src, src_off, len),
@@ -214,7 +214,7 @@ impl SpillStore {
     }
 
     /// Host copies, for saving and restoring a sequence (the stream is synchronized first).
-    pub fn read_host(&self, gpu: &CudaGpu, off: usize, out: &mut [u8]) -> Result<()> {
+    pub fn read_host(&self, gpu: &InkGpu, off: usize, out: &mut [u8]) -> Result<()> {
         ensure!(off + out.len() <= self.len, "spill read past the store");
         gpu.sync()?;
         match &self.kind {
@@ -223,7 +223,7 @@ impl SpillStore {
         }
     }
 
-    pub fn write_host(&self, gpu: &CudaGpu, off: usize, data: &[u8]) -> Result<()> {
+    pub fn write_host(&self, gpu: &InkGpu, off: usize, data: &[u8]) -> Result<()> {
         ensure!(off + data.len() <= self.len, "spill write past the store");
         gpu.sync()?;
         match &self.kind {

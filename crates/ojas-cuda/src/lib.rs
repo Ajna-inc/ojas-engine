@@ -11,10 +11,14 @@ pub mod conv;
 pub mod decision;
 pub mod device;
 pub mod expert_cache;
+pub mod ink_gpu;
 pub mod inkling2;
 pub mod kv_store;
 pub mod kernels;
 pub mod nvdec;
+mod nvrtc_cubin;
+#[cfg(target_os = "linux")]
+pub mod own;
 pub mod qwen35;
 
 pub use bert::CudaBert;
