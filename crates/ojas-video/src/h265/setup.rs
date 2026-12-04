@@ -182,6 +182,15 @@ pub fn build(i: &Input) -> Result<Vec<u8>> {
     Ok(d)
 }
 
+/// What the Blackwell consumer decoder reads behind the public `nvdec_hevc_pic_s`, for a
+/// picture `width` luma samples wide: a width term at 0x11c and a half word of ones at 0x120.
+/// tinygrad's HEVC decoder writes the term for 1920 wide pictures (0x10) and leaves 0x120 zero;
+/// the formula and the ones are nvrm's, which compared them with NVIDIA's own library.
+pub fn blackwell_tail(setup: &mut [u8], width: u32) {
+    put(setup, 0x11c, (((width * 2 + 0x7e) & 0x3ff80) + 0x13f) >> 8);
+    half(setup, 0x120, 0xffff);
+}
+
 /// The sizes, in coding tree blocks, of `count` tiles across `total`.
 fn sizes(explicit: bool, count: u32, total: u32, minus1: &[u32]) -> Vec<u32> {
     if !explicit {
@@ -230,6 +239,16 @@ mod tests {
         let first: Vec<_> = diagonal(4).take(6).collect();
         assert_eq!(first, [(0, 0), (0, 1), (1, 0), (0, 2), (1, 1), (2, 0)]);
         assert_eq!(diagonal(8).count(), 64);
+    }
+
+    #[test]
+    fn the_blackwell_tail() {
+        let mut d = [0u8; 0x130];
+        blackwell_tail(&mut d, 1920);
+        assert_eq!(d[0x11c..0x124], [0x10, 0, 0, 0, 0xff, 0xff, 0, 0]);
+        assert!(d[..0x11c].iter().all(|&b| b == 0));
+        blackwell_tail(&mut d, 3840);
+        assert_eq!(d[0x11c], 31);
     }
 
     #[test]

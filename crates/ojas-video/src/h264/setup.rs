@@ -11,7 +11,7 @@ use super::refs::{Reference, MAX_REFS};
 pub const APPLICATION_ID: u32 = 3;
 pub const SIZE: usize = 0x2fc;
 /// Order counts of `pic_order_cnt_type` 0 are given to the engine moved up by this.
-const ORDER_BIAS: i32 = 1 << 16;
+pub(super) const ORDER_BIAS: i32 = 1 << 16;
 /// Two end-of-stream NAL units, which the engine's firmware looks for past the last slice.
 const END_OF_STREAM: [u8; 16] = [0, 0, 1, 0x0b, 0, 0, 0, 0, 0, 0, 1, 0x0b, 0, 0, 0, 0];
 
@@ -37,7 +37,7 @@ pub struct Input<'a> {
     pub poc: [i32; 2],
 }
 
-fn put(d: &mut [u8], at: usize, value: u32) {
+pub(super) fn put(d: &mut [u8], at: usize, value: u32) {
     d[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -91,34 +91,44 @@ pub fn build(i: &Input) -> Vec<u8> {
     put(&mut d, 0xb4, picture);
     put(&mut d, 0xb8, (i.poc[0] + bias) as u32);
     put(&mut d, 0xbc, (i.poc[1] + bias) as u32);
+    references(&mut d[0xc0..0x1c0], i, bias);
+    scaling_matrices(&mut d[0x1c0..0x2a0], pps);
+    // end of the histogram window; the rest of the display parameters stay zero
+    put(&mut d, 0x2ec, ((l.width - 1) & 0xfff) | ((l.height - 1) & 0xfff) << 12);
+    d
+}
+
+/// The sixteen 16 byte reference entries, which both setups share.
+pub(super) fn references(d: &mut [u8], i: &Input, bias: i32) {
     for (k, entry) in i.references.iter().enumerate() {
-        let at = 0xc0 + 16 * k;
+        let at = 16 * k;
         let Some(r) = entry else {
             let s = u32::from(i.last_reference_slot);
-            put(&mut d, at, s | s << 7);
+            put(d, at, s | s << 7);
             continue;
         };
         let s = u32::from(r.slot);
         let marking = 1 + u32::from(r.long_term.is_some());
-        put(&mut d, at, s | s << 7 | 3 << 12 | u32::from(r.long_term.is_some()) << 14 | marking << 17 | marking << 21);
-        put(&mut d, at + 4, (r.poc[0] + bias) as u32);
-        put(&mut d, at + 8, (r.poc[1] + bias) as u32);
-        put(&mut d, at + 12, r.long_term.unwrap_or(r.frame_num));
+        put(d, at, s | s << 7 | 3 << 12 | u32::from(r.long_term.is_some()) << 14 | marking << 17 | marking << 21);
+        put(d, at + 4, (r.poc[0] + bias) as u32);
+        put(d, at + 8, (r.poc[1] + bias) as u32);
+        put(d, at + 12, r.long_term.unwrap_or(r.frame_num));
     }
-    // Scaling matrices in raster order; the parser keeps them in the order they are coded.
+}
+
+/// The six 4x4 and the two luma 8x8 scaling matrices in raster order (the parser keeps them in
+/// the order they are coded), which both setups share.
+pub(super) fn scaling_matrices(d: &mut [u8], pps: &Pps) {
     for (m, list) in pps.scaling_lists_4x4.iter().enumerate() {
         for (j, &v) in list.iter().enumerate() {
-            d[0x1c0 + 16 * m + usize::from(ZIGZAG_4X4[j])] = v;
+            d[16 * m + usize::from(ZIGZAG_4X4[j])] = v;
         }
     }
     for m in 0..2 {
         for (j, &v) in pps.scaling_lists_8x8[m].iter().enumerate() {
-            d[0x220 + 64 * m + usize::from(ZIGZAG_8X8[j])] = v;
+            d[96 + 64 * m + usize::from(ZIGZAG_8X8[j])] = v;
         }
     }
-    // end of the histogram window; the rest of the display parameters stay zero
-    put(&mut d, 0x2ec, ((l.width - 1) & 0xfff) | ((l.height - 1) & 0xfff) << 12);
-    d
 }
 
 /// `SET_CONTROL_PARAMS`: H.264, with the engine's watchdog and error concealment on.

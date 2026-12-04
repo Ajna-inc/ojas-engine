@@ -12,6 +12,10 @@ pub const H264_SLICE_OFFSETS: usize = 0x300;
 pub const H265_SCALING_LIST: usize = 0x200;
 /// H.265: the sizes of the tiles.
 pub const H265_TILE_SIZES: usize = 0x600;
+/// H.264, newer path: the scaling matrices.
+pub const H264_NEW_SCALING_LIST: usize = 0x200;
+/// H.264, newer path: where the engine's report goes, in the setup's buffer.
+pub const H264_NEW_STATUS: usize = 0x700;
 /// The longest setup of either codec.
 pub const SETUP_BYTES: usize = 0xd00;
 
@@ -19,6 +23,16 @@ pub const SETUP_BYTES: usize = 0xd00;
 pub enum Codec {
     H264,
     H265,
+    /// H.264 through the newer path of the Blackwell decoders (application id 8): another setup,
+    /// other work buffers.
+    H264New,
+}
+
+impl Codec {
+    /// H.264 by either path.
+    pub fn is_h264(self) -> bool {
+        matches!(self, Codec::H264 | Codec::H264New)
+    }
 }
 
 /// How the decoder's pictures and work buffers are laid out.
@@ -56,6 +70,8 @@ impl Layout {
     pub fn motion_bytes(&self) -> usize {
         match self.codec {
             Codec::H264 => (self.width / 16 * 128).next_multiple_of(256) as usize * (self.height / 16).next_multiple_of(2) as usize * self.slots as usize,
+            // room for every slot there can be, as nvrm gives the newer path
+            Codec::H264New => Layout { codec: Codec::H264, slots: SLOTS as u32, ..*self }.motion_bytes(),
             Codec::H265 => {
                 let (w, h) = (self.width.next_multiple_of(64) as usize, self.height.next_multiple_of(64) as usize);
                 (h * h + w * h / 16).max(SLOTS * w * h / 16).next_multiple_of(2 << 20)
@@ -74,6 +90,16 @@ impl Layout {
         (self.width / 16 * 768).next_multiple_of(512) as usize
     }
 
+    /// H.264, newer path: the one work buffer, holding the filter's part, the intra row's and
+    /// the further buffer of the Blackwell consumer decoder, one behind the other. Sizes after
+    /// nvrm (MIT, `LICENSE.nvrm`).
+    pub fn h264_new_work(&self) -> H264NewWork {
+        let width = self.width.next_multiple_of(16) as usize;
+        let intra_top = width * 16 + 256;
+        let further = intra_top + (width * 4).next_multiple_of(256);
+        H264NewWork { intra_top, further, bytes: (further + (2 << 20)).next_multiple_of(1 << 16) }
+    }
+
     /// H.265: the in-loop filter's buffer, and where its part above the intra row starts.
     pub fn filter(&self) -> Filter {
         let rows = u64::from(self.height.next_multiple_of(64));
@@ -86,6 +112,23 @@ impl Layout {
         let intra_top = (rows * (608 + 4864 + 152 + 2000)) as usize;
         Filter { sao, bsd_control, above, sao_above, intra_top, bytes: (intra_top.next_multiple_of(1 << 16) + (2 << 20) + (64 << 10)).next_multiple_of(2 << 20) }
     }
+}
+
+impl Filter {
+    /// Where the further buffer the Blackwell consumer decoder takes starts: 64 KiB past the
+    /// next 64 KiB boundary behind the intra row's part. It is 2 MiB, which `bytes` holds.
+    pub fn blackwell(&self) -> usize {
+        self.intra_top.next_multiple_of(1 << 16) + (64 << 10)
+    }
+}
+
+/// Where the parts of [`Layout::h264_new_work`] start; the filter's is at 0.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct H264NewWork {
+    pub intra_top: usize,
+    /// 2 MiB.
+    pub further: usize,
+    pub bytes: usize,
 }
 
 /// The parts of the H.265 filter buffer; the first four are in units of 256 bytes.
@@ -176,6 +219,14 @@ mod tests {
         shown.extend(r.push((2, 0), 2, 'f'));
         shown.extend(r.drain());
         assert_eq!(shown, ['a', 'b', 'c', 'd', 'e', 'f']);
+    }
+
+    #[test]
+    fn the_blackwell_buffer_fits_the_filter() {
+        for (width, height) in [(64, 64), (1920, 1088), (2560, 1440), (4096, 2176)] {
+            let f = Layout { codec: Codec::H265, width, height, slots: 2 }.filter();
+            assert!(f.blackwell() % 256 == 0 && f.blackwell() > f.intra_top && f.blackwell() + (2 << 20) <= f.bytes, "{width}x{height}: {f:?}");
+        }
     }
 
     #[test]

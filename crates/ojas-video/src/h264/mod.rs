@@ -5,6 +5,7 @@
 pub(crate) mod nalu;
 #[allow(dead_code, clippy::all)]
 pub(crate) mod parser;
+mod new_setup;
 mod refs;
 mod setup;
 
@@ -12,6 +13,7 @@ use crate::picture::{Codec, Layout, Picture, H264_SLICE_OFFSETS, MAX_SLICES, SLO
 use anyhow::{anyhow, bail, ensure, Result};
 use parser::{Nalu, NaluType, Parser, Pps, SliceHeader, Sps};
 use refs::References;
+pub use new_setup::{output_layout, OutputLayout, APPLICATION_ID as NEW_APPLICATION_ID};
 pub use setup::APPLICATION_ID;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -33,6 +35,8 @@ struct Pending {
     reference: bool,
     stream: Vec<u8>,
     slices: Vec<u32>,
+    /// Every slice so far is an I or SI slice.
+    intra: bool,
 }
 
 #[derive(Default)]
@@ -44,11 +48,25 @@ pub struct Decoder {
     pictures: u32,
     epoch: u32,
     started: bool,
+    /// Set: progressive frames get the newer setup, asking for pictures in this layout.
+    new_path: Option<OutputLayout>,
+    /// For the newer setup, which carries these over an IDR: the slot of the last reference
+    /// picture, and the slot named for hiding errors.
+    previous_reference_slot: u8,
+    conceal_slot: u8,
 }
 
 impl Decoder {
+    /// A decoder giving every frame the setup of application id 3 ([`APPLICATION_ID`]).
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A decoder giving frames the newer setup of the Blackwell decoders
+    /// ([`NEW_APPLICATION_ID`], [`Codec::H264New`]), which asks for pictures in `layout`.
+    /// Pictures below that path's smallest size, 48x64, still get the older one.
+    pub fn with_new_setup(layout: OutputLayout) -> Self {
+        Decoder { new_path: Some(layout), ..Self::default() }
     }
 
     /// Take a whole Annex B stream and call `each` for every frame in it, in decoding order.
@@ -110,10 +128,11 @@ impl Decoder {
             ensure!(sps.width() <= 4096 && sps.height() <= 4096, "{}x{} is above 4096x4096", sps.width(), sps.height());
             ensure!(header.first_mb_in_slice == 0, "the first slice of a frame is missing");
             let pps = pps.clone();
-            self.pending = Some(Pending { header: header.clone(), sps, pps, idr, reference, stream: Vec::new(), slices: Vec::new() });
+            self.pending = Some(Pending { header: header.clone(), sps, pps, idr, reference, stream: Vec::new(), slices: Vec::new(), intra: true });
         }
         let p = self.pending.as_mut().expect("just made or matched");
         ensure!(p.slices.len() < MAX_SLICES, "more than {MAX_SLICES} slices in a frame");
+        p.intra &= header.slice_type.is_i() || header.slice_type.is_si();
         p.slices.push(p.stream.len() as u32);
         p.stream.extend_from_slice(&[0, 0, 1]);
         p.stream.extend_from_slice(&bytes);
@@ -133,7 +152,9 @@ impl Decoder {
         let order = self.references.order(h, sps, p.idr, p.reference)?;
         let slot = self.references.free_slot();
         let slots = u32::from(sps.max_num_ref_frames).clamp(1, refs::MAX_REFS as u32) + 1;
-        let layout = Layout { codec: Codec::H264, width: sps.width(), height: sps.height(), slots };
+        let new_path = self.new_path.filter(|_| sps.width() >= new_setup::MIN_WIDTH && sps.height() >= new_setup::MIN_HEIGHT);
+        let codec = if new_path.is_some() { Codec::H264New } else { Codec::H264 };
+        let layout = Layout { codec, width: sps.width(), height: sps.height(), slots };
         ensure!(u32::from(slot) < slots, "the stream keeps more pictures than it declares");
         if p.idr {
             // the slot an earlier sequence ended on may be past this one's pictures
@@ -143,24 +164,42 @@ impl Decoder {
         for r in self.references.entries.iter().flatten() {
             referenced[usize::from(r.slot)] = true;
         }
-        let mut setup = setup::build(&setup::Input {
+        let last = if new_path.is_some() { self.previous_reference_slot } else { self.last_reference_slot };
+        let input = setup::Input {
             sps,
             pps: &p.pps,
             layout,
             references: &self.references.entries,
-            last_reference_slot: self.last_reference_slot,
+            // the slot an earlier sequence ended on may be past this one's pictures
+            last_reference_slot: if u32::from(last) < slots { last } else { 0 },
             slot,
             slices: p.slices.len() as u32,
             stream_bytes: p.stream.len() as u32,
             frame_num: u32::from(h.frame_num),
             is_reference: p.reference,
             poc: order.poc,
-        });
-        setup.resize(H264_SLICE_OFFSETS + 4 * p.slices.len(), 0);
-        for (i, at) in p.slices.iter().enumerate() {
-            setup[H264_SLICE_OFFSETS + 4 * i..H264_SLICE_OFFSETS + 4 * i + 4].copy_from_slice(&at.to_le_bytes());
-        }
-        let control = setup::control_params(self.last_reference_slot);
+        };
+        let (setup, control) = match new_path {
+            Some(output) => {
+                // errors are hidden from the first reference elsewhere than the frame itself;
+                // without one the last choice stays
+                if let Some(r) = self.references.entries.iter().flatten().find(|r| r.slot != slot) {
+                    self.conceal_slot = r.slot;
+                }
+                if u32::from(self.conceal_slot) >= slots {
+                    self.conceal_slot = 0;
+                }
+                (new_setup::build(&input, p.intra, output), new_setup::control_params(self.conceal_slot))
+            }
+            None => {
+                let mut setup = setup::build(&input);
+                setup.resize(H264_SLICE_OFFSETS + 4 * p.slices.len(), 0);
+                for (i, at) in p.slices.iter().enumerate() {
+                    setup[H264_SLICE_OFFSETS + 4 * i..H264_SLICE_OFFSETS + 4 * i + 4].copy_from_slice(&at.to_le_bytes());
+                }
+                (setup, setup::control_params(input.last_reference_slot))
+            }
+        };
         let reset = self.references.mark(h, sps, order, p.idr, p.reference, slot)?;
         if reset {
             self.epoch += 1;
@@ -183,7 +222,11 @@ impl Decoder {
         self.pictures = self.pictures.wrapping_add(1);
         if p.reference {
             self.last_reference_slot = slot;
+            self.previous_reference_slot = slot;
         }
         Ok(Some(picture))
     }
 }
+
+#[cfg(test)]
+mod new_path_tests;

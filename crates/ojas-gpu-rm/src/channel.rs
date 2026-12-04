@@ -23,6 +23,13 @@ const DEADLINE: Duration = Duration::from_secs(2);
 /// How long a wait for the video decoder spins before it sleeps between looks, and for how long.
 const DECODER_SPINS: u32 = 2000;
 const DECODER_NAP: Duration = Duration::from_micros(60);
+/// `OJAS_VIDEO_SPIN=1`: wait for the decoder by spinning only, to measure what the naps cost.
+fn spin_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("OJAS_VIDEO_SPIN").is_ok_and(|v| v == "1"))
+}
+/// Submissions the video channel can hold unfinished, each with its own part of the pushbuffer.
+pub const VIDEO_QUEUE: usize = 4;
 
 /// An incrementing method header: `count` data words follow, for methods `method`, +4, ...
 fn header(subchannel: u32, method: u32, count: usize) -> u32 {
@@ -237,15 +244,23 @@ impl<'g> Channel<'g> {
 
     /// As `submit`, with a pushbuffer prepared earlier, `(GPU address, words)`, run first. It
     /// is only named by a ring entry, so replaying it costs the same whatever its length.
-    pub(crate) fn submit_after(&mut self, prepared: Option<(u64, usize)>, mut commands: Commands) -> Result<()> {
+    pub(crate) fn submit_after(&mut self, prepared: Option<(u64, usize)>, commands: Commands) -> Result<()> {
+        let sequence = self.start(prepared, commands, 0, PUSH_BYTES)?;
+        self.wait(sequence)
+    }
+
+    /// Hand the commands to the GPU without waiting: they are written into the `room` bytes of
+    /// the pushbuffer at `at`, which must not be in use by unfinished work. Returns the
+    /// sequence number to [`wait`](Self::wait) for.
+    fn start(&mut self, prepared: Option<(u64, usize)>, mut commands: Commands, at: usize, room: usize) -> Result<u32> {
         ensure!(!self.broken, "the channel failed earlier and takes no more work");
         self.sequence = self.sequence.checked_add(1).context("out of sequence numbers")?;
         commands.release(self.semaphore.gpu_address(), self.sequence);
-        ensure!(commands.words.len() * 4 <= PUSH_BYTES, "{} command words do not fit the pushbuffer", commands.words.len());
+        ensure!(commands.words.len() * 4 <= room && at + room <= PUSH_BYTES, "{} command words do not fit the pushbuffer", commands.words.len());
         for (i, &w) in commands.words.iter().enumerate() {
-            self.push.write_volatile(i, w);
+            self.push.write_volatile(at / 4 + i, w);
         }
-        let own = (self.push.gpu_address(), commands.words.len());
+        let own = (self.push.gpu_address() + at as u64, commands.words.len());
         for (address, words) in prepared.into_iter().chain([own]) {
             let entry = gp_entry(address, words);
             self.ring.view.write(self.put * 2, entry as u32);
@@ -266,11 +281,16 @@ impl<'g> Channel<'g> {
             store_fence();
         }
         self.doorbell.as_mut().context("no doorbell")?.write(USERMODE_DOORBELL / 4, self.token);
+        Ok(self.sequence)
+    }
 
+    /// Wait until the submission numbered `sequence`, and so all before it, has finished.
+    fn wait(&mut self, sequence: u32) -> Result<()> {
+        ensure!(!self.broken, "the channel failed earlier and takes no more work");
         let start = Instant::now();
         let mut spins = 0u32;
         loop {
-            if self.semaphore.read_volatile(0) == self.sequence {
+            if self.semaphore.read_volatile(0) >= sequence {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
                 // work can complete on a channel RM has already given up on
                 if let Some(e) = if self.check_each { self.error() } else { None } {
@@ -292,7 +312,7 @@ impl<'g> Channel<'g> {
             }
             // The decoder is one engine that many streams queue for, a millisecond or so a
             // frame: a thread that spun through that would hold a core per waiting stream.
-            if self.naps && spins > DECODER_SPINS {
+            if self.naps && spins > DECODER_SPINS && !spin_only() {
                 std::thread::sleep(DECODER_NAP);
             } else {
                 std::hint::spin_loop();
@@ -365,6 +385,24 @@ impl<'g> VideoChannel<'g> {
             commands.method(method, &[data]);
         }
         self.0.submit(commands)
+    }
+
+    /// As [`run`](Self::run) without waiting: returns what to [`wait`](Self::wait) for. At most
+    /// [`VIDEO_QUEUE`] may be unfinished.
+    ///
+    /// # Safety
+    /// As `run`, and every buffer the methods name stays untouched until the wait returns.
+    pub unsafe fn start(&mut self, place: usize, methods: &[(u32, u32)]) -> Result<u32> {
+        let mut commands = Commands::new(Engine::Video);
+        for &(method, data) in methods {
+            commands.method(method, &[data]);
+        }
+        let room = PUSH_BYTES / VIDEO_QUEUE;
+        self.0.start(None, commands, place % VIDEO_QUEUE * room, room)
+    }
+
+    pub fn wait(&mut self, sequence: u32) -> Result<()> {
+        self.0.wait(sequence)
     }
 
     /// Send nothing but the completion semaphore, and wait for it.

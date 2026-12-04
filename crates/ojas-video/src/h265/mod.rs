@@ -10,7 +10,7 @@ use crate::h264::nalu::Header;
 use crate::picture::{Codec, Layout, Picture, SLOTS};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use parser::{Nalu, NaluType, Parser, Pps, ShortTermRefPicSet, SliceHeader, Sps};
-pub use setup::APPLICATION_ID;
+pub use setup::{blackwell_tail, APPLICATION_ID};
 use std::io::Cursor;
 use std::rc::Rc;
 

@@ -50,11 +50,13 @@ impl Stream {
         // SAFETY: the box keeps the device at one address until `Stream` is dropped, and the
         // field order drops `video`, the only borrower, first.
         let device: &'static Gpu = unsafe { &*std::ptr::from_ref::<Gpu>(gpu.as_ref()) };
+        let video = Video::new(device)?;
+        // either H.264 name asks for H.264: which path is the card's business
         let parser = match codec {
-            Codec::H264 => Parser::H264(h264::Decoder::new()),
+            Codec::H264 | Codec::H264New => Parser::H264(video.h264_parser()?),
             Codec::H265 => Parser::H265(h265::Decoder::new()),
         };
-        Ok(Stream { video: Video::new(device)?, _gpu: gpu, parser, order: Reorder::default(), packets: 0, broken: false })
+        Ok(Stream { video, _gpu: gpu, parser, order: Reorder::default(), packets: 0, broken: false })
     }
 
     /// Decode one Annex B access unit; the frames now due are added to `out`. After an error the
@@ -73,7 +75,7 @@ impl Stream {
             let status = video.decode(&p)?;
             let blocks = p.layout.width.div_ceil(16) * p.layout.height.div_ceil(16);
             // for H.265 the engine writes the count but leaves both error words alone
-            let errors = p.layout.codec == Codec::H264 && (status.macroblocks_in_error != 0 || status.error != 0);
+            let errors = p.layout.codec.is_h264() && (status.macroblocks_in_error != 0 || status.error != 0);
             ensure!(!errors && status.macroblocks_decoded == blocks, "the engine did not decode the frame whole: {status:?} of {blocks} macroblocks");
             let (display, reorder, shown) = (p.display, p.reorder, p.shown);
             let (width, height) = (p.crop[2], p.crop[3]);
