@@ -1,6 +1,17 @@
 //! H.264 and H.265 decoding on the card's video decoder (NVDEC), one frame at a time. The
 //! stream is parsed by `ojas-video`; this holds the buffers and tells the engine where they are.
+//!
+//! Ampere (`C7B0`) is run on hardware. On Blackwell consumer parts (`CFB0`) nothing has run:
+//!
+//! - H.265 sends what tinygrad sends there: the methods of Ampere, one further buffer at method
+//!   0x4dc and a few bytes behind the public setup ([`h265::blackwell_tail`]).
+//! - H.264 sends exactly what Ampere sends (application id 3, `nvdec_h264_pic_s`). No public
+//!   source drives H.264 on this class; nvrm reports NVIDIA's library using application id 8
+//!   with a layout of its own for progressive pictures, and id 3 for interlaced ones.
+//! - Pictures are assumed to come in the same block-linear layout as on Ampere, as tinygrad's
+//!   H.265 de-tiling does on both. The setups name no other plane layout.
 
+use crate::arch::Generation;
 use crate::channel::{CopyChannel, VideoChannel};
 use crate::mem::{Gpu, HostBuffer, VramBuffer};
 use anyhow::{ensure, Context, Result};
@@ -25,6 +36,8 @@ const HEVC_SET_SCALING_LIST_OFFSET: u32 = 0x580;
 const HEVC_SET_TILE_SIZES_OFFSET: u32 = 0x584;
 const HEVC_SET_FILTER_BUFFER_OFFSET: u32 = 0x588;
 const HEVC_SET_INTRA_TOP_BUF_OFFSET: u32 = 0x4c8;
+/// Blackwell consumer parts only; the public headers do not name it (tinygrad writes it).
+const HEVC_SET_BLACKWELL_BUF_OFFSET: u32 = 0x4dc;
 
 // the engine's report goes after the setup, in the same buffer
 const STATUS: usize = SETUP_BYTES;
@@ -63,7 +76,7 @@ struct Addresses {
 }
 
 /// The decoder methods of one frame.
-fn frame_methods(p: &Picture, a: &Addresses) -> Result<Vec<(u32, u32)>> {
+fn frame_methods(generation: Generation, p: &Picture, a: &Addresses) -> Result<Vec<(u32, u32)>> {
     let base = a.setup;
     let application = match p.layout.codec {
         Codec::H264 => h264::APPLICATION_ID,
@@ -99,6 +112,9 @@ fn frame_methods(p: &Picture, a: &Addresses) -> Result<Vec<(u32, u32)>> {
             (HEVC_SET_FILTER_BUFFER_OFFSET, page(a.work[0])?),
             (HEVC_SET_INTRA_TOP_BUF_OFFSET, page(a.work[0] + p.layout.filter().intra_top as u64)?),
         ]),
+    }
+    if generation == Generation::Blackwell && p.layout.codec == Codec::H265 {
+        methods.push((HEVC_SET_BLACKWELL_BUF_OFFSET, page(a.work[0] + p.layout.filter().blackwell() as u64)?));
     }
     methods.push((EXECUTE, 0));
     Ok(methods)
@@ -176,6 +192,10 @@ impl<'g> Video<'g> {
         let setup = b.setup.as_mut_slice();
         setup.fill(0);
         setup[..p.setup.len()].copy_from_slice(&p.setup);
+        let generation = self.gpu.classes().generation;
+        if generation == Generation::Blackwell && p.layout.codec == Codec::H265 {
+            h265::blackwell_tail(setup, p.layout.width);
+        }
         // so that a status the engine never wrote cannot pass for success
         setup[STATUS..STATUS + 32].fill(0xff);
 
@@ -186,7 +206,7 @@ impl<'g> Video<'g> {
             motion: b.motion.gpu_address(),
             work: b.work.iter().map(VramBuffer::gpu_address).collect(),
         };
-        let methods = frame_methods(p, &addresses)?;
+        let methods = frame_methods(generation, p, &addresses)?;
         // SAFETY: the buffers are live, sized from the frame's layout by `buffers`, and the
         // channel waits for the engine before they can change.
         unsafe { self.video.run(&methods)? };
@@ -196,6 +216,17 @@ impl<'g> Video<'g> {
         let status = &b.setup.as_slice()[STATUS..STATUS + 16];
         let word = |i: usize| u32::from_le_bytes([status[4 * i], status[4 * i + 1], status[4 * i + 2], status[4 * i + 3]]);
         Ok(Status { macroblocks_decoded: word(0), macroblocks_in_error: word(1), cycles: word(2), error: word(3) })
+    }
+
+    /// The whole decoded picture as it lies in video memory, tiled and uncropped: what to look
+    /// at if `read` does not match on an engine whose layout is not yet known.
+    pub fn read_tiled(&mut self, p: &Picture) -> Result<Vec<u8>> {
+        let b = self.buffers.as_mut().context("nothing decoded yet")?;
+        ensure!(b.layout == p.layout, "that frame's buffers are gone");
+        let picture = &b.pictures[usize::from(p.slot)];
+        // SAFETY: both are live mappings of at least a picture.
+        unsafe { self.copy.copy(b.out.gpu_address(), picture.gpu_address(), p.layout.picture_bytes())? };
+        Ok(b.out.as_slice()[..p.layout.picture_bytes()].to_vec())
     }
 
     /// The shown part of a decoded frame as NV12: the luma rows, then rows of interleaved
@@ -221,13 +252,15 @@ impl<'g> Video<'g> {
 mod ampere_pins {
     use super::*;
 
-    fn methods(codec: Codec) -> Vec<(u32, u32)> {
+    fn methods(codec: Codec) -> Vec<(u32, u32)> { methods_on(Generation::Ampere, codec) }
+
+    pub(super) fn methods_on(generation: Generation, codec: Codec) -> Vec<(u32, u32)> {
         let layout = Layout { codec, width: 1920, height: 1088, slots: 3 };
         let mut referenced = [false; SLOTS];
         (referenced[0], referenced[2]) = (true, true);
         let p = Picture { stream: Vec::new(), setup: Vec::new(), control: 0x52053, layout, slot: 1, referenced, index: 5, crop: [0, 0, 1920, 1080], display: (0, 0), reorder: 0, shown: true, key: false };
         let a = Addresses { setup: 0x1_0000_0000, stream: 0x1_0010_0000, pictures: vec![0x2_0000_0000, 0x2_0040_0000, 0x2_0080_0000], motion: 0x3_0000_0000, work: vec![0x4_0000_0000, 0x4_1000_0000] };
-        frame_methods(&p, &a).unwrap()
+        frame_methods(generation, &p, &a).unwrap()
     }
 
     #[test]
@@ -252,5 +285,23 @@ mod ampere_pins {
             (0x4b4, 0x2005fe0), (0x414, 0x3000000), (0x424, 0x100000d), (0x40c, 0x5), (0x580, 0x1000002), (0x584, 0x1000006), (0x588, 0x4000000),
             (0x4c8, 0x4007e92), (0x300, 0x0),
         ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H.264 as on Ampere; H.265 with the one further buffer before the launch.
+    #[test]
+    fn blackwell_methods() {
+        use super::ampere_pins::methods_on;
+        let on = |g, c| methods_on(g, c);
+        assert_eq!(on(Generation::Blackwell, Codec::H264), on(Generation::Ampere, Codec::H264));
+        let (mut new, old) = (on(Generation::Blackwell, Codec::H265), on(Generation::Ampere, Codec::H265));
+        let added = new.remove(new.len() - 2);
+        assert_eq!(new, old);
+        let filter = Layout { codec: Codec::H265, width: 1920, height: 1088, slots: 3 }.filter();
+        assert_eq!(added, (HEVC_SET_BLACKWELL_BUF_OFFSET, ((0x4_0000_0000 + filter.blackwell() as u64) >> 8) as u32));
     }
 }

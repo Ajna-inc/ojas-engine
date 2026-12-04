@@ -3,6 +3,7 @@
 //! decode whole.
 //!
 //! With `-` for the output nothing is copied back from the card, which times the decoding alone.
+//! `OJAS_VIDEO_TILED=<file>` also writes the first decoded picture as it lies in video memory.
 //!
 //! usage: ojas-gpu-decode <in.h264|in.h265> <out.nv12|-> [frames]
 
@@ -41,6 +42,10 @@ fn main() -> Result<()> {
         let errors = p.layout.codec == Codec::H264 && (s.macroblocks_in_error != 0 || s.error != 0);
         ensure!(!errors && s.macroblocks_decoded == macroblocks, "frame {frames}: {s:?} of {macroblocks} macroblocks");
         cycles += u64::from(s.cycles);
+        if let (0, Ok(path)) = (frames, std::env::var("OJAS_VIDEO_TILED")) {
+            std::fs::write(&path, engine.read_tiled(&p)?).with_context(|| path.clone())?;
+            println!("tiled picture: {path}, {} bytes a row, chroma at {:#x}", p.layout.pitch(), p.layout.chroma_offset());
+        }
         let frame = if keep { engine.read(&p)? } else { Vec::new() };
         for f in order.push(p.display, p.reorder, p.shown.then_some(frame)).into_iter().flatten() {
             out.write_all(&f)?;

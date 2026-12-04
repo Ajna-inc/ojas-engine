@@ -56,10 +56,7 @@ impl Gpu {
     /// (maximum TPCs, SMs per TPC, warps per SM, SM version) of the GPU.
     pub(crate) fn shader_layout(&self) -> Result<(u32, u32, u32, u32)> {
         let wanted = [GR_INFO_LITTER_NUM_GPCS, GR_INFO_LITTER_NUM_TPC_PER_GPC, GR_INFO_SM_PER_TPC, GR_INFO_MAX_WARPS_PER_SM, GR_INFO_SM_VERSION];
-        let mut gr = GrInfo { len: wanted.len() as u32, list: [Info::default(); 0x3a], route: GrRoute::default() };
-        for (slot, index) in gr.list.iter_mut().zip(wanted) { slot.index = index; }
-        self.rm.control(self.subdevice, GR_GET_INFO_V2, &mut gr)?;
-        let v: Vec<u32> = gr.list[..wanted.len()].iter().map(|i| i.data).collect();
+        let v = self.rm.gr_info(self.subdevice, &wanted)?;
         Ok((v[0] * v[1], v[2], v[3], v[4]))
     }
 
@@ -69,6 +66,23 @@ impl Gpu {
         // NV2080_CTRL_PERF_BOOST_PARAMS { flags, duration }
         let mut params = [PERF_BOOST_TO_MAX | PERF_BOOST_CUDA | PERF_BOOST_PRIORITY_HIGH, PERF_BOOST_UNTIL_CLEARED];
         self.rm.control(self.subdevice, PERF_BOOST, &mut params)
+    }
+
+    /// As `boost`, going on at the clocks there are if the driver refuses: a container may not
+    /// be allowed to ask.
+    pub fn boost_or_warn(&self) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        if let Err(e) = self.boost() {
+            WARNED.call_once(|| eprintln!("ojas-gpu-rm: no boost to full clocks, going on without: {e:#}"));
+        }
+    }
+
+    /// How many channel errors RM has recorded for this GPU, by any client, since the driver
+    /// loaded: what can be asked where the kernel log cannot be read.
+    pub fn error_count(&self) -> Result<u32> {
+        let mut count = 0u32;
+        self.rm.control(self.subdevice, RC_GET_ERROR_COUNT, &mut count)?;
+        Ok(count)
     }
 
     /// (total, free) video memory in bytes, as RM counts it.

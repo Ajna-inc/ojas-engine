@@ -660,7 +660,7 @@ impl Core {
         }
         // The channels and buffers borrow the device; it lives as long as the process.
         let gpu: &'static Gpu = Box::leak(Box::new(Gpu::open(ordinal).context("opening the GPU with the own driver")?));
-        gpu.boost().context("asking for full clocks")?;
+        gpu.boost_or_warn();
         let mut zeros = gpu.alloc_host(ZEROS)?;
         zeros.as_mut_slice().fill(0);
         let copies = Copies { channel: CopyChannel::new(gpu)?, stage: gpu.alloc_host(STAGE)?, zeros };

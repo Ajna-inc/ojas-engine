@@ -1,7 +1,14 @@
 //! The driver's C layouts and numbers, mirrored from NVIDIA/open-gpu-kernel-modules at tag
 //! 580.196.07 (MIT). `tools/abi_sizes.c` prints the sizes the tests below expect.
+//!
+//! 595.104.02 is accepted too, on second-hand evidence: nvrm's table of layouts compiled from
+//! each release's public headers (MIT) gives, for every structure this crate and that table
+//! both have, the same layout as 580.196.07 except `NV2080_CTRL_GPU_GET_NAME_STRING_PARAMS`.
+//! Of the structures the table lacks, tinygrad's bindings have the same sizes for 580 and 610
+//! except `NV2080_CTRL_GR_GET_INFO_V2_PARAMS`, whose list grew in between; from 595 the older
+//! control that takes a pointer to the list is used instead. Nothing has run on 595.
 
-pub const DRIVER_VERSIONS: &[&str] = &["580.196.07"];
+pub const DRIVER_VERSIONS: &[&str] = &["580.196.07", "595.104.02"];
 
 // ioctl numbers: nv-ioctl-numbers.h and nv_escape.h
 pub const NV_IOCTL_MAGIC: u8 = b'F';
@@ -145,6 +152,9 @@ pub struct BspCaps {
 pub const GPU_GET_NAME_STRING: u32 = 0x2080_0110;
 pub const GPU_GET_GID_INFO: u32 = 0x2080_014a;
 pub const GR_GET_INFO_V2: u32 = 0x2080_1228;
+/// As `GR_GET_INFO_V2`, with the list behind a pointer (`GrInfoList`).
+pub const GR_GET_INFO: u32 = 0x2080_1201;
+pub const RC_GET_ERROR_COUNT: u32 = 0x2080_2205;
 pub const FB_GET_INFO_V2: u32 = 0x2080_1303;
 
 pub const GID_FLAGS_FORMAT_BINARY: u32 = 2;
@@ -309,6 +319,15 @@ pub struct GrInfo {
     pub route: GrRoute,
 }
 
+/// NV2080_CTRL_GR_GET_INFO_PARAMS
+#[repr(C)]
+pub struct GrInfoList {
+    pub len: u32,
+    /// The CPU address of `len` entries of `Info`.
+    pub list: u64,
+    pub route: GrRoute,
+}
+
 #[repr(C)]
 pub struct FbInfo {
     pub len: u32,
@@ -320,6 +339,13 @@ pub struct NameString {
     pub flags: u32,
     /// The C union of 64 ASCII bytes and 64 UTF-16 units.
     pub name: [u8; 128],
+}
+
+/// `NameString` as 595 has it: ASCII only.
+#[repr(C)]
+pub struct NameStringAscii {
+    pub flags: u32,
+    pub name: [u8; 64],
 }
 
 #[repr(C)]
@@ -518,6 +544,8 @@ mod tests {
         assert_eq!(size_of::<BuildVersion>(), 1032);
         assert_eq!(size_of::<ClassList>(), 804);
         assert_eq!(size_of::<GrInfo>(), 488);
+        assert_eq!((size_of::<GrInfoList>(), offset_of!(GrInfoList, list), offset_of!(GrInfoList, route)), (32, 8, 16));
+        assert_eq!(size_of::<NameStringAscii>(), 68);
         assert_eq!(size_of::<NameString>(), 132);
         assert_eq!(size_of::<GidInfo>(), 268);
         assert_eq!(size_of::<FbInfo>(), 1028);

@@ -174,13 +174,15 @@ pub(crate) struct Channel<'g> {
     read_back: bool,
     /// Sleep between looks once a wait has lasted: the video decoder's channels.
     naps: bool,
+    /// Read the error notifier after every completion too, not only while waiting.
+    check_each: bool,
 }
 
 impl<'g> Channel<'g> {
     pub(crate) fn new(gpu: &'g Gpu, engine: Engine) -> Result<Self> {
         let classes = gpu.classes();
         let class = engine.class(&classes)?;
-        gpu.boost().context("boosting clocks")?;
+        gpu.boost_or_warn();
         let ring = Mapped::new(gpu, RING_BYTES)?;
         // RM writes channel errors here; it has to live in video memory under GSP.
         let notifier = Mapped::new(gpu, 4096)?;
@@ -195,7 +197,7 @@ impl<'g> Channel<'g> {
             }
         };
         // From here on `Drop` frees both objects.
-        let mut c = Channel { gpu, group, usermode_object, doorbell: None, token: 0, ring, notifier, push, semaphore, put: 0, sequence: 0, broken: false, read_back: read_back(engine, classes.generation), naps: matches!(engine, Engine::Video) };
+        let mut c = Channel { gpu, group, usermode_object, doorbell: None, token: 0, ring, notifier, push, semaphore, put: 0, sequence: 0, broken: false, read_back: read_back(engine, classes.generation), naps: matches!(engine, Engine::Video), check_each: classes.generation == Generation::Blackwell || std::env::var("OJAS_GPU_CHECK").is_ok_and(|v| v == "1") };
         let context_share = gpu.rm.alloc(group, FERMI_CONTEXT_SHARE_A, &mut context_share(engine, classes.generation, gpu.vaspace)).context("context share")?;
         let mut userd_memory = [0; 8];
         let mut userd_offset = [0; 8];
@@ -270,6 +272,11 @@ impl<'g> Channel<'g> {
         loop {
             if self.semaphore.read_volatile(0) == self.sequence {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                // work can complete on a channel RM has already given up on
+                if let Some(e) = if self.check_each { self.error() } else { None } {
+                    self.broken = true;
+                    bail!("the channel reported an error: {e}");
+                }
                 return Ok(());
             }
             spins = spins.wrapping_add(1);
@@ -293,7 +300,8 @@ impl<'g> Channel<'g> {
         }
     }
 
-    /// What RM wrote to the error notifier (NvNotification), if anything.
+    /// What RM wrote to the error notifier (NvNotification), if anything: for a channel error,
+    /// info32 is the number the kernel log would give as the Xid.
     pub(crate) fn error(&self) -> Option<String> {
         let w = self.notifier.view.read(3);
         (w != 0).then(|| format!("info32 {:#x}, info16 {:#x}, status {:#x}", self.notifier.view.read(2), w & 0xffff, w >> 16))

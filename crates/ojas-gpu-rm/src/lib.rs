@@ -81,16 +81,12 @@ pub fn probe() -> Result<Vec<GpuInfo>> {
         let mut classes = ClassList { num: 0, classes: [0; 200] };
         rm.control(device, GPU_GET_CLASSLIST_V2, &mut classes)?;
 
-        let mut name = NameString { flags: 0, name: [0; 128] };
-        rm.control(subdevice, GPU_GET_NAME_STRING, &mut name)?;
+        let name = rm.gpu_name(subdevice)?;
 
         let mut gid = GidInfo { index: 0, flags: GID_FLAGS_FORMAT_BINARY, length: 0, data: [0; 256] };
         rm.control(subdevice, GPU_GET_GID_INFO, &mut gid)?;
 
-        let wanted = [GR_INFO_SM_VERSION, GR_INFO_MAX_WARPS_PER_SM, GR_INFO_SM_PER_TPC, GR_INFO_SHADER_PIPE_SUB_COUNT];
-        let mut gr = GrInfo { len: wanted.len() as u32, list: [Info::default(); 0x3a], route: GrRoute::default() };
-        for (slot, index) in gr.list.iter_mut().zip(wanted) { slot.index = index; }
-        rm.control(subdevice, GR_GET_INFO_V2, &mut gr)?;
+        let gr = rm.gr_info(subdevice, &[GR_INFO_SM_VERSION, GR_INFO_MAX_WARPS_PER_SM, GR_INFO_SM_PER_TPC, GR_INFO_SHADER_PIPE_SUB_COUNT])?;
 
         let wanted = [FB_INFO_TOTAL_RAM_KB, FB_INFO_HEAP_FREE_KB, FB_INFO_L2CACHE_BYTES];
         let mut fb = FbInfo { len: wanted.len() as u32, list: [Info::default(); 0x80] };
@@ -111,14 +107,14 @@ pub fn probe() -> Result<Vec<GpuInfo>> {
         list.sort_unstable();
         out.push(GpuInfo {
             driver: driver.clone(),
-            name: rm::c_str(&name.name[..64]),
+            name,
             uuid: uuid(&gid.data[..(gid.length as usize).min(16)]),
             pci: format!("{:04x}:{:02x}:{:02x}.{} {:04x}:{:04x}", card.pci.domain, card.pci.bus, card.pci.slot, card.pci.function, card.pci.vendor_id, card.pci.device_id),
             minor: card.minor_number,
-            sm_version: gr.list[0].data,
-            max_warps_per_sm: gr.list[1].data,
-            sm_per_tpc: gr.list[2].data,
-            shader_pipe_sub_count: gr.list[3].data,
+            sm_version: gr[0],
+            max_warps_per_sm: gr[1],
+            sm_per_tpc: gr[2],
+            shader_pipe_sub_count: gr[3],
             vram_kb: fb.list[0].data,
             vram_free_kb: fb.list[1].data,
             l2_bytes: fb.list[2].data,
