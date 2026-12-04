@@ -4,26 +4,29 @@
 //! retired / Metal-only gaps).
 //! The crate compiles on every host via cudarc dynamic-loading; GPU execution
 //! requires an NVIDIA driver at runtime and is exercised only by the
-//! `#[ignore]`d conformance tests.
+//! `#[ignore]`d conformance tests. `OJAS_CUDA_DRIVER=own` (Linux) runs the same
+//! [`CudaGpu`] on Ojas's own driver instead of libcuda.
 
 pub mod bert;
 pub mod conv;
 pub mod decision;
 pub mod device;
 pub mod expert_cache;
-pub mod ink_gpu;
 pub mod inkling2;
+mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;
 pub mod nvdec;
 mod nvrtc_cubin;
+/// NVRTC alone, to a binary for one architecture: for inspecting kernels without a GPU.
+pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
 pub mod own;
 pub mod qwen35;
 
 pub use bert::CudaBert;
 pub use decision::CudaDecision;
-pub use device::{CuBuf, CudaGpu, KernelProfile, PinnedBuf, Recorded};
+pub use device::{CuBuf, CuEnc, CuPipeline, CudaGpu, DeviceProps, GpuEvent, KernelProfile, PinnedBuf, Recorded, StagingBuf};
 pub use expert_cache::{ExpertCache, GatherStats};
 pub use inkling2::{CudaInkling, SparseOptions};
 pub use kv_store::{KvOptions, KvSpill, KvType};

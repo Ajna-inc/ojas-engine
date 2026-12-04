@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use ojas_core::conv::{ConvGeom, Storage};
+use ojas_core::overlap::Span;
 use ojas_core::KernelRuntime;
 
 /// A planned convolution (weights packed for the backend's kernels).
@@ -18,6 +19,27 @@ pub trait GpuConv<G: GpuDev>: Send {
     /// Enqueue for `n` images; `x` / `y` = (buffer, byte offset of the first channel).
     fn dispatch_at(&self, g: &G, enc: &G::Enc, x: (&G::Buf, u64), y: (&G::Buf, u64), n: usize) -> Result<()>;
     fn device_bytes(&self) -> usize;
+    /// The variant a dispatch at these byte offsets really runs when `v` is selected (tuning
+    /// skips those that only stand in for another).
+    fn runs_as(&self, v: Self::Variant, _x_off: u64, _y_off: u64) -> Self::Variant {
+        v
+    }
+    /// Which of two variants that time about the same to take: the lower rank, and of equal
+    /// ranks the first in `variants`.
+    fn rank(_v: Self::Variant) -> u32 {
+        0
+    }
+    /// The plan's own buffers, which a dispatch only reads (for [`GpuDev::declare`]; a plan
+    /// that names none of them is never run beside other launches).
+    fn tables(&self) -> Vec<&G::Buf> {
+        Vec::new()
+    }
+
+    /// Use a kernel with this conv's geometry compiled in for its current variant, or the
+    /// generic one again. False where the backend has no such kernels.
+    fn specialize(&mut self, _g: &G, _on: bool) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
@@ -27,6 +49,13 @@ pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
     /// Conv epilogue code 13 (a per-channel floor after the bias, read from
     /// the bias buffer's second half) is available.
     const CONV_FLOOR: bool = false;
+    /// [`Self::gpu_seconds`] works.
+    const GPU_TIMED: bool = false;
+    /// Enqueue `f` `lead` times and then `timed` times in one submission, wait, and return
+    /// the seconds of GPU time the latter took, by the GPU's own timestamps.
+    fn gpu_seconds(&self, _lead: usize, _timed: usize, _f: &mut dyn FnMut(&Self::Enc) -> Result<()>) -> Result<f64> {
+        anyhow::bail!("{} has no GPU timestamps", Self::BACKEND)
+    }
     fn open(ordinal: usize) -> Result<Self>;
     /// Plan a conv reading `input` and writing `output` storage; `act`: 0 none,
     /// 1 SiLU, 2 sigmoid, 3 ReLU (fused with the bias).
@@ -45,6 +74,15 @@ pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
     fn capture(&self, f: &mut dyn FnMut(&Self::Enc) -> Result<()>) -> Result<Option<Self::Graph>>;
     /// Run a recorded graph and wait for it.
     fn replay(&self, g: &Self::Graph) -> Result<()>;
+    /// Whether recordings want to be told what each launch reads and writes.
+    fn declares(&self) -> bool {
+        false
+    }
+    /// While recording: what the launches enqueued from now on read and write, until the next
+    /// call; `None`: not known. See `ojas_core::overlap`.
+    fn declare(&self, _spans: Option<&[Span<'_, Self::Buf>]>) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -73,12 +111,54 @@ mod cuda {
         fn device_bytes(&self) -> usize {
             ConvPlan::device_bytes(self)
         }
+        fn runs_as(&self, v: ConvVariant, x_off: u64, y_off: u64) -> ConvVariant {
+            ConvPlan::runs_as(self, v, x_off, y_off)
+        }
+        // one launch before two, and among the GEMMs the small tile first
+        fn rank(v: ConvVariant) -> u32 {
+            let tile = |bn: u16| match bn {
+                32 => 0,
+                64 => 1,
+                _ => 2,
+            };
+            match v {
+                ConvVariant::GemmFused(bn) => tile(bn),
+                ConvVariant::DirectFused => 3,
+                ConvVariant::Gemm(bn) => 4 + tile(bn),
+                ConvVariant::DirectSplit => 7,
+            }
+        }
+        fn tables(&self) -> Vec<&CuBuf> {
+            ConvPlan::tables(self)
+        }
+
+        fn specialize(&mut self, g: &CudaGpu, on: bool) -> Result<bool> {
+            ConvPlan::specialize(self, g, on)?;
+            Ok(on)
+        }
     }
 
     impl GpuDev for CudaGpu {
         type Conv = ConvPlan;
         const BACKEND: &'static str = "cuda";
         const CONV_FLOOR: bool = true;
+        const GPU_TIMED: bool = true;
+        fn gpu_seconds(&self, lead: usize, timed: usize, f: &mut dyn FnMut(&<CudaGpu as ojas_core::Device>::Enc) -> Result<()>) -> Result<f64> {
+            // nothing left over from before shares the submission
+            self.submit(self.begin())?;
+            let (mut start, mut end) = (self.new_event()?, self.new_event()?);
+            let enc = self.begin();
+            for _ in 0..lead {
+                f(&enc)?;
+            }
+            self.record(&mut start)?;
+            for _ in 0..timed {
+                f(&enc)?;
+            }
+            self.record(&mut end)?;
+            self.submit(enc)?;
+            Ok(self.elapsed_ms(&start, &end)? * 1e-3)
+        }
         fn open(ordinal: usize) -> Result<Self> {
             CudaGpu::new(ordinal)
         }
@@ -98,7 +178,7 @@ mod cuda {
             CudaGpu::read_bytes(self, b, off, out)
         }
         fn buf_len(b: &CuBuf) -> usize {
-            b.bytes.len()
+            b.len()
         }
         fn device_ptr(&self, b: &CuBuf) -> u64 {
             CudaGpu::device_ptr(self, b)
@@ -109,6 +189,12 @@ mod cuda {
         }
         fn replay(&self, g: &ojas_cuda::Recorded) -> Result<()> {
             CudaGpu::replay(self, g)
+        }
+        fn declares(&self) -> bool {
+            CudaGpu::declares(self)
+        }
+        fn declare(&self, spans: Option<&[Span<'_, CuBuf>]>) -> Result<()> {
+            CudaGpu::declare(self, spans)
         }
     }
 }

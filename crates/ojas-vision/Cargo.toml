@@ -34,6 +34,14 @@ cuda = ["dep:ojas-cuda"]
 vulkan = ["dep:ojas-vulkan"]
 
 [[example]]
+name = "conv_spec_bench"
+required-features = ["cuda"]
+
+[[example]]
+name = "conv_spec_static"
+required-features = ["cuda"]
+
+[[example]]
 name = "gpu_gate"
 required-features = ["cuda"]
 
@@ -73,9 +81,37 @@ name = "graph_bisect"
 required-features = ["cuda"]
 
 [[example]]
+name = "overlap_gate"
+required-features = ["cuda"]
+
+[[example]]
+name = "overlap_report"
+required-features = ["cuda"]
+
+[[example]]
 name = "exec_profile"
 required-features = ["cuda"]
 
 [[example]]
 name = "person_pipeline_gate"
+required-features = ["cuda"]
+
+[[example]]
+name = "camera_path"
+required-features = ["cuda"]
+
+[[example]]
+name = "shared_frames"
+required-features = ["cuda"]
+
+[[example]]
+name = "detect_rate"
+required-features = ["cuda"]
+
+[[example]]
+name = "fuse_gate"
+required-features = ["cuda"]
+
+[[example]]
+name = "mixed_decode"
 required-features = ["cuda"]

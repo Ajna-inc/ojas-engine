@@ -590,28 +590,6 @@ extern "C" __global__ void cnn_reduce_last@S@(const @T@* x, @T@* y, int rows, in
         }                                                                              \
     }
 
-extern "C" __global__ void cnn_topk_small@S@(const @T@* x, @T@* y, int len, int k, int rows) {
-    // short rows: a thread each, k passes of "the largest after the one before", by the
-    // same key and the same lower-index-first tie rule as cnn_topk_last
-    int r = blockIdx.x * blockDim.x + threadIdx.x;
-    if (r >= rows) return;
-    const @T@* p = x + (long long)r * len;
-    unsigned before = 0;
-    int at = -1;
-    for (int rank = 0; rank < k; rank++) {
-        unsigned best = 0;
-        int j = -1;
-        for (int q = 0; q < len; q++) {
-            unsigned key = cnn_order_key(LD(p, q));
-            if (rank > 0 && (key > before || (key == before && q <= at))) continue;
-            if (j < 0 || key > best) { best = key; j = q; }
-        }
-        before = best;
-        at = j;
-        y[(long long)r * k + rank] = p[j];
-    }
-}
-
 extern "C" __global__ void cnn_topk_last@S@(const @T@* x, @T@* y, int len, int k) {
     __shared__ @T@ row[CNN_TOPK_SMEM];
     int r = blockIdx.x;
@@ -1261,6 +1239,50 @@ fn conv_kernels() -> String {
     )
 }
 
+/// A source holding one convolution entry with its geometry compiled in (`conv_spec`): the
+/// generic text of `kind`, its signature unchanged, the named arguments overwritten by
+/// literals before the first statement, so the compiler folds them and the launch is the
+/// generic one's.
+pub(crate) fn spec_source(kind: SpecKind, fixed: &[(&str, u32)]) -> String {
+    let (shared, _) = split_shared(BODY);
+    let set: String = fixed.iter().map(|(n, v)| format!("    {n} = (int){v}u;\n")).collect();
+    let mut out = format!("{}\n{HEADER}{shared}", super::prelude::PRELUDE);
+    match kind {
+        SpecKind::Direct { fused } => {
+            let (name, tail) = if fused { ("cnn_conv_fused_f16", CONV_TAIL_FUSED) } else { ("cnn_conv_f16", CONV_TAIL_SPLIT) };
+            let head = CONV_HEAD.replace("@NAME@", name);
+            let head = head.replacen(") {\n", &format!(") {{\n{set}"), 1);
+            out.push_str(&head);
+            out.push_str(tail);
+        }
+        SpecKind::Igemm { bn } => {
+            // the template and then the one entry of this N tile
+            let from = BODY_F16.find("#define G1_BM").expect("igemm template");
+            let to = BODY_F16.find("// entries: N tile").expect("igemm entries");
+            // with K known the compiler unrolls the whole K loop for some shapes, which
+            // costs registers (and a resident block); keep the generic kernel's loop
+            let k_loop = "    for (int kt = 0; kt < nk; kt++) {";
+            let template = &BODY_F16[from..to];
+            assert!(template.contains(k_loop), "igemm K loop");
+            out.push_str(&template.replace(k_loop, &format!("    #pragma unroll 1\n{k_loop}")));
+            let name = format!("cnn_igemm{bn}x2_f16");
+            out.push_str(&format!(
+                "extern \"C\" __global__ void __launch_bounds__(256) {name}(const __half* x, const __half* w, __half* y,\n    \
+                 const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N, int K, int kpad,\n    \
+                 int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {{\n{set}    \
+                 cnn_igemm_body<{bn}, 2>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);\n}}\n"
+            ));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecKind {
+    Direct { fused: bool },
+    Igemm { bn: u16 },
+}
+
 /// The two per-precision copies of `body`, each framed by its own LD/ST macros.
 /// Precision-independent helpers (everything before the first entry) are emitted once.
 pub fn expand(body: &str) -> String {
@@ -1312,7 +1334,6 @@ pub const NAMES: &[&str] = &[
     "cnn_scale_shift", "cnn_scale_shift_f16",
     "cnn_reduce_last", "cnn_reduce_last_f16",
     "cnn_topk_last", "cnn_topk_last_f16",
-    "cnn_topk_small", "cnn_topk_small_f16",
     "cnn_topk_gather", "cnn_topk_gather_f16",
     "cnn_layernorm_warp", "cnn_layernorm_warp_f16",
     "cnn_softmax_rows", "cnn_softmax_rows_f16",

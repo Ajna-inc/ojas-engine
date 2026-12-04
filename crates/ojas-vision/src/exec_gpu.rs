@@ -18,9 +18,10 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, ensure, Context, Result};
 use ojas_core::conv::{ConvGeom, Storage};
-
+use ojas_core::overlap::{conflict, Lanes, Region, Span};
 
 use crate::gpu::{GpuConv, GpuDev};
+use crate::tune;
 
 use crate::ir::{broadcast_strides, strides_of, BinaryOp, ReduceOp, Graph, Node, Op, TensorId, UnaryOp};
 
@@ -50,8 +51,84 @@ impl Placed {
 }
 
 enum Step<G: GpuDev> {
-    Conv { plan: G::Conv, x: (usize, u64), y: (usize, u64), n: usize },
+    /// `slices`: for x and y, (stored, used) channels per pixel where the conv reads or
+    /// writes only some channels of an interleaved image; `None`: the whole buffer.
+    Conv { plan: G::Conv, x: (usize, u64), y: (usize, u64), n: usize, slices: [Option<(usize, usize)>; 2] },
     Launch { name: &'static str, bufs: Vec<(usize, u64)>, consts: Vec<u32>, grid: [u32; 3] },
+}
+
+/// Which buffers of a kernel the executor launches are written; the others are only read.
+/// `None`: a kernel not listed, of which nothing is known.
+fn written(name: &str) -> Option<&'static [bool]> {
+    Some(match name {
+        "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16"
+        | "cnn_upsample_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
+        | "cnn_reduce_last_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
+        "cnn_matmul_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
+        | "cnn_topk_gather_f16" => &[false, false, true],
+        "cnn_layernorm_warp_f16" => &[false, false, false, true],
+        // in place
+        "cnn_bias_act_f16" | "cnn_bias_act_nhwc_f16" => &[true, false],
+        "cnn_dwconv_nhwc_f16" => &[false, false, true],
+        "cnn_dwconv2_nhwc_f16" => &[false, false, true, false],
+        _ => return None,
+    })
+}
+
+/// The bytes of a conv's channel slice at byte offset `off`: `used` of the `stored` channels
+/// of every pixel.
+fn lanes(off: u64, slice: Option<(usize, usize)>) -> Option<Lanes> {
+    let (stored, used) = slice?;
+    let (stride, hi) = (stored as u64 * 2, off + used as u64 * 2);
+    (used < stored && hi <= stride).then_some(Lanes { stride, lo: off, hi })
+}
+
+/// What a step reads and writes of the buffers it names: (buffer, channel slice, written).
+/// `None`: not known.
+fn touched<G: GpuDev>(s: &Step<G>) -> Option<Vec<(usize, Option<Lanes>, bool)>> {
+    Some(match s {
+        Step::Conv { x, y, slices, .. } => vec![(x.0, lanes(x.1, slices[0]), false), (y.0, lanes(y.1, slices[1]), true)],
+        Step::Launch { name, bufs, .. } => {
+            let modes = written(name).filter(|m| m.len() == bufs.len())?;
+            bufs.iter().zip(modes).map(|(&(b, _), &write)| (b, None, write)).collect()
+        }
+    })
+}
+
+/// Per step, the earlier steps it has to wait for, directly or through others, as a set of
+/// bits: what the order of the steps means for their buffers, before any buffer is shared.
+fn ancestors<G: GpuDev>(steps: &[Step<G>], sizes: &[usize]) -> Vec<Vec<u64>> {
+    // every buffer at an address of its own
+    let regions: Vec<Option<Vec<Region>>> = steps
+        .iter()
+        .map(|s| {
+            touched(s).map(|t| {
+                t.into_iter()
+                    .map(|(b, lanes, write)| {
+                        let start = (b as u64) << 40;
+                        Region { start, end: start + sizes[b] as u64 * 2, lanes, write }
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    let words = steps.len().div_ceil(64);
+    let mut out: Vec<Vec<u64>> = Vec::with_capacity(steps.len());
+    for i in 0..steps.len() {
+        let mut set = vec![0u64; words];
+        for j in (0..i).rev() {
+            let waits = match (&regions[i], &regions[j]) {
+                (Some(a), Some(b)) => conflict(a, b),
+                _ => true,
+            };
+            if waits && set[j / 64] >> (j % 64) & 1 == 0 {
+                set[j / 64] |= 1 << (j % 64);
+                set.iter_mut().zip(&out[j]).for_each(|(s, a)| *s |= a);
+            }
+        }
+        out.push(set);
+    }
+    out
 }
 
 /// Device memory shared by executors that never run at the same time — the
@@ -109,8 +186,13 @@ pub struct GpuExecutor<G: GpuDev> {
     /// buffer: one warp per contiguous border run)
     pad_tab: Option<(G::Buf, u32, u32)>,
     arena_need: usize,
+    /// per buffer: its length in f16 elements
+    sizes: Vec<usize>,
     id: u64,
     tuned: bool,
+    /// Convs still to be specialised, because no tuning run will do it: before the first
+    /// forward that follows.
+    specialize_due: bool,
     steps: Vec<Step<G>>,
     /// flat f16 staging buffer for the (single) graph input, NCHW
     input_stage: usize,
@@ -410,33 +492,6 @@ impl<'a, G: GpuDev> Planner<'a, G> {
         }
     }
 
-    /// A padding of zeros below and to the right that only a max pool reads (HGNetv2's stem)
-    /// is already there: spatial storage keeps a border of zeros. The pool runs on the
-    /// unpadded image with its window reaching into the border, in place of leaving the
-    /// spatial layout, padding, and coming back. `OJAS_FUSE_PADPOOL=0` turns it off.
-    fn pool_over_border(&mut self, step: usize, pads: &[usize], value: f32) -> Result<bool> {
-        let g = self.g;
-        let (x, y) = (g.nodes[step].inputs[0], g.nodes[step].outputs[0]);
-        if value != 0.0 || pads.len() != 4 || pads[0] != 0 || pads[1] != 0 || g.shape(x).len() != 4 || !self.is_spatial(x)
-            || std::env::var("OJAS_FUSE_PADPOOL").is_ok_and(|v| v == "0")
-        {
-            return Ok(false);
-        }
-        let Some((i, Node { op: Op::MaxPool { kernel, strides, pads: own, .. }, outputs, .. })) = self.sole_reader(step, y) else { return Ok(false) };
-        let (xp, st) = self.spatial(x)?;
-        if pads[2] > st.pad || pads[3] > st.pad || own.iter().any(|&p| p != 0) {
-            return Ok(false);
-        }
-        let (kernel, strides, out) = (*kernel, *strides, outputs[0]);
-        let (yp, ost) = self.new_spatial(out);
-        let total = self.batch(out) * ost.c * ost.h * ost.w;
-        let consts = vec![total, st.c, st.h + pads[2], st.w + pads[3], st.pad, st.wp(), st.img(), ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
-                          kernel[0], kernel[1], strides[0], strides[1], 0, 0, st.cs, ost.cs];
-        self.launch("cnn_maxpool_nhwc_f16", vec![xp.at(), yp.at()], consts, total);
-        self.fused.insert(i);
-        Ok(true)
-    }
-
     fn node(&mut self, step: usize) -> Result<()> {
         let g = self.g;
         let node = &g.nodes[step];
@@ -521,7 +576,8 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     }
                     let geom = ConvGeom { cin: st.c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads };
                     let plan = self.gpu.conv_plan(geom, &wt, bias.as_deref(), act_code, st, ost)?;
-                    self.steps.push(Step::Conv { plan, x: xp.at(), y: yp.at(), n });
+                    // geom.cin is the input's stored width where that exceeds the logical one
+                    self.steps.push(Step::Conv { plan, x: xp.at(), y: yp.at(), n, slices: [Some((st.cs, st.c)), Some((ost.cs, ws[0]))] });
                 } else if !depthwise {
                     // general grouped conv: one conv per group on channel slices
                     let (cin_g, cout_g) = (xs[1] / group, ws[0] / group);
@@ -547,7 +603,8 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                         let geom = ConvGeom { cin: cin_g, h: xs[2], w: xs[3], cout: cout_g, kh, kw, sh, sw, pads: *pads };
                         let bg = bias.as_ref().map(|b| b[gi * cout_g..(gi + 1) * cout_g].to_vec());
                         let plan = self.gpu.conv_plan(geom, &wt[gi * per..(gi + 1) * per], bg.as_deref(), act_code, ist, og)?;
-                        self.steps.push(Step::Conv { plan, x: xg.at(), y: (yp.buf, (yp.off + gi * cout_g) as u64 * 2), n });
+                        let slices = [Some((ist.cs, cin_g)), Some((og.cs, cout_g))];
+                        self.steps.push(Step::Conv { plan, x: xg.at(), y: (yp.buf, (yp.off + gi * cout_g) as u64 * 2), n, slices });
                     }
                 } else {
                     ensure!(kh == kw && kh * kh <= 25, "depthwise: square kernels up to 5x5");
@@ -913,7 +970,7 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let st_in = Storage { c: k, cs: k, h: 1, w: m, pad: 0, spare: 0 };
                 let st_out = Storage { c: nn, cs: nn, h: 1, w: m, pad: 0, spare: 0 };
                 let plan = self.gpu.conv_plan(geom, &wt, bias.as_deref(), act_code, st_in, st_out)?;
-                self.steps.push(Step::Conv { plan, x: xb, y: yb, n: 1 });
+                self.steps.push(Step::Conv { plan, x: xb, y: yb, n: 1, slices: [None; 2] });
             }
             Op::ReduceMean { axes, .. } | Op::Reduce { axes, .. } => {
                 let kind = match &node.op {
@@ -961,9 +1018,6 @@ impl<'a, G: GpuDev> Planner<'a, G> {
             }
             Op::Pad { pads, value } => {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
-                if self.pool_over_border(step, pads, *value)? {
-                    return Ok(());
-                }
                 let (xs, ys) = (g.shape(x).to_vec(), g.shape(y).to_vec());
                 let xb = self.flat(x)?;
                 let yb = self.new_flat(y);
@@ -977,13 +1031,9 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let n = g.tensors[x].numel();
                 let xb = self.flat(x)?;
                 let yb = self.new_flat(y);
+                // a 256-thread block per row (radix select in shared memory)
                 let rows = n / len;
-                if len <= 64 && G::BACKEND == "cuda" && std::env::var("OJAS_TOPK_SMALL").map_or(true, |v| v != "0") {
-                    self.launch("cnn_topk_small_f16", vec![xb, yb], vec![len, *k, rows], rows);
-                } else {
-                    // a 256-thread block per row (radix select in shared memory)
-                    self.launch("cnn_topk_last_f16", vec![xb, yb], vec![len, *k], rows * 256);
-                }
+                self.launch("cnn_topk_last_f16", vec![xb, yb], vec![len, *k], rows * 256);
             }
             Op::TopKGather { k } => {
                 let (scores, d, y) = (node.inputs[0], node.inputs[1], node.outputs[0]);
@@ -1001,7 +1051,12 @@ impl<'a, G: GpuDev> Planner<'a, G> {
 /// Liveness-based buffer sharing: logical buffers whose step intervals do not
 /// overlap share one physical buffer (same `Kind` key; flat ones grow to the
 /// largest). Returns logical -> physical and the physical sizes.
-fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind]) -> (Vec<usize>, Vec<usize>) {
+///
+/// With `apart`, for passes whose independent steps may run together: a buffer is taken over
+/// only by one whose every step already waits for every step that used it, so sharing adds no
+/// waiting. That costs memory and is not what makes overlapping safe: the launches declare the
+/// shared bytes, whatever was chosen here.
+fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind], apart: bool) -> (Vec<usize>, Vec<usize>) {
     let n = sizes.len();
     let (mut first, mut last) = (vec![usize::MAX; n], vec![0usize; n]);
     for (i, s) in steps.iter().enumerate() {
@@ -1017,6 +1072,18 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind]) 
     let mut map = vec![usize::MAX; n];
     let mut phys: Vec<usize> = vec![];
     let mut free: HashMap<Kind, Vec<usize>> = HashMap::new();
+    // per logical buffer the steps that use it, and per physical one the steps that have
+    let mut users: Vec<Vec<usize>> = vec![vec![]; n];
+    let mut used_by: HashMap<usize, Vec<usize>> = HashMap::new();
+    let before = if apart { ancestors(steps, sizes) } else { Vec::new() };
+    if apart {
+        for (i, s) in steps.iter().enumerate() {
+            match s {
+                Step::Conv { x, y, .. } => [x.0, y.0].iter().for_each(|&b| users[b].push(i)),
+                Step::Launch { bufs, .. } => bufs.iter().for_each(|b| users[b.0].push(i)),
+            }
+        }
+    }
     // persistent and never-used buffers keep their own storage
     for b in 0..n {
         if kinds[b] == Kind::Persistent || first[b] == usize::MAX {
@@ -1039,14 +1106,17 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind]) 
                 k => k,
             };
             let pool = free.entry(key).or_default();
+            let adds_no_wait = |p: usize| {
+                !apart || used_by.get(&p).is_none_or(|old| users[b].iter().all(|&j| old.iter().all(|&k| before[j][k / 64] >> (k % 64) & 1 == 1)))
+            };
+            let fit: Vec<usize> = (0..pool.len()).filter(|&j| adds_no_wait(pool[j])).collect();
             // best fit: the smallest free buffer that holds it, else the largest (grown)
-            let pick = pool
+            let pick = fit
                 .iter()
-                .enumerate()
-                .filter(|(_, &p)| phys[p] >= sizes[b])
-                .min_by_key(|(_, &p)| phys[p])
-                .map(|(j, _)| j)
-                .or_else(|| (0..pool.len()).max_by_key(|&j| phys[pool[j]]));
+                .copied()
+                .filter(|&j| phys[pool[j]] >= sizes[b])
+                .min_by_key(|&j| phys[pool[j]])
+                .or_else(|| fit.iter().copied().max_by_key(|&j| phys[pool[j]]));
             match pick {
                 Some(j) => {
                     let p = pool.swap_remove(j);
@@ -1058,6 +1128,9 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind]) 
                     phys.push(sizes[b]);
                 }
             }
+            if apart {
+                used_by.entry(map[b]).or_default().extend(&users[b]);
+            }
         }
         for &b in &ends[i] {
             free.entry(kinds[b]).or_default().push(map[b]);
@@ -1067,63 +1140,153 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind]) 
 }
 
 /// Per-conv variant choice by measurement on the real buffers (cuDNN
-/// "benchmark" style): each candidate runs `REPS` times, the fastest median
-/// wins. Buffers hold zeros at plan time, which is fine for timing.
+/// "benchmark" style): each candidate is timed `REPS` times and the medians
+/// compared. Buffers hold zeros at plan time, which is fine for timing.
+///
+/// Where the backend has GPU timestamps (CUDA, either driver), the time is the
+/// GPU's own between two events of one submission, the candidates take turns
+/// so that drift falls on all alike, and near ties go by a fixed preference
+/// (`GpuConv::rank`, `OJAS_TUNE_MARGIN`). Otherwise, and with
+/// `OJAS_TUNE_CLOCK=host`, it is the wall clock around a submit and the plain
+/// fastest. Either way the launches are timed one after another, not beside
+/// others as an overlapped replay may run them.
+///
+/// `OJAS_TUNE_PICKS=<file>` records the picks into a new file, or takes them
+/// from an existing one without timing. Variants round fp16 differently, so
+/// outputs differ slightly between different picks.
 fn autotune<'a, G: GpuDev>(g: &G, buf: &dyn Fn(usize) -> (&'a G::Buf, u64), steps: &mut [Step<G>]) -> Result<()> {
-    const REPS: usize = 5;
-    /// dispatches per timed submit: one submit per sample made the timings
-    /// mostly submit latency, and the picks (and fp16 results) vary per run
-    const BURST: usize = 4;
-    let log = std::env::var("OJAS_TUNE_LOG").is_ok();
     // bring the GPU to its working clock first: short bursts at idle clocks
-    // time 2x slower and in random order
+    // time 2x slower and in random order (replayed picks too, so that a run
+    // that records and one that reads start out alike)
     let t0 = std::time::Instant::now();
     while t0.elapsed().as_millis() < 300 {
         let enc = g.begin();
         for s in steps.iter() {
-            if let Step::Conv { plan, x, y, n } = s {
+            if let Step::Conv { plan, x, y, n, .. } = s {
                 let (xb, yb) = (buf(x.0), buf(y.0));
                 plan.dispatch_at(g, &enc, (xb.0, xb.1 + x.1), (yb.0, yb.1 + y.1), *n)?;
             }
         }
         g.submit(enc)?;
     }
+    match std::env::var_os("OJAS_TUNE_PICKS").filter(|p| !p.is_empty()) {
+        None => time_variants(g, buf, steps)?,
+        Some(path) => {
+            let path = std::path::PathBuf::from(path);
+            // what each conv is, apart from where this run put its buffers
+            let convs: Vec<String> = steps
+                .iter()
+                .filter_map(|s| match s {
+                    Step::Conv { plan, x, y, n, .. } => Some(format!("n{n} x+{} y+{} {:?} of {:?}", x.1, y.1, plan.geom(), plan.variants())),
+                    Step::Launch { .. } => None,
+                })
+                .collect();
+            let picks = match tune::recorded(&path, &convs)? {
+                Some(picks) => picks,
+                None => {
+                    time_variants(g, buf, steps)?;
+                    let variants = steps.iter().filter_map(|s| match s {
+                        Step::Conv { plan, .. } => Some(format!("{:?}", plan.variant())),
+                        Step::Launch { .. } => None,
+                    });
+                    tune::record(&path, convs.into_iter().zip(variants).map(|(conv, variant)| tune::Pick { conv, variant }).collect())?
+                }
+            };
+            let plans = steps.iter_mut().filter_map(|s| match s {
+                Step::Conv { plan, .. } => Some(plan),
+                Step::Launch { .. } => None,
+            });
+            for (plan, pick) in plans.zip(picks) {
+                let v = plan.variants().into_iter().find(|v| format!("{v:?}") == pick);
+                match v {
+                    Some(v) => plan.set_variant(v),
+                    None => ensure!(format!("{:?}", plan.variant()) == pick, "recorded variant {pick} is not one of this conv's"),
+                }
+            }
+        }
+    }
+    if conv_spec_asked() {
+        specialize(g, steps, true)?;
+    }
+    Ok(())
+}
+
+/// Whether `OJAS_CONV_SPEC=1` asks for kernels with each conv's geometry compiled in.
+fn conv_spec_asked() -> bool {
+    std::env::var("OJAS_CONV_SPEC").is_ok_and(|v| v == "1")
+}
+
+/// Time every conv's variants and select one for each.
+fn time_variants<'a, G: GpuDev>(g: &G, buf: &dyn Fn(usize) -> (&'a G::Buf, u64), steps: &mut [Step<G>]) -> Result<()> {
+    const REPS: usize = 5;
+    /// dispatches per timed sample: with the host clock, one submit per
+    /// dispatch made the timings mostly submit latency
+    const BURST: usize = 4;
+    let log = std::env::var("OJAS_TUNE_LOG").is_ok();
+    let events = tune::gpu_clock(std::env::var("OJAS_TUNE_CLOCK").ok().as_deref())? && G::GPU_TIMED;
+    let margin = if events { tune::margin(std::env::var("OJAS_TUNE_MARGIN").ok().as_deref())? } else { 0.0 };
     for s in steps.iter_mut() {
-        let Step::Conv { plan, x, y, n } = s else { continue };
-        let cands = plan.variants();
+        let Step::Conv { plan, x, y, n, .. } = s else { continue };
+        let (xb, yb) = (buf(x.0), buf(y.0));
+        let (xb, yb, n) = ((xb.0, xb.1 + x.1), (yb.0, yb.1 + y.1), *n);
+        let mut cands = plan.variants();
+        if events {
+            cands.retain(|&v| plan.runs_as(v, xb.1, yb.1) == v);
+        }
         if cands.len() < 2 {
             continue;
         }
-        let mut best = (f64::INFINITY, plan.variant());
-        let mut seen = vec![];
-        for v in cands {
-            plan.set_variant(v);
-            let mut ts = Vec::with_capacity(REPS);
+        let mut samples = vec![Vec::with_capacity(REPS + 1); cands.len()];
+        if events {
+            // round 0 is dropped; the untimed dispatch ahead of each sample
+            // takes whatever the variant before it left behind
             for _ in 0..REPS + 1 {
-                let enc = g.begin();
-                let t = std::time::Instant::now();
-                let (xb, yb) = (buf(x.0), buf(y.0));
-                for _ in 0..BURST {
-                    plan.dispatch_at(g, &enc, (xb.0, xb.1 + x.1), (yb.0, yb.1 + y.1), *n)?;
+                for (&v, ts) in cands.iter().zip(&mut samples) {
+                    plan.set_variant(v);
+                    let t = g.gpu_seconds(1, BURST, &mut |enc| plan.dispatch_at(g, enc, xb, yb, n))?;
+                    ensure!(t > 0.0, "GPU timestamps gave {t} s for a convolution; OJAS_TUNE_CLOCK=host times without them");
+                    ts.push(t / BURST as f64);
                 }
-                g.submit(enc)?;
-                ts.push(t.elapsed().as_secs_f64() / BURST as f64);
             }
-            ts.remove(0);
-            ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            seen.push(format!("{v:?} {:.1}", ts[REPS / 2] * 1e6));
-            if ts[REPS / 2] < best.0 {
-                best = (ts[REPS / 2], v);
+        } else {
+            for (&v, ts) in cands.iter().zip(&mut samples) {
+                plan.set_variant(v);
+                for _ in 0..REPS + 1 {
+                    let enc = g.begin();
+                    let t = std::time::Instant::now();
+                    for _ in 0..BURST {
+                        plan.dispatch_at(g, &enc, xb, yb, n)?;
+                    }
+                    g.submit(enc)?;
+                    ts.push(t.elapsed().as_secs_f64() / BURST as f64);
+                }
             }
         }
-        plan.set_variant(best.1);
+        let timed: Vec<(f64, u32)> = cands.iter().zip(&mut samples).map(|(&v, ts)| {
+            (tune::median(&mut ts[1..]), if events { G::Conv::rank(v) } else { 0 })
+        }).collect();
+        let pick = cands[tune::choose(&timed, margin)];
+        plan.set_variant(pick);
         if log {
             let gm = plan.geom();
-            eprintln!("tune n{} {}x{}x{} -> {} k{}x{} s{} | {} | pick {:?}", n, gm.cin, gm.h, gm.w, gm.cout, gm.kh, gm.kw,
-                      gm.sh, seen.join(", "), best.1);
+            let seen: Vec<String> = cands.iter().zip(&timed).map(|(v, t)| format!("{v:?} {:.1}", t.0 * 1e6)).collect();
+            eprintln!("tune n{} {}x{}x{} -> {} k{}x{} s{} | {} | pick {:?} ({} clock)", n, gm.cin, gm.h, gm.w, gm.cout, gm.kh, gm.kw,
+                      gm.sh, seen.join(", "), pick, if events { "gpu" } else { "host" });
         }
     }
     Ok(())
+}
+
+/// Switch every conv to kernels with its geometry compiled in (for the variant it has), or
+/// back; returns how many are specialised.
+fn specialize<G: GpuDev>(g: &G, steps: &mut [Step<G>], on: bool) -> Result<usize> {
+    let mut n = 0;
+    for s in steps.iter_mut() {
+        if let Step::Conv { plan, .. } = s {
+            n += usize::from(plan.specialize(g, on)?);
+        }
+    }
+    Ok(n)
 }
 
 #[cfg(feature = "cuda")]
@@ -1197,7 +1360,7 @@ impl<G: GpuDev> GpuExecutor<G> {
             kinds[b] = Kind::Persistent;
         }
         let (map, sizes) = if std::env::var("OJAS_REUSE").map_or(true, |v| v != "0") {
-            reuse_buffers(&steps, &sizes, &kinds)
+            reuse_buffers(&steps, &sizes, &kinds, gpu.declares())
         } else {
             ((0..sizes.len()).collect(), sizes)
         };
@@ -1292,8 +1455,10 @@ impl<G: GpuDev> GpuExecutor<G> {
             arena: arena.cloned(),
             pad_tab,
             arena_need: total,
+            sizes,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             tuned: !tune || arena.is_none(),
+            specialize_due: !tune && conv_spec_asked(),
             steps,
             input_stage: stage,
             input_numel,
@@ -1422,12 +1587,55 @@ impl<G: GpuDev> GpuExecutor<G> {
         Ok(rezero)
     }
 
+    /// Per-conv compiled geometry on or off (`OJAS_CONV_SPEC=1` turns it on after tuning).
+    /// The tuned variants stay, so the two settings compute the same values. Call after a
+    /// first forward; compiling takes a while the first time.
+    pub fn set_specialized(&mut self, on: bool) -> Result<usize> {
+        let n = specialize(&self.gpu, &mut self.steps, on)?;
+        self.specialize_due = false;
+        self.graphs.clear();
+        Ok(n)
+    }
+
+    /// The variant of every conv, in step order, as [`Self::set_conv_variants`] takes them.
+    /// Tuned once the first forward has run.
+    pub fn conv_variants(&self) -> Vec<String> {
+        self.steps.iter().filter_map(|s| if let Step::Conv { plan, .. } = s { Some(format!("{:?}", plan.variant())) } else { None }).collect()
+    }
+
+    /// Use these variants, one per conv in step order, and do not tune: for running one set of
+    /// picks again, so that two runs compute with the same kernels. With `OJAS_CONV_SPEC=1`
+    /// they are specialised before the next forward.
+    pub fn set_conv_variants(&mut self, picks: &[String]) -> Result<()> {
+        let convs = self.steps.iter().filter(|s| matches!(s, Step::Conv { .. })).count();
+        ensure!(picks.len() == convs, "{} variants for {convs} convs", picks.len());
+        // all found before any is set
+        let mut found = Vec::with_capacity(convs);
+        for s in &self.steps {
+            if let Step::Conv { plan, .. } = s {
+                let pick = &picks[found.len()];
+                let v = plan.variants().into_iter().find(|v| format!("{v:?}") == *pick);
+                found.push(v.with_context(|| format!("conv {}: no variant {pick}", found.len()))?);
+            }
+        }
+        let mut found = found.into_iter();
+        for s in self.steps.iter_mut() {
+            if let Step::Conv { plan, .. } = s {
+                plan.set_variant(found.next().expect("one per conv"));
+            }
+        }
+        self.tuned = true;
+        self.specialize_due = conv_spec_asked();
+        self.graphs.clear();
+        Ok(())
+    }
+
     /// Enqueue one step; returns its kind for the profile.
     fn dispatch_step(&self, enc: &G::Enc, i: usize) -> Result<&'static str> {
         let s = &self.steps[i];
         let g = &self.gpu;
         Ok(match s {
-            Step::Conv { plan, x, y, n } => {
+            Step::Conv { plan, x, y, n, .. } => {
                 let (xb, yb) = (self.buf(x.0), self.buf(y.0));
                 plan.dispatch_at(g, enc, (xb.0, xb.1 + x.1), (yb.0, yb.1 + y.1), *n)?;
                 if self.profile && std::env::var("OJAS_PROFILE_CONV").is_ok() {
@@ -1449,6 +1657,27 @@ impl<G: GpuDev> GpuExecutor<G> {
         })
     }
 
+    /// Buffer `i` whole (or the channel slice at `off`), as a span of what a launch touches.
+    fn span(&self, i: usize, lanes: Option<Lanes>, write: bool) -> Span<'_, G::Buf> {
+        let (buf, start) = self.buf(i);
+        Span { buf, start, len: self.sizes[i] as u64 * 2, lanes, write }
+    }
+
+    /// What the launches of step `i` read and write; `None`: not known. Buffers are taken as
+    /// they are after reuse, so a buffer given to a second tensor shows up as the same bytes.
+    fn access(&self, i: usize) -> Option<Vec<Span<'_, G::Buf>>> {
+        let step = &self.steps[i];
+        let mut spans: Vec<_> = touched(step)?.into_iter().map(|(b, lanes, write)| self.span(b, lanes, write)).collect();
+        if let Step::Conv { plan, .. } = step {
+            let tables = plan.tables();
+            if tables.is_empty() {
+                return None;
+            }
+            spans.extend(tables.into_iter().map(|buf| Span { buf, start: 0, len: G::buf_len(buf) as u64, lanes: None, write: false }));
+        }
+        Some(spans)
+    }
+
     fn zero_pads(&self, enc: &G::Enc) -> Result<()> {
         if let Some((tab, rows, blocks)) = &self.pad_tab {
             let ar = self.arena.as_ref().unwrap().buf.get().expect("arena allocated before use");
@@ -1459,6 +1688,9 @@ impl<G: GpuDev> GpuExecutor<G> {
 
     fn run_steps(&mut self, first: usize) -> Result<()> {
         let rezero = self.claim()?;
+        if self.specialize_due {
+            self.set_specialized(true)?;
+        }
         let graphs = !self.profile && std::env::var("OJAS_CUDA_GRAPHS").map_or(true, |v| v != "0");
         if graphs {
             if rezero {
@@ -1469,8 +1701,15 @@ impl<G: GpuDev> GpuExecutor<G> {
             if !self.graphs.contains_key(&first) {
                 // record the steps once (the conv variants are tuned by now)
                 let mut run = |enc: &G::Enc| -> Result<()> {
+                    let declares = self.gpu.declares();
                     for i in first..self.steps.len() {
+                        if declares {
+                            self.gpu.declare(self.access(i).as_deref())?;
+                        }
                         self.dispatch_step(enc, i)?;
+                    }
+                    if declares {
+                        self.gpu.declare(None)?;
                     }
                     Ok(())
                 };
@@ -1499,5 +1738,99 @@ impl<G: GpuDev> GpuExecutor<G> {
             }
         }
         g.submit(enc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table of what each kernel writes, against the CUDA source: exactly the pointers that
+    /// are not `const`.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn written_matches_the_kernel_signatures() {
+        let source = ojas_cuda::kernels::family_source("cnn").unwrap();
+        let mut listed = 0;
+        for name in ojas_cuda::kernels::cnn::NAMES.iter().filter(|n| written(n).is_some()) {
+            let at = source.find(&format!(" {name}(")).unwrap_or_else(|| panic!("no {name} in the source"));
+            let rest = &source[at..];
+            let params = &rest[rest.find('(').unwrap() + 1..rest.find(')').unwrap()];
+            let writes: Vec<bool> = params.split(',').map(str::trim).filter(|p| p.contains('*')).map(|p| !p.starts_with("const ")).collect();
+            assert_eq!(writes, written(name).unwrap(), "{name}({params})");
+            listed += 1;
+        }
+        assert_eq!(listed, 27);
+    }
+
+    /// Two branches off one input, run interleaved, as a detector's heads are. Planned for
+    /// overlapping, sharing buffers adds no waiting; planned tight, it does. Either way no
+    /// two tensors alive at once share a buffer.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn reuse_planned_for_overlap_adds_no_waiting() {
+        type S = Step<ojas_cuda::CudaGpu>;
+        let act = |x: usize, y: usize| -> S { Step::Launch { name: "cnn_act_f16", bufs: vec![(x, 0), (y, 0)], consts: vec![], grid: [1, 1, 1] } };
+        // 0 -> 1 -> 2 -> 3 -> 4 and 0 -> 5 -> 6 -> 7 -> 8, then both ends are read
+        let mut steps = vec![act(0, 1), act(0, 5)];
+        for k in 1..4 {
+            steps.push(act(k, k + 1));
+            steps.push(act(k + 4, k + 5));
+        }
+        steps.push(Step::Launch { name: "cnn_matmul_f16", bufs: vec![(4, 0), (8, 0), (9, 0)], consts: vec![], grid: [1, 1, 1] });
+        let sizes = vec![64; 10];
+        let mut kinds = vec![Kind::Flat; 10];
+        (kinds[0], kinds[9]) = (Kind::Persistent, Kind::Persistent);
+        let stages = |map: &[usize], phys: &[usize]| {
+            let regions: Vec<Vec<Region>> = steps
+                .iter()
+                .map(|s| touched(s).unwrap().into_iter().map(|(b, _, write)| {
+                    let start = (map[b] as u64) << 40;
+                    Region { start, end: start + phys[map[b]] as u64 * 2, lanes: None, write }
+                }).collect())
+                .collect();
+            ojas_core::overlap::schedule(&regions.iter().map(|r| Some(r.as_slice())).collect::<Vec<_>>(), 8).len()
+        };
+        let (tight_map, tight) = reuse_buffers(&steps, &sizes, &kinds, false);
+        let (map, apart) = reuse_buffers(&steps, &sizes, &kinds, true);
+        let alone: Vec<usize> = (0..10).collect();
+        assert_eq!(stages(&alone, &sizes), 5);
+        assert_eq!(stages(&map, &apart), 5);
+        assert!(stages(&tight_map, &tight) > 5);
+        assert!(tight.len() <= apart.len() && apart.len() < sizes.len(), "{} {} buffers", tight.len(), apart.len());
+        for (map, phys) in [(&tight_map, &tight), (&map, &apart)] {
+            let alive = |b: usize| {
+                let at: Vec<usize> = steps.iter().enumerate().filter(|(_, s)| touched(s).unwrap().iter().any(|t| t.0 == b)).map(|(i, _)| i).collect();
+                (at[0], at[at.len() - 1])
+            };
+            for a in 0..10 {
+                assert!(phys[map[a]] >= sizes[a]);
+                for b in (0..a).filter(|&b| map[a] == map[b]) {
+                    assert!(alive(a).0 > alive(b).1 || alive(b).0 > alive(a).1, "{a} and {b} share a buffer while both live");
+                }
+            }
+        }
+    }
+
+    /// A kernel not in the table is waited for by all, and waits for all.
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn an_unlisted_kernel_is_a_barrier() {
+        type S = Step<ojas_cuda::CudaGpu>;
+        let launch = |name, x: usize, y: usize| -> S { Step::Launch { name, bufs: vec![(x, 0), (y, 0)], consts: vec![], grid: [1, 1, 1] } };
+        let steps = [launch("cnn_act_f16", 0, 1), launch("cnn_new_f16", 2, 3), launch("cnn_act_f16", 4, 5)];
+        assert!(touched(&steps[1]).is_none());
+        assert_eq!(ancestors(&steps, &[8; 6]), [vec![0], vec![1], vec![3]]);
+        // so is a listed one launched with another number of buffers
+        assert!(touched(&S::Launch { name: "cnn_matmul_f16", bufs: vec![(0, 0), (1, 0)], consts: vec![], grid: [1, 1, 1] }).is_none());
+    }
+
+    #[test]
+    fn channel_slices_of_a_conv() {
+        assert_eq!(lanes(0, None), None);
+        assert_eq!(lanes(0, Some((16, 16))), None);
+        assert_eq!(lanes(32, Some((64, 16))), Some(Lanes { stride: 128, lo: 32, hi: 64 }));
+        // a slice that does not lie within a pixel: the whole buffer
+        assert_eq!(lanes(112, Some((64, 16))), None);
     }
 }

@@ -11,6 +11,7 @@
 use anyhow::{bail, ensure, Result};
 use ojas_core::{Device, KernelRuntime};
 
+use crate::kernels::cnn;
 use crate::{CuBuf, CudaGpu};
 
 /// Pixels per tile (8 multiply groups of 8).
@@ -65,6 +66,83 @@ fn packed_groups(cout: usize) -> usize {
 }
 
 
+/// 16-row output groups a block of the direct kernel holds, as a power of two.
+fn group_bits(cout: usize) -> usize {
+    cout.div_ceil(16).next_power_of_two().min(8).trailing_zeros() as usize
+}
+
+/// The constants of a direct conv launch over `n` images, in argument order.
+fn direct_consts(geom: &ConvGeom, input: &Storage, output: &Storage, n: usize, act: u32, has_bias: bool) -> [u32; 14] {
+    let (oh, ow) = geom.out_hw();
+    [
+        input.img(),
+        input.wp() * input.cs,
+        geom.kw_eff().unwrap() * geom.cin,
+        geom.cout,
+        oh * ow,
+        geom.patch_len() / 16,
+        NPIX,
+        n,
+        group_bits(geom.cout),
+        output.img(),
+        geom.cin,
+        input.cs,
+        act as usize,
+        has_bias as usize,
+    ]
+    .map(|c| c as u32)
+}
+
+/// The constants of a tiled-GEMM conv launch over `n` images, in argument order. `act` and
+/// `has_bias` are zero when the epilogue runs as its own pass.
+fn gemm_consts(geom: &ConvGeom, input: &Storage, output: &Storage, n: usize, act: u32, has_bias: bool) -> [u32; 11] {
+    let (oh, ow) = geom.out_hw();
+    let taps = geom.kh * geom.kw;
+    let k = taps * geom.cin;
+    [n * oh * ow, geom.cout, k, k.div_ceil(32) * 32, oh * ow, input.img(), output.img(), geom.cin, taps,
+     act as usize, has_bias as usize]
+        .map(|c| c as u32)
+}
+
+/// The source and entry of `variant` with everything but the image count compiled in; the
+/// launch takes the same arguments, grid and shared memory as the generic entry. Pure text:
+/// no device is touched.
+pub fn specialized_source(geom: &ConvGeom, input: &Storage, output: &Storage, variant: ConvVariant, act: u32,
+                          has_bias: bool) -> (String, String) {
+    match variant {
+        ConvVariant::DirectFused | ConvVariant::DirectSplit => {
+            let fused = variant == ConvVariant::DirectFused && (has_bias || act != 0);
+            let c = direct_consts(geom, input, output, 0, act, has_bias);
+            let names = ["img", "row_step", "rowlen", "out_c", "opix", "c16", "npix", "nimg", "lg", "oimg", "cin",
+                         "pstride", "act", "has_bias"];
+            let fixed: Vec<(&str, u32)> = names.into_iter().zip(c).filter(|&(n, _)| n != "nimg").collect();
+            let name = if fused { "cnn_conv_fused_f16" } else { "cnn_conv_f16" };
+            (cnn::spec_source(cnn::SpecKind::Direct { fused }, &fixed), name.into())
+        }
+        ConvVariant::Gemm(bn) | ConvVariant::GemmFused(bn) => {
+            let fused = matches!(variant, ConvVariant::GemmFused(_));
+            let (act, hb) = if fused { (act, has_bias) } else { (0, false) };
+            let c = gemm_consts(geom, input, output, 0, act, hb);
+            let names = ["M", "N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"];
+            let fixed: Vec<(&str, u32)> = names.into_iter().zip(c).filter(|&(n, _)| n != "M").collect();
+            (cnn::spec_source(cnn::SpecKind::Igemm { bn }, &fixed), format!("cnn_igemm{bn}x2_f16"))
+        }
+    }
+}
+
+/// One copy of each distinct source, kept for the process: modules are cached by source.
+fn intern(source: String) -> &'static str {
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(Default::default);
+    if let Some(&s) = seen.get(source.as_str()) {
+        return s;
+    }
+    let s: &'static str = Box::leak(source.into_boxed_str());
+    seen.insert(s);
+    s
+}
+
 /// The tiled implicit-GEMM form of the conv (`cnn_igemm_f16`).
 struct GemmPart {
     w: CuBuf,
@@ -74,9 +152,10 @@ struct GemmPart {
     kpad: usize,
 }
 
-/// How a planned conv runs. All variants compute the same values (the conv
-/// output is rounded to f16 before the bias in every one); speed differs per
-/// layer, so executors autotune (`ConvPlan::variants`).
+/// How a planned conv runs. All variants compute the same convolution (the conv
+/// output is rounded to f16 before the bias in every one), but they accumulate in
+/// fp32 in different orders, so a few outputs can round differently between them.
+/// Speed differs per layer, so executors autotune (`ConvPlan::variants`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConvVariant {
     /// direct kernel with the bias/activation epilogue fused in
@@ -94,7 +173,10 @@ pub enum ConvVariant {
 pub struct ConvPlan {
     pub geom: ConvGeom,
     /// Standalone-compiled kernel (experiments): used instead of the family entry.
-    pub func: Option<cudarc::driver::CudaFunction>,
+    pub func: Option<crate::CuPipeline>,
+    /// A kernel with this plan's geometry compiled in, and the variant it was made for
+    /// (`specialize`).
+    spec: Option<(ConvVariant, crate::CuPipeline)>,
     wpk: CuBuf,
     bias: CuBuf,
     tpo: CuBuf,
@@ -147,7 +229,7 @@ impl ConvPlan {
             tpy[p] = (((oy + output.pad) * output.wp() + ox + output.pad) * output.cs) as u32;
         }
         let bits = |v: &[u32]| v.iter().map(|&u| f32::from_bits(u)).collect::<Vec<_>>();
-        let lg = geom.cout.div_ceil(16).next_power_of_two().min(8).trailing_zeros() as usize;
+        let lg = group_bits(geom.cout);
         // implicit GEMM (chosen at dispatch when the buffer offsets allow
         // 16-byte copies): whole taps of cin % 8 channels
         let taps = geom.kh * geom.kw;
@@ -184,6 +266,7 @@ impl ConvPlan {
         Ok(ConvPlan {
             geom,
             func: None,
+            spec: None,
             wpk: g.upload(&bits(&wpk)),
             bias: g.upload_f16(bias.unwrap_or(&[0.0])),
             tpo: g.upload(&bits(&tpo)),
@@ -201,11 +284,20 @@ impl ConvPlan {
 
     /// Device bytes held by this plan (weights in every packed form, tables).
     pub fn device_bytes(&self) -> usize {
-        let mut n = [&self.wpk, &self.bias, &self.tpo, &self.tpy].iter().map(|b| b.bytes.len()).sum::<usize>();
+        let mut n = [&self.wpk, &self.bias, &self.tpo, &self.tpy].iter().map(|b| b.len()).sum::<usize>();
         if let Some(gp) = &self.gemm {
-            n += [&gp.w, &gp.xoff, &gp.yoff, &gp.toff].iter().map(|b| b.bytes.len()).sum::<usize>();
+            n += [&gp.w, &gp.xoff, &gp.yoff, &gp.toff].iter().map(|b| b.len()).sum::<usize>();
         }
         n
+    }
+
+    /// The plan's own buffers, which its launches only read.
+    pub fn tables(&self) -> Vec<&CuBuf> {
+        let mut v = vec![&self.wpk, &self.bias, &self.tpo, &self.tpy];
+        if let Some(gp) = &self.gemm {
+            v.extend([&gp.w, &gp.xoff, &gp.yoff, &gp.toff]);
+        }
+        v
     }
 
     /// Variants this plan can run (for autotuning).
@@ -221,6 +313,32 @@ impl ConvPlan {
             }
         }
         v
+    }
+
+    /// The variant a dispatch at these byte offsets runs when `v` is selected: the GEMM
+    /// kernels need aligned offsets and fall back to the direct ones.
+    pub fn runs_as(&self, v: ConvVariant, x_off: u64, y_off: u64) -> ConvVariant {
+        match v {
+            ConvVariant::Gemm(_) | ConvVariant::GemmFused(_) if self.gemm.is_some() && x_off % 16 == 0 && y_off % 4 == 0 && self.func.is_none() => v,
+            ConvVariant::Gemm(_) => ConvVariant::DirectSplit,
+            ConvVariant::GemmFused(_) => ConvVariant::DirectFused,
+            v => v,
+        }
+    }
+
+    /// Compile and use a kernel with this plan's geometry built in for the selected variant
+    /// (`on`), or go back to the generic one. The arithmetic and its order are the generic
+    /// kernel's. Choose the variant first; another variant runs generic. Compiled kernels are
+    /// kept on disk between processes (`kernel_cache`; `OJAS_KERNEL_CACHE=0` turns that off).
+    pub fn specialize(&mut self, g: &CudaGpu, on: bool) -> Result<()> {
+        self.spec = None;
+        if on {
+            let (source, entry) = specialized_source(&self.geom, &self.input, &self.output, self.variant, self.act, self.has_bias);
+            // kept on disk: a model has dozens of these, and each takes NVRTC a moment
+            let pipeline = g.kept_pipeline(intern(source), &entry)?;
+            self.spec = Some((self.variant, pipeline));
+        }
+        Ok(())
     }
 
     /// Output image size (rows, cols) including its padding.
@@ -240,43 +358,26 @@ impl ConvPlan {
         let geom = &self.geom;
         let (oh, ow) = geom.out_hw();
         let (ng, tpb) = (1usize << self.lg, 8usize >> self.lg);
-        let consts = [
-            self.input.img(),
-            self.input.wp() * self.input.cs,
-            geom.kw_eff().unwrap() * geom.cin,
-            geom.cout,
-            oh * ow,
-            geom.patch_len() / 16,
-            NPIX,
-            n,
-            self.lg,
-            self.output.img(),
-            geom.cin,
-            self.input.cs,
-        ]
-        .map(|c| c as u32);
         let grid = [(n * self.tpi).div_ceil(tpb) as u32, geom.cout.div_ceil(16).div_ceil(ng) as u32, 1];
-        let variant = match (self.variant, &self.gemm) {
-            (v @ (ConvVariant::Gemm(_) | ConvVariant::GemmFused(_)), Some(_)) if x.1 % 16 == 0 && y.1 % 4 == 0 && self.func.is_none() => v,
-            (ConvVariant::Gemm(_), _) => ConvVariant::DirectSplit,
-            (ConvVariant::GemmFused(_), _) => ConvVariant::DirectFused,
-            (v, _) => v,
-        };
+        let variant = self.runs_as(self.variant, x.1, y.1);
+        let spec = self.spec.as_ref().filter(|(v, _)| *v == variant && self.func.is_none()).map(|(_, f)| f);
         match (&self.gemm, variant) {
             (Some(gp), ConvVariant::Gemm(bn) | ConvVariant::GemmFused(bn)) => {
                 let m = n * oh * ow;
-                let taps = geom.kh * geom.kw;
                 let fused = matches!(variant, ConvVariant::GemmFused(_));
                 // 2 stages: 3 or 4 stages cost the second resident block per SM
                 let name = format!("cnn_igemm{bn}x2_f16");
                 let smem = (2 * (128 + bn as usize) * 40 * 2) as u32;
                 let (act, hb) = if fused { (self.act as usize, self.has_bias as usize) } else { (0, 0) };
-                let gc = [m, geom.cout, taps * geom.cin, gp.kpad, oh * ow, self.input.img(), self.output.img(),
-                          geom.cin, taps, act, hb].map(|c| c as u32);
+                let gc = gemm_consts(geom, &self.input, &self.output, n, act as u32, hb != 0);
+                debug_assert_eq!(gc[3] as usize, gp.kpad);
                 let _ = enc;
-                g.dispatch_dyn_shared(&name,
-                           &[x, (&gp.w, 0), y, (&gp.xoff, 0), (&gp.yoff, 0), (&gp.toff, 0), (&self.bias, 0)], &gc,
-                           [m.div_ceil(128) as u32, geom.cout.div_ceil(bn as usize) as u32, 1], [256, 1, 1], smem)?;
+                let bufs = [x, (&gp.w, 0), y, (&gp.xoff, 0), (&gp.yoff, 0), (&gp.toff, 0), (&self.bias, 0)];
+                let grid = [m.div_ceil(128) as u32, geom.cout.div_ceil(bn as usize) as u32, 1];
+                match spec {
+                    Some(f) => g.dispatch_pipeline(f, &bufs, &gc, grid, [256, 1, 1], smem)?,
+                    None => g.dispatch_dyn_shared(&name, &bufs, &gc, grid, [256, 1, 1], smem)?,
+                }
                 if fused {
                     return Ok(());
                 }
@@ -284,11 +385,10 @@ impl ConvPlan {
             _ => {
                 let epi = self.has_bias || self.act != 0;
                 let fused = variant == ConvVariant::DirectFused && epi;
-                let mut c2 = consts.to_vec();
-                c2.extend([self.act, self.has_bias as u32]);
+                let c2 = direct_consts(geom, &self.input, &self.output, n, self.act, self.has_bias);
                 let bufs = [x, (&self.wpk, 0), y, (&self.tpo, 0), (&self.tpy, 0), (&self.bias, 0)];
                 let name = if fused { "cnn_conv_fused_f16" } else { "cnn_conv_f16" };
-                match &self.func {
+                match self.func.as_ref().or(spec) {
                     Some(f) => g.dispatch_pipeline(f, &bufs, &c2, grid, [256, 1, 1], 0)?,
                     None => g.dispatch(enc, name, &bufs, &c2, grid, [256, 1, 1])?,
                 }
@@ -347,4 +447,134 @@ pub fn padded_nhwc_to_nchw(y: &[f32], n: usize, c: usize, h: usize, w: usize, pa
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Geometries of the kinds the executor plans: strides, 1x1, asymmetric pads, a channel
+    /// slice read from and written into wider buffers.
+    fn cases() -> Vec<(ConvGeom, Storage, Storage)> {
+        let case = |geom: ConvGeom, cs: usize, ocs: usize| {
+            let (oh, ow) = geom.out_hw();
+            let input = Storage { c: geom.cin, cs, h: geom.h, w: geom.w, pad: geom.max_pad(), spare: geom.spare_cols() };
+            let output = Storage { c: geom.cout, cs: ocs, h: oh, w: ow, pad: 1, spare: 0 };
+            (geom, input, output)
+        };
+        vec![
+            case(ConvGeom::square(16, 40, 40, 32, 3, 2, 1), 16, 32),
+            case(ConvGeom::square(64, 48, 48, 64, 3, 1, 1), 64, 64),
+            case(ConvGeom::square(128, 12, 20, 256, 1, 1, 0), 128, 256),
+            case(ConvGeom { cin: 32, h: 9, w: 30, cout: 48, kh: 3, kw: 3, sh: 2, sw: 1, pads: [1, 1, 0, 1] }, 64, 96),
+        ]
+    }
+
+    const VARIANTS: [ConvVariant; 8] = [ConvVariant::DirectFused, ConvVariant::DirectSplit, ConvVariant::Gemm(128), ConvVariant::Gemm(64),
+        ConvVariant::Gemm(32), ConvVariant::GemmFused(128), ConvVariant::GemmFused(64), ConvVariant::GemmFused(32)];
+
+    /// The parameters of `entry` in `source`, as written.
+    fn params<'a>(source: &'a str, entry: &str) -> Vec<&'a str> {
+        let at = source.find(&format!(" {entry}(")).unwrap_or_else(|| panic!("no {entry}"));
+        let rest = &source[at..];
+        rest[rest.find('(').unwrap() + 1..rest.find(')').unwrap()].split(',').map(str::trim).collect()
+    }
+
+    /// A specialised kernel is launched under the hazards declared for the conv, which are
+    /// those of the generic kernel: so it must be that kernel. Its entry has the same name and
+    /// parameters, the only buffer it may write is `y`, and with the assigned constants (and
+    /// the pragma that keeps the K loop) taken out again its text is the generic text, so it
+    /// has no memory access, scratch or table of its own.
+    #[test]
+    fn specialized_kernels_touch_what_the_generic_ones_do() {
+        let family = cnn_family();
+        for (geom, input, output) in cases() {
+            for variant in VARIANTS {
+                for (act, has_bias) in [(1, true), (0, false)] {
+                    let (source, entry) = specialized_source(&geom, &input, &output, variant, act, has_bias);
+                    let wanted = match variant {
+                        ConvVariant::DirectFused if act != 0 || has_bias => "cnn_conv_fused_f16".to_string(),
+                        ConvVariant::DirectFused | ConvVariant::DirectSplit => "cnn_conv_f16".to_string(),
+                        ConvVariant::Gemm(bn) | ConvVariant::GemmFused(bn) => format!("cnn_igemm{bn}x2_f16"),
+                    };
+                    assert_eq!(entry, wanted);
+                    let signature = params(&source, &entry);
+                    assert_eq!(signature, params(family, &entry), "{entry}");
+                    let written: Vec<&str> = signature.iter().filter(|p| p.contains('*') && !p.starts_with("const ")).copied().collect();
+                    assert_eq!(written, ["__half* y"], "{entry}");
+
+                    // the assignments: every `int` argument but the image count, no buffer
+                    let assigned: Vec<&str> = source.lines().filter(|l| l.starts_with("    ") && l.contains(" = (int)") && l.ends_with("u;"))
+                        .map(|l| l.trim().split(' ').next().unwrap()).collect();
+                    let dynamic = if entry.starts_with("cnn_igemm") { "M" } else { "nimg" };
+                    let ints: Vec<&str> = signature.iter().filter_map(|p| p.strip_prefix("int ")).filter(|&n| n != dynamic).collect();
+                    assert_eq!(assigned, ints, "{entry}");
+
+                    let plain: String = source.lines().filter(|l| !(l.contains(" = (int)") && l.ends_with("u;")) && l.trim() != "#pragma unroll 1")
+                        .map(|l| format!("{l}\n")).collect();
+                    let entry_at = plain.find("extern \"C\"").unwrap();
+                    let body = &plain[entry_at..];
+                    assert!(family.contains(body.trim_end()), "{entry}: the entry differs from the generic one");
+                    if let Some(template) = plain.find("#define G1_BM") {
+                        assert!(family.contains(&plain[template..entry_at]), "{entry}: the body differs from the generic one");
+                    }
+                    assert_eq!(source.matches("__global__").count(), 1);
+                    assert!(!source.contains("__constant__"));
+                }
+            }
+        }
+    }
+
+    fn cnn_family() -> &'static str { crate::kernels::family_source("cnn").unwrap() }
+
+    /// One specialised kernel serves any number of images: the constant left to the launch is
+    /// the only one that depends on it. Another one would be compiled in as for no image.
+    #[test]
+    fn only_the_dynamic_constant_depends_on_the_image_count() {
+        for (geom, input, output) in cases() {
+            let differing = |a: &[u32], b: &[u32]| (0..a.len()).filter(|&i| a[i] != b[i]).collect::<Vec<_>>();
+            let direct = |n| direct_consts(&geom, &input, &output, n, 1, true);
+            let gemm = |n| gemm_consts(&geom, &input, &output, n, 1, true);
+            for n in [1, 8, 32] {
+                assert_eq!(differing(&direct(0), &direct(n)), [7]);
+                assert_eq!(differing(&gemm(0), &gemm(n)), [0]);
+            }
+        }
+    }
+
+    /// The tables a conv declares as read are every buffer of its own that it launches with.
+    #[test]
+    fn the_declared_tables_are_the_plans_buffers() {
+        let source = include_str!("conv.rs");
+        let tables = &source[source.find("pub fn tables(").unwrap()..];
+        let tables = &tables[..tables.find("\n    }\n").unwrap()];
+        let dispatch = &source[source.find("pub fn dispatch_at(").unwrap()..source.find("/// NCHW f32").unwrap()];
+        let mut named = 0;
+        for (prefix, owner) in [("(&self.", "&self."), ("(&gp.", "&gp.")] {
+            for use_of in dispatch.split(prefix).skip(1) {
+                let field: String = use_of.chars().take_while(|c| c.is_alphanumeric()).collect();
+                assert!(tables.contains(&format!("{owner}{field}")), "{field} is launched with and not declared");
+                named += 1;
+            }
+        }
+        assert!(named >= 8, "{named}");
+    }
+
+    /// Every argument but the image count is replaced by its value, in both kernel forms.
+    #[test]
+    fn specialized_sources_fix_the_geometry() {
+        let geom = ConvGeom::square(16, 40, 40, 32, 3, 2, 1);
+        let input = Storage { c: 16, cs: 16, h: 40, w: 40, pad: 1, spare: geom.spare_cols() };
+        let output = Storage { c: 32, cs: 32, h: 20, w: 20, pad: 1, spare: 1 };
+        let (s, entry) = specialized_source(&geom, &input, &output, ConvVariant::DirectFused, 1, true);
+        assert_eq!(entry, "cnn_conv_fused_f16");
+        assert!(s.contains("    c16 = (int)9u;\n") && s.contains("    act = (int)1u;\n"));
+        assert!(!s.contains("    nimg = (int)"));
+        assert_eq!(s.matches("__global__").count(), 1);
+        let (s, entry) = specialized_source(&geom, &input, &output, ConvVariant::Gemm(64), 1, true);
+        assert_eq!(entry, "cnn_igemm64x2_f16");
+        assert!(s.contains("    K = (int)144u;\n") && s.contains("    act = (int)0u;\n"));
+        assert!(!s.contains("    M = (int)"));
+        assert_eq!(s.matches("__global__").count(), 1);
+    }
 }

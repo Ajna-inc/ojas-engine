@@ -1,6 +1,10 @@
 //! CudaGpu — the CUDA implementation of ojas_core::{Device, KernelRuntime}.
 //!
-//! Built on cudarc with the "dynamic-loading" feature: the crate compiles on any
+//! It runs on one of two drivers, chosen once per process by `OJAS_CUDA_DRIVER`: `cuda` (the
+//! default) is libcuda; `own` (Linux, sm_86) is Ojas's own driver ([`crate::own`]), under which
+//! libcuda is never loaded and what that driver cannot do yet is an error.
+//!
+//! The libcuda driver is built on cudarc with the "dynamic-loading" feature: the crate compiles on any
 //! host (including macOS with no CUDA toolkit); `CudaGpu::new` dlopens the driver
 //! at runtime and returns a clear error when no CUDA is present. Kernels are
 //! NVRTC-compiled per family from `crate::kernels` at first use.
@@ -9,38 +13,179 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, ensure, Context, Result};
+use ojas_core::overlap::Span;
+#[cfg(target_os = "linux")]
+use crate::own::{OwnBuf, OwnEvent, OwnGpu, OwnHost, OwnPipeline, OwnRecorded};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
-use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
+use cudarc::nvrtc::CompileOptions;
 use ojas_core::{Caps, Device, KernelRuntime, Tier};
+
+/// The driver a process uses.
+#[derive(Clone, Copy)]
+enum Driver {
+    Cuda,
+    #[cfg(target_os = "linux")]
+    Own,
+}
+
+/// `OJAS_CUDA_DRIVER`, read once: buffers of the two drivers never meet.
+fn driver() -> Result<Driver> {
+    static D: std::sync::OnceLock<std::result::Result<Driver, String>> = std::sync::OnceLock::new();
+    D.get_or_init(|| match std::env::var("OJAS_CUDA_DRIVER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("") | Ok("cuda") => Ok(Driver::Cuda),
+        #[cfg(target_os = "linux")]
+        Ok("own") => Ok(Driver::Own),
+        other => Err(format!("OJAS_CUDA_DRIVER={}: cuda, or own on Linux", other.map(str::to_string).unwrap_or_else(|e| e.to_string()))),
+    })
+    .clone()
+    .map_err(|e| anyhow!(e))
+}
+
+/// The error for what only libcuda does.
+#[cfg(target_os = "linux")]
+fn not_own(what: &str) -> anyhow::Error {
+    anyhow!("{what}: not supported on Ojas's own driver yet (OJAS_CUDA_DRIVER=own); unset it to use libcuda")
+}
+
+/// A buffer, recording or the like of one driver given to a `CudaGpu` of the other.
+#[cfg(target_os = "linux")]
+fn mixed() -> anyhow::Error { anyhow!("an object of the other CUDA driver") }
 
 /// Untyped device buffer (byte-backed, like Metal's MBuf). `f16` records the
 /// element width so `read` can widen back to f32.
 pub struct CuBuf {
-    pub bytes: CudaSlice<u8>,
+    mem: Mem,
     pub f16: bool,
 }
 
-/// Launches recorded from this device's stream as a CUDA Graph: a whole
+enum Mem {
+    Cuda(CudaSlice<u8>),
+    #[cfg(target_os = "linux")]
+    Own(OwnBuf),
+}
+
+impl CuBuf {
+    fn libcuda(bytes: CudaSlice<u8>, f16: bool) -> CuBuf { CuBuf { mem: Mem::Cuda(bytes), f16 } }
+
+    #[cfg(target_os = "linux")]
+    fn own_driver(buf: OwnBuf, f16: bool) -> CuBuf { CuBuf { mem: Mem::Own(buf), f16 } }
+
+    /// Length in bytes.
+    pub fn len(&self) -> usize {
+        match &self.mem {
+            Mem::Cuda(b) => b.len(),
+            #[cfg(target_os = "linux")]
+            Mem::Own(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    fn cuda(&self) -> Result<&CudaSlice<u8>> {
+        match &self.mem {
+            Mem::Cuda(b) => Ok(b),
+            #[cfg(target_os = "linux")]
+            Mem::Own(_) => Err(mixed()),
+        }
+    }
+
+    fn cuda_mut(&mut self) -> Result<&mut CudaSlice<u8>> {
+        match &mut self.mem {
+            Mem::Cuda(b) => Ok(b),
+            #[cfg(target_os = "linux")]
+            Mem::Own(_) => Err(mixed()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn own(&self) -> Result<&OwnBuf> {
+        match &self.mem {
+            Mem::Own(b) => Ok(b),
+            Mem::Cuda(_) => Err(mixed()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn own_args<'a>(bufs: &[(&'a CuBuf, u64)]) -> Result<Vec<(&'a OwnBuf, u64)>> {
+    bufs.iter().map(|&(b, off)| Ok((b.own()?, off))).collect()
+}
+
+/// Launches recorded from this device's stream (a CUDA Graph under libcuda): a whole
 /// forward pass replayed with one launch instead of hundreds.
-pub struct Recorded(cudarc::driver::CudaGraph);
+pub struct Recorded(Graph);
+
+enum Graph {
+    Cuda(cudarc::driver::CudaGraph),
+    #[cfg(target_os = "linux")]
+    Own(OwnRecorded),
+}
 
 // Used by one executor at a time (through &mut); the graph is never shared.
 unsafe impl Send for Recorded {}
 
+/// What `KernelRuntime::begin` hands out. Under libcuda it is the device's stream; the own
+/// driver has one queue per device, so it carries nothing.
+#[derive(Clone)]
+pub struct CuEnc(Option<Arc<CudaStream>>);
+
+impl CuEnc {
+    /// The libcuda stream, for callers that work on it directly. Timing does not need it:
+    /// see [`CudaGpu::record`].
+    pub fn stream(&self) -> Result<&Arc<CudaStream>> {
+        self.0.as_ref().context("a CUDA stream: there is none on Ojas's own driver (OJAS_CUDA_DRIVER=own)")
+    }
+}
+
+/// A kernel compiled from a source given to `Device::pipeline`.
+#[derive(Clone)]
+pub struct CuPipeline(Pipe);
+
+#[derive(Clone)]
+enum Pipe {
+    Cuda(CudaFunction),
+    #[cfg(target_os = "linux")]
+    Own(OwnPipeline),
+}
+
 pub struct CudaGpu {
+    imp: Imp,
+    caps: Caps,
+}
+
+enum Imp {
+    Cuda(Libcuda),
+    #[cfg(target_os = "linux")]
+    Own(OwnGpu),
+}
+
+/// The libcuda driver's state.
+struct Libcuda {
     ctx: Arc<CudaContext>,
     stream: Arc<CudaStream>,
     /// family key -> loaded module
     modules: Mutex<HashMap<String, Arc<CudaModule>>>,
     /// canonical entry name -> function (from ensure_family'd modules)
     funcs: Mutex<HashMap<String, CudaFunction>>,
-    caps: Caps,
     arch: &'static str,
     ordinal: usize,
     /// NVRTC include dirs (the PRELUDE needs `cuda_fp16.h`).
     include_paths: Vec<String>,
+}
+
+/// NVRTC has no default search path. OJAS_CUDA_INCLUDE (':'-separated)
+/// wins; otherwise the toolkit's include dir from CUDA_HOME / CUDA_PATH.
+fn include_paths() -> Vec<String> {
+    match std::env::var("OJAS_CUDA_INCLUDE") {
+        Ok(p) => p.split(':').filter(|s| !s.is_empty()).map(String::from).collect(),
+        Err(_) => ["CUDA_HOME", "CUDA_PATH"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok())
+            .map(|root| vec![format!("{root}/include")])
+            .unwrap_or_default(),
+    }
 }
 
 /// Static properties of a device (`CudaGpu::properties`).
@@ -55,11 +200,69 @@ pub struct DeviceProps {
 impl CudaGpu {
     /// Number of CUDA devices (0 when the driver is absent).
     pub fn device_count() -> Result<usize> {
-        Ok(CudaContext::device_count().map_err(|e| anyhow!("CUDA unavailable: {e:?}"))? as usize)
+        match driver()? {
+            Driver::Cuda => Ok(CudaContext::device_count().map_err(|e| anyhow!("CUDA unavailable: {e:?}"))? as usize),
+            #[cfg(target_os = "linux")]
+            Driver::Own => crate::own::device_count(),
+        }
+    }
+
+    /// Whether this process runs on Ojas's own driver (`OJAS_CUDA_DRIVER=own`), under which
+    /// libcuda and libraries that need it must not be used.
+    pub fn uses_own_driver() -> bool {
+        match driver() {
+            Ok(Driver::Cuda) | Err(_) => false,
+            #[cfg(target_os = "linux")]
+            Ok(Driver::Own) => true,
+        }
+    }
+
+    /// The libcuda driver, for what only it does.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn libcuda(&self, what: &str) -> Result<&Libcuda> {
+        match &self.imp {
+            Imp::Cuda(c) => Ok(c),
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => Err(not_own(what)),
+        }
     }
 
     /// Name, memory, SM count and compute capability of this device.
     pub fn properties(&self) -> Result<DeviceProps> {
+        match &self.imp {
+            Imp::Cuda(c) => c.properties(),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.properties(),
+        }
+    }
+
+    /// Open device `ordinal`. Errors with a clear message when the CUDA driver library is
+    /// absent (a macOS host, for instance); the crate itself always builds.
+    pub fn new(ordinal: usize) -> Result<Self> {
+        let imp = match driver()? {
+            Driver::Cuda => Imp::Cuda(Libcuda::new(ordinal)?),
+            #[cfg(target_os = "linux")]
+            Driver::Own => {
+                if let Ok(arch) = std::env::var("OJAS_CUDA_ARCH") {
+                    ensure!(arch == "sm_86", "OJAS_CUDA_ARCH={arch}: Ojas's own driver runs sm_86 only");
+                }
+                Imp::Own(OwnGpu::new(ordinal, include_paths())?)
+            }
+        };
+        let caps = Caps {
+            tier: Tier::A,
+            f16_compute: true,
+            simd_width: 32,
+            unified_memory: false,
+            max_buffer: usize::MAX,
+            features: vec!["cuda_graphs", "kv_context_shift"],
+        };
+        Ok(CudaGpu { imp, caps })
+    }
+}
+
+impl Libcuda {
+    fn properties(&self) -> Result<DeviceProps> {
         use cudarc::driver::sys::CUdevice_attribute::*;
         let at = |a| self.ctx.attribute(a).map_err(|e| anyhow!("cuda attribute: {e:?}"));
         let memory_bytes = unsafe { cudarc::driver::result::device::total_mem(self.ctx.cu_device()) }.map_err(|e| anyhow!("cuda total_mem: {e:?}"))?;
@@ -71,9 +274,7 @@ impl CudaGpu {
         })
     }
 
-    /// Open device `ordinal`. Errors with a clear message when the CUDA driver library is
-    /// absent (a macOS host, for instance); the crate itself always builds.
-    pub fn new(ordinal: usize) -> Result<Self> {
+    fn new(ordinal: usize) -> Result<Self> {
         let ctx = CudaContext::new(ordinal).map_err(|e| {
             anyhow!(
                 "CUDA unavailable (driver dlopen/init failed: {e:?}). \
@@ -106,31 +307,13 @@ impl CudaGpu {
                 Box::leak(format!("sm_{major}{minor}").into_boxed_str())
             }
         };
-        // NVRTC has no default search path. OJAS_CUDA_INCLUDE (':'-separated)
-        // wins; otherwise the toolkit's include dir from CUDA_HOME / CUDA_PATH.
-        let include_paths: Vec<String> = match std::env::var("OJAS_CUDA_INCLUDE") {
-            Ok(p) => p.split(':').filter(|s| !s.is_empty()).map(String::from).collect(),
-            Err(_) => ["CUDA_HOME", "CUDA_PATH"]
-                .iter()
-                .find_map(|k| std::env::var(k).ok())
-                .map(|root| vec![format!("{root}/include")])
-                .unwrap_or_default(),
-        };
-        let caps = Caps {
-            tier: Tier::A,
-            f16_compute: true,
-            simd_width: 32,
-            unified_memory: false,
-            max_buffer: usize::MAX,
-            features: vec!["cuda_graphs", "kv_context_shift"],
-        };
-        Ok(CudaGpu { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), caps, arch, include_paths, ordinal })
+        Ok(Libcuda { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), arch, include_paths: include_paths(), ordinal })
     }
 
     /// Compile (NVRTC) and load `source`, once per process per device: every CudaGpu on the
     /// same device shares the primary context, so modules are shared too (a pipeline may plan a
     /// dozen executors on one device).
-    fn compile(&self, source: &str) -> Result<Arc<CudaModule>> {
+    fn compile(&self, source: &str, keep: bool) -> Result<Arc<CudaModule>> {
         use std::hash::{Hash, Hasher};
         static CACHE: std::sync::OnceLock<Mutex<HashMap<(usize, &'static str, u64), Arc<CudaModule>>>> = std::sync::OnceLock::new();
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -140,12 +323,12 @@ impl CudaGpu {
         if let Some(m) = cache.lock().unwrap().get(&key) {
             return Ok(m.clone());
         }
-        let m = self.compile_uncached(source)?;
+        let m = self.compile_uncached(source, keep)?;
         cache.lock().unwrap().insert(key, m.clone());
         Ok(m)
     }
 
-    fn compile_uncached(&self, source: &str) -> Result<Arc<CudaModule>> {
+    fn compile_uncached(&self, source: &str, keep: bool) -> Result<Arc<CudaModule>> {
         let opts = CompileOptions {
             arch: Some(self.arch),
             include_paths: self.include_paths.clone(),
@@ -159,9 +342,31 @@ impl CudaGpu {
         } else {
             source
         };
-        let ptx = compile_ptx_with_opts(source, opts)
-            .map_err(|e| anyhow!("NVRTC compile failed: {e:?}"))?;
+        // experiment: load NVRTC's own machine code, as the own driver does, instead of PTX
+        // that the installed driver compiles with its newer ptxas
+        if std::env::var("OJAS_CUDA_CUBIN").is_ok_and(|v| v == "1") {
+            return self.load_cubin(source, keep);
+        }
+        let ptx = crate::kernel_cache::ptx(keep, source, opts)?;
         self.ctx.load_module(ptx).map_err(|e| anyhow!("module load failed: {e:?}"))
+    }
+
+    /// `source` compiled by NVRTC to this architecture's binary and loaded. cudarc loads
+    /// binaries from files only: one of our own, in a fresh private directory.
+    fn load_cubin(&self, source: &str, keep: bool) -> Result<Arc<CudaModule>> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let binary = crate::kernel_cache::cubin(keep, source, self.arch, &self.include_paths)?;
+        let dir = std::env::temp_dir().join(format!("ojas-cubin-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        // fails if the name exists, so nobody else's file is loaded
+        std::fs::create_dir(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        let file = dir.join("module.cubin");
+        let loaded = std::fs::write(&file, binary).map_err(anyhow::Error::from).and_then(|()| {
+            self.ctx.load_module(cudarc::nvrtc::Ptx::from_file(&file)).map_err(|e| anyhow!("module load failed: {e:?}"))
+        });
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+        loaded
     }
 
     fn func(&self, name: &str) -> Result<CudaFunction> {
@@ -173,9 +378,87 @@ impl CudaGpu {
             .ok_or_else(|| anyhow!("kernel '{name}' not loaded — ensure_family first"))
     }
 
+    /// `KernelRuntime::ensure_family`.
+    fn ensure_family(&self, family: &str) -> Result<()> {
+        let src = crate::kernels::family_source(family)
+            .ok_or_else(|| anyhow!("family '{family}' has no CUDA dialect"))?;
+        let module = self.compile(src, false)?;
+        let mut funcs = self.funcs.lock().unwrap();
+        for name in crate::kernels::all_names() {
+            if crate::kernels::family_of(name) != Some(family) {
+                continue;
+            }
+            let f = module
+                .load_function(name)
+                .with_context(|| format!("family '{family}' compiled but entry '{name}' missing"))?;
+            funcs.insert(name.to_string(), f);
+        }
+        self.modules.lock().unwrap().insert(format!("family:{family}"), module);
+        Ok(())
+    }
+
+    fn pipeline(&self, source: &str, entry: &str, keep: bool) -> Result<CudaFunction> {
+        // cache module by source identity (families are 'static, leaked once)
+        let key = format!("{:p}:{}", source.as_ptr(), source.len());
+        let module = {
+            let mut m = self.modules.lock().unwrap();
+            match m.get(&key) {
+                Some(md) => md.clone(),
+                None => {
+                    let md = self.compile(source, keep)?;
+                    m.insert(key, md.clone());
+                    md
+                }
+            }
+        };
+        module.load_function(entry).with_context(|| format!("entry '{entry}' not in module"))
+    }
+
+    fn device_ptr(&self, bytes: &CudaSlice<u8>) -> u64 {
+        use cudarc::driver::DevicePtr;
+        let (p, _sync) = bytes.device_ptr(&self.stream);
+        p
+    }
+
+    fn bind_thread(&self) -> Result<()> {
+        self.ctx.bind_to_thread().map_err(|e| anyhow!("cuda bind_to_thread: {e:?}"))
+    }
+
+    fn sync(&self) -> Result<()> {
+        self.stream.synchronize().map_err(|e| anyhow!("cuda synchronize: {e:?}"))
+    }
+
+    fn launch(
+        &self,
+        f: &CudaFunction,
+        bufs: &[(&CuBuf, u64)],
+        consts: &[u32],
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+    ) -> Result<()> {
+        let views: Vec<_> = bufs.iter().map(|(b, off)| Ok(b.cuda()?.slice(*off as usize..))).collect::<Result<_>>()?;
+        let cfg = LaunchConfig {
+            grid_dim: (grid[0], grid[1], grid[2]),
+            block_dim: (block[0], block[1], block[2]),
+            shared_mem_bytes: shared_bytes,
+        };
+        let mut lb = self.stream.launch_builder(f);
+        for v in &views {
+            lb.arg(v);
+        }
+        for c in consts {
+            lb.arg(c);
+        }
+        unsafe { lb.launch(cfg) }.map_err(|e| anyhow!("launch failed: {e:?}"))?;
+        Ok(())
+    }
+}
+
+impl CudaGpu {
     /// Opt-in dynamic-shared dispatch for the big-tile kernels (gemm_q4_s8_mma19
     /// family: 48896 B; attention_flash_tc3: ~77 KB). Sets the max-dynamic-shared
-    /// attribute and launches with `shared_bytes`. Same arg convention as
+    /// attribute under libcuda and launches with `shared_bytes`. Same arg convention as
     /// `KernelRuntime::dispatch`.
     pub fn dispatch_dyn_shared(
         &self,
@@ -187,32 +470,88 @@ impl CudaGpu {
         shared_bytes: u32,
     ) -> Result<()> {
         use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-        let f = self.func(name)?;
+        let c = match &self.imp {
+            Imp::Cuda(c) => c,
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => return g.dispatch(name, &own_args(bufs)?, consts, grid, block, shared_bytes),
+        };
+        let f = c.func(name)?;
         f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared_bytes as i32)
             .map_err(|e| anyhow!("set_attribute({name}): {e:?}"))?;
-        self.launch(&f, bufs, consts, grid, block, shared_bytes)
+        c.launch(&f, bufs, consts, grid, block, shared_bytes)
     }
 
     /// Raw device address of `buf` (for descriptors that point at frames
     /// living in other buffers). Stream-ordered against this CudaGpu's stream.
+    ///
+    /// # Panics
+    /// If `buf` is of the other driver, which one process cannot make.
     pub fn device_ptr(&self, buf: &CuBuf) -> u64 {
-        use cudarc::driver::DevicePtr;
-        let (p, _sync) = buf.bytes.device_ptr(&self.stream);
-        p
+        match &self.imp {
+            Imp::Cuda(c) => c.device_ptr(buf.cuda().expect("a libcuda buffer")),
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => buf.own().expect("a buffer of the own driver").address(),
+        }
+    }
+
+    /// Whether recordings of this device can run independent launches together, and so want to
+    /// be told what each reads and writes ([`CudaGpu::declare`]): Ojas's own driver with
+    /// `OJAS_OWN_OVERLAP` set.
+    pub fn declares(&self) -> bool {
+        match &self.imp {
+            Imp::Cuda(_) => false,
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.declares(),
+        }
+    }
+
+    /// While recording: say what the launches enqueued from now on read and write, until the
+    /// next call; `None`: not known, so nothing may run beside them. See `ojas_core::overlap`.
+    /// Every byte a launch touches must be in a span, or results may be wrong.
+    pub fn declare(&self, spans: Option<&[Span<'_, CuBuf>]>) -> Result<()> {
+        match &self.imp {
+            Imp::Cuda(_) => {
+                let _ = spans;
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => {
+                let own = spans.map(|spans| {
+                    spans.iter().map(|s| Ok(Span { buf: s.buf.own()?, start: s.start, len: s.len, lanes: s.lanes, write: s.write })).collect::<Result<Vec<_>>>()
+                }).transpose()?;
+                g.declare(own.as_deref())
+            }
+        }
     }
 
     /// Zero `len` bytes of `buf` from byte offset `off`, in stream order.
     pub fn zero_bytes(&self, buf: &CuBuf, off: usize, len: usize) -> Result<()> {
         if len == 0 { return Ok(()); }
-        let rc = unsafe { cudarc::driver::sys::cuMemsetD8Async(self.device_ptr(buf) + off as u64, 0, len, self.stream.cu_stream()) };
-        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemsetD8Async: {rc:?}");
-        Ok(())
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let rc = unsafe { cudarc::driver::sys::cuMemsetD8Async(c.device_ptr(buf.cuda()?) + off as u64, 0, len, c.stream.cu_stream()) };
+                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemsetD8Async: {rc:?}");
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.zero_bytes(buf.own()?, off, len),
+        }
     }
 
-    /// Copy `out.len()` bytes from a raw device address (e.g. a decoder frame).
+    /// Zero bytes `range` of `buf` through cudarc's checked memset, in stream order.
+    pub(crate) fn clear(&self, buf: &mut CuBuf, range: std::ops::Range<usize>) -> Result<()> {
+        match &self.imp {
+            Imp::Cuda(c) => c.stream.memset_zeros(&mut buf.cuda_mut()?.slice_mut(range)).map_err(|e| anyhow!("cuda memset: {e:?}")),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.zero_bytes(buf.own()?, range.start, range.len()),
+        }
+    }
+
+    /// Copy `out.len()` bytes from a raw device address (e.g. a decoder frame). libcuda only.
     pub fn read_ptr(&self, ptr: u64, out: &mut [u8]) -> Result<()> {
-        self.bind_thread()?;
-        self.stream.synchronize().map_err(|e| anyhow!("cuda sync: {e:?}"))?;
+        let c = self.libcuda("reading a raw device address (decoder frames)")?;
+        c.bind_thread()?;
+        c.stream.synchronize().map_err(|e| anyhow!("cuda sync: {e:?}"))?;
         let rc = unsafe { cudarc::driver::sys::cuMemcpyDtoH_v2(out.as_mut_ptr() as *mut _, ptr, out.len()) };
         if rc != cudarc::driver::sys::CUresult::CUDA_SUCCESS {
             anyhow::bail!("cuMemcpyDtoH: {rc:?}");
@@ -221,15 +560,20 @@ impl CudaGpu {
     }
 
     /// Driver context / stream handles and thread binding, for driver-level
-    /// clients such as the NVDEC decoder.
+    /// clients such as the NVDEC decoder. libcuda only.
+    ///
+    /// # Panics
+    /// On Ojas's own driver, which has no such handles: call [`Self::bind_thread`] first,
+    /// which returns an error there.
     pub fn cu_ctx(&self) -> cudarc::driver::sys::CUcontext {
-        self.ctx.cu_ctx()
+        self.libcuda("a CUDA context handle").unwrap_or_else(|e| panic!("{e}")).ctx.cu_ctx()
     }
+    /// See [`Self::cu_ctx`].
     pub fn cu_stream(&self) -> cudarc::driver::sys::CUstream {
-        self.stream.cu_stream()
+        self.libcuda("a CUDA stream handle").unwrap_or_else(|e| panic!("{e}")).stream.cu_stream()
     }
     pub fn bind_thread(&self) -> Result<()> {
-        self.ctx.bind_to_thread().map_err(|e| anyhow!("cuda bind_to_thread: {e:?}"))
+        self.libcuda("binding a CUDA context to the thread (NVDEC and other libcuda clients)")?.bind_thread()
     }
 
     /// `len` bytes of page-locked host memory that copies reach at full link speed and in
@@ -237,110 +581,218 @@ impl CudaGpu {
     /// [`Self::alloc_pinned`] it is cached, not write-combined, so the host reads it back at
     /// memory speed.
     pub fn alloc_host_pinned(&self, len: usize) -> Result<PinnedBuf> {
-        self.bind_thread()?;
-        // SAFETY: a plain page-locked allocation, mapped into the device's address space;
-        // PinnedBuf frees it.
-        let ptr = unsafe { cudarc::driver::result::malloc_host(len.max(1), cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) }
-            .map_err(|e| anyhow!("cuda malloc_host({len}): {e:?}"))? as *mut u8;
-        Ok(PinnedBuf { ptr, len, ctx: self.ctx.clone() })
+        match &self.imp {
+            Imp::Cuda(c) => {
+                c.bind_thread()?;
+                // SAFETY: a plain page-locked allocation, mapped into the device's address space;
+                // CudaPinned frees it.
+                let ptr = unsafe { cudarc::driver::result::malloc_host(len.max(1), cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) }
+                    .map_err(|e| anyhow!("cuda malloc_host({len}): {e:?}"))? as *mut u8;
+                Ok(PinnedBuf(Pinned::Cuda(CudaPinned { ptr, len, ctx: c.ctx.clone() })))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(PinnedBuf(Pinned::Own(g.alloc_host(len)?))),
+        }
     }
 
     /// The address kernels reach `buf` at.
     pub fn host_device_ptr(&self, buf: &PinnedBuf) -> Result<u64> {
-        self.bind_thread()?;
-        let mut d: cudarc::driver::sys::CUdeviceptr = 0;
-        // SAFETY: buf came from alloc_host_pinned with CU_MEMHOSTALLOC_DEVICEMAP.
-        let rc = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, buf.ptr as *mut std::ffi::c_void, 0) };
-        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {rc:?}");
-        Ok(d)
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let host = buf.cuda()?;
+                c.bind_thread()?;
+                let mut d: cudarc::driver::sys::CUdeviceptr = 0;
+                // SAFETY: host came from alloc_host_pinned with CU_MEMHOSTALLOC_DEVICEMAP.
+                let rc = unsafe { cudarc::driver::sys::cuMemHostGetDevicePointer_v2(&mut d, host.ptr as *mut std::ffi::c_void, 0) };
+                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {rc:?}");
+                Ok(d)
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => Ok(buf.own()?.device_address()),
+        }
     }
 
     /// Copy `len` bytes of `src` at `src_off` into `dst` at `dst_off`, in stream order.
     pub fn copy_h2d(&self, dst: &CuBuf, dst_off: usize, src: &PinnedBuf, src_off: usize, len: usize) -> Result<()> {
-        ensure!(src_off + len <= src.len && dst_off + len <= dst.bytes.len(), "host-to-device copy out of bounds");
-        // SAFETY: both ranges are in bounds; the pinned memory outlives the copy because the
-        // caller synchronizes before freeing or rewriting it.
-        let rc = unsafe {
-            cudarc::driver::sys::cuMemcpyHtoDAsync_v2(self.device_ptr(dst) + dst_off as u64,
-                src.ptr.add(src_off) as *const std::ffi::c_void, len, self.stream.cu_stream())
-        };
-        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyHtoDAsync: {rc:?}");
-        Ok(())
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let src = src.cuda()?;
+                ensure!(src_off + len <= src.len && dst_off + len <= dst.len(), "host-to-device copy out of bounds");
+                // SAFETY: both ranges are in bounds; the pinned memory outlives the copy because the
+                // caller synchronizes before freeing or rewriting it.
+                let rc = unsafe {
+                    cudarc::driver::sys::cuMemcpyHtoDAsync_v2(c.device_ptr(dst.cuda()?) + dst_off as u64,
+                        src.ptr.add(src_off) as *const std::ffi::c_void, len, c.stream.cu_stream())
+                };
+                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyHtoDAsync: {rc:?}");
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.copy_h2d(dst.own()?, dst_off, src.own()?, src_off, len),
+        }
     }
 
     /// Copy `len` bytes of `src` at `src_off` into `dst` at `dst_off`, in stream order.
     pub fn copy_d2h(&self, dst: &mut PinnedBuf, dst_off: usize, src: &CuBuf, src_off: usize, len: usize) -> Result<()> {
-        ensure!(dst_off + len <= dst.len && src_off + len <= src.bytes.len(), "device-to-host copy out of bounds");
-        // SAFETY: as in copy_h2d.
-        let rc = unsafe {
-            cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst.ptr.add(dst_off) as *mut std::ffi::c_void,
-                self.device_ptr(src) + src_off as u64, len, self.stream.cu_stream())
-        };
-        ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoHAsync: {rc:?}");
-        Ok(())
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let dst = dst.cuda()?;
+                ensure!(dst_off + len <= dst.len && src_off + len <= src.len(), "device-to-host copy out of bounds");
+                // SAFETY: as in copy_h2d.
+                let rc = unsafe {
+                    cudarc::driver::sys::cuMemcpyDtoHAsync_v2(dst.ptr.add(dst_off) as *mut std::ffi::c_void,
+                        c.device_ptr(src.cuda()?) + src_off as u64, len, c.stream.cu_stream())
+                };
+                ensure!(rc == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "cuMemcpyDtoHAsync: {rc:?}");
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.copy_d2h(dst.own_mut()?, dst_off, src.own()?, src_off, len),
+        }
     }
 
     /// `(free, total)` device memory in bytes.
     pub fn mem_info(&self) -> Result<(usize, usize)> {
-        self.bind_thread()?;
-        cudarc::driver::result::mem_get_info().map_err(|e| anyhow!("cuda mem_get_info: {e:?}"))
+        match &self.imp {
+            Imp::Cuda(c) => {
+                c.bind_thread()?;
+                cudarc::driver::result::mem_get_info().map_err(|e| anyhow!("cuda mem_get_info: {e:?}"))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.mem_info(),
+        }
     }
 
     /// Raw bytes to a new device buffer (u8 frames, u32 tables, packed f16).
     pub fn upload_bytes(&self, data: &[u8]) -> Result<CuBuf> {
-        let bytes = self.stream.memcpy_stod(data).map_err(|e| anyhow!("cuda upload_bytes: {e:?}"))?;
-        Ok(CuBuf { bytes, f16: false })
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let bytes = c.stream.memcpy_stod(data).map_err(|e| anyhow!("cuda upload_bytes: {e:?}"))?;
+                Ok(CuBuf::libcuda(bytes, false))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(CuBuf::own_driver(g.upload_bytes(data)?, false)),
+        }
     }
 
-    /// Page-locked host staging buffer.
+    /// Page-locked host staging buffer, to be filled before it is copied from. Write-combined
+    /// under libcuda; the own driver's is cached.
     ///
     /// Needed by streamed experts: on Apple the weights the GPU reads are already in unified
     /// memory, but on NVIDIA every gathered expert crosses PCIe, and a pageable source forces
     /// the driver to stage through its own pinned bounce buffer, roughly halving bandwidth and
     /// preventing overlap with compute.
-    pub fn alloc_pinned(&self, len: usize) -> Result<cudarc::driver::PinnedHostSlice<u8>> {
-        // SAFETY: the contents are uninitialised until written, which is why cudarc marks this
-        // unsafe; every caller here fills the slice before copying it.
-        unsafe { self.ctx.alloc_pinned::<u8>(len.max(1)) }
-            .map_err(|e| anyhow!("cuda alloc_pinned({len}): {e:?}"))
+    pub fn alloc_pinned(&self, len: usize) -> Result<StagingBuf> {
+        match &self.imp {
+            // SAFETY: the contents are uninitialised until written, which is why cudarc marks
+            // this unsafe; every caller here fills the slice before copying it.
+            Imp::Cuda(c) => Ok(StagingBuf(Staging::Cuda(
+                unsafe { c.ctx.alloc_pinned::<u8>(len.max(1)) }.map_err(|e| anyhow!("cuda alloc_pinned({len}): {e:?}"))?,
+            ))),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(StagingBuf(Staging::Own(g.alloc_host(len)?))),
+        }
     }
 
     /// Copy a pinned host slice into an existing device buffer on this stream, without waiting.
     /// Pair it with [`CudaGpu::sync`] (or a dependent kernel on the same stream) before reading.
-    pub fn upload_pinned_async(&self, src: &cudarc::driver::PinnedHostSlice<u8>, dst: &mut CuBuf)
-        -> Result<()> {
-        self.stream.memcpy_htod(src, &mut dst.bytes).map_err(|e| anyhow!("cuda async htod: {e:?}"))
+    /// The own driver waits for the copy.
+    pub fn upload_pinned_async(&self, src: &StagingBuf, dst: &mut CuBuf) -> Result<()> {
+        match (&self.imp, &src.0) {
+            (Imp::Cuda(c), Staging::Cuda(src)) => c.stream.memcpy_htod(src, dst.cuda_mut()?).map_err(|e| anyhow!("cuda async htod: {e:?}")),
+            #[cfg(target_os = "linux")]
+            (Imp::Own(g), Staging::Own(src)) => g.copy_h2d(dst.own()?, 0, src, 0, src.len()),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
+        }
     }
 
     /// Copy pinned staging into `dst` starting at `offset` bytes — the expert-cache slot write.
-    pub fn upload_pinned_at(&self, src: &cudarc::driver::PinnedHostSlice<u8>, dst: &mut CuBuf,
-                            offset: usize) -> Result<()> {
-        let len = src.len();
-        let mut view = dst.bytes.slice_mut(offset..offset + len);
-        self.stream.memcpy_htod(src, &mut view).map_err(|e| anyhow!("cuda htod at {offset}: {e:?}"))
+    /// Stream-ordered under libcuda; the own driver waits for it.
+    pub fn upload_pinned_at(&self, src: &StagingBuf, dst: &mut CuBuf, offset: usize) -> Result<()> {
+        match (&self.imp, &src.0) {
+            (Imp::Cuda(c), Staging::Cuda(src)) => {
+                let len = src.len();
+                let mut view = dst.cuda_mut()?.slice_mut(offset..offset + len);
+                c.stream.memcpy_htod(src, &mut view).map_err(|e| anyhow!("cuda htod at {offset}: {e:?}"))
+            }
+            #[cfg(target_os = "linux")]
+            (Imp::Own(g), Staging::Own(src)) => g.copy_h2d(dst.own()?, offset, src, 0, src.len()),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
+        }
     }
 
-    /// Wait for everything queued on this stream.
     /// Blocks of `block_size` threads of a compiled kernel that fit on one SM at once (what
-    /// its registers and shared memory allow), for the kernel benches.
+    /// its registers and shared memory allow), for the kernel benches. libcuda answers for
+    /// itself; on Ojas's own driver it is worked out from the cubin.
     pub fn blocks_per_sm(&self, name: &str, block_size: u32) -> Result<u32> {
-        let f = self.func(name)?;
-        f.occupancy_max_active_blocks_per_multiprocessor(block_size, 0, None).map_err(|e| anyhow!("occupancy: {e:?}"))
+        let c = match &self.imp {
+            Imp::Cuda(c) => c,
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => return g.blocks_per_sm(name, block_size),
+        };
+        c.func(name)?.occupancy_max_active_blocks_per_multiprocessor(block_size, 0, None).map_err(|e| anyhow!("occupancy: {e:?}"))
     }
 
-    /// Record a timing event on the stream (`CudaEvent::elapsed_ms` between two of them).
-    pub fn record_event(&self) -> Result<cudarc::driver::CudaEvent> {
-        self.stream.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(|e| anyhow!("cuda event: {e:?}"))
+    /// An event to time spans of launches with: [`Self::record`] one before and one after,
+    /// then ask for [`Self::elapsed_ms`] between them.
+    pub fn new_event(&self) -> Result<GpuEvent> {
+        match &self.imp {
+            Imp::Cuda(c) => Ok(GpuEvent(Event::Cuda(
+                c.ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(|e| anyhow!("cuda event: {e:?}"))?,
+            ))),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(GpuEvent(Event::Own(g.new_event()?))),
+        }
+    }
+
+    /// Record `event` here, in stream order.
+    pub fn record(&self, event: &mut GpuEvent) -> Result<()> {
+        match (&self.imp, &mut event.0) {
+            (Imp::Cuda(c), Event::Cuda(e)) => e.record(&c.stream).map_err(|e| anyhow!("cuda event record: {e:?}")),
+            #[cfg(target_os = "linux")]
+            (Imp::Own(g), Event::Own(e)) => g.record(e),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
+        }
+    }
+
+    /// A new event, recorded here.
+    pub fn record_event(&self) -> Result<GpuEvent> {
+        let mut event = self.new_event()?;
+        self.record(&mut event)?;
+        Ok(event)
+    }
+
+    /// Milliseconds of GPU time between two recorded events; waits for `end`.
+    pub fn elapsed_ms(&self, start: &GpuEvent, end: &GpuEvent) -> Result<f64> {
+        match (&self.imp, &start.0, &end.0) {
+            (Imp::Cuda(_), Event::Cuda(start), Event::Cuda(end)) => {
+                end.synchronize().map_err(|e| anyhow!("cuda event sync: {e:?}"))?;
+                Ok(start.elapsed_ms(end).map_err(|e| anyhow!("cuda event time: {e:?}"))? as f64)
+            }
+            #[cfg(target_os = "linux")]
+            (Imp::Own(g), Event::Own(start), Event::Own(end)) => g.elapsed_ms(start, end),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
+        }
     }
 
     /// `dispatch` bracketed by timing events when `prof` is on (`OJAS_CUDA_PROFILE=1`).
     pub fn dispatch_profiled(&self, prof: &KernelProfile, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32],
                              grid: [u32; 3], block: [u32; 3]) -> Result<()> {
-        if prof.launches.borrow().is_none() {
-            return self.dispatch(&self.stream, name, bufs, consts, grid, block);
+        // the own driver cannot time launches that are only being recorded
+        let capturing = match &self.imp {
+            Imp::Cuda(_) => false,
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.capturing(),
+        };
+        if capturing || prof.launches.borrow().is_none() {
+            return self.dispatch_named(name, bufs, consts, grid, block);
         }
         let start = self.record_event()?;
-        self.dispatch(&self.stream, name, bufs, consts, grid, block)?;
+        self.dispatch_named(name, bufs, consts, grid, block)?;
         let end = self.record_event()?;
         let full = {
             let mut guard = prof.launches.borrow_mut();
@@ -353,6 +805,26 @@ impl CudaGpu {
         }
         Ok(())
     }
+
+    fn dispatch_named(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let f = c.func(name)?;
+                c.launch(&f, bufs, consts, grid, block, 0)
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.dispatch(name, &own_args(bufs)?, consts, grid, block, 0),
+        }
+    }
+}
+
+/// A point in a device's stream of launches, from [`CudaGpu::new_event`].
+pub struct GpuEvent(Event);
+
+enum Event {
+    Cuda(cudarc::driver::CudaEvent),
+    #[cfg(target_os = "linux")]
+    Own(OwnEvent),
 }
 
 /// Launches whose timing events are held before they are folded into the totals. Every event
@@ -362,7 +834,7 @@ const PROFILE_EVENTS: usize = 4096;
 /// GPU time per kernel name, from stream events around every launch; on with
 /// `OJAS_CUDA_PROFILE=1`, reported and cleared by [`KernelProfile::report`].
 pub struct KernelProfile {
-    launches: std::cell::RefCell<Option<Vec<(String, cudarc::driver::CudaEvent, cudarc::driver::CudaEvent)>>>,
+    launches: std::cell::RefCell<Option<Vec<(String, GpuEvent, GpuEvent)>>>,
     /// Milliseconds and launches per kernel name, of the launches already folded.
     totals: std::cell::RefCell<HashMap<String, (f64, usize)>>,
 }
@@ -383,7 +855,7 @@ impl KernelProfile {
         let mut totals = self.totals.borrow_mut();
         for (name, start, end) in launches.drain(..) {
             let e = totals.entry(name).or_insert((0.0, 0));
-            e.0 += start.elapsed_ms(&end).unwrap_or(0.0) as f64;
+            e.0 += gpu.elapsed_ms(&start, &end).unwrap_or(0.0);
             e.1 += 1;
         }
     }
@@ -404,25 +876,41 @@ impl KernelProfile {
 }
 
 impl CudaGpu {
-
+    /// Wait for everything queued on this device's stream.
     pub fn sync(&self) -> Result<()> {
-        self.stream.synchronize().map_err(|e| anyhow!("cuda synchronize: {e:?}"))
+        match &self.imp {
+            Imp::Cuda(c) => c.sync(),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.flush(),
+        }
     }
 
     /// Zeroed device buffer of `len` bytes.
     pub fn alloc_bytes(&self, len: usize) -> Result<CuBuf> {
-        let bytes = self.stream.alloc_zeros::<u8>(len.max(1)).map_err(|e| anyhow!("cuda alloc_bytes: {e:?}"))?;
-        Ok(CuBuf { bytes, f16: false })
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let bytes = c.stream.alloc_zeros::<u8>(len.max(1)).map_err(|e| anyhow!("cuda alloc_bytes: {e:?}"))?;
+                Ok(CuBuf::libcuda(bytes, false))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(CuBuf::own_driver(g.alloc_bytes(len)?, false)),
+        }
     }
 
     /// Keep freed device memory cached in the stream-ordered pool instead of
     /// returning it to the driver at every synchronisation (the default release
     /// threshold is 0): training allocates and frees the same sizes every step.
+    /// The own driver keeps freed buffers for allocations of the same length.
     pub fn keep_pool_memory(&self) -> Result<()> {
         use cudarc::driver::sys;
+        let c = match &self.imp {
+            Imp::Cuda(c) => c,
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => return g.keep_pool_memory(),
+        };
         unsafe {
             let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
-            sys::cuDeviceGetDefaultMemPool(&mut pool, self.ctx.cu_device()).result().map_err(|e| anyhow!("default mem pool: {e:?}"))?;
+            sys::cuDeviceGetDefaultMemPool(&mut pool, c.ctx.cu_device()).result().map_err(|e| anyhow!("default mem pool: {e:?}"))?;
             let mut threshold: u64 = u64::MAX;
             sys::cuMemPoolSetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &mut threshold as *mut u64 as *mut std::ffi::c_void)
                 .result()
@@ -434,113 +922,120 @@ impl CudaGpu {
     /// Device buffer of `len_f32` floats with unspecified contents — for outputs
     /// a kernel overwrites completely (skips the zero-fill memset).
     pub fn alloc_uninit(&self, len_f32: usize) -> Result<CuBuf> {
-        // SAFETY: u8 has no invalid bit patterns; callers only read what a kernel wrote
-        let bytes = unsafe { self.stream.alloc::<u8>(len_f32.max(1) * 4) }.map_err(|e| anyhow!("cuda alloc_uninit: {e:?}"))?;
-        Ok(CuBuf { bytes, f16: false })
+        match &self.imp {
+            Imp::Cuda(c) => {
+                // SAFETY: u8 has no invalid bit patterns; callers only read what a kernel wrote
+                let bytes = unsafe { c.stream.alloc::<u8>(len_f32.max(1) * 4) }.map_err(|e| anyhow!("cuda alloc_uninit: {e:?}"))?;
+                Ok(CuBuf::libcuda(bytes, false))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(CuBuf::own_driver(g.alloc_uninit(len_f32.max(1) * 4)?, false)),
+        }
     }
 
     /// Copy `data` into `buf` at byte offset `off` (stream-ordered: kernels
     /// enqueued afterwards see it). The host slice must stay alive until the
     /// stream reaches the copy; callers pass buffers they own for the call.
     pub fn write_bytes(&self, buf: &mut CuBuf, off: usize, data: &[u8]) -> Result<()> {
-        let mut dst = buf.bytes.slice_mut(off..off + data.len());
-        self.stream.memcpy_htod(data, &mut dst).map_err(|e| anyhow!("cuda write_bytes: {e:?}"))
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let mut dst = buf.cuda_mut()?.slice_mut(off..off + data.len());
+                c.stream.memcpy_htod(data, &mut dst).map_err(|e| anyhow!("cuda write_bytes: {e:?}"))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.write_bytes(buf.own()?, off, data),
+        }
     }
 
     /// Copy `out.len()` bytes from `buf` at byte offset `off` (synchronizes).
     pub fn read_bytes(&self, buf: &CuBuf, off: usize, out: &mut [u8]) -> Result<()> {
-        self.stream
-            .memcpy_dtoh(&buf.bytes.slice(off..off + out.len()), out)
-            .map_err(|e| anyhow!("cuda read_bytes: {e:?}"))?;
-        self.stream.synchronize().map_err(|e| anyhow!("cuda sync: {e:?}"))
+        match &self.imp {
+            Imp::Cuda(c) => {
+                c.stream
+                    .memcpy_dtoh(&buf.cuda()?.slice(off..off + out.len()), out)
+                    .map_err(|e| anyhow!("cuda read_bytes: {e:?}"))?;
+                c.stream.synchronize().map_err(|e| anyhow!("cuda sync: {e:?}"))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.read_bytes(buf.own()?, off, out),
+        }
+    }
+
+    /// `Device::pipeline` through the on-disk cache of compiled kernels (`kernel_cache`).
+    pub(crate) fn kept_pipeline(&self, source: &str, entry: &str) -> Result<CuPipeline> { self.pipeline_from(source, entry, true) }
+
+    fn pipeline_from(&self, source: &str, entry: &str, keep: bool) -> Result<CuPipeline> {
+        Ok(CuPipeline(match &self.imp {
+            Imp::Cuda(c) => Pipe::Cuda(c.pipeline(source, entry, keep)?),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Pipe::Own(g.pipeline(source, entry, keep)?),
+        }))
     }
 
     /// Launch a function obtained from `Device::pipeline` (ad-hoc source:
-    /// probes, benches). Same argument convention as `KernelRuntime::dispatch`.
+    /// probes, benches). Same argument convention as `KernelRuntime::dispatch`, with
+    /// `shared_bytes` of dynamic shared memory per block.
     pub fn dispatch_pipeline(
         &self,
-        f: &CudaFunction,
+        f: &CuPipeline,
         bufs: &[(&CuBuf, u64)],
         consts: &[u32],
         grid: [u32; 3],
         block: [u32; 3],
         shared_bytes: u32,
     ) -> Result<()> {
-        if shared_bytes > 48 * 1024 {
-            use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-            f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared_bytes as i32)
-                .map_err(|e| anyhow!("set_attribute(max dynamic shared {shared_bytes}): {e:?}"))?;
+        match (&self.imp, &f.0) {
+            (Imp::Cuda(c), Pipe::Cuda(f)) => {
+                if shared_bytes > 48 * 1024 {
+                    use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+                    f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared_bytes as i32)
+                        .map_err(|e| anyhow!("set_attribute(max dynamic shared {shared_bytes}): {e:?}"))?;
+                }
+                c.launch(f, bufs, consts, grid, block, shared_bytes)
+            }
+            #[cfg(target_os = "linux")]
+            (Imp::Own(g), Pipe::Own(f)) => g.dispatch_pipeline(f, &own_args(bufs)?, consts, grid, block, shared_bytes),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
         }
-        self.launch(f, bufs, consts, grid, block, shared_bytes)
-    }
-
-    fn launch(
-        &self,
-        f: &CudaFunction,
-        bufs: &[(&CuBuf, u64)],
-        consts: &[u32],
-        grid: [u32; 3],
-        block: [u32; 3],
-        shared_bytes: u32,
-    ) -> Result<()> {
-        let views: Vec<_> = bufs.iter().map(|(b, off)| b.bytes.slice(*off as usize..)).collect();
-        let cfg = LaunchConfig {
-            grid_dim: (grid[0], grid[1], grid[2]),
-            block_dim: (block[0], block[1], block[2]),
-            shared_mem_bytes: shared_bytes,
-        };
-        let mut lb = self.stream.launch_builder(f);
-        for v in &views {
-            lb.arg(v);
-        }
-        for c in consts {
-            lb.arg(c);
-        }
-        unsafe { lb.launch(cfg) }.map_err(|e| anyhow!("launch failed: {e:?}"))?;
-        Ok(())
     }
 }
 
 impl Device for CudaGpu {
     type Buf = CuBuf;
-    type Pipeline = CudaFunction;
-    type Enc = Arc<CudaStream>;
+    type Pipeline = CuPipeline;
+    type Enc = CuEnc;
 
     fn name(&self) -> String {
-        self.ctx.name().unwrap_or_else(|_| "cuda".into())
+        match &self.imp {
+            Imp::Cuda(c) => c.ctx.name().unwrap_or_else(|_| "cuda".into()),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.properties().map(|p| p.name).unwrap_or_else(|_| "cuda".into()),
+        }
     }
 
     fn kernel_source(&self, family: &str) -> Option<&'static str> {
         crate::kernels::family_source(family)
     }
 
-    fn pipeline(&self, source: &str, entry: &str) -> Result<Self::Pipeline> {
-        // cache module by source identity (families are 'static, leaked once)
-        let key = format!("{:p}:{}", source.as_ptr(), source.len());
-        let module = {
-            let mut m = self.modules.lock().unwrap();
-            match m.get(&key) {
-                Some(md) => md.clone(),
-                None => {
-                    let md = self.compile(source)?;
-                    m.insert(key, md.clone());
-                    md
-                }
-            }
-        };
-        module.load_function(entry).with_context(|| format!("entry '{entry}' not in module"))
-    }
+    fn pipeline(&self, source: &str, entry: &str) -> Result<Self::Pipeline> { self.pipeline_from(source, entry, false) }
 
     fn alloc(&self, len_f32: usize) -> Self::Buf {
-        let bytes = self.stream.alloc_zeros::<u8>(len_f32 * 4).expect("cuda alloc");
-        CuBuf { bytes, f16: false }
+        match &self.imp {
+            Imp::Cuda(c) => CuBuf::libcuda(c.stream.alloc_zeros::<u8>(len_f32 * 4).expect("cuda alloc"), false),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => CuBuf::own_driver(g.alloc_bytes(len_f32 * 4).expect("own driver alloc"), false),
+        }
     }
 
     fn upload(&self, data: &[f32]) -> Self::Buf {
         let raw: &[u8] =
             unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
-        let bytes = self.stream.memcpy_stod(raw).expect("cuda upload");
-        CuBuf { bytes, f16: false }
+        match &self.imp {
+            Imp::Cuda(c) => CuBuf::libcuda(c.stream.memcpy_stod(raw).expect("cuda upload"), false),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => CuBuf::own_driver(g.upload_bytes(raw).expect("own driver upload"), false),
+        }
     }
 
     fn upload_f16(&self, data: &[f32]) -> Self::Buf {
@@ -548,18 +1043,27 @@ impl Device for CudaGpu {
             .iter()
             .flat_map(|&v| half::f16::from_f32(v).to_bits().to_le_bytes())
             .collect();
-        let bytes = self.stream.memcpy_stod(&h).expect("cuda upload_f16");
-        CuBuf { bytes, f16: true }
+        match &self.imp {
+            Imp::Cuda(c) => CuBuf::libcuda(c.stream.memcpy_stod(&h).expect("cuda upload_f16"), true),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => CuBuf::own_driver(g.upload_bytes(&h).expect("own driver upload_f16"), true),
+        }
     }
 
     fn read(&self, buf: &Self::Buf, out: &mut [f32]) {
         let elem = if buf.f16 { 2 } else { 4 };
         let mut raw = vec![0u8; out.len() * elem];
-        let n = raw.len().min(buf.bytes.len());
-        self.stream
-            .memcpy_dtoh(&buf.bytes.slice(0..n), &mut raw[..n])
-            .expect("cuda read");
-        self.stream.synchronize().expect("cuda sync");
+        let n = raw.len().min(buf.len());
+        match &self.imp {
+            Imp::Cuda(c) => {
+                c.stream
+                    .memcpy_dtoh(&buf.cuda().expect("a libcuda buffer").slice(0..n), &mut raw[..n])
+                    .expect("cuda read");
+                c.stream.synchronize().expect("cuda sync");
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.read_bytes(buf.own().expect("a buffer of the own driver"), 0, &mut raw[..n]).expect("own driver read"),
+        }
         if buf.f16 {
             for (i, o) in out.iter_mut().enumerate() {
                 let bits = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
@@ -575,25 +1079,19 @@ impl Device for CudaGpu {
 
 impl KernelRuntime for CudaGpu {
     fn ensure_family(&mut self, family: &str) -> Result<()> {
-        let src = crate::kernels::family_source(family)
-            .ok_or_else(|| anyhow!("family '{family}' has no CUDA dialect"))?;
-        let module = self.compile(src)?;
-        let mut funcs = self.funcs.lock().unwrap();
-        for name in crate::kernels::all_names() {
-            if crate::kernels::family_of(name) != Some(family) {
-                continue;
-            }
-            let f = module
-                .load_function(name)
-                .with_context(|| format!("family '{family}' compiled but entry '{name}' missing"))?;
-            funcs.insert(name.to_string(), f);
+        match &self.imp {
+            Imp::Cuda(c) => c.ensure_family(family),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.ensure_family(family),
         }
-        self.modules.lock().unwrap().insert(format!("family:{family}"), module);
-        Ok(())
     }
 
     fn has_kernel(&self, name: &str) -> bool {
-        self.funcs.lock().unwrap().contains_key(name)
+        match &self.imp {
+            Imp::Cuda(c) => c.funcs.lock().unwrap().contains_key(name),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.has_kernel(name),
+        }
     }
 
     fn caps(&self) -> &Caps {
@@ -601,7 +1099,11 @@ impl KernelRuntime for CudaGpu {
     }
 
     fn begin(&self) -> Self::Enc {
-        self.stream.clone()
+        match &self.imp {
+            Imp::Cuda(c) => CuEnc(Some(c.stream.clone())),
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => CuEnc(None),
+        }
     }
 
     fn dispatch(
@@ -613,61 +1115,154 @@ impl KernelRuntime for CudaGpu {
         grid: [u32; 3],
         block: [u32; 3],
     ) -> Result<()> {
-        let f = self.func(name)?;
-        self.launch(&f, bufs, consts, grid, block, 0)
+        self.dispatch_named(name, bufs, consts, grid, block)
     }
 
     fn submit(&self, enc: Self::Enc) -> Result<()> {
-        enc.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
+        match &self.imp {
+            Imp::Cuda(_) => enc.stream()?.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}")),
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => g.flush(),
+        }
     }
 }
 
 impl CudaGpu {
     /// Record what `f` enqueues on the stream into a graph (nothing runs while recording).
-    pub fn capture(&self, f: &mut dyn FnMut(&Arc<CudaStream>) -> Result<()>) -> Result<Option<Recorded>> {
+    pub fn capture(&self, f: &mut dyn FnMut(&CuEnc) -> Result<()>) -> Result<Option<Recorded>> {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
-        self.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).map_err(|e| anyhow!("begin capture: {e:?}"))?;
-        let r = f(&self.stream);
-        let g = self.stream.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
-        r?;
-        Ok(g.map_err(|e| anyhow!("end capture: {e:?}"))?.map(Recorded))
+        match &self.imp {
+            Imp::Cuda(c) => {
+                c.stream.begin_capture(CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED).map_err(|e| anyhow!("begin capture: {e:?}"))?;
+                let r = f(&CuEnc(Some(c.stream.clone())));
+                let g = c.stream.end_capture(CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH);
+                r?;
+                Ok(g.map_err(|e| anyhow!("end capture: {e:?}"))?.map(|g| Recorded(Graph::Cuda(g))))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(g) => Ok(g.capture(&mut || f(&CuEnc(None)))?.map(|r| Recorded(Graph::Own(r)))),
+        }
     }
 
     /// Run a recorded graph and wait for it.
     pub fn replay(&self, g: &Recorded) -> Result<()> {
-        g.0.launch().map_err(|e| anyhow!("graph launch: {e:?}"))?;
-        self.stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
+        match (&self.imp, &g.0) {
+            (Imp::Cuda(c), Graph::Cuda(g)) => {
+                g.launch().map_err(|e| anyhow!("graph launch: {e:?}"))?;
+                c.stream.synchronize().map_err(|e| anyhow!("stream sync failed: {e:?}"))
+            }
+            #[cfg(target_os = "linux")]
+            (Imp::Own(own), Graph::Own(r)) => own.replay(r),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
+        }
+    }
+}
+
+/// Page-locked staging memory from [`CudaGpu::alloc_pinned`].
+pub struct StagingBuf(Staging);
+
+enum Staging {
+    Cuda(cudarc::driver::PinnedHostSlice<u8>),
+    #[cfg(target_os = "linux")]
+    Own(OwnHost),
+}
+
+impl StagingBuf {
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Staging::Cuda(b) => b.len(),
+            #[cfg(target_os = "linux")]
+            Staging::Own(b) => b.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    /// The bytes, to fill. Not while a copy out of them may still be running.
+    pub fn as_mut_slice(&mut self) -> Result<&mut [u8]> {
+        match &mut self.0 {
+            Staging::Cuda(b) => b.as_mut_slice().map_err(|e| anyhow!("cuda pinned memory: {e:?}")),
+            #[cfg(target_os = "linux")]
+            Staging::Own(b) => Ok(b.as_mut_slice()),
+        }
     }
 }
 
 /// Page-locked host memory from [`CudaGpu::alloc_host_pinned`].
-pub struct PinnedBuf {
+pub struct PinnedBuf(Pinned);
+
+enum Pinned {
+    Cuda(CudaPinned),
+    #[cfg(target_os = "linux")]
+    Own(OwnHost),
+}
+
+struct CudaPinned {
     ptr: *mut u8,
     len: usize,
     ctx: Arc<CudaContext>,
 }
 
 // SAFETY: the allocation is plain host memory owned by this value.
-unsafe impl Send for PinnedBuf {}
+unsafe impl Send for CudaPinned {}
 
 impl PinnedBuf {
-    pub fn len(&self) -> usize { self.len }
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Pinned::Cuda(b) => b.len,
+            #[cfg(target_os = "linux")]
+            Pinned::Own(b) => b.len(),
+        }
+    }
 
-    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
 
     /// The bytes; the caller synchronizes the stream before reading what a copy wrote.
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: ptr holds len bytes for the life of self.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        match &self.0 {
+            // SAFETY: ptr holds len bytes for the life of self.
+            Pinned::Cuda(b) => unsafe { std::slice::from_raw_parts(b.ptr, b.len) },
+            #[cfg(target_os = "linux")]
+            Pinned::Own(b) => b.as_slice(),
+        }
     }
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        // SAFETY: as in as_slice, and &mut self makes the access exclusive on the host.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        match &mut self.0 {
+            // SAFETY: as in as_slice, and &mut self makes the access exclusive on the host.
+            Pinned::Cuda(b) => unsafe { std::slice::from_raw_parts_mut(b.ptr, b.len) },
+            #[cfg(target_os = "linux")]
+            Pinned::Own(b) => b.as_mut_slice(),
+        }
+    }
+
+    fn cuda(&self) -> Result<&CudaPinned> {
+        match &self.0 {
+            Pinned::Cuda(b) => Ok(b),
+            #[cfg(target_os = "linux")]
+            Pinned::Own(_) => Err(mixed()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn own(&self) -> Result<&OwnHost> {
+        match &self.0 {
+            Pinned::Own(b) => Ok(b),
+            Pinned::Cuda(_) => Err(mixed()),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn own_mut(&mut self) -> Result<&mut OwnHost> {
+        match &mut self.0 {
+            Pinned::Own(b) => Ok(b),
+            Pinned::Cuda(_) => Err(mixed()),
+        }
     }
 }
 
-impl Drop for PinnedBuf {
+impl Drop for CudaPinned {
     fn drop(&mut self) {
         let _ = self.ctx.bind_to_thread();
         // SAFETY: ptr came from malloc_host and is freed once.

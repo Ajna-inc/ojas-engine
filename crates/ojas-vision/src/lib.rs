@@ -40,6 +40,9 @@ pub mod passes;
 pub mod plate_ocr;
 pub mod pre;
 pub mod track_gate;
+#[cfg(any(feature = "cuda", feature = "vulkan", test))]
+#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+mod tune;
 pub mod yolo;
 
 use std::collections::HashMap;
@@ -252,7 +255,8 @@ impl Runtime {
 #[cfg(feature = "cuda")]
 fn probe_gpus() -> Result<Vec<GpuInfo>> {
     let n = ojas_cuda::CudaGpu::device_count()?;
-    let nvdec = ojas_cuda::nvdec::available();
+    // libnvcuvid needs libcuda, which Ojas's own driver must not load
+    let nvdec = !ojas_cuda::CudaGpu::uses_own_driver() && ojas_cuda::nvdec::available();
     let mut out = vec![];
     for ordinal in 0..n {
         let mut g = ojas_cuda::CudaGpu::new(ordinal)?;
@@ -511,15 +515,6 @@ impl Detector {
         }
         self.scratch = scratch;
         Ok(out)
-    }
-
-    /// Detect on frames that are already in the GPU's memory, such as a video decoder's, with
-    /// no copy to the host and back. GPU detectors only; the frames must be of the same
-    /// device and stay valid until this returns. Dense and DETR heads alike.
-    #[cfg(any(feature = "cuda", feature = "vulkan"))]
-    pub fn run_device(&mut self, frames: &[gpu_pre::DevFrame]) -> Result<Vec<Vec<Detection>>> {
-        let g = self.gpu.as_mut().context("this detector runs on the CPU: it has no device frames")?;
-        g.run_device(frames)
     }
 
     /// Median wall time per forward at batch 1 (letterbox excluded).

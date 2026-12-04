@@ -38,11 +38,11 @@
 
 use crate::kernels::inkling2 as kern;
 use crate::kv_store::{KvOptions, KvSpill, KvType, SpillStore};
-use crate::ink_gpu::{InkBuf as CuBuf, InkGpu as CudaGpu};
+use crate::{CuBuf, CudaGpu};
 use anyhow::{ensure, Context, Result};
 use ojas_core::cancel::STREAM_CANCEL;
 use ojas_core::quant_src::FORMATS;
-use ojas_core::Model;
+use ojas_core::{KernelRuntime, Model};
 use ojas_formats::gguf::Gguf;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
@@ -241,7 +241,7 @@ pub struct CudaInkling {
     batch: RefCell<Option<Batch>>,
     /// Partial sums of the chunk GEMMs: f16 (`OJAS_INKLING_GEMM` unset) or f32 (`exact`).
     hacc: bool,
-    graph: RefCell<Option<crate::ink_gpu::InkRecorded>>,
+    graph: RefCell<Option<crate::Recorded>>,
     profile: crate::KernelProfile,
     /// With `OJAS_LAUNCH_LOG=<file>`, every launch written there (and synced) before it runs.
     launch_log: Option<RefCell<std::fs::File>>,
@@ -771,7 +771,7 @@ impl CudaInkling {
     pub fn load_with(g: &mut Gguf, context: usize, kv: KvOptions) -> Result<CudaInkling> {
         let arch = g.arch();
         ensure!(arch == "inkling2_loop", "CudaInkling runs inkling2_loop; got {arch}");
-        let mut gpu = CudaGpu::from_env(0)?;
+        let mut gpu = CudaGpu::new(0)?;
         for fam in ["gemv", "gemm_q", "inkling2"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
@@ -1491,7 +1491,7 @@ impl CudaInkling {
         let mut g = self.graph.borrow_mut();
         if g.is_none() {
             let st = self.st.borrow();
-            *g = Some(self.gpu.capture(&mut || self.step_body(&st))?);
+            *g = Some(self.gpu.capture(&mut |_| self.step_body(&st))?.context("CUDA graph capture produced no graph")?);
         }
         self.gpu.replay(g.as_ref().unwrap())
     }
@@ -1499,7 +1499,7 @@ impl CudaInkling {
     fn profile_on(&self) -> bool { std::env::var("OJAS_CUDA_PROFILE").is_ok() }
 
     /// Print the per-kernel GPU time since the last report (`OJAS_CUDA_PROFILE=1`).
-    pub fn profile_report(&self, what: &str) { self.gpu.report(&self.profile, what); }
+    pub fn profile_report(&self, what: &str) { self.profile.report(&self.gpu, what); }
 
     /// Greedy next token after `token` at `pos`.
     pub fn decode_id(&self, token: u32, pos: usize) -> Result<u32> {
