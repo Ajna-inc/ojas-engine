@@ -9,6 +9,7 @@ license.workspace = true
 anyhow = "1"
 half = "2"
 libloading = "0.8"
+sha2 = "0.10"
 ojas-core = { path = "../ojas-core" }
 # The qwen35 (surya-2) model runner: GGUF loading, and the CPU ViT's pure index helpers
 # (patch fold, 2x2 merge permutation, position-embedding resize, vision M-RoPE positions),
@@ -23,6 +24,10 @@ tracing = { workspace = true }
 cudarc = { version = "0.16", default-features = false, features = [
     "std", "driver", "nvrtc", "dynamic-loading", "cuda-12040",
 ] }
+
+# Ojas's own driver, for `OJAS_CUDA_DRIVER=own`.
+[target.'cfg(target_os = "linux")'.dependencies]
+ojas-gpu-rm = { path = "../ojas-gpu-rm" }
 
 [dev-dependencies]
 ojas-core = { path = "../ojas-core" }

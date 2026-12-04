@@ -590,6 +590,28 @@ extern "C" __global__ void cnn_reduce_last@S@(const @T@* x, @T@* y, int rows, in
         }                                                                              \
     }
 
+extern "C" __global__ void cnn_topk_small@S@(const @T@* x, @T@* y, int len, int k, int rows) {
+    // short rows: a thread each, k passes of "the largest after the one before", by the
+    // same key and the same lower-index-first tie rule as cnn_topk_last
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const @T@* p = x + (long long)r * len;
+    unsigned before = 0;
+    int at = -1;
+    for (int rank = 0; rank < k; rank++) {
+        unsigned best = 0;
+        int j = -1;
+        for (int q = 0; q < len; q++) {
+            unsigned key = cnn_order_key(LD(p, q));
+            if (rank > 0 && (key > before || (key == before && q <= at))) continue;
+            if (j < 0 || key > best) { best = key; j = q; }
+        }
+        before = best;
+        at = j;
+        y[(long long)r * k + rank] = p[j];
+    }
+}
+
 extern "C" __global__ void cnn_topk_last@S@(const @T@* x, @T@* y, int len, int k) {
     __shared__ @T@ row[CNN_TOPK_SMEM];
     int r = blockIdx.x;
@@ -1290,6 +1312,7 @@ pub const NAMES: &[&str] = &[
     "cnn_scale_shift", "cnn_scale_shift_f16",
     "cnn_reduce_last", "cnn_reduce_last_f16",
     "cnn_topk_last", "cnn_topk_last_f16",
+    "cnn_topk_small", "cnn_topk_small_f16",
     "cnn_topk_gather", "cnn_topk_gather_f16",
     "cnn_layernorm_warp", "cnn_layernorm_warp_f16",
     "cnn_softmax_rows", "cnn_softmax_rows_f16",

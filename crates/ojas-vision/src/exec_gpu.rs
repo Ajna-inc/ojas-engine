@@ -410,6 +410,33 @@ impl<'a, G: GpuDev> Planner<'a, G> {
         }
     }
 
+    /// A padding of zeros below and to the right that only a max pool reads (HGNetv2's stem)
+    /// is already there: spatial storage keeps a border of zeros. The pool runs on the
+    /// unpadded image with its window reaching into the border, in place of leaving the
+    /// spatial layout, padding, and coming back. `OJAS_FUSE_PADPOOL=0` turns it off.
+    fn pool_over_border(&mut self, step: usize, pads: &[usize], value: f32) -> Result<bool> {
+        let g = self.g;
+        let (x, y) = (g.nodes[step].inputs[0], g.nodes[step].outputs[0]);
+        if value != 0.0 || pads.len() != 4 || pads[0] != 0 || pads[1] != 0 || g.shape(x).len() != 4 || !self.is_spatial(x)
+            || std::env::var("OJAS_FUSE_PADPOOL").is_ok_and(|v| v == "0")
+        {
+            return Ok(false);
+        }
+        let Some((i, Node { op: Op::MaxPool { kernel, strides, pads: own, .. }, outputs, .. })) = self.sole_reader(step, y) else { return Ok(false) };
+        let (xp, st) = self.spatial(x)?;
+        if pads[2] > st.pad || pads[3] > st.pad || own.iter().any(|&p| p != 0) {
+            return Ok(false);
+        }
+        let (kernel, strides, out) = (*kernel, *strides, outputs[0]);
+        let (yp, ost) = self.new_spatial(out);
+        let total = self.batch(out) * ost.c * ost.h * ost.w;
+        let consts = vec![total, st.c, st.h + pads[2], st.w + pads[3], st.pad, st.wp(), st.img(), ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
+                          kernel[0], kernel[1], strides[0], strides[1], 0, 0, st.cs, ost.cs];
+        self.launch("cnn_maxpool_nhwc_f16", vec![xp.at(), yp.at()], consts, total);
+        self.fused.insert(i);
+        Ok(true)
+    }
+
     fn node(&mut self, step: usize) -> Result<()> {
         let g = self.g;
         let node = &g.nodes[step];
@@ -934,6 +961,9 @@ impl<'a, G: GpuDev> Planner<'a, G> {
             }
             Op::Pad { pads, value } => {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
+                if self.pool_over_border(step, pads, *value)? {
+                    return Ok(());
+                }
                 let (xs, ys) = (g.shape(x).to_vec(), g.shape(y).to_vec());
                 let xb = self.flat(x)?;
                 let yb = self.new_flat(y);
@@ -947,9 +977,13 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let n = g.tensors[x].numel();
                 let xb = self.flat(x)?;
                 let yb = self.new_flat(y);
-                // a 256-thread block per row (radix select in shared memory)
                 let rows = n / len;
-                self.launch("cnn_topk_last_f16", vec![xb, yb], vec![len, *k], rows * 256);
+                if len <= 64 && G::BACKEND == "cuda" && std::env::var("OJAS_TOPK_SMALL").map_or(true, |v| v != "0") {
+                    self.launch("cnn_topk_small_f16", vec![xb, yb], vec![len, *k, rows], rows);
+                } else {
+                    // a 256-thread block per row (radix select in shared memory)
+                    self.launch("cnn_topk_last_f16", vec![xb, yb], vec![len, *k], rows * 256);
+                }
             }
             Op::TopKGather { k } => {
                 let (scores, d, y) = (node.inputs[0], node.inputs[1], node.outputs[0]);

@@ -577,10 +577,12 @@ dependencies = [
  "ojas-cpu",
  "ojas-decision",
  "ojas-formats",
+ "ojas-gpu-rm",
  "ojas-metal",
  "ojas-tokenize",
  "ojas-vision",
  "serde_json",
+ "sha2",
  "tracing",
 ]
 

@@ -9,7 +9,7 @@ use anyhow::{ensure, Context, Result};
 
 use crate::exec_gpu::{ArenaOf, GpuExecutor};
 use crate::gpu::GpuDev;
-use crate::gpu_pre::{Placement, Roi};
+use crate::gpu_pre::{DevFrame, Placement, Roi};
 use crate::person::DetrHead;
 use crate::pipeline::{detect, run_stage, upload_rgb, BucketsOf, DetHead, HostRgb};
 use crate::plate_ocr::{ctc_greedy, Dictionary, PlateRead};
@@ -17,7 +17,7 @@ use crate::yolo::{DecodeCfg, Detection};
 use crate::{bind_input_dims, DetectorCfg, Frame, OcrCfg};
 
 /// Batch sizes planned for a dynamic-batch export (static exports: 1 only).
-pub(crate) const DETECTOR_BATCHES: [usize; 3] = [1, 4, 8];
+pub(crate) const DETECTOR_BATCHES: [usize; 4] = [1, 4, 8, 16];
 pub(crate) const OCR_BATCHES: [usize; 4] = [1, 4, 16, 32];
 
 fn host<'a>(f: &Frame<'a>) -> HostRgb<'a> {
@@ -92,16 +92,24 @@ impl<G: GpuDev> GpuDetector<G> {
             return Ok(vec![]);
         }
         let hs: Vec<HostRgb> = frames.iter().map(host).collect();
-        let (head, frames_buf, decode) = (&mut self.head, &mut self.frames, &self.decode);
+        let (head, frames_buf) = (&mut self.head, &mut self.frames);
         let gpu = match &*head {
             GpuHead::Dense(h) => h.plans.largest().gpu(),
             GpuHead::Detr(h) => h.plans.largest().gpu(),
         };
         let dev = upload_rgb(gpu, frames_buf, &hs)?;
+        self.run_device(&dev)
+    }
+
+    /// The same on frames already on this device, which must stay valid until this returns.
+    pub(crate) fn run_device(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
+        if dev.is_empty() {
+            return Ok(vec![]);
+        }
         let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi { frame: i, x0: 0, y0: 0, w: f.w, h: f.h }).collect();
-        match head {
-            GpuHead::Dense(h) => detect(h, &dev, &whole, decode),
-            GpuHead::Detr(h) => h.detect(&dev, &whole, decode),
+        match &mut self.head {
+            GpuHead::Dense(h) => detect(h, dev, &whole, &self.decode),
+            GpuHead::Detr(h) => h.detect(dev, &whole, &self.decode),
         }
     }
 
@@ -212,6 +220,9 @@ impl AnyGpuDetector {
     }
     pub(crate) fn run(&mut self, frames: &[Frame]) -> Result<Vec<Vec<Detection>>> {
         each!(self, g => g.run(frames))
+    }
+    pub(crate) fn run_device(&mut self, frames: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
+        each!(self, g => g.run_device(frames))
     }
     pub(crate) fn bench_ms(&mut self, iters: u32) -> Result<f64> {
         each!(self, g => g.bench_ms(iters))
