@@ -9,11 +9,6 @@
 //! one k32 step of bytes.
 
 pub const Q8_ENTRY: &str = "cnn_igemm_q8";
-/// `q = clamp(round(x * inv_scale), -127, 127)` over `count` values of `c` channels at pixel stride `cs`
-/// (x and y are the same layout; the launch offsets name the channel slice).
-pub const QUANT_ENTRY: &str = "cnn_quant_s8";
-/// The same, 8 values to a thread (`c`, `cs` and the offsets multiples of 8, `count` a multiple of 8).
-pub const QUANT8_ENTRY: &str = "cnn_quant_s8x8";
 /// Stages of the copy pipeline; dynamic shared memory is `STAGES * (256 + 128) * 64` bytes.
 pub const Q8_STAGES: u32 = 4;
 pub const Q8_SHARED: u32 = Q8_STAGES * (256 + 128) * 64;
@@ -189,27 +184,6 @@ __device__ __forceinline__ void cnn_igemm_q8_impl(const s8* x, const s8* w, __ha
             }
         }
         __syncthreads();
-    }
-}
-extern "C" __global__ void cnn_quant_s8(const __half* x, s8* y, int count, int c, int cs, unsigned inv_bits) {
-    const float inv = __uint_as_float(inv_bits);
-    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
-        int p = i / c, ch = i - p * c;
-        long long o = (long long)p * cs + ch;
-        y[o] = (s8)max(-127, min(127, __float2int_rn(__half2float(x[o]) * inv)));
-    }
-}
-extern "C" __global__ void cnn_quant_s8x8(const __half* x, s8* y, int count, int c, int cs, unsigned inv_bits) {
-    const float inv = __uint_as_float(inv_bits);
-    for (int i = (blockIdx.x * blockDim.x + threadIdx.x) * 8; i < count; i += gridDim.x * blockDim.x * 8) {
-        int p = i / c, ch = i - p * c;
-        long long o = (long long)p * cs + ch;
-        union { uint4 u; __half h[8]; } in;
-        union { uint2 u; s8 b[8]; } out;
-        in.u = *(const uint4*)(x + o);
-        #pragma unroll
-        for (int j = 0; j < 8; j++) out.b[j] = (s8)max(-127, min(127, __float2int_rn(__half2float(in.h[j]) * inv)));
-        *(uint2*)(y + o) = out.u;
     }
 }
 // bufs: x, w, y, y8, xoff, yoff, toff, wsc, bias. `outs`: bit 0 writes y (f16), bit 1 writes y8.

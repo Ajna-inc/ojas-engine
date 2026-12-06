@@ -23,6 +23,7 @@ pub mod moe_iq;
 pub mod nat;
 pub mod ops;
 pub mod prelude;
+pub mod q8;
 pub mod qwen35;
 pub mod rope_m;
 pub mod ssm;
