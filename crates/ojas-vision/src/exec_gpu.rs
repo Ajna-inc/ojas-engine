@@ -50,23 +50,122 @@ impl Placed {
     }
 }
 
+mod attention;
+mod deform;
+mod fuse;
+mod instnorm;
+
 enum Step<G: GpuDev> {
     /// `slices`: for x and y, (stored, used) channels per pixel where the conv reads or
     /// writes only some channels of an interleaved image; `None`: the whole buffer.
     Conv { plan: G::Conv, x: (usize, u64), y: (usize, u64), n: usize, slices: [Option<(usize, usize)>; 2] },
     Launch { name: &'static str, bufs: Vec<(usize, u64)>, consts: Vec<u32>, grid: [u32; 3] },
+    /// A chain of steps joined into one generated kernel; the last buffer is written.
+    Joined { kernel: G::Kernel, bufs: Vec<(usize, u64)>, grid: [u32; 3] },
+}
+
+/// A dense conv whose patch is at least this long, over at most this many output pixels,
+/// runs on `cnn_conv_deep_f16`.
+const DEEP_CONV_TERMS: usize = 4096;
+const DEEP_CONV_PIXELS: usize = 512;
+
+/// The steps with every chain `fuse` can join replaced by its generated kernel.
+fn join_steps<G: GpuDev>(g: &G, steps: Vec<Step<G>>, origin: Vec<String>, sizes: &[usize], keep: &[bool]) -> Result<(Vec<Step<G>>, Vec<String>)> {
+    let Some(prelude) = G::generated_prelude() else { return Ok((steps, origin)) };
+    // the two are walked together below: a step without a name would be left out
+    ensure!(steps.len() == origin.len(), "{} steps and {} names", steps.len(), origin.len());
+    let actions = {
+        let calls: Vec<Option<fuse::Call>> = steps
+            .iter()
+            .map(|s| match s {
+                Step::Launch { name, bufs, consts, .. } => Some(fuse::Call { name, bufs, consts }),
+                _ => None,
+            })
+            .collect();
+        // a launch of unknown modes is taken to read and write all it names, so nothing it
+        // names is joined across it
+        let touch: Vec<fuse::Touch> = steps
+            .iter()
+            .map(|s| match (touched(s), s) {
+                (Some(t), _) => Some(t.into_iter().map(|(b, _, w)| (b, w)).collect()),
+                (None, Step::Launch { bufs, .. }) => Some(bufs.iter().flat_map(|&(b, _)| [(b, false), (b, true)]).collect()),
+                (None, _) => None,
+            })
+            .collect();
+        fuse::plan(&calls, &touch, sizes, keep, &prelude)
+    };
+    let (mut out, mut names) = (Vec::new(), Vec::new());
+    for ((step, name), action) in steps.into_iter().zip(origin).zip(actions) {
+        match action {
+            fuse::Action::Keep => out.push(step),
+            fuse::Action::Drop => continue,
+            fuse::Action::Replace(j) => {
+                let kernel = g.generate(&j.source, j.entry).with_context(|| format!("joined kernel:\n{}", j.source))?;
+                out.push(Step::Joined { kernel, bufs: j.bufs, grid: grid1(j.n) });
+            }
+        }
+        names.push(name);
+    }
+    Ok((out, names))
+}
+
+/// A product of an image and one value per (image, channel), either way round: (image, values).
+fn channel_gate(g: &Graph, code: usize, a: TensorId, b: TensorId, ys: &[usize]) -> Option<(TensorId, TensorId)> {
+    if code != 2 || ys.len() != 4 || ys[2] * ys[3] == 1 {
+        return None;
+    }
+    let gate = [ys[0], ys[1], 1, 1];
+    [(a, b), (b, a)].into_iter().find(|&(x, s)| !g.is_weight(x) && g.shape(x) == ys && g.shape(s) == gate)
+}
+
+/// An activation, a same-shape addition, a max pool or a nearest upsample left as a step of
+/// its own, over eight elements a thread where the count and the buffers' offsets allow.
+/// `OJAS_WIDE_STEPS=0` leaves it.
+fn widen<G: GpuDev>(step: &mut Step<G>) {
+    let Step::Launch { name, bufs, consts, grid } = step else { return };
+    if bufs.iter().any(|&(_, off)| off % 16 != 0) || consts.is_empty() || consts[0] % 8 != 0 {
+        return;
+    }
+    let n8 = consts[0] / 8;
+    match *name {
+        "cnn_act_f16" => (*name, *consts) = ("cnn_act8_f16", vec![n8, consts[1]]),
+        // [n, d1, d2, d3, a's strides, b's strides, op]: both walking every element in order
+        "cnn_binary_bcast_f16" => {
+            let c = consts.as_slice();
+            let natural = [c[1] * c[2] * c[3], c[2] * c[3], c[3], 1];
+            let dims = [c[0] / natural[0].max(1), c[1], c[2], c[3]];
+            let walks = |s: &[u32]| (0..4).all(|i| dims[i] == 1 || s[i] == natural[i]);
+            if c[12] != 0 || !walks(&c[4..8]) || !walks(&c[8..12]) {
+                return;
+            }
+            (*name, *consts) = ("cnn_add8_f16", vec![n8]);
+        }
+        // [n, channels, ..., image strides at 6 and 11, ..., channel strides last]
+        "cnn_maxpool_nhwc_f16" | "cnn_upsample_nhwc_f16" => {
+            let c = consts.as_slice();
+            if [c[1], c[6], c[11], c[c.len() - 2], c[c.len() - 1]].iter().any(|v| v % 8 != 0) {
+                return;
+            }
+            *name = if *name == "cnn_maxpool_nhwc_f16" { "cnn_maxpool8_nhwc_f16" } else { "cnn_upsample8_nhwc_f16" };
+            consts[0] = n8;
+        }
+        _ => return,
+    }
+    *grid = grid1(n8 as usize);
 }
 
 /// Which buffers of a kernel the executor launches are written; the others are only read.
 /// `None`: a kernel not listed, of which nothing is known.
 fn written(name: &str) -> Option<&'static [bool]> {
     Some(match name {
-        "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16"
-        | "cnn_upsample_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
-        | "cnn_reduce_last_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
-        "cnn_matmul_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
-        | "cnn_topk_gather_f16" => &[false, false, true],
-        "cnn_layernorm_warp_f16" => &[false, false, false, true],
+        "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16" | "cnn_gpool_nhwc_f16"
+        | "cnn_upsample_nhwc_f16" | "cnn_maxpool8_nhwc_f16" | "cnn_upsample8_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
+        | "cnn_act8_f16" | "cnn_reduce_last_f16" | "cnn_reduce_long_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
+        "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
+        | "cnn_topk_gather_f16" | "cnn_topk_gather16_f16" | "cnn_scale_ch_nhwc_f16" => &[false, false, true],
+        "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" => &[false, false, false, true],
+        "cnn_instnorm_sums_f16" => &[false, true],
+        "cnn_instnorm_apply_f16" => &[false, false, true],
         // in place
         "cnn_bias_act_f16" | "cnn_bias_act_nhwc_f16" => &[true, false],
         "cnn_dwconv_nhwc_f16" => &[false, false, true],
@@ -92,6 +191,7 @@ fn touched<G: GpuDev>(s: &Step<G>) -> Option<Vec<(usize, Option<Lanes>, bool)>> 
             let modes = written(name).filter(|m| m.len() == bufs.len())?;
             bufs.iter().zip(modes).map(|(&(b, _), &write)| (b, None, write)).collect()
         }
+        Step::Joined { bufs, .. } => bufs.iter().enumerate().map(|(i, &(b, _))| (b, None, i + 1 == bufs.len())).collect(),
     })
 }
 
@@ -255,7 +355,9 @@ fn plan_placement(g: &Graph) -> HashMap<TensorId, (TensorId, usize)> {
     let spatial_4d = |t: TensorId| g.shape(t).len() == 4 && !g.is_weight(t) && !g.inputs.contains(&t);
     let writes_storage = |t: TensorId| -> bool {
         match producer.get(&t).map(|&i| &g.nodes[i].op) {
-            Some(Op::Conv { .. } | Op::MaxPool { .. } | Op::AvgPool { .. } | Op::ResizeNearest { .. }) => true,
+            // a scale and shift of a convolution's output either rides in the conv's epilogue (which
+            // then writes the shifted tensor) or runs on spatial storage with the slot's strides
+            Some(Op::Conv { .. } | Op::MaxPool { .. } | Op::AvgPool { .. } | Op::ResizeNearest { .. } | Op::ScaleShift { .. }) => true,
             Some(Op::Concat { axis }) => *axis == 1,
             Some(Op::Binary(BinaryOp::Add)) => {
                 let n = &g.nodes[producer[&t]];
@@ -331,6 +433,11 @@ struct Planner<'a, G: GpuDev> {
     concat_copies: usize,
     /// nodes already done inside an earlier step (a conv's fused epilogue)
     fused: std::collections::HashSet<usize>,
+    /// fused attentions, by the node (the last cut) whose step runs them
+    attention: HashMap<usize, attention::Attention>,
+    deforms: HashMap<usize, deform::Deform>,
+    /// fused instance normalisations, likewise by their last node
+    norms: HashMap<usize, instnorm::InstanceNorm>,
     /// zero border of every spatial buffer: the largest conv pad in the graph (≥ 1),
     /// so a 7×7 head reads the same padded layout as the 3×3 stem
     pad: usize,
@@ -519,6 +626,52 @@ impl<'a, G: GpuDev> Planner<'a, G> {
         Ok(true)
     }
 
+    fn fused_norm(&mut self, a: instnorm::InstanceNorm) -> Result<()> {
+        let (xp, st) = self.spatial(a.x)?;
+        let (scale, bias) = (self.weight(a.scale), self.weight(a.bias));
+        let (yp, ost) = self.new_spatial(a.out);
+        let (n, c, pixels) = (self.batch(a.out), st.c, st.h * st.w);
+        ensure!(c % 16 == 0 && st.cs % 8 == 0 && ost.cs % 8 == 0 && xp.off % 8 == 0 && yp.off % 8 == 0, "instance norm: channels or offsets not 16-byte aligned ({st:?})");
+        let (groups, tiles) = (c / 16, pixels.div_ceil(256));
+        // sizes are in half-precision elements: a (sum, squares) pair is 4, a fold entry 8
+        let sums = self.alloc(n * groups * tiles * 16 * 4);
+        let fold = self.alloc(n * groups * 16 * 8);
+        let u = |v: &[usize]| v.iter().map(|&v| v as u32).collect::<Vec<_>>();
+        self.steps.push(Step::Launch { name: "cnn_instnorm_sums_f16", bufs: vec![xp.at(), (sums, 0)], consts: u(&[st.h, st.w, st.pad, st.wp(), st.img(), st.cs, groups]), grid: [tiles as u32, (n * groups) as u32, 1] });
+        let count = n * groups * 16;
+        let mut consts = u(&[count, tiles, groups, c, pixels]);
+        consts.push(a.eps.to_bits());
+        self.steps.push(Step::Launch { name: "cnn_instnorm_fold_f16", bufs: vec![(sums, 0), (scale, 0), (bias, 0), (fold, 0)], consts, grid: grid1(count) });
+        let n8 = n * pixels * c / 8;
+        self.launch("cnn_instnorm_apply_f16", vec![xp.at(), (fold, 0), yp.at()], u(&[n8, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, ost.pad, ost.wp(), ost.img(), ost.cs, c, groups]).into_iter().map(|v| v as usize).collect(), n8);
+        Ok(())
+    }
+
+    fn fused_deform(&mut self, d: deform::Deform) -> Result<()> {
+        let (v, grid, w) = (self.flat(d.value)?, self.flat(d.grid)?, self.flat(d.weights)?);
+        let out = self.new_flat(d.out);
+        let n = d.batch * d.heads * d.queries * d.dim;
+        let mut consts: Vec<u32> = [n, d.heads, d.dim, d.queries, d.tokens].iter().map(|&v| v as u32).collect();
+        for l in 0..deform::MAX_LEVELS {
+            consts.extend(d.levels.get(l).copied().unwrap_or([0; 3]).map(|v| v as u32));
+        }
+        self.steps.push(Step::Launch { name: deform::KERNEL, bufs: vec![v, grid, w, out], consts, grid: grid1(n) });
+        Ok(())
+    }
+
+    fn fused_attention(&mut self, a: attention::Attention) -> Result<()> {
+        let (q, k, v) = (self.flat(a.q)?, self.flat(a.k)?, self.flat(a.v)?);
+        let out = self.new_flat(a.out);
+        ensure!([q.1, k.1, v.1].iter().all(|o| o % 16 == 0), "attention: operands not 16-byte aligned");
+        self.steps.push(Step::Launch {
+            name: a.kernel,
+            bufs: vec![q, k, v, out],
+            consts: vec![a.seq as u32, a.rows as u32, a.heads as u32, a.scale.to_bits()],
+            grid: [a.rows.div_ceil(128) as u32, a.heads as u32, a.batch as u32],
+        });
+        Ok(())
+    }
+
     fn node(&mut self, step: usize) -> Result<()> {
         let g = self.g;
         let node = &g.nodes[step];
@@ -561,12 +714,22 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     let xb = self.flat(x)?;
                     let yb = self.new_flat(y);
                     let total = n * cout;
-                    self.launch("cnn_matmul_f16", vec![xb, (wb, 0), yb], vec![total, n, cin, cout, 0], total);
-                    if bias.is_some() || act_code != 0 {
+                    let bb = (bias.is_some() || act_code != 0).then(|| {
                         let b = bias.clone().unwrap_or_else(|| vec![0.0; cout]);
                         let bb = self.alloc_kind(b.len(), Kind::Persistent);
                         self.uploads.push((bb, b));
-                        self.launch("cnn_bias_act_f16", vec![yb, (bb, 0)], vec![total, 1, cout, act_code as usize], total);
+                        bb
+                    });
+                    match bb {
+                        Some(bb) if std::env::var("OJAS_GATE_FUSE").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_matmul_act_f16") => {
+                            self.launch("cnn_matmul_act_f16", vec![xb, (wb, 0), (bb, 0), yb], vec![total, cin, cout, act_code as usize], total);
+                        }
+                        _ => {
+                            self.launch("cnn_matmul_f16", vec![xb, (wb, 0), yb], vec![total, n, cin, cout, 0], total);
+                            if let Some(bb) = bb {
+                                self.launch("cnn_bias_act_f16", vec![yb, (bb, 0)], vec![total, 1, cout, act_code as usize], total);
+                            }
+                        }
                     }
                     return Ok(());
                 }
@@ -588,6 +751,43 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                         }
                     }
                     let (yp, ost) = self.new_spatial(y);
+                    // a long patch on few output pixels: split the patch among a block's threads
+                    let terms = kh * kw * cin;
+                    if st.c == cin && kh * kw > 1 && terms >= DEEP_CONV_TERMS && n * ost.h * ost.w <= DEEP_CONV_PIXELS && act_code < 13
+                        && xp.off % 2 == 0 && std::env::var("OJAS_DEEP_CONV").map_or(true, |v| v != "0")
+                        && self.gpu.has_kernel("cnn_conv_deep_f16")
+                    {
+                        let cout = ws[0];
+                        let mut wr = vec![0.0f32; terms * cout];
+                        for oc in 0..cout {
+                            for ic in 0..cin {
+                                for tap in 0..kh * kw {
+                                    wr[(tap * cin + ic) * cout + oc] = wt[(oc * cin + ic) * kh * kw + tap];
+                                }
+                            }
+                        }
+                        let wb = self.alloc_kind(wr.len(), Kind::Persistent);
+                        self.uploads.push((wb, wr));
+                        let has_bias = bias.is_some();
+                        let bb = match bias {
+                            Some(b) => {
+                                let bb = self.alloc_kind(b.len(), Kind::Persistent);
+                                self.uploads.push((bb, b));
+                                bb
+                            }
+                            None => wb,
+                        };
+                        self.steps.push(Step::Launch {
+                            name: "cnn_conv_deep_f16",
+                            bufs: vec![xp.at(), (wb, 0), (bb, 0), yp.at()],
+                            consts: [cin, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, cout, ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
+                                     ost.cs, kh, kw, sh, sw, pads[0], pads[1], act_code as usize, has_bias as usize]
+                                .map(|v| v as u32)
+                                .to_vec(),
+                            grid: [(n * ost.h * ost.w) as u32, cout.div_ceil(8) as u32, 1],
+                        });
+                        return Ok(());
+                    }
                     // channel storage may exceed the logical channels (RGB input)
                     if st.c != cin {
                         let cout = ws[0];
@@ -686,6 +886,24 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
                 let (xp, st) = self.spatial(x)?;
                 let (yp, ost) = self.new_spatial(y);
+                // a global average runs on the kernel whose threads share the pixels
+                if matches!(node.op, Op::AvgPool { .. })
+                    && (ost.h, ost.w) == (1, 1)
+                    && (kernel[0], kernel[1]) == (st.h, st.w)
+                    && pads.iter().all(|&p| p == 0)
+                    && std::env::var("OJAS_GPOOL").map_or(true, |v| v != "0")
+                    && self.gpu.has_kernel("cnn_gpool_nhwc_f16")
+                {
+                    self.steps.push(Step::Launch {
+                        name: "cnn_gpool_nhwc_f16",
+                        bufs: vec![xp.at(), yp.at()],
+                        consts: [st.c, st.h, st.w, st.pad, st.wp(), st.img(), ost.pad, ost.wp(), ost.img(), st.cs, ost.cs]
+                            .map(|v| v as u32)
+                            .to_vec(),
+                        grid: [(self.batch(y) * st.c.div_ceil(16)) as u32, 1, 1],
+                    });
+                    return Ok(());
+                }
                 let total = self.batch(y) * ost.c * ost.h * ost.w;
                 let mut consts = vec![total, st.c, st.h, st.w, st.pad, st.wp(), st.img(), ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
                                       kernel[0], kernel[1], strides[0], strides[1], pads[0], pads[1], st.cs, ost.cs];
@@ -825,6 +1043,15 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     } else {
                         self.launch("cnn_add_nhwc_f16", vec![ap.at(), bp.at(), yp.at()], consts, n);
                     }
+                } else if let Some((x, s)) = channel_gate(g, code, a, b, &ys)
+                    .filter(|&(x, _)| self.is_spatial(x) && std::env::var("OJAS_GATE_FUSE").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_scale_ch_nhwc_f16"))
+                {
+                    let (xp, xst) = self.spatial(x)?;
+                    let sb = self.flat(s)?;
+                    let (yp, ost) = self.new_spatial(y);
+                    let n = self.batch(y) * ost.c * ost.h * ost.w;
+                    self.launch("cnn_scale_ch_nhwc_f16", vec![xp.at(), sb, yp.at()],
+                                vec![n, ost.c, ost.h, ost.w, ost.pad, ost.wp(), xst.cs, xst.img(), ost.cs, ost.img()], n);
                 } else {
                     let (ab, bb) = (self.flat(a)?, self.flat(b)?);
                     let yb = self.new_flat(y);
@@ -920,7 +1147,14 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let (ab, bb) = (self.flat(a)?, self.flat(b)?);
                 let yb = self.new_flat(y);
                 let total = a_batch * m * nn;
-                self.launch("cnn_matmul_f16", vec![ab, bb, yb], vec![total, m, k, nn, (b_batch > 1) as usize], total);
+                // 8 neighbouring outputs a thread where b's rows and y's load 16 bytes at a time
+                if nn % 8 == 0 && bb.1 % 16 == 0 && yb.1 % 16 == 0 && std::env::var("OJAS_MATMUL8").map_or(true, |v| v != "0")
+                    && self.gpu.has_kernel("cnn_matmul8_f16")
+                {
+                    self.launch("cnn_matmul8_f16", vec![ab, bb, yb], vec![total / 8, m, k, nn, (b_batch > 1) as usize], total / 8);
+                } else {
+                    self.launch("cnn_matmul_f16", vec![ab, bb, yb], vec![total, m, k, nn, (b_batch > 1) as usize], total);
+                }
             }
             Op::Softmax { axis } => {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
@@ -1016,7 +1250,17 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 };
                 let xb = self.flat(x)?;
                 let yb = self.new_flat(y);
-                self.launch("cnn_reduce_last_f16", vec![xb, yb], vec![rows, len, code], rows);
+                // long sums and means share each row among a block's threads
+                if code != 1 && len >= 1024 && std::env::var("OJAS_GPOOL").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_reduce_long_f16") {
+                    self.steps.push(Step::Launch {
+                        name: "cnn_reduce_long_f16",
+                        bufs: vec![xb, yb],
+                        consts: vec![len as u32, code as u32],
+                        grid: [rows as u32, 1, 1],
+                    });
+                } else {
+                    self.launch("cnn_reduce_last_f16", vec![xb, yb], vec![rows, len, code], rows);
+                }
             }
             Op::GridSample => {
                 let (x, grid, y) = (node.inputs[0], node.inputs[1], node.outputs[0]);
@@ -1074,7 +1318,11 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let ds = g.shape(d).to_vec();
                 let (sb, db) = (self.flat(scores)?, self.flat(d)?);
                 let yb = self.new_flat(y);
-                self.launch("cnn_topk_gather_f16", vec![sb, db, yb], vec![ds[1], ds[2], *k], ds[0] * 256);
+                // rows are copied 16 bytes at a time where the buffers allow it
+                let quick = sb.1 % 2 == 0 && db.1 % 16 == 0 && *k <= ds[1] && std::env::var("OJAS_TOPK16").map_or(true, |v| v != "0")
+                    && self.gpu.has_kernel("cnn_topk_gather16_f16");
+                let name = if quick { "cnn_topk_gather16_f16" } else { "cnn_topk_gather_f16" };
+                self.launch(name, vec![sb, db, yb], vec![ds[1], ds[2], *k], ds[0] * 256);
             }
             other => bail!("op {other:?} not on CUDA yet"),
         }
@@ -1096,7 +1344,7 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind], 
     for (i, s) in steps.iter().enumerate() {
         let used: Vec<usize> = match s {
             Step::Conv { x, y, .. } => vec![x.0, y.0],
-            Step::Launch { bufs, .. } => bufs.iter().map(|b| b.0).collect(),
+            Step::Launch { bufs, .. } | Step::Joined { bufs, .. } => bufs.iter().map(|b| b.0).collect(),
         };
         for b in used {
             first[b] = first[b].min(i);
@@ -1114,7 +1362,7 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind], 
         for (i, s) in steps.iter().enumerate() {
             match s {
                 Step::Conv { x, y, .. } => [x.0, y.0].iter().for_each(|&b| users[b].push(i)),
-                Step::Launch { bufs, .. } => bufs.iter().for_each(|b| users[b.0].push(i)),
+                Step::Launch { bufs, .. } | Step::Joined { bufs, .. } => bufs.iter().for_each(|b| users[b.0].push(i)),
             }
         }
     }
@@ -1212,7 +1460,7 @@ fn autotune<'a, G: GpuDev>(g: &G, buf: &dyn Fn(usize) -> (&'a G::Buf, u64), step
                 .iter()
                 .filter_map(|s| match s {
                     Step::Conv { plan, x, y, n, .. } => Some(format!("n{n} x+{} y+{} {:?} of {:?}", x.1, y.1, plan.geom(), plan.variants())),
-                    Step::Launch { .. } => None,
+                    Step::Launch { .. } | Step::Joined { .. } => None,
                 })
                 .collect();
             let picks = match tune::recorded(&path, &convs)? {
@@ -1221,14 +1469,14 @@ fn autotune<'a, G: GpuDev>(g: &G, buf: &dyn Fn(usize) -> (&'a G::Buf, u64), step
                     time_variants(g, buf, steps)?;
                     let variants = steps.iter().filter_map(|s| match s {
                         Step::Conv { plan, .. } => Some(format!("{:?}", plan.variant())),
-                        Step::Launch { .. } => None,
+                        Step::Launch { .. } | Step::Joined { .. } => None,
                     });
                     tune::record(&path, convs.into_iter().zip(variants).map(|(conv, variant)| tune::Pick { conv, variant }).collect())?
                 }
             };
             let plans = steps.iter_mut().filter_map(|s| match s {
                 Step::Conv { plan, .. } => Some(plan),
-                Step::Launch { .. } => None,
+                Step::Launch { .. } | Step::Joined { .. } => None,
             });
             for (plan, pick) in plans.zip(picks) {
                 let v = plan.variants().into_iter().find(|v| format!("{v:?}") == pick);
@@ -1340,6 +1588,9 @@ impl<G: GpuDev> GpuExecutor<G> {
     pub fn new_in(g: &Graph, ordinal: usize, arena: Option<&Arc<ArenaOf<G>>>) -> Result<Self> {
         let mut gpu = G::open(ordinal)?;
         gpu.ensure_family("cnn")?;
+        // a backend without the attention family (or the switch off) keeps the plain steps
+        let fuse_attention = std::env::var("OJAS_VIT_ATTN_FUSE").map_or(true, |v| v != "0")
+            && !attention::find(g).is_empty() && gpu.ensure_family("attn_bidir").is_ok() && attention::KERNELS.iter().all(|k| gpu.has_kernel(k.1));
         ensure!(g.inputs.len() == 1, "GPU executor: one graph input");
         let input = g.inputs[0];
         let xs = g.shape(input).to_vec();
@@ -1359,6 +1610,9 @@ impl<G: GpuDev> GpuExecutor<G> {
             uploads: vec![],
             concat_copies: 0,
             fused: Default::default(),
+            attention: Default::default(),
+            deforms: Default::default(),
+            norms: Default::default(),
             pad,
         };
         // input: flat NCHW staging -> padded NHWC with channel storage rounded
@@ -1371,16 +1625,57 @@ impl<G: GpuDev> GpuExecutor<G> {
         let n = input_numel;
         p.launch("cnn_nchw_to_nhwc_f16", vec![(stage, 0), (ib, 0)], vec![n, xs[1], xs[2], xs[3], st.pad, st.wp(), st.img(), st.cs], n);
         p.placed.insert(input, Placed { buf: ib, off: 0, layout: Layout::Spatial(st) });
+        // attention written as plain steps (cut, scale, product, softmax, product, cut)
+        // runs as one tensor-core kernel; `OJAS_VIT_ATTN_FUSE=0` leaves the steps
+        let found = if fuse_attention { attention::find(g) } else { Vec::new() };
+        if fuse_attention && !found.is_empty() {
+            for a in found {
+                p.fused.extend(a.covers.iter().copied());
+                p.attention.insert(a.at, a);
+            }
+        }
+        // deformable attention written out as plain steps runs as one kernel;
+        // `OJAS_DEFORM_FUSE=0` leaves the steps
+        if std::env::var("OJAS_DEFORM_FUSE").map_or(true, |v| v != "0") && G::BACKEND == "cuda" && gpu.has_kernel(deform::KERNEL) {
+            for d in deform::find(g) {
+                p.fused.extend(d.covers.iter().copied());
+                p.deforms.insert(d.at, d);
+            }
+        }
+        // instance normalisation written out as nine steps runs as one where the map lies;
+        // `OJAS_INSTNORM_FUSE=0` leaves the steps
+        if std::env::var("OJAS_INSTNORM_FUSE").map_or(true, |v| v != "0") && G::BACKEND == "cuda" && gpu.has_kernel("cnn_instnorm_apply_f16") {
+            for n in instnorm::find(g) {
+                p.fused.extend(n.covers.iter().copied());
+                p.norms.insert(n.at, n);
+            }
+        }
         // per step: the IR op it came from (the profile's OJAS_PROFILE_NODE rows)
         let mut origin: Vec<String> = vec!["input".into(); p.steps.len()];
         for step in 0..g.nodes.len() {
             if p.fused.contains(&step) {
                 continue;
             }
+            if let Some(a) = p.norms.remove(&step) {
+                p.fused_norm(a)?;
+                origin.resize(p.steps.len(), "InstanceNorm".to_string());
+                continue;
+            }
+            if let Some(d) = p.deforms.remove(&step) {
+                p.fused_deform(d)?;
+                origin.resize(p.steps.len(), "DeformAttention".to_string());
+                continue;
+            }
+            if let Some(a) = p.attention.remove(&step) {
+                p.fused_attention(a)?;
+                let short = "Attention".to_string();
+                origin.resize(p.steps.len(), short);
+                continue;
+            }
             p.node(step).with_context(|| format!("node {} ({:?})", g.nodes[step].name, g.nodes[step].op))?;
             let op = format!("{:?}", g.nodes[step].op);
-            let short = op.split([' ', '(', '{']).next().unwrap_or("").to_string();
-            origin.resize(p.steps.len(), short);
+            let short = op.split([' ', '(', '{']).next().unwrap_or("");
+            origin.resize(p.steps.len(), format!("{short} {}", g.nodes[step].name));
         }
         let mut outputs = vec![];
         for &o in &g.outputs {
@@ -1388,10 +1683,22 @@ impl<G: GpuDev> GpuExecutor<G> {
             ensure!(off == 0, "graph output is a view at an offset");
             outputs.push((b, g.tensors[o].numel()));
         }
-        let Planner { sizes, mut kinds, steps, uploads, concat_copies, .. } = p;
+        // taking an output out of the layout it was computed in is a step of its own
+        origin.resize(p.steps.len(), "output".into());
+        let Planner { sizes, mut kinds, mut steps, uploads, concat_copies, .. } = p;
         let input_storage = st;
         for &(b, _) in &outputs {
             kinds[b] = Kind::Persistent;
+        }
+        if std::env::var("OJAS_FUSE").map_or(true, |v| v != "0") {
+            // the input buffer is filled by the first step; weights and outputs are persistent
+            let mut keep: Vec<bool> = kinds.iter().map(|&k| k == Kind::Persistent).collect();
+            (keep[stage], keep[ib]) = (true, true);
+            uploads.iter().for_each(|&(b, _)| keep[b] = true);
+            (steps, origin) = join_steps(&gpu, steps, origin, &sizes, &keep)?;
+        }
+        if std::env::var("OJAS_WIDE_STEPS").map_or(true, |v| v != "0") && gpu.has_kernel("cnn_add8_f16") {
+            steps.iter_mut().for_each(widen);
         }
         let (map, sizes) = if std::env::var("OJAS_REUSE").map_or(true, |v| v != "0") {
             reuse_buffers(&steps, &sizes, &kinds, gpu.declares())
@@ -1405,7 +1712,7 @@ impl<G: GpuDev> GpuExecutor<G> {
                     x.0 = map[x.0];
                     y.0 = map[y.0];
                 }
-                Step::Launch { bufs, .. } => {
+                Step::Launch { bufs, .. } | Step::Joined { bufs, .. } => {
                     for b in bufs.iter_mut() {
                         b.0 = map[b.0];
                     }
@@ -1433,7 +1740,7 @@ impl<G: GpuDev> GpuExecutor<G> {
                     used[x.0] = true;
                     used[y.0] = true;
                 }
-                Step::Launch { bufs, .. } => bufs.iter().for_each(|b| used[b.0] = true),
+                Step::Launch { bufs, .. } | Step::Joined { bufs, .. } => bufs.iter().for_each(|b| used[b.0] = true),
             }
         }
         for (b, _) in &uploads {
@@ -1675,10 +1982,21 @@ impl<G: GpuDev> GpuExecutor<G> {
                 if self.profile && std::env::var("OJAS_PROFILE_CONV").is_ok() {
                     // one row per geometry and variant (profiling only; the labels are few)
                     let c = plan.geom();
-                    let label = format!("conv {}x{}x{}->{} k{}x{} s{} {:?}", c.h, c.w, c.cin, c.cout, c.kh, c.kw, c.sh, plan.variant());
+                    let mut label = format!("conv {}x{}x{}->{} k{}x{} s{} {:?}", c.h, c.w, c.cin, c.cout, c.kh, c.kw, c.sh, plan.variant());
+                    if let Some(o) = std::env::var_os("OJAS_PROFILE_NODE").and(self.origin.get(i)) {
+                        label = format!("{label} <- {o}");
+                    }
                     return Ok(Box::leak(label.into_boxed_str()));
                 }
                 "conv"
+            }
+            Step::Joined { kernel, bufs, grid } => {
+                let b: Vec<(&G::Buf, u64)> = bufs.iter().map(|&(i, o)| { let (b, base) = self.buf(i); (b, base + o) }).collect();
+                g.launch_generated(kernel, &b, *grid)?;
+                if let Some(o) = self.profile.then(|| std::env::var_os("OJAS_PROFILE_NODE")).flatten().and(self.origin.get(i)) {
+                    return Ok(Box::leak(format!("joined <- {o}").into_boxed_str()));
+                }
+                "joined"
             }
             Step::Launch { name, bufs, consts, grid } => {
                 let b: Vec<(&G::Buf, u64)> = bufs.iter().map(|&(i, o)| { let (b, base) = self.buf(i); (b, base + o) }).collect();
@@ -1794,7 +2112,7 @@ mod tests {
             assert_eq!(writes, written(name).unwrap(), "{name}({params})");
             listed += 1;
         }
-        assert_eq!(listed, 27);
+        assert_eq!(listed, 42);
     }
 
     /// Two branches off one input, run interleaved, as a detector's heads are. Planned for
@@ -1866,5 +2184,39 @@ mod tests {
         assert_eq!(lanes(32, Some((64, 16))), Some(Lanes { stride: 128, lo: 32, hi: 64 }));
         // a slice that does not lie within a pixel: the whole buffer
         assert_eq!(lanes(112, Some((64, 16))), None);
+    }
+}
+
+#[cfg(test)]
+mod placement {
+    /// `OJAS_ATTN_MODEL=<file.onnx> cargo test -p ojas-vision placement -- --nocapture`: the
+    /// concat inputs the planner places in their slot, and those a copy has to move.
+    #[test]
+    fn concat_inputs_placed_in_a_model() {
+        let Ok(path) = std::env::var("OJAS_ATTN_MODEL") else { return };
+        let m = ojas_formats::onnx::load(&path).unwrap();
+        let binds = std::collections::HashMap::from([("batch".to_string(), 4usize)]);
+        let mut g = crate::import(&m, &binds).unwrap();
+        let stats = crate::passes::optimize(&mut g);
+        println!("{} activations folded into their producer, {} nodes", stats.act_fusions, g.nodes.len());
+        crate::passes::lower_for_gpu(&mut g);
+        if let Ok(filter) = std::env::var("OJAS_DUMP_NODES") {
+            for (i, n) in g.nodes.iter().enumerate().filter(|(_, n)| n.name.contains(&filter)) {
+                let shapes = |v: &[usize]| v.iter().map(|&t| format!("{}{:?}", g.tensors[t].name.rsplit('/').next().unwrap_or(""), g.shape(t))).collect::<Vec<_>>().join(", ");
+                println!("{i:4} {:?} [{}] -> [{}]  ({})", n.op, shapes(&n.inputs), shapes(&n.outputs), n.name.rsplit('/').next().unwrap_or(""));
+            }
+        }
+        let place = super::plan_placement(&g);
+        let (mut inputs, mut placed) = (0, 0);
+        for n in g.nodes.iter().filter(|n| matches!(n.op, crate::ir::Op::Concat { axis: 1 }) && g.shape(n.outputs[0]).len() == 4) {
+            for i in &n.inputs {
+                inputs += 1;
+                placed += place.contains_key(i) as usize;
+            }
+        }
+        println!("{placed} of {} spatial concat inputs placed", inputs);
+        if std::env::var("OJAS_EXPECT_PLACED").is_ok_and(|v| v.parse() == Ok(placed)) {
+            return;
+        }
     }
 }

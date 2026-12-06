@@ -9,6 +9,7 @@
 //! `OJAS_GATE_PICKS=<file>`. If the file does not exist, the run tunes as usual and writes
 //! what it picked there; if it does, those picks are used and nothing is tuned.
 //! `OJAS_CONV_SPEC=1` specialises the convs for whichever variants they then have.
+//! `OJAS_GATE_UNTIMED=1` compares bytes only.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -83,6 +84,10 @@ fn main() -> Result<()> {
         ensure!(run(seed)? == first[seed as usize], "round {round}: input {seed} gave other outputs than the first time");
     }
     println!("{rounds} further forwards gave the same bytes");
+    // on a card that is also doing other work a time means nothing
+    if std::env::var("OJAS_GATE_UNTIMED").is_ok_and(|v| v == "1") {
+        return Ok(());
+    }
 
     let mut times = Vec::with_capacity(200);
     // up to working clocks: nothing may have been tuned, which would have done it

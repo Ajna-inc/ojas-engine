@@ -32,7 +32,15 @@ pub struct DevFrame {
     pub fmt: PixFmt,
 }
 
-pub use crate::geom::Roi;
+/// A rectangle of one frame (pixels, clipped by the caller).
+#[derive(Debug, Clone, Copy)]
+pub struct Roi {
+    pub frame: usize,
+    pub x0: usize,
+    pub y0: usize,
+    pub w: usize,
+    pub h: usize,
+}
 
 /// How crops are placed into the model input.
 #[derive(Debug, Clone, Copy)]

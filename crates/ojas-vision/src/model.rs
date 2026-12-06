@@ -189,27 +189,16 @@ impl TensorModel {
 
     /// Each frame is the box: placed into the input by the spec's window rule.
     pub fn run(&mut self, frames: &[Frame]) -> Result<Vec<Output>> {
-        let whole: Vec<(Frame, [usize; 4])> = frames.iter().map(|f| (*f, [0, 0, f.dims().0, f.dims().1])).collect();
-        self.run_boxes(&whole)
-    }
-
-    /// Like [`Self::run`] on a box `[x0, y0, w, h]` inside each frame: a window rule that
-    /// grows the box reads the frame's pixels around it. Keypoints come back in input pixels.
-    pub fn run_boxes(&mut self, items: &[(Frame, [usize; 4])]) -> Result<Vec<Output>> {
-        for (f, [x0, y0, bw, bh]) in items {
-            let (w, h) = f.dims();
-            ensure!(*bw > 0 && *bh > 0 && x0 + bw <= w && y0 + bh <= h, "box [{x0}, {y0}, {bw}, {bh}] outside the {w}x{h} frame");
-        }
         #[cfg(any(feature = "cuda", feature = "vulkan"))]
         if let Some(g) = self.gpu.as_mut() {
-            return Ok(g.run(items)?.iter().map(|outs| head(outs, &self.spec, self.softmaxed)).collect());
+            return Ok(g.run(frames)?.iter().map(|outs| head(outs, &self.spec, self.softmaxed)).collect());
         }
-        let mut out = Vec::with_capacity(items.len());
+        let mut out = Vec::with_capacity(frames.len());
         let mut scratch = std::mem::take(&mut self.scratch);
         let norm = self.spec.chan_norm();
-        for (f, [x0, y0, bw, bh]) in items {
+        for f in frames {
             let (w, h) = f.dims();
-            let geom = window_geom([*x0 as f32, *y0 as f32, *bw as f32, *bh as f32], w, h, self.spec.width, self.spec.height, self.spec.window);
+            let geom = window_geom([0.0, 0.0, w as f32, h as f32], w, h, self.spec.width, self.spec.height, self.spec.window);
             window_into(f.packed(&mut scratch)?, w, h, &geom, self.spec.width, self.spec.height, &norm, self.spec.fill_u8, self.spec.bgr, &mut self.input_buf);
             let raw = self.exec.run(&self.graph, &[&self.input_buf])?;
             let outs: Vec<Vec<f32>> = self.outs.iter().map(|&i| raw[i].clone()).collect();

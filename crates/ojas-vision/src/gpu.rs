@@ -44,6 +44,19 @@ pub trait GpuConv<G: GpuDev>: Send {
 
 pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
     type Conv: GpuConv<Self>;
+    /// A kernel generated at run time (`()` where the backend cannot).
+    type Kernel: Send;
+    /// What generated kernel source starts with; `None`: this backend generates none.
+    fn generated_prelude() -> Option<String> {
+        None
+    }
+    fn generate(&self, _source: &str, _entry: &str) -> Result<Self::Kernel> {
+        anyhow::bail!("{} generates no kernels", Self::BACKEND)
+    }
+    /// Launch `k` over `grid` blocks of 256 threads.
+    fn launch_generated(&self, _k: &Self::Kernel, _bufs: &[(&Self::Buf, u64)], _grid: [u32; 3]) -> Result<()> {
+        anyhow::bail!("{} generates no kernels", Self::BACKEND)
+    }
     /// "cuda" / "vulkan" (messages, logs)
     const BACKEND: &'static str;
     /// Conv epilogue code 13 (a per-channel floor after the bias, read from
@@ -126,6 +139,10 @@ mod cuda {
                 ConvVariant::DirectFused => 3,
                 ConvVariant::Gemm(bn) => 4 + tile(bn),
                 ConvVariant::DirectSplit => 7,
+                ConvVariant::Small { n, fused: true, .. } => tile(n),
+                ConvVariant::Small { n, .. } => 4 + tile(n),
+                ConvVariant::Deep { fused: true, .. } | ConvVariant::Narrow { fused: true, .. } => tile(32),
+                ConvVariant::Deep { .. } | ConvVariant::Narrow { .. } => 4 + tile(32),
             }
         }
         fn tables(&self) -> Vec<&CuBuf> {
@@ -140,6 +157,16 @@ mod cuda {
 
     impl GpuDev for CudaGpu {
         type Conv = ConvPlan;
+        type Kernel = ojas_cuda::CuPipeline;
+        fn generated_prelude() -> Option<String> {
+            Some(ojas_cuda::kernels::cnn::generated_prelude())
+        }
+        fn generate(&self, source: &str, entry: &str) -> Result<ojas_cuda::CuPipeline> {
+            CudaGpu::generated_pipeline(self, source, entry)
+        }
+        fn launch_generated(&self, k: &ojas_cuda::CuPipeline, bufs: &[(&CuBuf, u64)], grid: [u32; 3]) -> Result<()> {
+            CudaGpu::dispatch_pipeline(self, k, bufs, &[], grid, [256, 1, 1], 0)
+        }
         const BACKEND: &'static str = "cuda";
         const CONV_FLOOR: bool = true;
         const GPU_TIMED: bool = true;
@@ -229,6 +256,7 @@ mod vulkan {
 
     impl GpuDev for VkGpu {
         type Conv = VkConvPlan;
+        type Kernel = ();
         const BACKEND: &'static str = "vulkan";
         fn open(ordinal: usize) -> Result<Self> {
             VkGpu::new(ordinal)

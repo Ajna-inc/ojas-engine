@@ -14,7 +14,6 @@ use anyhow::{ensure, Result};
 
 use crate::exec_gpu::{ArenaOf, GpuExecutor};
 use crate::gpu::GpuDev;
-use crate::geom::person_roi;
 use crate::gpu_pre::{DevFrame, Placement, Roi};
 use crate::model::{head, head_outputs, Output, TensorHead, TensorSpec};
 use crate::pipeline::{run_stage, upload_rgb, BucketsOf, HostRgb, RgbFrame};
@@ -93,7 +92,7 @@ struct Lane<G: GpuDev> {
 
 /// Plans of one ONNX model at `batches` (only 1 for a static export) into `arena`, without
 /// running them: every member of an arena must be planned before any runs.
-pub(crate) fn plan_execs<G: GpuDev>(path: &str, batches: &[usize], size: Option<(usize, usize)>, ordinal: usize, arena: &Arc<ArenaOf<G>>) -> Result<Vec<GpuExecutor<G>>> {
+fn plan_execs<G: GpuDev>(path: &str, batches: &[usize], size: Option<(usize, usize)>, ordinal: usize, arena: &Arc<ArenaOf<G>>) -> Result<Vec<GpuExecutor<G>>> {
     let model = ojas_formats::onnx::load(path)?;
     let dynamic = model.graph.inputs.first().and_then(|i| i.dims.first()).is_some_and(|d| matches!(d, ojas_formats::onnx::OnnxDim::Param(_)));
     let sizes: Vec<usize> = if dynamic { batches.to_vec() } else { vec![1] };
@@ -266,22 +265,6 @@ impl<G: GpuDev> PersonPipelineOf<G> {
     pub fn load(models: PersonModels, batches: &PersonBatches, ordinal: usize, arena: Option<&Arc<ArenaOf<G>>>, cfg: PersonCfg) -> Result<Self> {
         let own = ArenaOf::<G>::new();
         let arena = arena.unwrap_or(&own);
-        PersonPlans::new(models, batches, ordinal, arena)?.build(cfg)
-    }
-}
-
-/// The planned, not yet run, executors of a person pipeline. Whoever shares an arena with
-/// other models plans all of them first: the first forward allocates the arena.
-pub(crate) struct PersonPlans<'a, G: GpuDev> {
-    models: PersonModels<'a>,
-    detector: Option<Vec<GpuExecutor<G>>>,
-    reid: Option<Vec<GpuExecutor<G>>>,
-    pose: Option<Vec<GpuExecutor<G>>>,
-    clip: Option<Vec<GpuExecutor<G>>>,
-}
-
-impl<'a, G: GpuDev> PersonPlans<'a, G> {
-    pub(crate) fn new(models: PersonModels<'a>, batches: &PersonBatches, ordinal: usize, arena: &Arc<ArenaOf<G>>) -> Result<Self> {
         // plan everything first (the arena is sized to the largest member and allocated on the
         // first run), then time the buckets
         let (os, rs) = (osnet_spec(), rtmpose_spec());
@@ -289,12 +272,6 @@ impl<'a, G: GpuDev> PersonPlans<'a, G> {
         let r_plans = models.reid.map(|p| plan_execs(p, &batches.reid, Some((os.width, os.height)), ordinal, arena)).transpose()?;
         let p_plans = models.pose.map(|p| plan_execs(p, &batches.pose, Some((rs.width, rs.height)), ordinal, arena)).transpose()?;
         let c_plans = models.clip.map(|p| plan_execs(p, &batches.clip, Some((siglip_spec().width, siglip_spec().height)), ordinal, arena)).transpose()?;
-        Ok(PersonPlans { models, detector: d_plans, reid: r_plans, pose: p_plans, clip: c_plans })
-    }
-
-    pub(crate) fn build(self, cfg: PersonCfg) -> Result<PersonPipelineOf<G>> {
-        let PersonPlans { models, detector: d_plans, reid: r_plans, pose: p_plans, clip: c_plans } = self;
-        let (os, rs) = (osnet_spec(), rtmpose_spec());
         let detector = d_plans.map(|pl| DetrHead::new(models.detector.unwrap(), pl)).transpose()?;
         let reid = r_plans.map(|pl| Lane::new(models.reid.unwrap(), os, pl)).transpose()?;
         let pose = p_plans.map(|pl| Lane::new(models.pose.unwrap(), rs, pl)).transpose()?;
@@ -302,9 +279,7 @@ impl<'a, G: GpuDev> PersonPlans<'a, G> {
         ensure!(detector.is_some() || reid.is_some() || pose.is_some() || clip.is_some(), "person pipeline: no models");
         Ok(PersonPipelineOf { detector, reid, pose, clip, frames: None, cfg, times: PersonTimes::default() })
     }
-}
 
-impl<G: GpuDev> PersonPipelineOf<G> {
     /// Persons in each device frame (needs a detector).
     pub fn detect_device(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
         let t = std::time::Instant::now();
@@ -321,9 +296,16 @@ impl<G: GpuDev> PersonPipelineOf<G> {
     /// small for (or that is not loaded) stays `None`.
     pub fn lanes_device(&mut self, dev: &[DevFrame], reqs: &[PersonReq]) -> Result<Vec<PersonOut>> {
         let mut out = vec![PersonOut::default(); reqs.len()];
-        let t = &mut self.times;
-        (t.reid, t.pose, t.clip, t.reid_crops, t.pose_crops, t.clip_crops) = (0.0, 0.0, 0.0, 0, 0, 0);
-        let roi_of = |r: &PersonReq| person_roi(&r.bbox, r.frame, dev[r.frame].w, dev[r.frame].h);
+        let roi_of = |r: &PersonReq| -> Option<Roi> {
+            let f = dev[r.frame];
+            let x0 = r.bbox.x0.max(0.0).min(f.w as f32 - 2.0);
+            let y0 = r.bbox.y0.max(0.0).min(f.h as f32 - 2.0);
+            let x1 = r.bbox.x1.min(f.w as f32).max(x0 + 1.0);
+            let y1 = r.bbox.y1.min(f.h as f32).max(y0 + 1.0);
+            let (x0, y0) = (x0 as usize, y0 as usize);
+            let (w, h) = ((x1.ceil() as usize).min(f.w) - x0, (y1.ceil() as usize).min(f.h) - y0);
+            (w > 0 && h > 0).then_some(Roi { frame: r.frame, x0, y0, w, h })
+        };
         // reid
         if let Some(lane) = self.reid.as_mut() {
             let t = std::time::Instant::now();
@@ -382,7 +364,7 @@ impl<G: GpuDev> PersonPipelineOf<G> {
         Ok(dets.into_iter().map(|ds| { let n = ds.len(); (ds, it.by_ref().take(n).collect()) }).collect())
     }
 
-    pub(crate) fn gpu(&self) -> Result<&G> {
+    fn gpu(&self) -> Result<&G> {
         [self.detector.as_ref().map(|d| d.plans.largest().gpu()), self.reid.as_ref().map(|l| l.plans.largest().gpu()), self.pose.as_ref().map(|l| l.plans.largest().gpu()), self.clip.as_ref().map(|l| l.plans.largest().gpu())]
             .into_iter()
             .flatten()
