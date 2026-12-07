@@ -68,13 +68,14 @@ extern "C" __global__ void cnn_bias_act@S@(@T@* x, const @T@* bias, int n, int p
 
 // cnn_matmul and then cnn_bias_act over its result in one pass, for a 1x1 conv on a
 // 1x1 map: y[r, c] = a[r, :] . bm[:, c], then the bias and the activation, each result
-// rounded to storage before the next reads it, as the two kernels round.
+// rounded to storage before the next reads it, as the two kernels round. astride: the distance of
+// two rows of a (k when packed; the image size when a is a 1x1 padded-NHWC image read where it lies).
 extern "C" __global__ void cnn_matmul_act@S@(const @T@* a, const @T@* bm, const @T@* bias, @T@* y,
-                                           int total, int k, int nn, int act) {
+                                           int total, int k, int nn, int act, int astride) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     int col = i % nn, row = i / nn;
-    const @T@* ar = a + (long long)row * k;
+    const @T@* ar = a + (long long)row * astride;
     const @T@* bc = bm + col;
     float acc = 0.0f;
     for (int kk = 0; kk < k; kk++) acc += LD(ar, kk) * LD(bc, (long long)kk * nn);
@@ -1856,6 +1857,49 @@ extern "C" __global__ void cnn_gpool_nhwc_f16(const __half* x, __half* y, int ch
     y[(long long)img * oimg + ((long long)opad * owp + opad) * ocs + c0 + tid] = __float2half(sum / (h * w));
 }
 
+// Global average over a big padded-NHWC image (thousands of pixels, few channels), spread over the card:
+// grid [images * ceil(ch / 64), slices of 256 pixels]; a thread takes 8 channels of a pixel (16 bytes) and
+// 32 pixels at a time, the 32 pixel lanes meet in shared memory in a fixed order, and the block writes
+// part[slice][image][channel] in f32. cnn_gpool_fin_f16 adds the slices in order, divides and rounds.
+// ch and ics are multiples of 8, x 16-byte aligned.
+extern "C" __global__ void cnn_gpool_split_f16(const __half* x, float* part, int ch, int h, int w,
+                                               int ipad, int iwp, int iimg, int ics, int images, int slices) {
+    __shared__ float sm[32][8][9];
+    int groups = (ch + 63) / 64;
+    int img = blockIdx.x / groups, c0 = (blockIdx.x % groups) * 64;
+    int slice = blockIdx.y, tid = threadIdx.x, c8 = tid & 7, lane = tid >> 3;
+    int c = c0 + c8 * 8;
+    float acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = 0.0f;
+    if (c < ch) {
+        int p0 = slice * 256, p1 = p0 + 256 < h * w ? p0 + 256 : h * w;
+        for (int p = p0 + lane; p < p1; p += 32) {
+            union { uint4 u; __half hh[8]; } in;
+            in.u = *(const uint4*)(x + (long long)img * iimg + ((long long)(p / w + ipad) * iwp + p % w + ipad) * ics + c);
+            for (int k = 0; k < 8; k++) acc[k] += __half2float(in.hh[k]);
+        }
+    }
+    for (int k = 0; k < 8; k++) sm[lane][c8][k] = acc[k];
+    __syncthreads();
+    if (tid < 64) {
+        int cc8 = tid >> 3, k = tid & 7;
+        float sum = 0.0f;
+        for (int l = 0; l < 32; l++) sum += sm[l][cc8][k];
+        int cc = c0 + cc8 * 8 + k;
+        if (cc < ch) part[((long long)slice * images + img) * ch + cc] = sum;
+    }
+}
+
+extern "C" __global__ void cnn_gpool_fin_f16(const float* part, __half* y, int ch, int hw, int images, int slices,
+                                             int opad, int owp, int oimg, int ocs) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= images * ch) return;
+    int img = i / ch, c = i % ch;
+    float sum = 0.0f;
+    for (int s = 0; s < slices; s++) sum += part[((long long)s * images + img) * ch + c];
+    y[(long long)img * oimg + ((long long)opad * owp + opad) * ocs + c] = __float2half(sum / hw);
+}
+
 // Instance normalisation of a padded-NHWC map where it lies, in three launches, so that the
 // work spreads over the card whatever the map's size. 16 channels (two 16-byte loads) at a
 // time; a pixel's channels are stored together and the stored width is a multiple of 8.
@@ -2373,6 +2417,7 @@ pub const NAMES: &[&str] = &[
     "cnn_maxpool_nhwc", "cnn_maxpool_nhwc_f16",
     "cnn_avgpool_nhwc", "cnn_avgpool_nhwc_f16",
     "cnn_gpool_nhwc_f16",
+    "cnn_gpool_split_f16", "cnn_gpool_fin_f16",
     "cnn_matmul8_f16",
     "cnn_act8_f16",
     "cnn_add8_f16",

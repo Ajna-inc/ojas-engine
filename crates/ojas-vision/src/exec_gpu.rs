@@ -68,6 +68,8 @@ enum Step<G: GpuDev> {
 /// runs on `cnn_conv_deep_f16`.
 const DEEP_CONV_TERMS: usize = 4096;
 const DEEP_CONV_PIXELS: usize = 512;
+/// the tensor-core variant keeps its partial sums per tap, so it can serve more pixels
+const DEEP_MMA_PIXELS: usize = 4096;
 
 /// The steps with every chain `fuse` can join replaced by its generated kernel.
 fn join_steps<G: GpuDev>(g: &G, steps: Vec<Step<G>>, origin: Vec<String>, sizes: &[usize], keep: &[bool]) -> Result<(Vec<Step<G>>, Vec<String>)> {
@@ -173,7 +175,7 @@ fn written(name: &str) -> Option<&'static [bool]> {
     Some(match name {
         "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16" | "cnn_gpool_nhwc_f16"
         | "cnn_upsample_nhwc_f16" | "cnn_maxpool8_nhwc_f16" | "cnn_upsample8_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
-        | "cnn_act8_f16" | "cnn_reduce_last_f16" | "cnn_reduce_long_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
+        | "cnn_gpool_split_f16" | "cnn_gpool_fin_f16" | "cnn_act8_f16" | "cnn_reduce_last_f16" | "cnn_reduce_long_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
         "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_binary_bcast8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
         | "cnn_topk_gather_f16" | "cnn_topk_gather16_f16" | "cnn_scale_ch_nhwc_f16" | "cnn_conv_deepmma_f16" | "cnn_conv_deepmma_fin_f16" => &[false, false, true],
         "cnn_topk_gather2_f16" => &[false, false, true, false, true],
@@ -199,6 +201,21 @@ fn lanes(off: u64, slice: Option<(usize, usize)>) -> Option<Lanes> {
 /// What a step reads and writes of the buffers it names: (buffer, channel slice, written).
 /// `None`: not known.
 fn touched<G: GpuDev>(s: &Step<G>) -> Option<Vec<(usize, Option<Lanes>, bool)>> {
+    // OJAS_BRANCH_FENCE=conv,joined,<kernel name>,...: those steps count as touching everything (debugging
+    // a dependency the table misses: the run's bytes stop depending on the branches' timing when the
+    // fence holds the culprit)
+    static FENCE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let fence = FENCE.get_or_init(|| std::env::var("OJAS_BRANCH_FENCE").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default());
+    if !fence.is_empty() {
+        let kind = match s {
+            Step::Conv { .. } => "conv",
+            Step::Joined { .. } => "joined",
+            Step::Launch { name, .. } => name,
+        };
+        if fence.iter().any(|f| f == kind) {
+            return None;
+        }
+    }
     Some(match s {
         Step::Conv { x, y, slices, .. } => vec![(x.0, lanes(x.1, slices[0]), false), (y.0, lanes(y.1, slices[1]), true)],
         Step::Launch { name, bufs, .. } => {
@@ -901,7 +918,14 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     }
                     let wb = self.alloc_kind(wtr.len(), Kind::Persistent);
                     self.uploads.push((wb, wtr));
-                    let xb = self.flat(x)?;
+                    // a 1x1 image another conv wrote is read where it lies (rows an image apart), no layout pass
+                    let (xb, astride) = if self.is_spatial(x) && (bias.is_some() || act_code != 0) && self.gpu.has_kernel("cnn_matmul_act_f16") && std::env::var("OJAS_GATE_FUSE").map_or(true, |v| v != "0") {
+                        let (sp, sst) = self.spatial(x)?;
+                        let (b0, o0) = sp.at();
+                        ((b0, o0 + 2 * ((sst.pad * sst.wp() + sst.pad) * sst.cs) as u64), sst.img())
+                    } else {
+                        (self.flat(x)?, cin)
+                    };
                     let yb = self.new_flat(y);
                     let total = n * cout;
                     let bb = (bias.is_some() || act_code != 0).then(|| {
@@ -912,7 +936,7 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     });
                     match bb {
                         Some(bb) if std::env::var("OJAS_GATE_FUSE").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_matmul_act_f16") => {
-                            self.launch("cnn_matmul_act_f16", vec![xb, (wb, 0), (bb, 0), yb], vec![total, cin, cout, act_code as usize], total);
+                            self.launch("cnn_matmul_act_f16", vec![xb, (wb, 0), (bb, 0), yb], vec![total, cin, cout, act_code as usize, astride], total);
                         }
                         _ => {
                             self.launch("cnn_matmul_f16", vec![xb, (wb, 0), yb], vec![total, n, cin, cout, 0], total);
@@ -925,7 +949,23 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 }
                 if *group == 1 {
                     let cin = xs[1];
-                    let (xp, st) = if cin % 16 == 0 { self.spatial(x)? } else { self.spatial_dense(x)? };
+                    let (mut xp, mut st) = if cin % 16 == 0 { self.spatial(x)? } else { self.spatial_dense(x)? };
+                    // an inner tensor whose channel count is not a multiple of 4 (RGB after a
+                    // normalisation, say) feeding a conv: the conv's vector loads need 4-aligned
+                    // channel storage (a 16x16 patch-embed over 3 channels reached kw*cin % 16 == 0
+                    // yet read misaligned), and a small kernel may not reach 16 at all. Copy it into
+                    // storage widened to the next width that works, the extra channels zero and met
+                    // by zero weights (the graph input's RGB -> 4 treatment).
+                    if st.c == cin && cin % 4 != 0 && cin < 16 {
+                        let ok = |c: usize| c % 4 == 0 && ConvGeom { cin: c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads }.kw_eff().is_some();
+                        let cw = (cin + 1..=cin + 12).find(|&c| ok(c)).with_context(|| format!("conv: no channel width >= {cin} reaches kw*cin % 16 == 0"))?;
+                        let d = Storage { c: cw, cs: cw, ..st };
+                        let b = self.alloc_spatial(&d, n);
+                        let pixels = n * st.hp() * st.wp();
+                        self.launch("cnn_axis_copy_f16", vec![(xp.buf, 0), (b, 0)], vec![pixels * cin, cin, 1, st.cs, xp.off as usize, cw, 0], pixels * cin);
+                        xp = Placed { buf: b, off: 0, layout: Layout::Spatial(d) };
+                        st = d;
+                    }
                     let mut wt = g.weight(w).unwrap().to_vec();
                     // Conv+ReLU then s·x+t (s > 0) in one conv: s·relu(z)+t = max(s·z + t, t),
                     // s folded into the weights and bias, t after the bias as the floor
@@ -943,7 +983,10 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     let (yp, ost) = self.new_spatial(y);
                     // a long patch on few output pixels: split the patch among a block's threads
                     let terms = kh * kw * cin;
-                    if st.c == cin && kh * kw > 1 && terms >= DEEP_CONV_TERMS && n * ost.h * ost.w <= DEEP_CONV_PIXELS && act_code < 13
+                    if st.c == cin && kh * kw > 1 && terms >= DEEP_CONV_TERMS && act_code < 13
+                        && (n * ost.h * ost.w <= DEEP_CONV_PIXELS
+                            || (n * ost.h * ost.w <= DEEP_MMA_PIXELS && cin % 16 == 0 && st.cs % 2 == 0 && ws[0] <= 32
+                                && std::env::var("OJAS_DEEP_MMA").map_or(true, |v| v != "0")))
                         && xp.off % 2 == 0 && std::env::var("OJAS_DEEP_CONV").map_or(true, |v| v != "0")
                         && self.gpu.has_kernel("cnn_conv_deep_f16")
                     {
@@ -1123,6 +1166,28 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     && std::env::var("OJAS_GPOOL").map_or(true, |v| v != "0")
                     && self.gpu.has_kernel("cnn_gpool_nhwc_f16")
                 {
+                    // thousands of pixels over few channels: slices of 256 pixels on a grid of their own, then a sum
+                    if st.h * st.w >= 1024 && st.c % 8 == 0 && st.cs % 8 == 0 && xp.at().1 % 16 == 0
+                        && std::env::var("OJAS_GPOOL_SPLIT").map_or(true, |v| v != "0")
+                        && self.gpu.has_kernel("cnn_gpool_split_f16") && self.gpu.has_kernel("cnn_gpool_fin_f16")
+                    {
+                        let images = self.batch(y);
+                        let slices = (st.h * st.w).div_ceil(256);
+                        let pb = self.alloc(slices * images * st.c * 2);
+                        self.steps.push(Step::Launch {
+                            name: "cnn_gpool_split_f16",
+                            bufs: vec![xp.at(), (pb, 0)],
+                            consts: [st.c, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, images, slices].map(|v| v as u32).to_vec(),
+                            grid: [(images * st.c.div_ceil(64)) as u32, slices as u32, 1],
+                        });
+                        self.steps.push(Step::Launch {
+                            name: "cnn_gpool_fin_f16",
+                            bufs: vec![(pb, 0), yp.at()],
+                            consts: [st.c, st.h * st.w, images, slices, ost.pad, ost.wp(), ost.img(), ost.cs].map(|v| v as u32).to_vec(),
+                            grid: grid1(images * st.c),
+                        });
+                        return Ok(());
+                    }
                     self.steps.push(Step::Launch {
                         name: "cnn_gpool_nhwc_f16",
                         bufs: vec![xp.at(), yp.at()],
@@ -2418,7 +2483,7 @@ mod tests {
             assert_eq!(writes, written(name).unwrap(), "{name}({params})");
             listed += 1;
         }
-        assert_eq!(listed, 45);
+        assert_eq!(listed, 49);
     }
 
     /// Two branches off one input, run interleaved, as a detector's heads are. Planned for

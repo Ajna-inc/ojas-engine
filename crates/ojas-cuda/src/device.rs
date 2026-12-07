@@ -174,7 +174,8 @@ struct Libcuda {
     ordinal: usize,
     /// NVRTC include dirs (the PRELUDE needs `cuda_fp16.h`).
     include_paths: Vec<String>,
-    /// `OJAS_GRAPH_BRANCHES=n` (2 to 8): a recording runs independent launches on up to `n`
+    /// `OJAS_GRAPH_BRANCHES=n` (2 to 8; 4 when unset, 0 or 1 turn it off; the bytes do not depend on it once the
+    /// conv variants are fixed, `OJAS_TUNE_PICKS`): a recording runs independent launches on up to `n`
     /// streams, so the graph has parallel branches. 0: one stream.
     width: usize,
     /// the extra streams, made once
@@ -357,7 +358,7 @@ impl Libcuda {
             }
         };
         Ok(Libcuda { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), arch, include_paths: include_paths(), ordinal,
-            width: std::env::var("OJAS_GRAPH_BRANCHES").ok().and_then(|v| v.parse::<usize>().ok()).filter(|w| (2..=8).contains(w)).unwrap_or(0),
+            width: std::env::var("OJAS_GRAPH_BRANCHES").ok().and_then(|v| v.parse::<usize>().ok()).map_or(4, |w| if (2..=8).contains(&w) { w } else { 0 }),
             side: Mutex::new(Vec::new()), active: AtomicUsize::new(0), branch: Mutex::new(None) })
     }
 
