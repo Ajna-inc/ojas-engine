@@ -80,6 +80,13 @@ impl<G: GpuDev> GpuDetector<G> {
         }
     }
 
+    pub(crate) fn input_height(&self) -> usize {
+        match &self.head {
+            GpuHead::Dense(h) => h.target,
+            GpuHead::Detr(h) => h.height,
+        }
+    }
+
     pub(crate) fn classes(&self) -> usize {
         match &self.head {
             GpuHead::Dense(h) => h.nc,
@@ -212,6 +219,10 @@ impl AnyGpuDetector {
             Self::Vulkan(_) => <ojas_vulkan::VkGpu as GpuDev>::BACKEND,
         }
     }
+    pub(crate) fn input_height(&self) -> usize {
+        each!(self, g => g.input_height())
+    }
+
     pub(crate) fn input_size(&self) -> usize {
         each!(self, g => g.input_size())
     }

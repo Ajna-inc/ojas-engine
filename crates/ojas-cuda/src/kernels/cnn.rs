@@ -190,10 +190,11 @@ extern "C" __global__ void cnn_upsample_nhwc@S@(const @T@* x, @T@* y, int n, int
 }
 
 // x * s on a padded-NHWC image, s one value per (image, channel) in a contiguous
-// tensor: a channel-attention gate applied without leaving NHWC. n = N*h*w*ch.
+// tensor (or a 1x1 padded-NHWC image: `simg` its image size, `s` at its pixel): a channel-attention
+// gate applied without leaving NHWC. n = N*h*w*ch.
 extern "C" __global__ void cnn_scale_ch_nhwc@S@(const @T@* x, const @T@* s, @T@* y, int n, int ch,
                                               int h, int w, int pad, int wp, int xcs, int ximg,
-                                              int ycs, int yimg) {
+                                              int ycs, int yimg, int simg) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int c = i % ch, t = i / ch, xx = t % w;
@@ -201,7 +202,7 @@ extern "C" __global__ void cnn_scale_ch_nhwc@S@(const @T@* x, const @T@* s, @T@*
     int yy = t % h, img = t / h;
     long long pix = (long long)(yy + pad) * wp + xx + pad;
     ST(y, (long long)img * yimg + pix * ycs + c,
-       LD(x, (long long)img * ximg + pix * xcs + c) * LD(s, (long long)img * ch + c));
+       LD(x, (long long)img * ximg + pix * xcs + c) * LD(s, (long long)img * simg + c));
 }
 
 // a + b on padded-NHWC channel slices (interior only; borders stay zero).
@@ -1446,6 +1447,78 @@ extern "C" __global__ void cnn_conv_deep_f16(const __half* x, const __half* wt, 
     y[(long long)img * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + c] = r;
 }
 
+// The same long-patch convolution on the tensor cores, split by tap: a warp takes one tap of the
+// kh*kw and sixteen output pixels, runs the cin terms as m16n8k16 products (f32 sums) and writes the
+// 32-wide partial rows part[tap][pixel]; cnn_conv_deepmma_fin_f16 adds the taps in order (so the bytes do
+// not depend on scheduling), rounds to storage, adds the bias and applies the activation. cout <= 32,
+// cin a multiple of 16, ics even. wt as for cnn_conv_deep_f16: [tap][cin][cout].
+extern "C" __global__ void cnn_conv_deepmma_f16(const __half* x, const __half* wt, float* part,
+                                                int cin, int h, int w, int ipad, int iwp, int iimg, int ics,
+                                                int cout, int oh, int ow, int kh, int kw, int sh, int sw,
+                                                int pt, int pl, int npix) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int tap = blockIdx.y * 8 + warp;
+    if (tap >= kh * kw) return;
+    int ky = tap / kw, kx = tap % kw, g = lane >> 2, t4 = lane & 3, m0 = blockIdx.x * 16;
+    const __half* arow[2];
+    bool aok[2];
+    for (int r = 0; r < 2; r++) {
+        int m = m0 + g + r * 8;
+        int ox = m % ow, t = m / ow, oy = t % oh, img = t / oh;
+        int iy = oy * sh - pt + ky, ix = ox * sw - pl + kx;
+        aok[r] = m < npix && iy >= 0 && iy < h && ix >= 0 && ix < w;
+        arow[r] = aok[r] ? x + (long long)img * iimg + ((long long)(iy + ipad) * iwp + ix + ipad) * ics : x;
+    }
+    float acc[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.f;
+    const __half* wtap = wt + (long long)tap * cin * cout;
+    for (int k0 = 0; k0 < cin; k0 += 16) {
+        unsigned a0 = aok[0] ? *(const unsigned*)(arow[0] + k0 + t4 * 2) : 0u;
+        unsigned a1 = aok[1] ? *(const unsigned*)(arow[1] + k0 + t4 * 2) : 0u;
+        unsigned a2 = aok[0] ? *(const unsigned*)(arow[0] + k0 + t4 * 2 + 8) : 0u;
+        unsigned a3 = aok[1] ? *(const unsigned*)(arow[1] + k0 + t4 * 2 + 8) : 0u;
+        #pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+            if (nt * 8 >= cout) break;
+            int n = nt * 8 + g;
+            unsigned b0 = 0u, b1 = 0u;
+            if (n < cout) {
+                const __half* wp = wtap + (long long)(k0 + t4 * 2) * cout + n;
+                __half2 p0 = __halves2half2(wp[0], wp[cout]);
+                __half2 p1 = __halves2half2(wp[8 * cout], wp[9 * cout]);
+                b0 = *reinterpret_cast<unsigned*>(&p0);
+                b1 = *reinterpret_cast<unsigned*>(&p1);
+            }
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 4; nt++) {
+        int c = nt * 8 + t4 * 2;
+        int m = m0 + g;
+        if (m < npix) *(float2*)(part + ((long long)tap * npix + m) * 32 + c) = make_float2(acc[nt][0], acc[nt][1]);
+        m += 8;
+        if (m < npix) *(float2*)(part + ((long long)tap * npix + m) * 32 + c) = make_float2(acc[nt][2], acc[nt][3]);
+    }
+}
+
+extern "C" __global__ void cnn_conv_deepmma_fin_f16(const float* part, const __half* bias, __half* y,
+                                                    int total, int cout, int ntap, int npix, int oh, int ow,
+                                                    int opad, int owp, int oimg, int ocs, int act, int has_bias) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int c = i % cout, m = i / cout;
+    float sum = 0.0f;
+    for (int tap = 0; tap < ntap; tap++) sum += part[((long long)tap * npix + m) * 32 + c];
+    __half r = __float2half(sum);
+    if (has_bias) r = __float2half(__half2float(r) + __half2float(bias[c]));
+    if (act != 0) r = __float2half(cnn_act_f(__half2float(r), act));
+    int ox = m % ow, t = m / ow, oy = t % oh, img = t / oh;
+    y[(long long)img * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + c] = r;
+}
+
 // cnn_conv_deep_f16 for eight neighbouring output pixels a block: the weights of a patch term are read
 // once and used for all eight, where the block of one pixel read the whole slice of them again (1.4 GB
 // through L2 on a pose head). Each pixel's sum is built exactly as there: the thread's terms in the
@@ -2312,6 +2385,7 @@ pub const NAMES: &[&str] = &[
     "cnn_topk_gather16_f16", "cnn_topk_gather2_f16",
     "cnn_conv_deep_f16",
     "cnn_conv_deep8_f16",
+    "cnn_conv_deepmma_f16", "cnn_conv_deepmma_fin_f16",
     "cnn_scale_ch_nhwc", "cnn_scale_ch_nhwc_f16",
     "cnn_matmul_act", "cnn_matmul_act_f16",
     "cnn_reduce_long_f16",

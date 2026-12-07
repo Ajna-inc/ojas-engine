@@ -40,6 +40,22 @@ pub trait GpuConv<G: GpuDev>: Send {
     fn specialize(&mut self, _g: &G, _on: bool) -> Result<bool> {
         Ok(false)
     }
+
+    /// Run this conv on int8 values, its input quantised by `input_scale` (`q = round(x / scale)`).
+    /// False where the backend or the conv cannot.
+    fn enable_q8(&mut self, _g: &G, _w: &[f32], _bias: Option<&[f32]>, _input_scale: f32) -> Result<bool> {
+        Ok(false)
+    }
+    /// The int8 copy of the input image (a shadow of its buffer); `quantise`: this conv fills it
+    /// from the f16 input before each run, else a conv that feeds this one has.
+    fn q8_input(&mut self, _shadow: std::sync::Arc<G::Buf>, _quantise: bool, _at: u64) {}
+    /// Also write the output as int8 (`round(v / scale)`) into `shadow`, which has the output buffer's layout.
+    fn q8_output(&mut self, _shadow: std::sync::Arc<G::Buf>, _scale: f32, _at: u64) {}
+    /// Do not write the f16 output (every reader of it is an int8 conv fed by `q8_output`).
+    fn q8_skip_f16(&mut self) {}
+    fn q8_on(&self) -> bool {
+        false
+    }
 }
 
 pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
@@ -73,6 +89,10 @@ pub trait GpuDev: KernelRuntime + Sized + Send + 'static {
     /// Plan a conv reading `input` and writing `output` storage; `act`: 0 none,
     /// 1 SiLU, 2 sigmoid, 3 ReLU (fused with the bias).
     fn conv_plan(&self, geom: ConvGeom, w: &[f32], bias: Option<&[f32]>, act: u32, input: Storage, output: Storage) -> Result<Self::Conv>;
+    /// `len` zero bytes that conv plans share (the int8 copy of an image); `None`: no int8 convs here.
+    fn shadow(&self, _len: usize) -> Result<Option<std::sync::Arc<Self::Buf>>> {
+        Ok(None)
+    }
     fn alloc_bytes(&self, len: usize) -> Result<Self::Buf>;
     fn upload_bytes(&self, data: &[u8]) -> Result<Self::Buf>;
     fn write_bytes(&self, b: &mut Self::Buf, off: usize, data: &[u8]) -> Result<()>;
@@ -143,6 +163,8 @@ mod cuda {
                 ConvVariant::Small { n, .. } => 4 + tile(n),
                 ConvVariant::Deep { fused: true, .. } | ConvVariant::Narrow { fused: true, .. } => tile(32),
                 ConvVariant::Deep { .. } | ConvVariant::Narrow { .. } => 4 + tile(32),
+                ConvVariant::Tn { fused: true } => tile(128),
+                ConvVariant::Tn { .. } => 4 + tile(128),
             }
         }
         fn tables(&self) -> Vec<&CuBuf> {
@@ -152,6 +174,21 @@ mod cuda {
         fn specialize(&mut self, g: &CudaGpu, on: bool) -> Result<bool> {
             ConvPlan::specialize(self, g, on)?;
             Ok(on)
+        }
+        fn enable_q8(&mut self, g: &CudaGpu, w: &[f32], bias: Option<&[f32]>, input_scale: f32) -> Result<bool> {
+            ConvPlan::enable_q8(self, g, w, bias, input_scale)
+        }
+        fn q8_input(&mut self, shadow: std::sync::Arc<CuBuf>, quantise: bool, at: u64) {
+            ConvPlan::q8_input(self, shadow, quantise, at)
+        }
+        fn q8_output(&mut self, shadow: std::sync::Arc<CuBuf>, scale: f32, at: u64) {
+            ConvPlan::q8_output(self, shadow, scale, at)
+        }
+        fn q8_skip_f16(&mut self) {
+            ConvPlan::q8_skip_f16(self)
+        }
+        fn q8_on(&self) -> bool {
+            ConvPlan::q8_on(self)
         }
     }
 
@@ -191,6 +228,9 @@ mod cuda {
         }
         fn conv_plan(&self, geom: ConvGeom, w: &[f32], bias: Option<&[f32]>, act: u32, input: Storage, output: Storage) -> Result<ConvPlan> {
             ConvPlan::with_storage(self, geom, w, bias, act, input, output)
+        }
+        fn shadow(&self, len: usize) -> Result<Option<std::sync::Arc<CuBuf>>> {
+            Ok(Some(std::sync::Arc::new(CudaGpu::upload_bytes(self, &vec![0u8; len])?)))
         }
         fn alloc_bytes(&self, len: usize) -> Result<CuBuf> {
             CudaGpu::alloc_bytes(self, len)

@@ -110,6 +110,10 @@ fn join_steps<G: GpuDev>(g: &G, steps: Vec<Step<G>>, origin: Vec<String>, sizes:
 }
 
 /// A product of an image and one value per (image, channel), either way round: (image, values).
+fn ost_c(g: &Graph, y: TensorId) -> usize {
+    g.shape(y)[1]
+}
+
 fn channel_gate(g: &Graph, code: usize, a: TensorId, b: TensorId, ys: &[usize]) -> Option<(TensorId, TensorId)> {
     if code != 2 || ys.len() != 4 || ys[2] * ys[3] == 1 {
         return None;
@@ -136,9 +140,18 @@ fn widen<G: GpuDev>(step: &mut Step<G>) {
             let dims = [c[0] / natural[0].max(1), c[1], c[2], c[3]];
             let walks = |s: &[u32]| (0..4).all(|i| dims[i] == 1 || s[i] == natural[i]);
             if c[12] != 0 || !walks(&c[4..8]) || !walks(&c[8..12]) {
-                return;
+                // not a plain add: still eight neighbours of one row, each operand walking
+                // the row or holding one value across it
+                let row = |s: &[u32]| s[3] <= 1 && (s[3] == 0 || s[..3].iter().all(|v| v % 8 == 0));
+                if c[3] % 8 != 0 || !row(&c[4..8]) || !row(&c[8..12]) {
+                    return;
+                }
+                let mut v = c.to_vec();
+                v[0] = n8;
+                (*name, *consts) = ("cnn_binary_bcast8_f16", v);
+            } else {
+                (*name, *consts) = ("cnn_add8_f16", vec![n8]);
             }
-            (*name, *consts) = ("cnn_add8_f16", vec![n8]);
         }
         // [n, channels, ..., image strides at 6 and 11, ..., channel strides last]
         "cnn_maxpool_nhwc_f16" | "cnn_upsample_nhwc_f16" => {
@@ -161,9 +174,10 @@ fn written(name: &str) -> Option<&'static [bool]> {
         "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16" | "cnn_gpool_nhwc_f16"
         | "cnn_upsample_nhwc_f16" | "cnn_maxpool8_nhwc_f16" | "cnn_upsample8_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
         | "cnn_act8_f16" | "cnn_reduce_last_f16" | "cnn_reduce_long_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
-        "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
-        | "cnn_topk_gather_f16" | "cnn_topk_gather16_f16" | "cnn_scale_ch_nhwc_f16" => &[false, false, true],
-        "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" => &[false, false, false, true],
+        "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_binary_bcast8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
+        | "cnn_topk_gather_f16" | "cnn_topk_gather16_f16" | "cnn_scale_ch_nhwc_f16" | "cnn_conv_deepmma_f16" | "cnn_conv_deepmma_fin_f16" => &[false, false, true],
+        "cnn_topk_gather2_f16" => &[false, false, true, false, true],
+        "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "cnn_conv_deep8_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" => &[false, false, false, true],
         "cnn_instnorm_sums_f16" => &[false, true],
         "cnn_instnorm_apply_f16" => &[false, false, true],
         // in place
@@ -436,14 +450,171 @@ struct Planner<'a, G: GpuDev> {
     /// fused attentions, by the node (the last cut) whose step runs them
     attention: HashMap<usize, attention::Attention>,
     deforms: HashMap<usize, deform::Deform>,
+    /// first gather node -> second one that ranks the same scores
+    gather_pairs: HashMap<usize, usize>,
     /// fused instance normalisations, likewise by their last node
     norms: HashMap<usize, instnorm::InstanceNorm>,
     /// zero border of every spatial buffer: the largest conv pad in the graph (≥ 1),
     /// so a 7×7 head reads the same padded layout as the 3×3 stem
     pad: usize,
+    /// convolutions on int8 (`OJAS_INT8`), if asked for
+    int8: Option<Int8>,
+    /// per buffer, its int8 copy (what int8 convs read; same layout, a byte a value)
+    shadows: HashMap<usize, std::sync::Arc<G::Buf>>,
+    /// The scale the shared int8 copy of a buffer is quantised by; a reader with another scale gets its own copy
+    shadow_scale: HashMap<usize, f32>,
+    /// per buffer, the conv steps that write it and can also write its int8 copy: (step, channel offset, channels)
+    q8_writers: HashMap<usize, Vec<(usize, usize, usize)>>,
+    /// (node, tensor) pairs where an int8 conv reads the tensor from int8 copies alone
+    q8_fed: std::collections::HashSet<(usize, TensorId)>,
+    /// the int8 convs' steps and the tensors they write
+    q8_written: Vec<(usize, TensorId)>,
+}
+
+/// Which convolutions run on int8 values, and by what scales: chosen at run time, never forced.
+/// `OJAS_INT8=1` turns it on; `OJAS_INT8_SCALES=file` has lines `tensor-name scale` (the value one
+/// int8 step stands for; calibrated by `tools/calibrate_int8.py`); a conv whose input has no scale
+/// stays on f16. `OJAS_INT8_ONLY=file` / `OJAS_INT8_SKIP=file` list conv output tensor names to
+/// allow / to leave out, and `OJAS_INT8_MAX=n` takes the first n allowed convs (for bisecting).
+struct Int8 {
+    scales: HashMap<String, f32>,
+    only: Option<std::collections::HashSet<String>>,
+    skip: std::collections::HashSet<String>,
+    max: usize,
+    taken: usize,
+}
+
+impl Int8 {
+    fn from_env() -> Result<Option<Self>> {
+        if std::env::var("OJAS_INT8").map_or(true, |v| v != "1") {
+            return Ok(None);
+        }
+        let lines = |var: &str| -> Result<Option<Vec<String>>> {
+            match std::env::var_os(var).filter(|p| !p.is_empty()) {
+                None => Ok(None),
+                Some(p) => Ok(Some(std::fs::read_to_string(&p).with_context(|| format!("{var}: {p:?}"))?.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())),
+            }
+        };
+        let mut scales = HashMap::new();
+        for l in lines("OJAS_INT8_SCALES")?.context("OJAS_INT8=1 needs OJAS_INT8_SCALES=file")? {
+            if let Some((name, v)) = l.rsplit_once(' ') {
+                if let Ok(v) = v.parse::<f32>() {
+                    scales.insert(name.trim().to_string(), v);
+                }
+            }
+        }
+        Ok(Some(Int8 {
+            scales,
+            only: lines("OJAS_INT8_ONLY")?.map(|v| v.into_iter().collect()),
+            skip: lines("OJAS_INT8_SKIP")?.unwrap_or_default().into_iter().collect(),
+            max: std::env::var("OJAS_INT8_MAX").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
+            taken: 0,
+        }))
+    }
 }
 
 impl<'a, G: GpuDev> Planner<'a, G> {
+    /// The tensor whose scale `t` is quantised by: the concat output it is a slice of, else itself
+    /// (the parts of a concat share its range, so one conv's output copy serves every reader).
+    fn q8_root(&self, t: TensorId) -> TensorId {
+        self.place.get(&t).map_or(t, |p| p.0)
+    }
+
+    /// Turn the conv just planned (`plan`, reading `x` placed at `xp` / `st`, writing `y`) into an
+    /// int8 conv if asked for and possible. True: it runs on int8; the caller records it as a writer.
+    fn try_q8(&mut self, node_at: usize, plan: &mut G::Conv, x: TensorId, y: TensorId, xp: &Placed, st: &Storage, wt: &[f32], bias: Option<&[f32]>) -> Result<bool> {
+        let Some(cfg) = &self.int8 else { return Ok(false) };
+        let (xname, yname) = (&self.g.tensors[self.q8_root(x)].name, &self.g.tensors[y].name);
+        if std::env::var_os("OJAS_INT8_LIST").is_some() {
+            // the convs the engine would run on int8 (a model's fake-quantisation sites), whatever scales exist
+            if plan.enable_q8(&self.gpu, wt, bias, 1.0)? {
+                eprintln!("int8-eligible {yname} <- input {xname}");
+            }
+            return Ok(false);
+        }
+        let Some(&sx) = cfg.scales.get(xname) else { return Ok(false) };
+        if cfg.skip.contains(yname) || cfg.only.as_ref().is_some_and(|o| !o.contains(yname)) || cfg.taken >= cfg.max {
+            return Ok(false);
+        }
+        // narrow convs run faster on the f16 kernels (an int8 tile of 128 outputs wastes most of its work)
+        let min_c: usize = std::env::var("OJAS_INT8_MIN_C").ok().and_then(|v| v.parse().ok()).unwrap_or(128);
+        if st.c < min_c || self.g.shape(y)[1] < min_c {
+            return Ok(false);
+        }
+        // 16-byte copies of whole chunks: the channel slice starts on one
+        if xp.off % 16 != 0 || !sx.is_finite() || sx <= 0.0 {
+            return Ok(false);
+        }
+        if !plan.enable_q8(&self.gpu, wt, bias, sx)? {
+            return Ok(false);
+        }
+        // one int8 copy per buffer holds one scale: a reader with a different scale (a concat part read on its
+        // own and as a part of the concat) quantises into a copy of its own, nothing chains into it
+        let shared = match self.shadow_scale.get(&xp.buf) {
+            Some(&s0) => (s0 - sx).abs() <= 1e-6 * s0.abs(),
+            None => {
+                self.shadow_scale.insert(xp.buf, sx);
+                true
+            }
+        };
+        if !shared {
+            let Some(private) = self.gpu.shadow(self.sizes[xp.buf])? else { return Ok(false) };
+            plan.q8_input(private, true, xp.off as u64);
+            if std::env::var_os("OJAS_INT8_LOG").is_some() {
+                eprintln!("int8-conv {} (own input copy, scale {})", self.g.tensors[y].name, sx);
+            }
+            if let Some(c) = &mut self.int8 {
+                c.taken += 1;
+            }
+            return Ok(true);
+        }
+        let Some(shadow) = (match self.shadows.get(&xp.buf) {
+            Some(s) => Some(s.clone()),
+            None => {
+                let s = self.gpu.shadow(self.sizes[xp.buf])?;
+                if let Some(s) = &s {
+                    self.shadows.insert(xp.buf, s.clone());
+                }
+                s
+            }
+        }) else { return Ok(false) };
+        // the writers of this buffer that overlap the channels read: if together they cover them,
+        // they fill the copy and this conv need not
+        let (lo, hi) = (xp.off, xp.off + st.c);
+        let mut over: Vec<(usize, usize, usize)> = self.q8_writers.get(&xp.buf).map(|w| w.iter().copied().filter(|&(_, o, c)| o < hi && o + c > lo).collect()).unwrap_or_default();
+        over.sort_by_key(|w| w.1);
+        let mut reach = lo;
+        for &(_, o, c) in &over {
+            if o <= reach {
+                reach = reach.max(o + c);
+            }
+        }
+        let covered = reach >= hi && std::env::var_os("OJAS_INT8_NOCHAIN").is_none();
+        plan.q8_input(shadow.clone(), !covered, xp.off as u64);
+        if covered {
+            self.q8_fed.insert((node_at, x));
+            let scale = sx;
+            for (i, o, c) in over {
+                if std::env::var_os("OJAS_INT8_LOG").is_some() {
+                    eprintln!("  chain: reader {} <- writer step {} at channel {} ({} ch) scale {}", self.g.tensors[y].name, i, o, c, scale);
+                }
+                if std::env::var("OJAS_INT8_NOCHAIN_STEP").ok().and_then(|v| v.parse::<usize>().ok()) == Some(i) {
+                    continue;
+                }
+                if let Step::Conv { plan, .. } = &mut self.steps[i] {
+                    plan.q8_output(shadow.clone(), scale, o as u64);
+                }
+            }
+        }
+        if std::env::var_os("OJAS_INT8_LOG").is_some() {
+            eprintln!("int8-conv {}", self.g.tensors[y].name);
+        }
+        if let Some(c) = &mut self.int8 {
+            c.taken += 1;
+        }
+        Ok(true)
+    }
+
     fn alloc(&mut self, numel: usize) -> usize {
         self.alloc_kind(numel, Kind::Flat)
     }
@@ -659,6 +830,25 @@ impl<'a, G: GpuDev> Planner<'a, G> {
         Ok(())
     }
 
+    /// Two gathers of the rows picked by the same scores in one launch (falls back to two).
+    fn shared_gather(&mut self, first: usize, second: usize) -> Result<()> {
+        let g = self.g;
+        let (a, b) = (&g.nodes[first], &g.nodes[second]);
+        let Op::TopKGather { k } = a.op else { unreachable!() };
+        let (scores, d, d2) = (a.inputs[0], a.inputs[1], b.inputs[1]);
+        let (ds, ds2) = (g.shape(d).to_vec(), g.shape(d2).to_vec());
+        let (sb, db, db2) = (self.flat(scores)?, self.flat(d)?, self.flat(d2)?);
+        let ok = k <= ds[1] && sb.1 % 2 == 0 && db.1 % 16 == 0 && db2.1 % 16 == 0 && k <= 512;
+        if !ok {
+            self.node(first)?;
+            return self.node(second);
+        }
+        let y = self.new_flat(a.outputs[0]);
+        let y2 = self.new_flat(b.outputs[0]);
+        self.launch("cnn_topk_gather2_f16", vec![sb, db, y, db2, y2], vec![ds[1], ds[2], k, ds2[2]], ds[0] * 256);
+        Ok(())
+    }
+
     fn fused_attention(&mut self, a: attention::Attention) -> Result<()> {
         let (q, k, v) = (self.flat(a.q)?, self.flat(a.k)?, self.flat(a.v)?);
         let out = self.new_flat(a.out);
@@ -777,14 +967,48 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                             }
                             None => wb,
                         };
+                        let npix = n * ost.h * ost.w;
+                        // on the tensor cores, one warp to a tap (`OJAS_DEEP_MMA=0`: the scalar kernels)
+                        if cin % 16 == 0 && st.cs % 2 == 0 && cout <= 32 && std::env::var("OJAS_DEEP_MMA").map_or(true, |v| v != "0")
+                            && self.gpu.has_kernel("cnn_conv_deepmma_f16") && self.gpu.has_kernel("cnn_conv_deepmma_fin_f16")
+                        {
+                            let taps = kh * kw;
+                            let pb = self.alloc(taps * npix * 32 * 2);
+                            let c1: Vec<u32> = [cin, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, cout, ost.h, ost.w, kh, kw, sh, sw, pads[0], pads[1], npix]
+                                .map(|v| v as u32).to_vec();
+                            self.steps.push(Step::Launch {
+                                name: "cnn_conv_deepmma_f16",
+                                bufs: vec![xp.at(), (wb, 0), (pb, 0)],
+                                consts: c1,
+                                grid: [npix.div_ceil(16) as u32, taps.div_ceil(8) as u32, 1],
+                            });
+                            let total = npix * cout;
+                            let c2: Vec<u32> = [total, cout, taps, npix, ost.h, ost.w, ost.pad, ost.wp(), ost.img(), ost.cs, act_code as usize, has_bias as usize]
+                                .map(|v| v as u32).to_vec();
+                            self.steps.push(Step::Launch {
+                                name: "cnn_conv_deepmma_fin_f16",
+                                bufs: vec![(pb, 0), (bb, 0), yp.at()],
+                                consts: c2,
+                                grid: grid1(total),
+                            });
+                            return Ok(());
+                        }
+                        let mut consts: Vec<u32> = [cin, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, cout, ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
+                                                    ost.cs, kh, kw, sh, sw, pads[0], pads[1], act_code as usize, has_bias as usize]
+                            .map(|v| v as u32)
+                            .to_vec();
+                        // eight pixels a block share each read of the weights (`OJAS_DEEP8=0`: one)
+                        // (only where the blocks still fill the card: 8 pixels a block leave 72 of them at batch 1)
+                        let eight = npix.div_ceil(8) * cout.div_ceil(8) >= 192
+                            && std::env::var("OJAS_DEEP8").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_conv_deep8_f16");
+                        if eight {
+                            consts.push(npix as u32);
+                        }
                         self.steps.push(Step::Launch {
-                            name: "cnn_conv_deep_f16",
+                            name: if eight { "cnn_conv_deep8_f16" } else { "cnn_conv_deep_f16" },
                             bufs: vec![xp.at(), (wb, 0), (bb, 0), yp.at()],
-                            consts: [cin, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, cout, ost.h, ost.w, ost.pad, ost.wp(), ost.img(),
-                                     ost.cs, kh, kw, sh, sw, pads[0], pads[1], act_code as usize, has_bias as usize]
-                                .map(|v| v as u32)
-                                .to_vec(),
-                            grid: [(n * ost.h * ost.w) as u32, cout.div_ceil(8) as u32, 1],
+                            consts,
+                            grid: [if eight { npix.div_ceil(8) } else { npix } as u32, cout.div_ceil(8) as u32, 1],
                         });
                         return Ok(());
                     }
@@ -802,9 +1026,14 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                         wt = wp;
                     }
                     let geom = ConvGeom { cin: st.c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads };
-                    let plan = self.gpu.conv_plan(geom, &wt, bias.as_deref(), act_code, st, ost)?;
+                    let mut plan = self.gpu.conv_plan(geom, &wt, bias.as_deref(), act_code, st, ost)?;
+                    let q8 = self.try_q8(step, &mut plan, x, y, &xp, &st, &wt, bias.as_deref())?;
                     // geom.cin is the input's stored width where that exceeds the logical one
                     self.steps.push(Step::Conv { plan, x: xp.at(), y: yp.at(), n, slices: [Some((st.cs, st.c)), Some((ost.cs, ws[0]))] });
+                    if q8 {
+                        self.q8_writers.entry(yp.buf).or_default().push((self.steps.len() - 1, yp.off, ws[0]));
+                        self.q8_written.push((self.steps.len() - 1, y));
+                    }
                 } else if !depthwise {
                     // general grouped conv: one conv per group on channel slices
                     let (cin_g, cout_g) = (xs[1] / group, ws[0] / group);
@@ -1047,11 +1276,18 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     .filter(|&(x, _)| self.is_spatial(x) && std::env::var("OJAS_GATE_FUSE").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_scale_ch_nhwc_f16"))
                 {
                     let (xp, xst) = self.spatial(x)?;
-                    let sb = self.flat(s)?;
+                    // the gate is a 1x1 image the squeeze convolution wrote: read it in place, no layout pass
+                    let (sb, simg) = if self.is_spatial(s) {
+                        let (sp, sst) = self.spatial(s)?;
+                        let (b0, o0) = sp.at();
+                        ((b0, o0 + 2 * ((sst.pad * sst.wp() + sst.pad) * sst.cs) as u64), sst.img())
+                    } else {
+                        (self.flat(s)?, ost_c(g, y))
+                    };
                     let (yp, ost) = self.new_spatial(y);
                     let n = self.batch(y) * ost.c * ost.h * ost.w;
                     self.launch("cnn_scale_ch_nhwc_f16", vec![xp.at(), sb, yp.at()],
-                                vec![n, ost.c, ost.h, ost.w, ost.pad, ost.wp(), xst.cs, xst.img(), ost.cs, ost.img()], n);
+                                vec![n, ost.c, ost.h, ost.w, ost.pad, ost.wp(), xst.cs, xst.img(), ost.cs, ost.img(), simg], n);
                 } else {
                     let (ab, bb) = (self.flat(a)?, self.flat(b)?);
                     let yb = self.new_flat(y);
@@ -1612,8 +1848,15 @@ impl<G: GpuDev> GpuExecutor<G> {
             fused: Default::default(),
             attention: Default::default(),
             deforms: Default::default(),
+            gather_pairs: Default::default(),
             norms: Default::default(),
             pad,
+            int8: Int8::from_env()?,
+            shadows: Default::default(),
+            shadow_scale: Default::default(),
+            q8_writers: Default::default(),
+            q8_fed: Default::default(),
+            q8_written: Default::default(),
         };
         // input: flat NCHW staging -> padded NHWC with channel storage rounded
         // up to a multiple of 4 (RGB -> 4 so the stem conv's kw*C reaches 16)
@@ -1642,6 +1885,37 @@ impl<G: GpuDev> GpuExecutor<G> {
                 p.deforms.insert(d.at, d);
             }
         }
+        // two TopKGathers of the same scores (the boxes and the features of the queries picked)
+        // find the k largest once; `OJAS_TOPK_SHARE=0` leaves them apart
+        if std::env::var("OJAS_TOPK_SHARE").map_or(true, |v| v != "0") && G::BACKEND == "cuda" && gpu.has_kernel("cnn_topk_gather2_f16") {
+            let mut made: HashMap<usize, usize> = HashMap::new();
+            for (i, n) in g.nodes.iter().enumerate() {
+                if let Op::TopKGather { .. } = n.op {
+                    for &o in &n.outputs {
+                        made.insert(o, i);
+                    }
+                }
+            }
+            let producer: HashMap<usize, usize> = g.nodes.iter().enumerate().flat_map(|(i, n)| n.outputs.iter().map(move |&o| (o, i))).collect();
+            for (i, n) in g.nodes.iter().enumerate() {
+                let Op::TopKGather { k } = n.op else { continue };
+                if p.fused.contains(&i) || p.gather_pairs.contains_key(&i) {
+                    continue;
+                }
+                let found = (i + 1..g.nodes.len()).find(|&j| {
+                    let m = &g.nodes[j];
+                    matches!(m.op, Op::TopKGather { k: k2 } if k2 == k)
+                        && m.inputs[0] == n.inputs[0]
+                        && !p.fused.contains(&j)
+                        && g.shape(m.inputs[1])[..2] == g.shape(n.inputs[1])[..2]
+                        && producer.get(&m.inputs[1]).map_or(true, |&q| q < i)
+                });
+                if let Some(j) = found {
+                    p.fused.insert(j);
+                    p.gather_pairs.insert(i, j);
+                }
+            }
+        }
         // instance normalisation written out as nine steps runs as one where the map lies;
         // `OJAS_INSTNORM_FUSE=0` leaves the steps
         if std::env::var("OJAS_INSTNORM_FUSE").map_or(true, |v| v != "0") && G::BACKEND == "cuda" && gpu.has_kernel("cnn_instnorm_apply_f16") {
@@ -1659,6 +1933,11 @@ impl<G: GpuDev> GpuExecutor<G> {
             if let Some(a) = p.norms.remove(&step) {
                 p.fused_norm(a)?;
                 origin.resize(p.steps.len(), "InstanceNorm".to_string());
+                continue;
+            }
+            if let Some(second) = p.gather_pairs.remove(&step) {
+                p.shared_gather(step, second)?;
+                origin.resize(p.steps.len(), "TopKGather2".to_string());
                 continue;
             }
             if let Some(d) = p.deforms.remove(&step) {
@@ -1685,6 +1964,33 @@ impl<G: GpuDev> GpuExecutor<G> {
         }
         // taking an output out of the layout it was computed in is a step of its own
         origin.resize(p.steps.len(), "output".into());
+        // an int8 conv whose every reader takes its output from the int8 copy need not write it as f16
+        if p.int8.is_some() && std::env::var("OJAS_INT8_KEEP_F16").is_err() {
+            let g = p.g;
+            for (i, y) in std::mem::take(&mut p.q8_written) {
+                let root = p.q8_root(y);
+                if g.outputs.contains(&y) || g.outputs.contains(&root) {
+                    continue;
+                }
+                // readers of the tensor (or of the concat it is placed in) must all be int8 convs fed
+                // from the copy; the concat that places it does no work of its own
+                let ok = g.nodes.iter().enumerate().all(|(j, n)| {
+                    let places = root != y && n.outputs.contains(&root);
+                    places || (if root == y { !n.inputs.contains(&y) || p.q8_fed.contains(&(j, y)) } else { !n.inputs.contains(&y) && (!n.inputs.contains(&root) || p.q8_fed.contains(&(j, root))) })
+                });
+                let (readers_ok, direct) = (ok, true);
+                if readers_ok && direct {
+                    if let Step::Conv { plan, .. } = &mut p.steps[i] {
+                        plan.q8_skip_f16();
+                    }
+                }
+            }
+        }
+        if let Some(c) = &p.int8 {
+            let (fed, own) = p.steps.iter().fold((0, 0), |(f, o), s| match s { Step::Conv { plan, .. } if plan.q8_on() => (f + 1, o), _ => (f, o) });
+            let _ = own;
+            eprintln!("int8: {fed} convolutions on int8 ({} scales read, {} shadow images)", c.scales.len(), p.shadows.len());
+        }
         let Planner { sizes, mut kinds, mut steps, uploads, concat_copies, .. } = p;
         let input_storage = st;
         for &(b, _) in &outputs {
@@ -2112,7 +2418,7 @@ mod tests {
             assert_eq!(writes, written(name).unwrap(), "{name}({params})");
             listed += 1;
         }
-        assert_eq!(listed, 42);
+        assert_eq!(listed, 45);
     }
 
     /// Two branches off one input, run interleaved, as a detector's heads are. Planned for

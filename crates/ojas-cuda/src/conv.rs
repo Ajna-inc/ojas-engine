@@ -276,6 +276,25 @@ pub struct ConvPlan {
     /// the `Tn` variants with this conv's geometry compiled in, made on first use: the generic form
     /// is a fifth slower, so the tuner and the run both use the compiled-in one
     tn_spec: std::sync::Mutex<std::collections::HashMap<ConvVariant, crate::CuPipeline>>,
+    /// the conv on int8 (`enable_q8`), which then runs in place of every variant
+    q8: Option<Q8Plan>,
+}
+
+/// What a plan needs to run as an int8 conv: the kernel plan, the int8 copy of its input image (a
+/// shadow of the f16 buffer: same layout, one byte a value) and, when a conv that feeds this one
+/// writes the copy, `quantise_input` is off; else this plan makes the copy itself before it runs.
+struct Q8Plan {
+    conv: Q8Conv,
+    x8: Option<std::sync::Arc<CuBuf>>,
+    /// where the channels read start in the image, in values (the f16 buffer's own offset in its
+    /// arena is not the copy's)
+    x_at: u64,
+    quantise_input: bool,
+    y8: Option<(std::sync::Arc<CuBuf>, f32)>,
+    y_at: u64,
+    /// the f16 output is not written: only int8 convs read it
+    skip_f16: bool,
+    quant: std::sync::Mutex<Option<crate::CuPipeline>>,
 }
 
 impl ConvPlan {
@@ -367,12 +386,85 @@ impl ConvPlan {
             tpi,
             acc16: acc16_asked(),
             tn_spec: Default::default(),
+            q8: None,
         })
+    }
+
+    /// Run this conv on int8 values (see `Q8Conv`), its input quantised by `input_scale`. `w` and `bias`
+    /// as given to `with_storage`. False (and nothing changes) when the int8 kernel cannot take this
+    /// conv. The input copy comes from `q8_input`, the output copy (for a following int8 conv) from
+    /// `q8_output`.
+    pub fn enable_q8(&mut self, g: &CudaGpu, w: &[f32], bias: Option<&[f32]>, input_scale: f32) -> Result<bool> {
+        if !Q8Conv::fits(&self.geom, &self.input, &self.output) || !(input_scale > 0.0 && input_scale.is_finite()) {
+            return Ok(false);
+        }
+        let conv = Q8Conv::new(g, self.geom, w, bias, self.act, self.input, self.output, input_scale)?;
+        self.q8 = Some(Q8Plan { conv, x8: None, x_at: 0, quantise_input: true, y8: None, y_at: 0, skip_f16: false, quant: Default::default() });
+        Ok(true)
+    }
+
+    /// The int8 copy of the input image; `quantise`: this conv makes it from the f16 input each run.
+    pub fn q8_input(&mut self, shadow: std::sync::Arc<CuBuf>, quantise: bool, at: u64) {
+        if let Some(q) = &mut self.q8 {
+            q.x_at = at;
+            q.x8 = Some(shadow);
+            q.quantise_input = quantise;
+        }
+    }
+
+    /// Also write the output as int8 values `round(v / scale)` into `shadow`, which has the output
+    /// buffer's layout.
+    pub fn q8_output(&mut self, shadow: std::sync::Arc<CuBuf>, scale: f32, at: u64) {
+        if let Some(q) = &mut self.q8 {
+            q.y_at = at;
+            q.y8 = Some((shadow, scale));
+        }
+    }
+
+    /// Leave the f16 output unwritten (when every reader of it is an int8 conv fed through `q8_output`).
+    pub fn q8_skip_f16(&mut self) {
+        if let Some(q) = &mut self.q8 {
+            if q.y8.is_some() {
+                q.skip_f16 = true;
+            }
+        }
+    }
+
+    pub fn q8_on(&self) -> bool {
+        self.q8.is_some()
+    }
+
+    fn dispatch_q8(&self, g: &CudaGpu, q: &Q8Plan, x: (&CuBuf, u64), y: (&CuBuf, u64), n: usize) -> Result<()> {
+        let x8 = q.x8.as_ref().ok_or_else(|| anyhow::anyhow!("int8 conv without its input copy"))?;
+        // OJAS_INT8_NOQUANT: leave the quantise pass out (timing only: the result is wrong) to see what an
+        // input made for free would save
+        if q.quantise_input && std::env::var_os("OJAS_INT8_NOQUANT").is_none() {
+            let st = &self.input;
+            let count = n * st.hp() * st.wp() * st.c;
+            // 8 values a thread when the rows and offsets allow 16-byte reads
+            let wide = st.c % 8 == 0 && st.cs % 8 == 0 && x.1 % 16 == 0 && q.x_at % 8 == 0;
+            let f = {
+                let mut p = q.quant.lock().unwrap_or_else(|e| e.into_inner());
+                if p.is_none() {
+                    let entry = if wide { crate::kernels::q8::QUANT8_ENTRY } else { crate::kernels::q8::QUANT_ENTRY };
+                    *p = Some(g.kept_pipeline(intern(crate::kernels::q8::source()), entry)?);
+                }
+                p.clone().unwrap()
+            };
+            let consts = [count as u32, st.c as u32, st.cs as u32, (1.0 / q.conv.input_scale).to_bits()];
+            let threads = if wide { count / 8 } else { count };
+            g.dispatch_pipeline(&f, &[(x.0, x.1), (x8, q.x_at)], &consts, [threads.div_ceil(256).min(8192) as u32, 1, 1], [256, 1, 1], 0)?;
+        }
+        let y8 = q.y8.as_ref().map(|(b, s)| (&**b, q.y_at, *s));
+        q.conv.dispatch(g, (x8, q.x_at), (!q.skip_f16 || y8.is_none()).then_some(y), y8, n)
     }
 
     /// Device bytes held by this plan (weights in every packed form, tables).
     pub fn device_bytes(&self) -> usize {
         let mut n = [&self.wpk, &self.bias, &self.tpo, &self.tpy].iter().map(|b| b.len()).sum::<usize>();
+        if let Some(q) = &self.q8 {
+            n += q.conv.tables().iter().map(|b| b.len()).sum::<usize>();
+        }
         if let Some(gp) = &self.gemm {
             n += [&gp.w, &gp.xoff, &gp.yoff, &gp.toff].iter().map(|b| b.len()).sum::<usize>();
         }
@@ -382,6 +474,9 @@ impl ConvPlan {
     /// The plan's own buffers, which its launches only read.
     pub fn tables(&self) -> Vec<&CuBuf> {
         let mut v = vec![&self.wpk, &self.bias, &self.tpo, &self.tpy];
+        if let Some(q) = &self.q8 {
+            v.extend(q.conv.tables());
+        }
         if let Some(gp) = &self.gemm {
             v.extend([&gp.w, &gp.xoff, &gp.yoff, &gp.toff]);
         }
@@ -390,6 +485,9 @@ impl ConvPlan {
 
     /// Variants this plan can run (for autotuning).
     pub fn variants(&self) -> Vec<ConvVariant> {
+        if self.q8.is_some() {
+            return vec![self.variant];
+        }
         let mut v = vec![ConvVariant::DirectFused, ConvVariant::DirectSplit];
         if self.gemm.is_some() {
             let epi = self.has_bias || self.act != 0;
@@ -454,7 +552,7 @@ impl ConvPlan {
     /// kept on disk between processes (`kernel_cache`; `OJAS_KERNEL_CACHE=0` turns that off).
     pub fn specialize(&mut self, g: &CudaGpu, on: bool) -> Result<()> {
         self.spec = None;
-        if on {
+        if on && self.q8.is_none() {
             let (source, entry) = shape_source(&self.geom, &self.input, &self.output, self.variant, self.act, self.has_bias, self.acc16);
             // kept on disk: a model has dozens of these, and each takes NVRTC a moment
             let pipeline = g.kept_pipeline(intern(source), &entry)?;
@@ -477,6 +575,9 @@ impl ConvPlan {
     /// `dispatch` with byte offsets into the input/output buffers (channel
     /// slices: offset = first channel × 2 bytes).
     pub fn dispatch_at(&self, g: &CudaGpu, enc: &<CudaGpu as ojas_core::Device>::Enc, x: (&CuBuf, u64), y: (&CuBuf, u64), n: usize) -> Result<()> {
+        if let Some(q) = &self.q8 {
+            return self.dispatch_q8(g, q, x, y, n);
+        }
         let geom = &self.geom;
         let (oh, ow) = geom.out_hw();
         let (ng, tpb) = (1usize << self.lg, 8usize >> self.lg);
@@ -645,6 +746,11 @@ impl Q8Conv {
             kpad, act, has_bias: bias.is_some(), input_scale,
             pipe: Default::default(),
         })
+    }
+
+    /// The plan's own buffers, which its launches only read.
+    pub fn tables(&self) -> Vec<&CuBuf> {
+        vec![&self.w8, &self.wsc, &self.bias, &self.xoff, &self.yoff, &self.toff]
     }
 
     /// Enqueue for `n` images. `x`: the int8 input image; `y`: the f16 output image, `y8`: the int8

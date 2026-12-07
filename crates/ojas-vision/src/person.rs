@@ -147,7 +147,9 @@ impl<G: GpuDev> Lane<G> {
 /// `crate::detr::decode`, shared with the CPU path.
 pub struct DetrHead<G: GpuDev> {
     pub(crate) plans: BucketsOf<G>,
+    /// the input's width and height (a DETR export may be non-square)
     pub(crate) target: usize,
+    pub(crate) height: usize,
     pub(crate) nc: usize,
     queries: usize,
     /// output indices of (logits, boxes)
@@ -162,19 +164,18 @@ impl<G: GpuDev> DetrHead<G> {
     pub(crate) fn of_buckets(path: &str, plans: BucketsOf<G>) -> Result<Self> {
         let exec = plans.largest();
         let st = exec.input().1;
-        ensure!(st.h == st.w, "{path}: DETR input must be square");
         ensure!(exec.output_shapes().len() == 2, "{path}: a DETR export has two outputs (logits, boxes), this one has {}", exec.output_shapes().len());
         let (s0, s1) = (exec.output_shape(0).to_vec(), exec.output_shape(1).to_vec());
         let outs = if s1.len() == 3 && s1[2] == 4 { (0, 1) } else { (1, 0) };
         let (ls, bs) = (exec.output_shape(outs.0).to_vec(), exec.output_shape(outs.1).to_vec());
         ensure!(ls.len() == 3 && bs.len() == 3 && bs[2] == 4 && ls[1] == bs[1], "{path}: outputs {s0:?} {s1:?} are not logits [N,Q,C] + boxes [N,Q,4]");
-        Ok(DetrHead { target: st.w, nc: ls[2], queries: ls[1], outs, plans })
+        Ok(DetrHead { target: st.w, height: st.h, nc: ls[2], queries: ls[1], outs, plans })
     }
 
     /// Detections per ROI (frame pixels, clipped to the ROI), the query's top class among
     /// `cfg.classes`, score ≥ `cfg.conf`, best first, at most `cfg.max_det` per ROI.
     pub(crate) fn detect(&mut self, dev: &[DevFrame], rois: &[Roi], cfg: &DecodeCfg) -> Result<Vec<Vec<Detection>>> {
-        let place = Placement::Stretch { height: self.target, width: self.target, norm: OcrNorm::Unit, bgr: false };
+        let place = Placement::Stretch { height: self.height, width: self.target, norm: OcrNorm::Unit, bgr: false };
         let (q, c) = (self.queries, self.nc);
         let mut all = Vec::with_capacity(rois.len());
         let mut at = 0;
