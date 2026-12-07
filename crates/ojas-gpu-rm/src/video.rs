@@ -291,7 +291,12 @@ impl<'g> Video<'g> {
         let methods = frame_methods(generation, p, &addresses)?;
         // SAFETY: the buffers are live, sized from the frame's layout by `buffers`; this place's
         // setup and bitstream are not touched again before its sequence number is waited for.
-        let sequence = unsafe { self.video.start(place, &methods)? };
+        let wide: fn(u32) -> bool = if p.layout.codec == Codec::H264New && !std::env::var("OJAS_H264_NARROW").is_ok_and(|v| v == "1") {
+            |m| ![SET_APPLICATION_ID, SET_CONTROL_PARAMS, SET_PICTURE_INDEX, EXECUTE].contains(&m)
+        } else {
+            |_| false
+        };
+        let sequence = unsafe { self.video.start(place, &methods, wide)? };
         self.queued.push_back((place, sequence));
         self.next += 1;
         Ok(())

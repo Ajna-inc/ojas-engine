@@ -44,7 +44,8 @@ fn main() -> Result<()> {
             std::fs::write(&path, engine.read_tiled(&p)?).with_context(|| path.clone())?;
             println!("tiled picture: {path}, {} bytes a row, chroma at {:#x}", p.layout.pitch(), p.layout.chroma_offset());
         }
-        ensure!(!errors && s.macroblocks_decoded == macroblocks, "frame {frames}: {s:?} of {macroblocks} macroblocks");
+        // the newer H.264 path writes the error words and leaves the macroblock count at zero
+        ensure!(!errors && (matches!(p.layout.codec, ojas_video::picture::Codec::H264New) || s.macroblocks_decoded == macroblocks), "frame {frames}: {s:?} of {macroblocks} macroblocks");
         cycles += u64::from(s.cycles);
         let frame = if keep { engine.read(&p)? } else { Vec::new() };
         for f in order.push(p.display, p.reorder, p.shown.then_some(frame)).into_iter().flatten() {

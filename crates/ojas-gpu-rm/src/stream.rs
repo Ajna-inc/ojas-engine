@@ -74,9 +74,10 @@ impl Stream {
             }
             let status = video.decode(&p)?;
             let blocks = p.layout.width.div_ceil(16) * p.layout.height.div_ceil(16);
-            // for H.265 the engine writes the count but leaves both error words alone
+            // for H.265 the engine writes the count but leaves both error words alone, and the
+            // newer H.264 path writes the error words and leaves the count at zero
             let errors = p.layout.codec.is_h264() && (status.macroblocks_in_error != 0 || status.error != 0);
-            ensure!(!errors && status.macroblocks_decoded == blocks, "the engine did not decode the frame whole: {status:?} of {blocks} macroblocks");
+            ensure!(!errors && (p.layout.codec == Codec::H264New || status.macroblocks_decoded == blocks), "the engine did not decode the frame whole: {status:?} of {blocks} macroblocks");
             let (display, reorder, shown) = (p.display, p.reorder, p.shown);
             let (width, height) = (p.crop[2], p.crop[3]);
             let pixels = if !shown {

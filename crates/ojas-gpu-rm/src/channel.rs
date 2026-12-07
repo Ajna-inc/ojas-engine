@@ -104,6 +104,13 @@ impl Commands {
         self.words.extend_from_slice(data);
     }
 
+    /// An address as the Blackwell decoder's newer paths take it: two words, the address in
+    /// 256-byte pages and its bits from 40 up, both sent to the one method.
+    pub(crate) fn wide_address(&mut self, method: u32, page: u32) {
+        self.words.push((header(self.engine.subchannel(), method, 2) & 0x1fff_ffff) | (3 << 29));
+        self.words.extend_from_slice(&[page, 0]);
+    }
+
     fn copy(&mut self, dst: u64, src: u64, len: usize) {
         for at in (0..len).step_by(COPY_CHUNK) {
             let (s, d) = (src + at as u64, dst + at as u64);
@@ -392,10 +399,14 @@ impl<'g> VideoChannel<'g> {
     ///
     /// # Safety
     /// As `run`, and every buffer the methods name stays untouched until the wait returns.
-    pub unsafe fn start(&mut self, place: usize, methods: &[(u32, u32)]) -> Result<u32> {
+    pub unsafe fn start(&mut self, place: usize, methods: &[(u32, u32)], wide: fn(u32) -> bool) -> Result<u32> {
         let mut commands = Commands::new(Engine::Video);
         for &(method, data) in methods {
-            commands.method(method, &[data]);
+            if wide(method) {
+                commands.wide_address(method, data);
+            } else {
+                commands.method(method, &[data]);
+            }
         }
         let room = PUSH_BYTES / VIDEO_QUEUE;
         self.0.start(None, commands, place % VIDEO_QUEUE * room, room)

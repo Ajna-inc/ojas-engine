@@ -8,7 +8,7 @@
 //! except `NV2080_CTRL_GR_GET_INFO_V2_PARAMS`, whose list grew in between; from 595 the older
 //! control that takes a pointer to the list is used instead. Nothing has run on 595.
 
-pub const DRIVER_VERSIONS: &[&str] = &["580.196.07", "595.104.02"];
+pub const DRIVER_VERSIONS: &[&str] = &["580.196.07", "595.104.02", "595.91.07"];
 
 // ioctl numbers: nv-ioctl-numbers.h and nv_escape.h
 pub const NV_IOCTL_MAGIC: u8 = b'F';
