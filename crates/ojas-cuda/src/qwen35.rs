@@ -151,6 +151,15 @@ pub(crate) enum Repr {
     Q6K(CuBuf),
     /// Q8_0 blocks as in the file.
     Q80(CuBuf),
+    /// Q5_K super-blocks as in the file.
+    Q5K(CuBuf),
+    /// IQ4_XS super-blocks as in the file.
+    Iq4Xs(CuBuf),
+    /// IQ4_NL blocks as in the file.
+    Iq4Nl(CuBuf),
+    /// A fused weight whose parts are held in different formats: each part's rows are
+    /// computed on their own and scattered into the fused output's columns.
+    Multi(Vec<Lin>),
 }
 
 impl Repr {
@@ -174,13 +183,24 @@ impl Lin {
     pub(crate) fn load_f16(gpu: &CudaGpu, g: &mut Gguf, name: &str) -> Result<Lin> { Self::load_as(gpu, g, &[name.to_string()], false) }
 
     fn load_as(gpu: &CudaGpu, g: &mut Gguf, names: &[String], native: bool) -> Result<Lin> {
-        let (mut raw, mut n, mut k0, mut ty0) = (Vec::new(), 0usize, None, None);
+        if native && names.len() > 1 {
+            let tys: Vec<u32> = names.iter().map(|n| g.tensors.get(n).map(|i| i.ggml_type)).collect::<Option<_>>()
+                .with_context(|| format!("missing tensor in {}", names.join("|")))?;
+            if tys.iter().any(|t| *t != tys[0]) {
+                let parts = names.iter().map(|n| Self::load_as(gpu, g, std::slice::from_ref(n), true)).collect::<Result<Vec<_>>>()?;
+                ensure!(parts.iter().all(|p| p.k == parts[0].k), "{}: parts differ in K", names.join("|"));
+                let (n, k) = (parts.iter().map(|p| p.n).sum(), parts[0].k);
+                return Ok(Lin { w: Repr::Multi(parts), n, k });
+            }
+        }
+        let (mut raw, mut n, mut k0, mut ty0, mut mixed) = (Vec::new(), 0usize, None, None, false);
         for name in names {
             let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
             let k = info.dims.first().copied().unwrap_or(1) as usize;
             let rows = info.dims.get(1).copied().unwrap_or(1) as usize;
             ensure!(k0.is_none_or(|k0| k0 == k), "{name}: K {k} differs from the fused group's");
-            ensure!(ty0.is_none_or(|t| t == info.ggml_type), "{name}: type differs from the fused group's; the group is dequantized");
+            // parts in different formats: the group is dequantized to f16
+            mixed |= ty0.is_some_and(|t| t != info.ggml_type);
             let (_, ty, b) = g.read_tensor_raw(name).with_context(|| format!("reading {name}"))?;
             raw.push(b);
             n += rows;
@@ -188,10 +208,10 @@ impl Lin {
             ty0 = Some(ty);
         }
         let k = k0.unwrap_or(1);
-        let in_place = native && match ty0 {
+        let in_place = native && !mixed && match ty0 {
             Some(12) => k % 256 == 0,
-            Some(14) => k % 256 == 0,
-            Some(8) => k % 32 == 0,
+            Some(14) | Some(13) | Some(23) => k % 256 == 0,
+            Some(8) | Some(20) => k % 32 == 0,
             _ => false,
         };
         let w = if in_place {
@@ -202,6 +222,9 @@ impl Lin {
                     Repr::Q4L { w4: gpu.upload_bytes(&nib)?, qa: gpu.upload_bytes(ojas_formats::quant::bytes_of_u16(&qa))?, qb: gpu.upload_bytes(ojas_formats::quant::bytes_of_u16(&qb))? }
                 }
                 Some(14) => Repr::Q6K(gpu.upload_bytes(&bytes)?),
+                Some(13) => Repr::Q5K(gpu.upload_bytes(&bytes)?),
+                Some(23) => Repr::Iq4Xs(gpu.upload_bytes(&bytes)?),
+                Some(20) => Repr::Iq4Nl(gpu.upload_bytes(&bytes)?),
                 _ => Repr::Q80(gpu.upload_bytes(&bytes)?),
             }
         } else {
@@ -255,6 +278,8 @@ struct Layer {
 struct State {
     /// Fused-projection output rows (see [`Mixer`]).
     comb: CuBuf,
+    /// one part's output of a mixed-format fused weight, before it is scattered into place
+    mix: CuBuf,
     conv: Vec<Option<CuBuf>>,
     ssm: Vec<Option<CuBuf>>,
     kc: Vec<Option<CuBuf>>,
@@ -432,7 +457,8 @@ impl CudaSsm {
         let enc = gpu.begin();
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("qwen35.{k}")).unwrap_or(0) as usize;
         let d = mu(g, "embedding_length");
-        let n_layers = mu(g, "block_count");
+        // the multi-token-prediction head ships as the file's last block(s): not a layer of the trunk
+        let n_layers = mu(g, "block_count") - g.meta_u32("qwen35.nextn_predict_layers").unwrap_or(0) as usize;
         let n_head = mu(g, "attention.head_count");
         let n_kv = mu(g, "attention.head_count_kv");
         let hd = g.meta_u32("qwen35.attention.key_length").unwrap_or(256) as usize;
@@ -459,7 +485,7 @@ impl CudaSsm {
         ensure!(hd == 256, "q35_attn is compiled for head_dim 256 (got {hd})");
         ensure!(s_st == 128, "deltanet_fused holds a 128-wide state column in registers (got {s_st})");
         ensure!(head_v % 32 == 0 && hd <= 512 && n_rot <= hd && n_rot % 2 == 0, "unsupported head geometry");
-        ensure!(n_kv > 0 && n_head % n_kv == 0 && 32 % (n_head / n_kv) == 0, "GQA group {}/{} must divide 32", n_head, n_kv);
+        ensure!(n_kv > 0 && n_head % n_kv == 0 && n_head / n_kv <= 32, "GQA group {}/{} must be at most 32", n_head, n_kv);
         ensure!(conv_k >= 2 && conv_k <= 9, "conv1d_prefill keeps <= 8 taps of state (K = {conv_k})");
         ensure!(d % 4 == 0 && (n_kv * hd) % 4 == 0, "f32x4 loads need 4-aligned rows");
 
@@ -562,6 +588,7 @@ impl CudaSsm {
         let comb_w = (conv_ch + d_inner + 2 * h_v).max(2 * qdim + 2 * kvdim).max(2 * ffn);
         Ok(State {
             comb: f(c * comb_w)?,
+            mix: f(c * comb_w)?,
             conv, ssm, kc, vc,
             x: f(c * d)?,
             h: f(c * d)?,
@@ -651,6 +678,17 @@ impl CudaSsm {
     /// forms for a few rows and `GemmMode::Exact`; a quantized one always goes through its
     /// tensor-core GEMM, which rounds the activations to f16 (`Exact` has no quantized form).
     fn mm(&self, st: &State, x: &CuBuf, w: &Lin, y: &CuBuf, m: usize, accum: bool) -> Result<()> {
+        if let Repr::Multi(parts) = &w.w {
+            ensure!(!accum, "a fused weight of mixed formats cannot accumulate");
+            let mut off = 0u32;
+            for part in parts {
+                self.mm(st, x, part, &st.mix, m, false)?;
+                let tot = (m * part.n) as u32;
+                self.k("q35_scatter_cols", &[(&st.mix, 0), (y, 0)], &[tot, part.n as u32, w.n as u32, off], [blocks(m * part.n, 256), 1, 1], [256, 1, 1])?;
+                off += part.n as u32;
+            }
+            return Ok(());
+        }
         let (k, n) = (w.k as u32, w.n as u32);
         let gemv_grid = [blocks(w.n, 8), 1, 1];
         let f16 = match &w.w { Repr::F16(b) => Some(b), _ => None };
@@ -678,6 +716,22 @@ impl CudaSsm {
         let h = if self.opts.gemm == GemmMode::Fast { "_h" } else { "" };
         let gemm = |x: &CuBuf, accum: u32| -> Result<()> {
             let mu = m as u32;
+            // one row (decode): a warp a row of W instead of a 64-row tensor-core tile
+            if m == 1 && w.k % 32 == 0 && !matches!(w.w, Repr::F16(_) | Repr::Multi(_)) && std::env::var("OJAS_GEMV").map_or(true, |v| v != "0") {
+                self.k("copy_f32_half", &[(x, 0), (&st.xh, 0)], &[k], [blocks(w.k, 256), 1, 1], [256, 1, 1])?;
+                let xh = &st.xh;
+                let grid = [blocks(w.n, 8), 1, 1];
+                let consts = [k, n, accum];
+                return match &w.w {
+                    Repr::Q4L { w4, qa, qb } => self.k("gemv_q4l", &[(xh, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q6K(wb) => self.k("gemv_q6k", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q80(wb) => self.k("gemv_q8_0", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q5K(wb) => self.k("gemv_q5k", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Iq4Xs(wb) => self.k("gemv_iq4xs", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Iq4Nl(wb) => self.k("gemv_iq4nl", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    _ => unreachable!(),
+                };
+            }
             if nsplit > 1 {
                 let grid = [blocks(w.n, 128), blocks(m, 64), nsplit as u32];
                 let ns = nsplit as u32;
@@ -692,6 +746,10 @@ impl CudaSsm {
                     Repr::Q4L { w4, qa, qb } => self.k(&format!("gemm_mm_q4l_sk{h}"), &[(xh, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Q6K(wb) => self.k("gemm_mm_q6k_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Q80(wb) => self.k(&format!("gemm_mm_q8_0_sk{h}"), &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Q5K(wb) => self.k("gemm_mm_q5k_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Multi(_) => unreachable!("handled above"),
                 };
             }
             match &w.w {
@@ -699,6 +757,10 @@ impl CudaSsm {
                 Repr::Q4L { w4, qa, qb } => self.k(&format!("gemm_mm_q4l{h}"), &[(x, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
                 Repr::Q6K(wb) => self.k("gemm_mm_q6k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
                 Repr::Q80(wb) => self.k(&format!("gemm_mm_q8_0{h}"), &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Q5K(wb) => self.k("gemm_mm_q5k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Multi(_) => unreachable!("handled above"),
             }
         };
         gemm(x, accum as u32)?;
