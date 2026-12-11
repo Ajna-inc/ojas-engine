@@ -37,13 +37,11 @@
 use crate::kernels;
 use crate::{CuBuf, CudaGpu};
 use anyhow::{bail, ensure, Context, Result};
-use cudarc::driver::CudaStream;
 use ojas_core::cancel::STREAM_CANCEL;
 use ojas_core::{KernelRuntime, Model};
 use ojas_formats::gguf::Gguf;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
 
 /// How prefill matmuls treat f32 activations. See the module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -359,7 +357,6 @@ const SPLIT_MAX_M: usize = 16;
 
 pub struct CudaSsm {
     gpu: CudaGpu,
-    enc: Arc<CudaStream>,
     opts: CudaSsmOpts,
     d: usize,
     n_head: usize,
@@ -454,7 +451,6 @@ impl CudaSsm {
         for fam in ["ops", "ssm", "gemm_f16", "gemm_q", "qwen35", "vision", "attn_bidir", "bert"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
-        let enc = gpu.begin();
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("qwen35.{k}")).unwrap_or(0) as usize;
         let d = mu(g, "embedding_length");
         // the multi-token-prediction head ships as the file's last block(s): not a layer of the trunk
@@ -546,7 +542,7 @@ impl CudaSsm {
              | GDN S={s_st} Hk={h_k} Hv={h_v} d_inner={d_inner} | ctx={} chunk={} gemm={:?}",
             t0.elapsed().as_secs_f64(), opts.context, opts.chunk, opts.gemm);
         Ok(CudaSsm {
-            gpu, enc, opts, d, n_head, n_kv, hd, n_rot, s_st, h_k, h_v, d_inner, head_v, conv_ch, conv_k, ffn, vocab,
+            gpu, opts, d, n_head, n_kv, hd, n_rot, s_st, h_k, h_v, d_inner, head_v, conv_ch, conv_k, ffn, vocab,
             rope_base, eps, mrope_sections, mrope_mode: 2, layers, output_norm, embd, head, max_split, vit: None,
             st: RefCell::new(st),
             tracer: RefCell::new(None),
@@ -791,7 +787,8 @@ impl CudaSsm {
     pub fn reset(&self) {
         let st = &mut *self.st.borrow_mut();
         for b in st.conv.iter_mut().chain(st.ssm.iter_mut()).flatten() {
-            self.enc.memset_zeros(&mut b.bytes).expect("cuda memset");
+            let len = b.len();
+            self.gpu.clear(b, 0..len).expect("cuda memset");
         }
     }
 
@@ -802,8 +799,7 @@ impl CudaSsm {
         let st = &mut *self.st.borrow_mut();
         for (b, n) in st.conv.iter_mut().map(|b| (b, cb)).chain(st.ssm.iter_mut().map(|b| (b, sb))) {
             if let Some(b) = b {
-                let mut region = b.bytes.slice_mut(slot * n..(slot + 1) * n);
-                self.enc.memset_zeros(&mut region).expect("cuda memset");
+                self.gpu.clear(b, slot * n..(slot + 1) * n).expect("cuda memset");
             }
         }
     }

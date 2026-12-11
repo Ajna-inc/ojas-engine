@@ -80,19 +80,19 @@ extern "C" __global__ void moe_gu_q80(const float* x, const unsigned char* wg,
     int out_row = blockIdx.x * warps + warp;
     if (out_row >= N) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
-    long row = (long)idx[j] * (long)N + (long)out_row;
+    long long rowbytes = (long long)nblk * 34;
+    long long row = (long long)idx[j] * (long long)N + (long long)out_row;
     const unsigned char* gr = wg + row * rowbytes;
     const unsigned char* ur = wu + row * rowbytes;
     float gs = 0.0f, us = 0.0f;
     for (int blk = lane; blk < nblk; blk += 32) {
         const float* xb = x + blk * 32;
-        gs += q80_block_dot(gr + (long)blk * 34, xb);
-        us += q80_block_dot(ur + (long)blk * 34, xb);
+        gs += q80_block_dot(gr + (long long)blk * 34, xb);
+        us += q80_block_dot(ur + (long long)blk * 34, xb);
     }
     gs = warp_sum(gs);
     us = warp_sum(us);
-    if (lane == 0) act[(long)j * (long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
+    if (lane == 0) act[(long long)j * (long long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
 }
 
 // x[n] += Σ_j wgt[j] · down(expert idx[j])[n] — the router weights are applied here, so the
@@ -104,17 +104,17 @@ extern "C" __global__ void moe_down_q80(const float* act, const unsigned char* w
     int out_row = (blockIdx.x * warps + warp) * 4;
     if (out_row >= N) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
+    long long rowbytes = (long long)nblk * 34;
     float res[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int j = 0; j < KSEL; j++) {
         float w = wgt[j];
-        const float* xr = act + (long)j * (long)K;
+        const float* xr = act + (long long)j * (long long)K;
         for (int r = 0; r < 4; r++) {
             if (out_row + r >= N) break;
-            long row = (long)idx[j] * (long)N + (long)(out_row + r);
+            long long row = (long long)idx[j] * (long long)N + (long long)(out_row + r);
             const unsigned char* wr = wd + row * rowbytes;
             float acc = 0.0f;
-            for (int blk = lane; blk < nblk; blk += 32) acc += q80_block_dot(wr + (long)blk * 34, xr + blk * 32);
+            for (int blk = lane; blk < nblk; blk += 32) acc += q80_block_dot(wr + (long long)blk * 34, xr + blk * 32);
             acc = warp_sum(acc);
             if (lane == 0) res[r] += w * acc;
         }
@@ -139,18 +139,18 @@ extern "C" __global__ void moe_gu_q80_slots(const float* x, const unsigned char*
     int out_row = blockIdx.x * warps + warp;
     if (out_row >= N) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
-    const unsigned char* gr = arena_g + (long)off_g[j] + (long)out_row * rowbytes;
-    const unsigned char* ur = arena_u + (long)off_u[j] + (long)out_row * rowbytes;
+    long long rowbytes = (long long)nblk * 34;
+    const unsigned char* gr = arena_g + (long long)off_g[j] + (long long)out_row * rowbytes;
+    const unsigned char* ur = arena_u + (long long)off_u[j] + (long long)out_row * rowbytes;
     float gs = 0.0f, us = 0.0f;
     for (int blk = lane; blk < nblk; blk += 32) {
         const float* xb = x + blk * 32;
-        gs += q80_block_dot(gr + (long)blk * 34, xb);
-        us += q80_block_dot(ur + (long)blk * 34, xb);
+        gs += q80_block_dot(gr + (long long)blk * 34, xb);
+        us += q80_block_dot(ur + (long long)blk * 34, xb);
     }
     gs = warp_sum(gs);
     us = warp_sum(us);
-    if (lane == 0) act[(long)j * (long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
+    if (lane == 0) act[(long long)j * (long long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
 }
 
 extern "C" __global__ void moe_down_q80_slots(const float* act, const unsigned char* arena,
@@ -160,13 +160,13 @@ extern "C" __global__ void moe_down_q80_slots(const float* act, const unsigned c
     int out_row = blockIdx.x * warps + warp;
     if (out_row >= N) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
+    long long rowbytes = (long long)nblk * 34;
     float res = 0.0f;
     for (int j = 0; j < KSEL; j++) {
-        const float* xr = act + (long)j * (long)K;
-        const unsigned char* wr = arena + (long)off_d[j] + (long)out_row * rowbytes;
+        const float* xr = act + (long long)j * (long long)K;
+        const unsigned char* wr = arena + (long long)off_d[j] + (long long)out_row * rowbytes;
         float acc = 0.0f;
-        for (int blk = lane; blk < nblk; blk += 32) acc += q80_block_dot(wr + (long)blk * 34, xr + blk * 32);
+        for (int blk = lane; blk < nblk; blk += 32) acc += q80_block_dot(wr + (long long)blk * 34, xr + blk * 32);
         acc = warp_sum(acc);
         if (lane == 0) res += wgt[j] * acc;
     }

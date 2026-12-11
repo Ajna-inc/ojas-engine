@@ -77,7 +77,7 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
             int idx = tid + i * 256, r = idx >> 3, k = k0 + (idx & 7) * 4, m = m0 + r;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
             if (m < M) {
-                const float* p = x + (long)m * K + k;
+                const float* p = x + (long long)m * K + k;
                 if (vec) {
                     if (k < K) v = *(const float4*)p;
                 } else {
@@ -110,14 +110,14 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
             __half* d = &sB[st][r * GF_SROW + seg * 8];
             if (vec) {
                 int bytes = (n < N && k < K) ? 16 : 0;
-                const __half* src = w + (bytes ? (long)n * K + k : 0);
+                const __half* src = w + (bytes ? (long long)n * K + k : 0);
                 unsigned dst = (unsigned)__cvta_generic_to_shared(d);
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
                              :: "r"(dst), "l"(src), "r"(bytes));
             } else {
                 #pragma unroll
                 for (int j = 0; j < 8; j++)
-                    d[j] = (n < N && k + j < K) ? w[(long)n * K + k + j] : __float2half(0.f);
+                    d[j] = (n < N && k + j < K) ? w[(long long)n * K + k + j] : __float2half(0.f);
             }
         }
         asm volatile("cp.async.commit_group;\n" ::);
@@ -173,7 +173,7 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
         for (int hh = 0; hh < 2; hh++) {
             int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
             if (m >= M) continue;
-            float* yr = y + (long)m * N;
+            float* yr = y + (long long)m * N;
             #pragma unroll
             for (int ni = 0; ni < 8; ni++) {
                 int n = n0 + wn * 64 + ni * 8 + 2 * Q;
@@ -229,7 +229,7 @@ __device__ __forceinline__ void gf_rowdot(const float* x, const __half* row, int
             uint4 h2 = gf_ld_stream(row + 8 * (c + 64)), h3 = gf_ld_stream(row + 8 * (c + 96));
             #pragma unroll
             for (int m = 0; m < MM; m++) {
-                const float* xm = x + (long)m * K;
+                const float* xm = x + (long long)m * K;
                 p[m] = gf_dot8(h0, xm + 8 * c, p[m]);
                 p[m] = gf_dot8(h1, xm + 8 * (c + 32), p[m]);
                 p[m] = gf_dot8(h2, xm + 8 * (c + 64), p[m]);
@@ -239,13 +239,13 @@ __device__ __forceinline__ void gf_rowdot(const float* x, const __half* row, int
         for (; c < K8; c += 32) {
             uint4 h = gf_ld_stream(row + 8 * c);
             #pragma unroll
-            for (int m = 0; m < MM; m++) p[m] = gf_dot8(h, x + (long)m * K + 8 * c, p[m]);
+            for (int m = 0; m < MM; m++) p[m] = gf_dot8(h, x + (long long)m * K + 8 * c, p[m]);
         }
     } else {
         for (int k = lane; k < K; k += 32) {
             float wv = __half2float(row[k]);
             #pragma unroll
-            for (int m = 0; m < MM; m++) p[m] = fmaf(wv, x[(long)m * K + k], p[m]);
+            for (int m = 0; m < MM; m++) p[m] = fmaf(wv, x[(long long)m * K + k], p[m]);
         }
     }
 }
@@ -255,7 +255,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_f16(const float* x, const
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= N) return;
     float p[1];
-    gf_rowdot<1>(x, w + (long)n * K, K, lane, p);
+    gf_rowdot<1>(x, w + (long long)n * K, K, lane, p);
     float s = warp_sum(p[0]);
     if (lane == 0) y[n] = s;
 }
@@ -268,7 +268,7 @@ __device__ __forceinline__ void gf_rows(const float* x, const __half* row, float
     #pragma unroll
     for (int m = 0; m < MM; m++) {
         float s = warp_sum(p[m]);
-        if (lane == 0) y[(long)m * N + n] = s;
+        if (lane == 0) y[(long long)m * N + n] = s;
     }
 }
 
@@ -288,7 +288,7 @@ __device__ __forceinline__ void gf_split(const float* x, const __half* w, float*
     const int c0 = s * L, c1 = min(K8, c0 + L);
     const __half* rows[RR];
     #pragma unroll
-    for (int r = 0; r < RR; r++) rows[r] = w + (long)min(nb + r, N - 1) * K;  // past N: discarded
+    for (int r = 0; r < RR; r++) rows[r] = w + (long long)min(nb + r, N - 1) * K;  // past N: discarded
     float p[RR][MM];
     #pragma unroll
     for (int r = 0; r < RR; r++)
@@ -301,7 +301,7 @@ __device__ __forceinline__ void gf_split(const float* x, const __half* w, float*
         for (int r = 0; r < RR; r++) h[r] = gf_ld_stream(rows[r] + 8 * c);
         #pragma unroll
         for (int m = 0; m < MM; m++) {
-            const float* xp = x + (long)m * K + 8 * c;
+            const float* xp = x + (long long)m * K + 8 * c;
             #pragma unroll
             for (int r = 0; r < RR; r++) p[r][m] = gf_dot8(h[r], xp, p[r][m]);
         }
@@ -321,7 +321,7 @@ __device__ __forceinline__ void gf_split(const float* x, const __half* w, float*
         float v = 0.f;
         #pragma unroll
         for (int ss = 0; ss < RR; ss++) v += red[((ss * G + gg) * RR + r) * MM + m];
-        if (n < N) y[(long)m * N + n] = v;
+        if (n < N) y[(long long)m * N + n] = v;
     }
     __syncthreads();   // red is reused by the next 8-row chunk
 }
@@ -339,8 +339,8 @@ extern "C" __global__ void __launch_bounds__(256) gemv_m_f16(const float* x, con
     if (M >= 5 && (K & 7) == 0) {
         __shared__ float red[8 * GF_SPLIT_RR * 8];   // (warp, row, token) partials
         for (int m0 = 0; m0 < M; m0 += 8) {
-            const float* xm = x + (long)m0 * K;
-            float* ym = y + (long)m0 * N;
+            const float* xm = x + (long long)m0 * K;
+            float* ym = y + (long long)m0 * N;
             switch (min(M - m0, 8)) {
                 case 1: gf_split<1, GF_SPLIT_RR>(xm, w, ym, K, N, red); break;
                 case 2: gf_split<2, GF_SPLIT_RR>(xm, w, ym, K, N, red); break;
@@ -356,10 +356,10 @@ extern "C" __global__ void __launch_bounds__(256) gemv_m_f16(const float* x, con
     }
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= N) return;
-    const __half* row = w + (long)n * K;
+    const __half* row = w + (long long)n * K;
     for (int m0 = 0; m0 < M; m0 += 8) {
-        const float* xm = x + (long)m0 * K;
-        float* ym = y + (long)m0 * N;
+        const float* xm = x + (long long)m0 * K;
+        float* ym = y + (long long)m0 * N;
         switch (min(M - m0, 8)) {
             case 1: gf_rows<1>(xm, row, ym, K, N, n, lane); break;
             case 2: gf_rows<2>(xm, row, ym, K, N, n, lane); break;

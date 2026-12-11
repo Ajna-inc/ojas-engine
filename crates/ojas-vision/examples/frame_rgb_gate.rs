@@ -58,7 +58,7 @@ fn main() -> Result<()> {
             Ok(ojas_vision::pre::nv12_to_rgb8(&nv, f.w, f.h, f.pitch, f.uv_off))
         })
         .collect::<Result<_>>()?;
-    let mut rois: Vec<Roi> = devs.iter().enumerate().map(|(i, f)| Roi::whole(i, f)).collect();
+    let mut rois: Vec<Roi> = devs.iter().enumerate().map(|(i, f)| Roi::whole(i, f.w, f.h)).collect();
     rois.extend(devs.iter().enumerate().map(|(i, f)| Roi { frame: i, x0: f.w / 3 + 1, y0: f.h / 4 + 1, w: f.w / 3, h: f.h / 2 }));
     let (mut tbuf, mut tbad, mut tn) = (None, 0usize, 0usize);
     for spec in [ThumbSpec { width: 160, height: 160, keep_aspect: true }, ThumbSpec { width: 96, height: 64, keep_aspect: false }] {

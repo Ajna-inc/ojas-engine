@@ -16,6 +16,7 @@ use std::time::Instant;
 use anyhow::{ensure, Context, Result};
 
 use crate::exec_gpu::{ArenaOf, GpuExecutor};
+use crate::geom::{offset_box, pad_roi};
 use crate::gpu::GpuDev;
 use crate::gpu_pre::{descriptors, frame_thumbs, launch, DevFrame, PixFmt, Placement, Roi, Thumb, ThumbSpec};
 use crate::model::{Output, TensorHead, TensorSpec};
@@ -248,7 +249,8 @@ impl<G: GpuDev> DetHead<G> {
 }
 
 pub struct PlatePipelineOf<G: GpuDev> {
-    vehicle: DetHead<G>,
+    /// None: the caller brings vehicle boxes ([`PlatePipelineOf::plates_only`])
+    vehicle: Option<DetHead<G>>,
     plate: DetHead<G>,
     ocr: BucketsOf<G>,
     ocr_steps: usize,
@@ -271,10 +273,18 @@ impl<G: GpuDev> PlatePipelineOf<G> {
     /// Executors are planned by the caller (their batch sizes are the stage
     /// batch sizes: a stage with more crops runs several passes).
     pub fn new(vehicle: BucketsOf<G>, plate: BucketsOf<G>, ocr: BucketsOf<G>, dict: Dictionary, cfg: PipelineCfg) -> Result<Self> {
+        let mut p = Self::plates_only(plate, ocr, dict, cfg)?;
+        p.vehicle = Some(DetHead::new(vehicle)?);
+        Ok(p)
+    }
+
+    /// The plate stages alone (finder and reader), for a caller with its own vehicle boxes:
+    /// [`Self::read_plates`], [`Self::find_plates`] and [`Self::ocr_plates`].
+    pub fn plates_only(plate: BucketsOf<G>, ocr: BucketsOf<G>, dict: Dictionary, cfg: PipelineCfg) -> Result<Self> {
         let os = ocr.largest().output_shape(0).to_vec();
         ensure!(os.len() == 3 && os[2] == dict.classes(), "ocr head {os:?} vs dictionary ({} classes)", dict.classes());
         Ok(PlatePipelineOf {
-            vehicle: DetHead::new(vehicle)?,
+            vehicle: None,
             plate: DetHead::new(plate)?,
             ocr_steps: os[1],
             ocr_classes: os[2],
@@ -323,6 +333,10 @@ impl<G: GpuDev> PlatePipelineOf<G> {
         Ok(out)
     }
 
+    pub(crate) fn gpu(&self) -> &G {
+        self.plate.plans.largest().gpu()
+    }
+
     pub fn run(&mut self, frames: &[RgbFrame]) -> Result<Vec<FrameResult>> {
         let mut times = StageTimes::default();
         // 1. frames -> device, once
@@ -331,7 +345,7 @@ impl<G: GpuDev> PlatePipelineOf<G> {
             ensure!(f.data.len() == f.w * f.h * 3, "frame {}x{}: {} bytes", f.w, f.h, f.data.len());
         }
         let host: Vec<HostRgb> = frames.iter().map(|f| HostRgb { w: f.w, h: f.h, stride: f.w * 3, data: f.data }).collect();
-        let dev = upload_rgb(self.vehicle.plans.largest().gpu(), &mut self.frames, &host)?;
+        let dev = upload_rgb(self.plate.plans.largest().gpu(), &mut self.frames, &host)?;
         times.upload = t.elapsed().as_secs_f64() * 1e3;
         self.run_device(&dev, times)
     }
@@ -364,7 +378,7 @@ impl<G: GpuDev> PlatePipelineOf<G> {
     /// Stage 1 alone: vehicles on whole frames (frame pixels). With a tracker
     /// in between, follow with `read_plates` for the vehicles worth reading.
     pub fn detect_vehicles(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
-        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f)).collect();
+        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f.w, f.h)).collect();
         self.detect_vehicles_in(dev, &whole)
     }
 
@@ -375,7 +389,8 @@ impl<G: GpuDev> PlatePipelineOf<G> {
     pub fn detect_vehicles_in(&mut self, dev: &[DevFrame], rois: &[Roi]) -> Result<Vec<Vec<Detection>>> {
         let t = Instant::now();
         let vcfg = DecodeCfg { conf: self.cfg.vehicle_conf, iou: self.cfg.iou, classes: Some(self.cfg.vehicle_classes.clone()), ..Default::default() };
-        let mut vehicles = detect(&mut self.vehicle, dev, rois, &vcfg)?;
+        let head = self.vehicle.as_mut().ok_or_else(|| anyhow::anyhow!("plate pipeline: no vehicle detector"))?;
+        let mut vehicles = detect(head, dev, rois, &vcfg)?;
         for (r, dets) in rois.iter().zip(vehicles.iter_mut()) {
             r.to_frame(dets);
         }
@@ -390,7 +405,8 @@ impl<G: GpuDev> PlatePipelineOf<G> {
     /// the returned boxes onto it.
     pub fn detect_vehicles_with(&mut self, dev: &[DevFrame], rois: &[Roi], thumb: Option<ThumbSpec>) -> Result<(Vec<Vec<Detection>>, Vec<Thumb>)> {
         let vehicles = self.detect_vehicles_in(dev, rois)?;
-        let thumbs = frame_thumbs(self.vehicle.plans.largest().gpu(), dev, thumb, &mut self.thumbs)?;
+        let head = self.vehicle.as_ref().ok_or_else(|| anyhow::anyhow!("plate pipeline: no vehicle detector"))?;
+        let thumbs = frame_thumbs(head.plans.largest().gpu(), dev, thumb, &mut self.thumbs)?;
         Ok((vehicles, thumbs))
     }
 
@@ -434,11 +450,7 @@ impl<G: GpuDev> PlatePipelineOf<G> {
         self.times.plate_crops = vrois.len();
         for ((vr, &ri), dets) in vrois.iter().zip(&vowner).zip(plates) {
             for rel in dets {
-                let mut d = rel;
-                d.x0 += vr.x0 as f32;
-                d.x1 += vr.x0 as f32;
-                d.y0 += vr.y0 as f32;
-                d.y1 += vr.y0 as f32;
+                let d = offset_box(&rel, vr.x0, vr.y0);
                 out[ri].push(PlateFound { det: d, within: [vr.x0, vr.y0, vr.w, vr.h], rel, read: None });
             }
         }
@@ -510,19 +522,6 @@ pub(crate) fn upload_rgb<G: GpuDev>(g: &G, buf: &mut Option<G::Buf>, frames: &[H
     // stages run on other executors' streams: the copies must have landed
     g.submit(g.begin())?;
     Ok(out)
-}
-
-/// anpr.rs crop rule: pad the box by `pad` of its size, truncate the low
-/// corner, ceil the high one, clip to the `(ox, oy, w, h)` region (frame
-/// coordinates of a crop the box is relative to).
-fn pad_roi(d: &Detection, pad: f32, frame: usize, ox: usize, oy: usize, w: usize, h: usize) -> Roi {
-    let pw = (d.x1 - d.x0) * pad;
-    let ph = (d.y1 - d.y0) * pad;
-    let x0 = (d.x0 - pw).max(0.0) as usize;
-    let y0 = (d.y0 - ph).max(0.0) as usize;
-    let x1 = ((d.x1 + pw).ceil() as usize).min(w);
-    let y1 = ((d.y1 + ph).ceil() as usize).min(h);
-    Roi { frame, x0: ox + x0, y0: oy + y0, w: x1.saturating_sub(x0), h: y1.saturating_sub(y0) }
 }
 
 /// Crops -> model input (device) -> forward, one batch.

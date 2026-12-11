@@ -24,7 +24,7 @@ extern "C" __global__ void attention_part_g(const float* q, const __half* kc,
     int s0 = split * chunk, s1 = min(s0 + chunk, seq), idx = head * NSPLIT + split;
     if (s0 >= seq) { // empty split → contributes nothing in the reduce
         if (lid == 0) { pm[idx] = -1e30f; pl[idx] = 0.f; }
-        for (int i = lid; i < hd; i += ts) po[(long)idx * hd + i] = 0.f;
+        for (int i = lid; i < hd; i += ts) po[(long long)idx * hd + i] = 0.f;
         return;
     }
     int kvh = head / group, nc = s1 - s0;
@@ -32,7 +32,7 @@ extern "C" __global__ void attention_part_g(const float* q, const __half* kc,
     for (int i = lid; i < hd; i += ts) qsh[i] = qh[i];
     __syncthreads();
     for (int tt = sg; tt < nc; tt += nsg) {
-        const __half* kt = kc + (long)(s0 + tt) * kvdim + kvh * hd;
+        const __half* kt = kc + (long long)(s0 + tt) * kvdim + kvh * hd;
         float sv = 0.0f;
         for (int i = lane; i < hd; i += 32) sv += qsh[i] * __half2float(kt[i]);
         #pragma unroll
@@ -58,8 +58,8 @@ extern "C" __global__ void attention_part_g(const float* q, const __half* kc,
     for (int j = 0; j < nsg; j++) sum += part[j];
     for (int i = lid; i < hd; i += ts) {
         float acc = 0.0f;
-        for (int tt = 0; tt < nc; tt++) acc += sc[tt] * __half2float(vc[(long)(s0 + tt) * kvdim + kvh * hd + i]);
-        po[(long)idx * hd + i] = acc;   // unnormalized Σ exp(s-mx)·V
+        for (int tt = 0; tt < nc; tt++) acc += sc[tt] * __half2float(vc[(long long)(s0 + tt) * kvdim + kvh * hd + i]);
+        po[(long long)idx * hd + i] = acc;   // unnormalized Σ exp(s-mx)·V
     }
     if (lid == 0) { pm[idx] = mx; pl[idx] = sum; }
 }
@@ -78,7 +78,7 @@ extern "C" __global__ void attention_merge(const float* po, const float* pm,
     for (int i = lid; i < hd; i += ts) {
         float acc = 0.0f;
         #pragma unroll
-        for (int s = 0; s < NSPLIT; s++) acc += po[(long)(base + s) * hd + i] * expf(pm[base + s] - gm);
+        for (int s = 0; s < NSPLIT; s++) acc += po[(long long)(base + s) * hd + i] * expf(pm[base + s] - gm);
         out[head * hd + i] = acc * inv;
     }
 }
@@ -108,7 +108,7 @@ __device__ __forceinline__ void flash_tc_core(const float* q, const __half* kc,
     for (int idx = tid; idx < 16 * hd; idx += 256) {
         int qq = idx / hd, ii = idx % hd;
         int qi = qbase + qq;
-        sQ[qq * 256 + ii] = __float2half((qi < M) ? q[(long)qi * qdim + head * hd + ii] : 0.f);
+        sQ[qq * 256 + ii] = __float2half((qi < M) ? q[(long long)qi * qdim + head * hd + ii] : 0.f);
     }
     // per-warp: 2 queries (n=0,1 → query = qbase + warp + 8*n)
     int qi[2], pos[2];
@@ -126,7 +126,7 @@ __device__ __forceinline__ void flash_tc_core(const float* q, const __half* kc,
         for (int idx = tid; idx < TKT * hd; idx += 256) {
             int kk = idx / hd, ii = idx % hd, t = t0 + kk;
             __half kv = __float2half(0.f), vv = __float2half(0.f);
-            if (t < seqmax) { kv = kc[(long)t * kvdim + kvh * hd + ii]; vv = vc[(long)t * kvdim + kvh * hd + ii]; }
+            if (t < seqmax) { kv = kc[(long long)t * kvdim + kvh * hd + ii]; vv = vc[(long long)t * kvdim + kvh * hd + ii]; }
             sKt[ii * TKT + kk] = kv;   // f16 cache → direct (no conversion)
             sV[kk * 256 + ii] = vv;
         }
@@ -179,7 +179,7 @@ __device__ __forceinline__ void flash_tc_core(const float* q, const __half* kc,
         if (qi[n] >= M) continue;
         float inv = 1.0f / l_i[n];
         #pragma unroll
-        for (int j = 0; j < 8; j++) if (j < hj) out[(long)qi[n] * qdim + head * hd + lane + j * 32] = acc[n][j] * inv;
+        for (int j = 0; j < 8; j++) if (j < hj) out[(long long)qi[n] * qdim + head * hd + lane + j * 32] = acc[n][j] * inv;
     }
 }
 
@@ -227,7 +227,7 @@ __device__ __forceinline__ void flash_tc2_core(const float* q, const __half* kc,
     __shared__ float sM[16], sL[16], sCorr[16]; // running max, denom, per-tile rescale
     for (int idx = tid; idx < 16 * hd; idx += 256) {
         int qq = idx / hd, ii = idx % hd, qi = qbase + qq;
-        sQ[qq * HS + ii] = __float2half((qi < M) ? q[(long)qi * qdim + head * hd + ii] : 0.f);
+        sQ[qq * HS + ii] = __float2half((qi < M) ? q[(long long)qi * qdim + head * hd + ii] : 0.f);
     }
     if (tid < 16) { sM[tid] = -1e30f; sL[tid] = 0.f; }
     float O[4][4];                        // ≤4 n-tiles/warp (hd=256), each m16n8 = 4 floats/lane
@@ -240,7 +240,7 @@ __device__ __forceinline__ void flash_tc2_core(const float* q, const __half* kc,
         for (int idx = tid; idx < TKT * hd; idx += 256) {
             int kk = idx / hd, ii = idx % hd, t = t0 + kk;
             __half kv = __float2half(0.f), vv = __float2half(0.f);
-            if (t < seqmax) { kv = kc[(long)t * kvdim + kvh * hd + ii]; vv = vc[(long)t * kvdim + kvh * hd + ii]; }
+            if (t < seqmax) { kv = kc[(long long)t * kvdim + kvh * hd + ii]; vv = vc[(long long)t * kvdim + kvh * hd + ii]; }
             sKt[ii * KTS + kk] = kv;
             sV[kk * HS + ii] = vv;
         }
@@ -307,8 +307,8 @@ __device__ __forceinline__ void flash_tc2_core(const float* q, const __half* kc,
     for (int nt = warp; nt < nt_all; nt += 8, oi++) {
         int n0 = nt * 8, r0 = lane / 4, r1 = 8 + lane / 4, cc0 = (lane % 4) * 2, cc1 = cc0 + 1;
         int q0 = qbase + r0, q1 = qbase + r1;
-        if (q0 < M) { float inv = 1.f / sL[r0]; out[(long)q0 * qdim + head * hd + n0 + cc0] = O[oi][0] * inv; out[(long)q0 * qdim + head * hd + n0 + cc1] = O[oi][1] * inv; }
-        if (q1 < M) { float inv = 1.f / sL[r1]; out[(long)q1 * qdim + head * hd + n0 + cc0] = O[oi][2] * inv; out[(long)q1 * qdim + head * hd + n0 + cc1] = O[oi][3] * inv; }
+        if (q0 < M) { float inv = 1.f / sL[r0]; out[(long long)q0 * qdim + head * hd + n0 + cc0] = O[oi][0] * inv; out[(long long)q0 * qdim + head * hd + n0 + cc1] = O[oi][1] * inv; }
+        if (q1 < M) { float inv = 1.f / sL[r1]; out[(long long)q1 * qdim + head * hd + n0 + cc0] = O[oi][2] * inv; out[(long long)q1 * qdim + head * hd + n0 + cc1] = O[oi][3] * inv; }
     }
 }
 
@@ -344,7 +344,7 @@ __device__ __forceinline__ void flash_tc3_core(const float* q, const __half* kc,
     float* sCorr = sL + QB3;                  // QB3
     for (int idx = tid; idx < QB3 * hd; idx += 128) {
         int qq = idx / hd, ii = idx % hd, qi = qbase + qq;
-        sQ[qq * 256 + ii] = __float2half((qi < M) ? q[(long)qi * qdim + head * hd + ii] : 0.f);
+        sQ[qq * 256 + ii] = __float2half((qi < M) ? q[(long long)qi * qdim + head * hd + ii] : 0.f);
     }
     for (int i = tid; i < QB3; i += 128) { sM[i] = -1e30f; sL[i] = 0.f; }
     float O[16][4];
@@ -356,7 +356,7 @@ __device__ __forceinline__ void flash_tc3_core(const float* q, const __half* kc,
         for (int idx = tid; idx < TKT * hd; idx += 128) {
             int kk = idx / hd, ii = idx % hd, t = t0 + kk;
             __half kv = __float2half(0.f), vv = __float2half(0.f);
-            if (t < seqmax) { kv = kc[(long)t * kvdim + kvh * hd + ii]; vv = vc[(long)t * kvdim + kvh * hd + ii]; }
+            if (t < seqmax) { kv = kc[(long long)t * kvdim + kvh * hd + ii]; vv = vc[(long long)t * kvdim + kvh * hd + ii]; }
             sKt[ii * TKT + kk] = kv;
             sV[kk * 256 + ii] = vv;
         }
@@ -417,8 +417,8 @@ __device__ __forceinline__ void flash_tc3_core(const float* q, const __half* kc,
         if (nt >= nt_all) break;
         int n0 = nt * 8, r0 = lane / 4, r1 = 8 + lane / 4, cc0 = (lane % 4) * 2, cc1 = cc0 + 1;
         int q0 = qbase + wq0 + r0, q1 = qbase + wq0 + r1;
-        if (q0 < M) { float inv = 1.f / sL[wq0 + r0]; out[(long)q0 * qdim + head * hd + n0 + cc0] = O[nt][0] * inv; out[(long)q0 * qdim + head * hd + n0 + cc1] = O[nt][1] * inv; }
-        if (q1 < M) { float inv = 1.f / sL[wq0 + r1]; out[(long)q1 * qdim + head * hd + n0 + cc0] = O[nt][2] * inv; out[(long)q1 * qdim + head * hd + n0 + cc1] = O[nt][3] * inv; }
+        if (q0 < M) { float inv = 1.f / sL[wq0 + r0]; out[(long long)q0 * qdim + head * hd + n0 + cc0] = O[nt][0] * inv; out[(long long)q0 * qdim + head * hd + n0 + cc1] = O[nt][1] * inv; }
+        if (q1 < M) { float inv = 1.f / sL[wq0 + r1]; out[(long long)q1 * qdim + head * hd + n0 + cc0] = O[nt][2] * inv; out[(long long)q1 * qdim + head * hd + n0 + cc1] = O[nt][3] * inv; }
     }
 }
 

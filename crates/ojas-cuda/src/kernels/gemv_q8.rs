@@ -50,7 +50,7 @@ extern "C" __global__ void gemv_q8(const float* x, const char* w, float* y,
     int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
-    float p = q8_row_dot(w + (long)n * (long)K, x, K, lane);
+    float p = q8_row_dot(w + (long long)n * (long long)K, x, K, lane);
     if (lane == 0) y[n] = p * scale[n];
 }
 
@@ -60,7 +60,7 @@ extern "C" __global__ void gemv_q8_accum(const float* x, const char* w, float* y
     int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
-    float p = q8_row_dot(w + (long)n * (long)K, x, K, lane);
+    float p = q8_row_dot(w + (long long)n * (long long)K, x, K, lane);
     if (lane == 0) y[n] += p * scale[n];
 }
 
@@ -70,7 +70,7 @@ extern "C" __global__ void gemv_q8_bias(const float* x, const char* w, float* y,
     int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
-    float p = q8_row_dot(w + (long)n * (long)K, x, K, lane);
+    float p = q8_row_dot(w + (long long)n * (long long)K, x, K, lane);
     if (lane == 0) y[n] = p * scale[n] + bias[n];
 }
 
@@ -86,7 +86,7 @@ extern "C" __global__ void gemv_q8_ksplit(const float* x, const char* w, float* 
     int nsg = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x;
     if (n >= N) return;
-    const char4* row = (const char4*)(w + (long)n * (long)K);
+    const char4* row = (const char4*)(w + (long long)n * (long long)K);
     const float4* xv = (const float4*)x;
     int K4 = K >> 2;
     float p = 0.0f;
@@ -107,8 +107,8 @@ extern "C" __global__ void ffn_gu_q8(const float* x, const char* wg, const char*
     int warps = blockDim.x >> 5, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
-    const char4* rg = (const char4*)(wg + (long)n * (long)K);
-    const char4* ru = (const char4*)(wu + (long)n * (long)K);
+    const char4* rg = (const char4*)(wg + (long long)n * (long long)K);
+    const char4* ru = (const char4*)(wu + (long long)n * (long long)K);
     const float4* xv = (const float4*)x;
     int K4 = K >> 2;
     float pg = 0.0f, pu = 0.0f;
@@ -137,14 +137,14 @@ extern "C" __global__ void qkv_q8(const float* x, const char* wq, const char* wk
     if (n < Nq)            { w = wq; scale = sq; bias = bq; y = yq; r = n; }
     else if (n < Nq + Nkv) { w = wk; scale = sk; bias = bk; y = yk; r = n - Nq; }
     else                   { w = wv; scale = sv; bias = bv; y = yv; r = n - Nq - Nkv; }
-    float p = q8_row_dot(w + (long)r * (long)K, x, K, lane);
+    float p = q8_row_dot(w + (long long)r * (long long)K, x, K, lane);
     if (lane == 0) y[r] = p * scale[r] + (bias ? bias[r] : 0.0f);
 }
 
 // Embedding gather straight out of Q8 storage — no dequantised copy of the table.
 extern "C" __global__ void embed_q8(const char* table, const float* scale, float* out,
                                     int token, int D) {
-    const char* row = table + (long)token * (long)D;
+    const char* row = table + (long long)token * (long long)D;
     float s = scale[token];
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < D; i += gridDim.x * blockDim.x) {
         out[i] = (float)row[i] * s;
@@ -180,7 +180,7 @@ __device__ __forceinline__ float q80_row_dp4a(const unsigned char* row, const si
     int sub = lane & 3;              // which 8 of the block's 32 values
     float acc = 0.0f;
     for (int blk = lane >> 2; blk < nblk; blk += 8) {
-        const unsigned char* b = row + (long)blk * 34;
+        const unsigned char* b = row + (long long)blk * 34;
         float dw = __half2float(*(const __half*)b);
         const unsigned char* wq = b + 2 + sub * 8;
         const int* xq = (const int*)(q8 + blk * 32 + sub * 8);
@@ -197,7 +197,7 @@ extern "C" __global__ void gemv_q80_dp4a(const unsigned char* w, const signed ch
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
     int nblk = K >> 5;
-    float acc = q80_row_dp4a(w + (long)n * (long)nblk * 34, q8, d8, nblk, lane);
+    float acc = q80_row_dp4a(w + (long long)n * (long long)nblk * 34, q8, d8, nblk, lane);
     if (lane == 0) y[n] = acc;
 }
 
@@ -209,7 +209,7 @@ extern "C" __global__ void gemv_q80_dp4a_bias(const unsigned char* w, const sign
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
     int nblk = K >> 5;
-    float acc = q80_row_dp4a(w + (long)n * (long)nblk * 34, q8, d8, nblk, lane);
+    float acc = q80_row_dp4a(w + (long long)n * (long long)nblk * 34, q8, d8, nblk, lane);
     if (lane == 0) y[n] = acc + bias[n];
 }
 
@@ -220,7 +220,7 @@ extern "C" __global__ void gemv_q80_dp4a_accum(const unsigned char* w, const sig
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
     int nblk = K >> 5;
-    float acc = q80_row_dp4a(w + (long)n * (long)nblk * 34, q8, d8, nblk, lane);
+    float acc = q80_row_dp4a(w + (long long)n * (long long)nblk * 34, q8, d8, nblk, lane);
     if (lane == 0) y[n] += acc;
 }
 
@@ -235,12 +235,12 @@ extern "C" __global__ void qkv_q80_dp4a(const unsigned char* wq_, const unsigned
     int total = Nq + 2 * Nkv;
     if (n >= total) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
+    long long rowbytes = (long long)nblk * 34;
     const unsigned char* w; float* out; int row; int boff;
     if (n < Nq)              { w = wq_; out = q; row = n;             boff = 0; }
     else if (n < Nq + Nkv)   { w = wk_; out = k; row = n - Nq;        boff = Nq; }
     else                     { w = wv_; out = v; row = n - Nq - Nkv;  boff = Nq + Nkv; }
-    float acc = q80_row_dp4a(w + (long)row * rowbytes, q8, d8, nblk, lane);
+    float acc = q80_row_dp4a(w + (long long)row * rowbytes, q8, d8, nblk, lane);
     if (lane == 0) out[row] = bias ? acc + bias[boff + row] : acc;
 }
 
@@ -253,9 +253,9 @@ extern "C" __global__ void ffn_gu_q80_dp4a(const unsigned char* wg, const unsign
     int n = blockIdx.x * warps + warp;
     if (n >= N) return;
     int nblk = K >> 5;
-    long rowbytes = (long)nblk * 34;
-    float g = q80_row_dp4a(wg + (long)n * rowbytes, q8, d8, nblk, lane);
-    float u = q80_row_dp4a(wu + (long)n * rowbytes, q8, d8, nblk, lane);
+    long long rowbytes = (long long)nblk * 34;
+    float g = q80_row_dp4a(wg + (long long)n * rowbytes, q8, d8, nblk, lane);
+    float u = q80_row_dp4a(wu + (long long)n * rowbytes, q8, d8, nblk, lane);
     if (lane == 0) out[n] = ffn_act(g, act) * u;
 }
 
@@ -267,10 +267,10 @@ extern "C" __global__ void ffn_gu_q80_dp4a(const unsigned char* wg, const unsign
 extern "C" __global__ void embed_q80_g(const unsigned char* table, float* out,
                                        const int* ctl, int d) {
     int nblk = d >> 5;
-    const unsigned char* row = table + (long)ctl[0] * (long)nblk * 34;
+    const unsigned char* row = table + (long long)ctl[0] * (long long)nblk * 34;
     for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nblk;
          blk += gridDim.x * blockDim.x) {
-        const unsigned char* b = row + (long)blk * 34;
+        const unsigned char* b = row + (long long)blk * 34;
         float dw = __half2float(*(const __half*)b);
         const signed char* q = (const signed char*)(b + 2);
         #pragma unroll
@@ -280,10 +280,10 @@ extern "C" __global__ void embed_q80_g(const unsigned char* table, float* out,
 
 extern "C" __global__ void embed_q80(const unsigned char* table, float* out, int token, int d) {
     int nblk = d >> 5;
-    const unsigned char* row = table + (long)token * (long)nblk * 34;
+    const unsigned char* row = table + (long long)token * (long long)nblk * 34;
     for (int blk = blockIdx.x * blockDim.x + threadIdx.x; blk < nblk;
          blk += gridDim.x * blockDim.x) {
-        const unsigned char* b = row + (long)blk * 34;
+        const unsigned char* b = row + (long long)blk * 34;
         float dw = __half2float(*(const __half*)b);
         const signed char* q = (const signed char*)(b + 2);
         #pragma unroll

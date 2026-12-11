@@ -556,6 +556,25 @@ fn fuse_producer_act(g: &mut Graph) -> usize {
             continue;
         }
         let out = g.nodes[ui].outputs[0];
+        // a reshape between them moves no value: the activation can run before it (`fuse_linear`
+        // leaves a Gemm's output in a View). The View then gives the activated values, as `out`.
+        if matches!(g.nodes[pi].op, Op::View) {
+            let v = g.nodes[pi].inputs[0];
+            let Some(&gi) = prod.get(&v) else { continue };
+            if dead[gi] || uses[v] != 1 {
+                continue;
+            }
+            if let Op::Conv { act, .. } | Op::Gemm { act, .. } = &mut g.nodes[gi].op {
+                if act.is_none() {
+                    *act = Some(u);
+                    g.nodes[pi].outputs[0] = out;
+                    g.tensors[out].alias_of = Some(g.storage_root(v));
+                    dead[ui] = true;
+                    hits += 1;
+                }
+            }
+            continue;
+        }
         match &mut g.nodes[pi].op {
             Op::Conv { act, .. } | Op::Gemm { act, .. } if act.is_none() => {
                 *act = Some(u);
@@ -691,6 +710,32 @@ mod tests {
             ref other => panic!("expected fused conv+silu, got {other:?}"),
         }
         assert_eq!(g.nodes[0].outputs[0], m);
+    }
+
+    #[test]
+    fn an_activation_after_a_reshape_joins_the_gemm_before_it() {
+        let mut g = Graph::default();
+        let x = g.add_tensor("x", vec![1, 4], TensorKind::Input);
+        g.inputs.push(x);
+        let w = g.add_weight("w", vec![6, 4], vec![1.0; 24]);
+        let c = value(&mut g, "c", &[1, 6]);
+        g.nodes.push(Node {
+            name: "gemm".into(),
+            op: Op::Gemm { trans_b: true, act: None },
+            inputs: vec![x, w],
+            outputs: vec![c],
+        });
+        let v = value(&mut g, "v", &[1, 2, 3]);
+        g.tensors[v].alias_of = Some(c);
+        g.nodes.push(Node { name: "view".into(), op: Op::View, inputs: vec![c], outputs: vec![v] });
+        let r = value(&mut g, "r", &[1, 2, 3]);
+        g.nodes.push(Node { name: "relu".into(), op: Op::Unary(UnaryOp::Relu), inputs: vec![v], outputs: vec![r] });
+        g.outputs.push(r);
+        let stats = optimize(&mut g);
+        assert_eq!(stats.act_fusions, 1);
+        assert_eq!(g.nodes.len(), 2, "gemm and view remain: {:?}", g.nodes);
+        assert!(matches!(g.nodes[0].op, Op::Gemm { act: Some(UnaryOp::Relu), .. }));
+        assert_eq!((g.nodes[1].outputs[0], g.storage_root(r)), (r, c));
     }
 
     #[test]

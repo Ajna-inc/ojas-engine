@@ -14,6 +14,7 @@ use anyhow::{ensure, Result};
 
 use crate::exec_gpu::{ArenaOf, GpuExecutor};
 use crate::gpu::GpuDev;
+use crate::geom::person_roi;
 use crate::gpu_pre::{frame_thumbs, DevFrame, Placement, Roi, Thumb, ThumbSpec};
 use crate::model::{head, head_outputs, Output, TensorHead, TensorSpec};
 use crate::pipeline::{run_stage, upload_rgb, BucketsOf, HostRgb, RgbFrame};
@@ -159,7 +160,9 @@ pub(crate) fn box_roi(dev: &[DevFrame], frame: usize, bbox: &Detection) -> Optio
 /// `crate::detr::decode`, shared with the CPU path.
 pub struct DetrHead<G: GpuDev> {
     pub(crate) plans: BucketsOf<G>,
+    /// the input's width and height (a DETR export may be non-square)
     pub(crate) target: usize,
+    pub(crate) height: usize,
     pub(crate) nc: usize,
     queries: usize,
     /// output indices of (logits, boxes)
@@ -174,19 +177,18 @@ impl<G: GpuDev> DetrHead<G> {
     pub(crate) fn of_buckets(path: &str, plans: BucketsOf<G>) -> Result<Self> {
         let exec = plans.largest();
         let st = exec.input().1;
-        ensure!(st.h == st.w, "{path}: DETR input must be square");
         ensure!(exec.output_shapes().len() == 2, "{path}: a DETR export has two outputs (logits, boxes), this one has {}", exec.output_shapes().len());
         let (s0, s1) = (exec.output_shape(0).to_vec(), exec.output_shape(1).to_vec());
         let outs = if s1.len() == 3 && s1[2] == 4 { (0, 1) } else { (1, 0) };
         let (ls, bs) = (exec.output_shape(outs.0).to_vec(), exec.output_shape(outs.1).to_vec());
         ensure!(ls.len() == 3 && bs.len() == 3 && bs[2] == 4 && ls[1] == bs[1], "{path}: outputs {s0:?} {s1:?} are not logits [N,Q,C] + boxes [N,Q,4]");
-        Ok(DetrHead { target: st.w, nc: ls[2], queries: ls[1], outs, plans })
+        Ok(DetrHead { target: st.w, height: st.h, nc: ls[2], queries: ls[1], outs, plans })
     }
 
     /// Detections per ROI (frame pixels, clipped to the ROI), the query's top class among
     /// `cfg.classes`, score ≥ `cfg.conf`, best first, at most `cfg.max_det` per ROI.
     pub(crate) fn detect(&mut self, dev: &[DevFrame], rois: &[Roi], cfg: &DecodeCfg) -> Result<Vec<Vec<Detection>>> {
-        let place = Placement::Stretch { height: self.target, width: self.target, norm: OcrNorm::Unit, bgr: false };
+        let place = Placement::Stretch { height: self.height, width: self.target, norm: OcrNorm::Unit, bgr: false };
         let (q, c) = (self.queries, self.nc);
         let mut all = Vec::with_capacity(rois.len());
         let mut at = 0;
@@ -274,6 +276,22 @@ impl<G: GpuDev> PersonPipelineOf<G> {
     pub fn load(models: PersonModels, batches: &PersonBatches, ordinal: usize, arena: Option<&Arc<ArenaOf<G>>>, cfg: PersonCfg) -> Result<Self> {
         let own = ArenaOf::<G>::new();
         let arena = arena.unwrap_or(&own);
+        PersonPlans::new(models, batches, ordinal, arena)?.build(cfg)
+    }
+}
+
+/// The planned, not yet run, executors of a person pipeline. Whoever shares an arena with
+/// other models plans all of them first: the first forward allocates the arena.
+pub(crate) struct PersonPlans<'a, G: GpuDev> {
+    models: PersonModels<'a>,
+    detector: Option<Vec<GpuExecutor<G>>>,
+    reid: Option<Vec<GpuExecutor<G>>>,
+    pose: Option<Vec<GpuExecutor<G>>>,
+    clip: Option<Vec<GpuExecutor<G>>>,
+}
+
+impl<'a, G: GpuDev> PersonPlans<'a, G> {
+    pub(crate) fn new(models: PersonModels<'a>, batches: &PersonBatches, ordinal: usize, arena: &Arc<ArenaOf<G>>) -> Result<Self> {
         // plan everything first (the arena is sized to the largest member and allocated on the
         // first run), then time the buckets
         let (os, rs) = (osnet_spec(), rtmpose_spec());
@@ -281,6 +299,12 @@ impl<G: GpuDev> PersonPipelineOf<G> {
         let r_plans = models.reid.map(|p| plan_execs(p, &batches.reid, Some((os.width, os.height)), ordinal, arena)).transpose()?;
         let p_plans = models.pose.map(|p| plan_execs(p, &batches.pose, Some((rs.width, rs.height)), ordinal, arena)).transpose()?;
         let c_plans = models.clip.map(|p| plan_execs(p, &batches.clip, Some((siglip_spec().width, siglip_spec().height)), ordinal, arena)).transpose()?;
+        Ok(PersonPlans { models, detector: d_plans, reid: r_plans, pose: p_plans, clip: c_plans })
+    }
+
+    pub(crate) fn build(self, cfg: PersonCfg) -> Result<PersonPipelineOf<G>> {
+        let PersonPlans { models, detector: d_plans, reid: r_plans, pose: p_plans, clip: c_plans } = self;
+        let (os, rs) = (osnet_spec(), rtmpose_spec());
         let detector = d_plans.map(|pl| DetrHead::new(models.detector.unwrap(), pl)).transpose()?;
         let reid = r_plans.map(|pl| Lane::new(models.reid.unwrap(), os, pl)).transpose()?;
         let pose = p_plans.map(|pl| Lane::new(models.pose.unwrap(), rs, pl)).transpose()?;
@@ -288,10 +312,12 @@ impl<G: GpuDev> PersonPipelineOf<G> {
         ensure!(detector.is_some() || reid.is_some() || pose.is_some() || clip.is_some(), "person pipeline: no models");
         Ok(PersonPipelineOf { detector, reid, pose, clip, frames: None, thumbs: None, cfg, times: PersonTimes::default() })
     }
+}
 
+impl<G: GpuDev> PersonPipelineOf<G> {
     /// Persons in each device frame (needs a detector).
     pub fn detect_device(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
-        let rois: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f)).collect();
+        let rois: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f.w, f.h)).collect();
         self.detect_device_in(dev, &rois)
     }
 
@@ -323,7 +349,9 @@ impl<G: GpuDev> PersonPipelineOf<G> {
     /// small for (or that is not loaded) stays `None`.
     pub fn lanes_device(&mut self, dev: &[DevFrame], reqs: &[PersonReq]) -> Result<Vec<PersonOut>> {
         let mut out = vec![PersonOut::default(); reqs.len()];
-        let roi_of = |r: &PersonReq| box_roi(dev, r.frame, &r.bbox);
+        let t = &mut self.times;
+        (t.reid, t.pose, t.clip, t.reid_crops, t.pose_crops, t.clip_crops) = (0.0, 0.0, 0.0, 0, 0, 0);
+        let roi_of = |r: &PersonReq| person_roi(&r.bbox, r.frame, dev[r.frame].w, dev[r.frame].h);
         // reid
         if let Some(lane) = self.reid.as_mut() {
             let t = std::time::Instant::now();
@@ -382,7 +410,7 @@ impl<G: GpuDev> PersonPipelineOf<G> {
         Ok(dets.into_iter().map(|ds| { let n = ds.len(); (ds, it.by_ref().take(n).collect()) }).collect())
     }
 
-    fn gpu(&self) -> Result<&G> {
+    pub(crate) fn gpu(&self) -> Result<&G> {
         [self.detector.as_ref().map(|d| d.plans.largest().gpu()), self.reid.as_ref().map(|l| l.plans.largest().gpu()), self.pose.as_ref().map(|l| l.plans.largest().gpu()), self.clip.as_ref().map(|l| l.plans.largest().gpu())]
             .into_iter()
             .flatten()

@@ -69,19 +69,19 @@ extern "C" __global__ void moe_gu_iq4xs(const float* x, const unsigned char* wg,
     int out_row = blockIdx.x * warps + warp;
     if (out_row >= N) return;
     int nblk = K >> 8;                       // 256 values per IQ4_XS block
-    long rowbytes = (long)nblk * 136;
-    long row = (long)idx[j] * (long)N + (long)out_row;
+    long long rowbytes = (long long)nblk * 136;
+    long long row = (long long)idx[j] * (long long)N + (long long)out_row;
     const unsigned char* gr = wg + row * rowbytes;
     const unsigned char* ur = wu + row * rowbytes;
     float gs = 0.0f, us = 0.0f;
     for (int blk = lane; blk < nblk; blk += 32) {
         const float* xb = x + blk * 256;
-        gs += iq4xs_block_dot(gr + (long)blk * 136, xb);
-        us += iq4xs_block_dot(ur + (long)blk * 136, xb);
+        gs += iq4xs_block_dot(gr + (long long)blk * 136, xb);
+        us += iq4xs_block_dot(ur + (long long)blk * 136, xb);
     }
     gs = warp_sum(gs);
     us = warp_sum(us);
-    if (lane == 0) act[(long)j * (long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
+    if (lane == 0) act[(long long)j * (long long)N + out_row] = (gs / (1.0f + __expf(-gs))) * us;
 }
 
 // x[n] += Σ_j wgt[j] · down(expert idx[j])[n], down stored IQ4_NL.
@@ -92,14 +92,14 @@ extern "C" __global__ void moe_down_iq4nl(const float* act, const unsigned char*
     int out_row = blockIdx.x * warps + warp;
     if (out_row >= N) return;
     int nblk = K >> 5;                       // 32 values per IQ4_NL block
-    long rowbytes = (long)nblk * 18;
+    long long rowbytes = (long long)nblk * 18;
     float res = 0.0f;
     for (int j = 0; j < KSEL; j++) {
-        const float* xr = act + (long)j * (long)K;
-        long row = (long)idx[j] * (long)N + (long)out_row;
+        const float* xr = act + (long long)j * (long long)K;
+        long long row = (long long)idx[j] * (long long)N + (long long)out_row;
         const unsigned char* wr = wd + row * rowbytes;
         float acc = 0.0f;
-        for (int blk = lane; blk < nblk; blk += 32) acc += iq4nl_block_dot(wr + (long)blk * 18, xr + blk * 32);
+        for (int blk = lane; blk < nblk; blk += 32) acc += iq4nl_block_dot(wr + (long long)blk * 18, xr + blk * 32);
         acc = warp_sum(acc);
         if (lane == 0) res += wgt[j] * acc;
     }
@@ -156,8 +156,8 @@ __device__ __forceinline__ float iq3s_group(const unsigned char* blk, unsigned i
         _Pragma("unroll")                                                                      \
         for (unsigned int z = 0; z < 32u; ++z) xv[z] = x[b * 256u + g * 32u + z];              \
         for (unsigned int r = 0; r < 4u && row0 + r < (unsigned int)N; ++r) {                  \
-            const unsigned char* gb = (GBASE) + (long)(row0 + r) * rb + (long)b * 110;         \
-            const unsigned char* ub = (UBASE) + (long)(row0 + r) * rb + (long)b * 110;         \
+            const unsigned char* gb = (GBASE) + (long long)(row0 + r) * rb + (long long)b * 110;         \
+            const unsigned char* ub = (UBASE) + (long long)(row0 + r) * rb + (long long)b * 110;         \
             gs[r] += __half2float(*(const __half*)gb) * iq3s_group(gb, g, xv);                 \
             us[r] += __half2float(*(const __half*)ub) * iq3s_group(ub, g, xv);                 \
         }                                                                                      \
@@ -165,7 +165,7 @@ __device__ __forceinline__ float iq3s_group(const unsigned char* blk, unsigned i
     for (unsigned int r = 0; r < 4u; ++r) { gs[r] = warp_sum(gs[r]); us[r] = warp_sum(us[r]); }\
     if (lane == 0) {                                                                           \
         for (unsigned int r = 0; r < 4u && row0 + r < (unsigned int)N; ++r)                    \
-            act[(long)j * (long)N + row0 + r] =                                                \
+            act[(long long)j * (long long)N + row0 + r] =                                                \
                 (gs[r] / (1.0f + __expf(-gs[r]))) * us[r];                                     \
     }
 
@@ -175,7 +175,7 @@ extern "C" __global__ void moe_gu_iq3s(const float* x, const unsigned char* wg,
                                        const unsigned int* idx, int K, int N) {
     unsigned int j = blockIdx.y, e = idx[j];
     unsigned int nb_ = (unsigned int)K / 256u;
-    long eoff = (long)e * (long)N * (long)(nb_ * 110u);
+    long long eoff = (long long)e * (long long)N * (long long)(nb_ * 110u);
     IQ3S_GU_ROWS(wg + eoff, wu + eoff)
 }
 
@@ -186,7 +186,7 @@ extern "C" __global__ void moe_gu_iq3s_slots(const float* x, const unsigned char
                                              const unsigned int* off_g, const unsigned int* off_u,
                                              int K, int N) {
     unsigned int j = blockIdx.y;
-    IQ3S_GU_ROWS(arena_g + (long)off_g[j], arena_u + (long)off_u[j])
+    IQ3S_GU_ROWS(arena_g + (long long)off_g[j], arena_u + (long long)off_u[j])
 }
 "#;
 

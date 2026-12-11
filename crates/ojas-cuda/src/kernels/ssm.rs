@@ -45,18 +45,18 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
                                           int conv_ch, int slot_floats, float eps) {
     const unsigned* seg = segs + 4 * blockIdx.z;
     const int M = (int)(seg[1] - seg[0]), r0 = (int)seg[3];
-    state += (long)seg[2] * slot_floats;
-    qkv += (long)r0 * conv_ch;
-    gate += (long)r0 * H_v;
-    beta += (long)r0 * H_v;
-    out += (long)r0 * H_v * S;
+    state += (long long)seg[2] * slot_floats;
+    qkv += (long long)r0 * conv_ch;
+    gate += (long long)r0 * H_v;
+    beta += (long long)r0 * H_v;
+    out += (long long)r0 * H_v * S;
     int h = blockIdx.y;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int col0 = (blockIdx.x * 4 + warp) * 4;
     if (col0 >= S) return;
     int hk = h % H_k;
     float scale = rsqrtf((float)S);
-    float* sb = state + (long)(h * S + col0) * S;
+    float* sb = state + (long long)(h * S + col0) * S;
     float ls[4][4];
     #pragma unroll
     for (int c = 0; c < 4; c++)
@@ -64,14 +64,14 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
         for (int j = 0; j < 4; j++) ls[c][j] = sb[c * S + j * 32 + lane];   // coalesced state layout
     const float* vcol = qkv + 2 * H_k * S + h * S + col0;
     auto fetch = [&](int t, float* qv, float* kv, float4* v4, float* g, float* b) {
-        const float* row = qkv + (long)t * conv_ch;
+        const float* row = qkv + (long long)t * conv_ch;
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             int is = j * 32 + lane;
             qv[j] = row[hk * S + is];
             kv[j] = row[H_k * S + hk * S + is];
         }
-        *v4 = *(const float4*)(vcol + (long)t * conv_ch);
+        *v4 = *(const float4*)(vcol + (long long)t * conv_ch);
         *g = gate[t * H_v + h];
         *b = beta[t * H_v + h];
     };
@@ -109,7 +109,7 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
         }
         #pragma unroll
         for (int c = 0; c < 4; c++) y[c] = warp_all_sum(y[c]) * qn;
-        if (lane == 0) *(float4*)(out + (long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
+        if (lane == 0) *(float4*)(out + (long long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
         if (t + 1 < M) {
             #pragma unroll
             for (int j = 0; j < 4; j++) { qv[j] = nq[j]; kv[j] = nk[j]; }
@@ -130,20 +130,20 @@ extern "C" __global__ void conv1d_prefill(float* qkv, float* cstate, const float
     const unsigned* segs, int n_ch, int K, int slot_floats) {
     const unsigned* seg = segs + 4 * blockIdx.y;
     const int M = (int)(seg[1] - seg[0]);
-    qkv += (long)seg[3] * n_ch;
-    cstate += (long)seg[2] * slot_floats;
+    qkv += (long long)seg[3] * n_ch;
+    cstate += (long long)seg[2] * slot_floats;
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n_ch) return;
     float ring[8];
     for (int j = 0; j < K - 1; j++) ring[j] = cstate[j * n_ch + c];
     float wl = cw[c * K + (K - 1)];
     for (int t = 0; t < M; t++) {
-        float xin = qkv[(long)t * n_ch + c];
+        float xin = qkv[(long long)t * n_ch + c];
         float acc = wl * xin;
         for (int j = 0; j < K - 1; j++) acc += cw[c * K + j] * ring[j];
         for (int j = 0; j + 2 < K; j++) ring[j] = ring[j + 1];
         ring[K - 2] = xin;
-        qkv[(long)t * n_ch + c] = acc / (1.0f + expf(-acc));
+        qkv[(long long)t * n_ch + c] = acc / (1.0f + expf(-acc));
     }
     for (int j = 0; j < K - 1; j++) cstate[j * n_ch + c] = ring[j];
 }
@@ -156,7 +156,7 @@ extern "C" __global__ void deltanet_prenorm(float* qkv, float* qkdot, int Hk, in
     int warpid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
     int t = warpid / Hk, hk = warpid % Hk;
     if (t >= M) return;
-    float* row = qkv + (long)t * conv_ch;
+    float* row = qkv + (long long)t * conv_ch;
     float sc = rsqrtf((float)S);
     float qv[4], kv[4], sq = 0.f, s2 = 0.f;
     #pragma unroll
@@ -197,14 +197,14 @@ extern "C" __global__ void deltanet_scan(float* state, const float* qkv, const f
     float ls[DCOLS][4];
     #pragma unroll
     for (int c = 0; c < DCOLS; c++) {
-        float* sb = state + (long)(h * S + col0 + c) * S;
+        float* sb = state + (long long)(h * S + col0 + c) * S;
         #pragma unroll
         for (int j = 0; j < 4; j++) ls[c][j] = sb[j * 32 + lane];
     }
     // Fused y (qk=q̂·k̂ precomputed, column-independent): y = q̂ᵀS_decayed + qk·d, so sk[c]
     // and yp[c] reduce together and y needs no post-update reduction: one pass.
     #define LOAD_TOK(tt, QV, KV, VC, GR, BT, QK) do { \
-        const float* row = qkv + (long)(tt) * conv_ch; \
+        const float* row = qkv + (long long)(tt) * conv_ch; \
         _Pragma("unroll") for (int j = 0; j < 4; j++) { int is = j * 32 + lane; QV[j] = row[hk * S + is]; KV[j] = row[Hk * S + hk * S + is]; } \
         _Pragma("unroll") for (int c = 0; c < DCOLS; c++) VC[c] = row[2 * Hk * S + h * S + col0 + c]; \
         GR = gate[(tt) * Hv + h]; BT = beta[(tt) * Hv + h]; QK = qkdot[(tt) * Hk + hk]; \
@@ -224,7 +224,7 @@ extern "C" __global__ void deltanet_scan(float* state, const float* qkv, const f
             for (int c = 0; c < DCOLS; c++) { sk[c] += __shfl_xor_sync(0xffffffffu, sk[c], o); yp[c] += __shfl_xor_sync(0xffffffffu, yp[c], o); }
         if (lane == 0) {
             #pragma unroll
-            for (int c = 0; c < DCOLS; c++) { float d = (vc[c] - sk[c]) * bt; out[(long)t * (Hv * S) + h * S + col0 + c] = yp[c] + qk * d; }
+            for (int c = 0; c < DCOLS; c++) { float d = (vc[c] - sk[c]) * bt; out[(long long)t * (Hv * S) + h * S + col0 + c] = yp[c] + qk * d; }
         }
         #pragma unroll
         for (int c = 0; c < DCOLS; c++) { float d = (vc[c] - sk[c]) * bt; _Pragma("unroll") for (int j = 0; j < 4; j++) ls[c][j] += kv[j] * d; }
@@ -237,7 +237,7 @@ extern "C" __global__ void deltanet_scan(float* state, const float* qkv, const f
     #undef LOAD_TOK
     #pragma unroll
     for (int c = 0; c < DCOLS; c++) {
-        float* sb = state + (long)(h * S + col0 + c) * S;
+        float* sb = state + (long long)(h * S + col0 + c) * S;
         #pragma unroll
         for (int j = 0; j < 4; j++) sb[j * 32 + lane] = ls[c][j];
     }

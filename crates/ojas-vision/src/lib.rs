@@ -35,6 +35,9 @@ pub mod pipeline;
 pub mod person;
 pub mod person_gate;
 pub mod image_text;
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
+pub mod joined;
+pub mod geom;
 pub mod import;
 pub mod ir;
 pub mod model;
@@ -42,6 +45,9 @@ pub mod passes;
 pub mod plate_ocr;
 pub mod pre;
 pub mod track_gate;
+#[cfg(any(feature = "cuda", feature = "vulkan", test))]
+#[cfg_attr(not(any(feature = "cuda", feature = "vulkan")), allow(dead_code))]
+mod tune;
 pub mod yolo;
 
 use std::collections::HashMap;
@@ -260,7 +266,8 @@ impl Runtime {
 #[cfg(feature = "cuda")]
 fn probe_gpus() -> Result<Vec<GpuInfo>> {
     let n = ojas_cuda::CudaGpu::device_count()?;
-    let nvdec = ojas_cuda::nvdec::available();
+    // libnvcuvid needs libcuda, which Ojas's own driver must not load
+    let nvdec = !ojas_cuda::CudaGpu::uses_own_driver() && ojas_cuda::nvdec::available();
     let mut out = vec![];
     for ordinal in 0..n {
         let mut g = ojas_cuda::CudaGpu::new(ordinal)?;
@@ -318,7 +325,9 @@ pub struct Detector {
     graph: ir::Graph,
     exec: exec_cpu::CpuExecutor,
     cfg: DetectorCfg,
+    /// the input's width (its side when square) and height; only a DETR head may be non-square
     input_target: usize,
+    input_height: usize,
     nc: usize,
     anchors: usize,
     layout: yolo::HeadLayout,
@@ -360,10 +369,10 @@ impl Detector {
         ensure!(graph.inputs.len() == 1, "detector: expected one input, got {}", graph.inputs.len());
         let ishape = graph.shape(graph.inputs[0]).to_vec();
         ensure!(
-            ishape.len() == 4 && ishape[0] == 1 && ishape[1] == 3 && ishape[2] == ishape[3],
-            "detector: unsupported input shape {ishape:?} (want [1,3,S,S])"
+            ishape.len() == 4 && ishape[0] == 1 && ishape[1] == 3 && (ishape[2] == ishape[3] || graph.outputs.len() == 2),
+            "detector: unsupported input shape {ishape:?} (want [1,3,S,S]; a DETR export may be [1,3,H,W])"
         );
-        let input_target = ishape[2];
+        let (input_target, input_height) = (ishape[3], ishape[2]);
         // One output: a dense head. Anchors are the (much) larger dim: [1,4+nc,A]
         // Ultralytics vs [1,A,5+nc] YOLOX decode-in-inference (obj·cls scoring).
         // Two outputs: a DETR head, logits [1,Q,C] + boxes [1,Q,4] in either order.
@@ -406,14 +415,14 @@ impl Detector {
             ms = t0.elapsed().as_secs_f64() * 1e3,
             "detector loaded"
         );
-        let input_buf = vec![0.0f32; 3 * input_target * input_target];
+        let input_buf = vec![0.0f32; 3 * input_target * input_height];
         let class_names = load_class_names(path, nc)?;
         #[cfg(any(feature = "cuda", feature = "vulkan"))]
         let gpu = match (device, layout) {
             (Device::Cuda(_) | Device::Vulkan(_), yolo::HeadLayout::ChannelsFirst | yolo::HeadLayout::Detr) => {
                 let g = gpu_models::AnyGpuDetector::load(&model, &cfg, device).with_context(|| format!("{path} on {device:?}"))?;
                 if let Some(g) = &g {
-                    ensure!(g.input_size() == input_target && g.classes() == nc, "detector: GPU plan disagrees with the CPU graph");
+                    ensure!(g.input_size() == input_target && g.input_height() == input_height && g.classes() == nc, "detector: GPU plan disagrees with the CPU graph");
                 }
                 g
             }
@@ -430,6 +439,7 @@ impl Detector {
             exec,
             cfg,
             input_target,
+            input_height,
             nc,
             anchors,
             layout,
@@ -467,8 +477,14 @@ impl Detector {
         self.class_names.as_deref()
     }
 
+    /// The input's width (its side when square).
     pub fn input_size(&self) -> usize {
         self.input_target
+    }
+
+    /// The input's (height, width).
+    pub fn input_hw(&self) -> (usize, usize) {
+        (self.input_height, self.input_target)
     }
 
     /// Detect on each frame. Boxes come back in frame pixels, clipped.
@@ -497,7 +513,7 @@ impl Detector {
                 yolo::HeadLayout::ChannelsFirst => Some(pre::letterbox_rgb8_into(rgb, w, h, s, &mut self.input_buf)),
                 yolo::HeadLayout::AnchorsFirstObj => Some(pre::letterbox_yolox_bgr_into(rgb, w, h, s, &mut self.input_buf)),
                 yolo::HeadLayout::Detr => {
-                    pre::stretch_into(rgb, w, h, s, s, pre::OcrNorm::Unit, false, &mut self.input_buf);
+                    pre::stretch_into(rgb, w, h, self.input_height, s, pre::OcrNorm::Unit, false, &mut self.input_buf);
                     None
                 }
             };
@@ -521,6 +537,15 @@ impl Detector {
         Ok(out)
     }
 
+    /// Detect on frames that are already in the GPU's memory, such as a video decoder's, with
+    /// no copy to the host and back. GPU detectors only; the frames must be of the same
+    /// device and stay valid until this returns. Dense and DETR heads alike.
+    #[cfg(any(feature = "cuda", feature = "vulkan"))]
+    pub fn run_device(&mut self, frames: &[gpu_pre::DevFrame]) -> Result<Vec<Vec<Detection>>> {
+        let g = self.gpu.as_mut().context("this detector runs on the CPU: it has no device frames")?;
+        g.run_device(frames)
+    }
+
     /// Median wall time per forward at batch 1 (letterbox excluded).
     pub fn bench(&mut self, iters: u32) -> Result<std::time::Duration> {
         Ok(self.bench_detailed(iters, false)?.median)
@@ -535,7 +560,7 @@ impl Detector {
             let d = std::time::Duration::from_secs_f64(ms / 1e3);
             return Ok(BenchResult { median: d, min: d, per_op: vec![] });
         }
-        let input = vec![0.5f32; 3 * self.input_target * self.input_target];
+        let input = vec![0.5f32; 3 * self.input_target * self.input_height];
         for _ in 0..3 {
             self.exec.run(&self.graph, &[&input])?; // warmup
         }

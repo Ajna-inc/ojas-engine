@@ -34,22 +34,9 @@ pub struct DevFrame {
     pub fmt: PixFmt,
 }
 
-/// A rectangle of one frame (pixels, clipped by the caller).
-#[derive(Debug, Clone, Copy)]
-pub struct Roi {
-    pub frame: usize,
-    pub x0: usize,
-    pub y0: usize,
-    pub w: usize,
-    pub h: usize,
-}
+pub use crate::geom::Roi;
 
 impl Roi {
-    /// All of frame `frame`.
-    pub fn whole(frame: usize, f: &DevFrame) -> Roi {
-        Roi { frame, x0: 0, y0: 0, w: f.w, h: f.h }
-    }
-
     /// Detections in this region's pixels (what a detector run on the region
     /// returns once its letterbox is undone) to frame pixels.
     pub fn to_frame(&self, dets: &mut [Detection]) {
@@ -254,7 +241,7 @@ pub fn thumbs<G: GpuDev>(g: &G, frames: &[DevFrame], rois: &[Roi], spec: ThumbSp
 /// One whole-frame thumbnail per frame, or none when `spec` is `None` (the default).
 pub fn frame_thumbs<G: GpuDev>(g: &G, frames: &[DevFrame], spec: Option<ThumbSpec>, scratch: &mut Option<G::Buf>) -> Result<Vec<Thumb>> {
     let Some(spec) = spec else { return Ok(vec![]) };
-    let whole: Vec<Roi> = frames.iter().enumerate().map(|(i, f)| Roi::whole(i, f)).collect();
+    let whole: Vec<Roi> = frames.iter().enumerate().map(|(i, f)| Roi::whole(i, f.w, f.h)).collect();
     thumbs(g, frames, &whole, spec, scratch)
 }
 
@@ -390,7 +377,7 @@ mod tests {
         ];
         for (f, bytes, host) in frames {
             // whole frame, an odd-origin crop, and a crop smaller than the thumbnail (copied 1:1)
-            let rois = [Roi::whole(0, &f), Roi { frame: 0, x0: 7, y0: 3, w: 41, h: 21 }, Roi { frame: 0, x0: 50, y0: 30, w: 9, h: 5 }];
+            let rois = [Roi::whole(0, f.w, f.h), Roi { frame: 0, x0: 7, y0: 3, w: 41, h: 21 }, Roi { frame: 0, x0: 50, y0: 30, w: 9, h: 5 }];
             for spec in [ThumbSpec { width: 16, height: 16, keep_aspect: true }, ThumbSpec { width: 24, height: 10, keep_aspect: false }] {
                 let (d, geoms, (tw, th)) = thumb_descriptors(&[f], &rois, spec).unwrap();
                 assert!(tw <= spec.width && th <= spec.height);
@@ -425,7 +412,7 @@ mod tests {
     fn whole_frame_roi_is_the_frame_letterbox() {
         let f = DevFrame { ptr: 0x1_2345_6780, pitch: 1920 * 3, w: 1920, h: 1080, fmt: PixFmt::Rgb8 };
         let place = Placement::Letterbox { target: 640 };
-        let (d, lbs) = descriptors(&[f], &[Roi::whole(0, &f)], place).unwrap();
+        let (d, lbs) = descriptors(&[f], &[Roi::whole(0, f.w, f.h)], place).unwrap();
         let (lb, nw, nh) = letterbox_geom(1920, 1080, 640);
         assert_eq!(d, [0x2345_6780, 1, 1920 * 3, 0, 0, 0, 0, 1920, 1080, nw as u32, nh as u32, lb.pad_x as u32, lb.pad_y as u32, 0]);
         assert!(same(&lbs[0].unwrap(), &lb));
@@ -435,7 +422,7 @@ mod tests {
         // and mapping back through it moves nothing
         let det = Detection { class: 0, score: 0.9, x0: 10.0, y0: 20.0, x1: 30.0, y1: 40.0, keypoints: None };
         let mut dets = vec![det];
-        Roi::whole(0, &f).to_frame(&mut dets);
+        Roi::whole(0, f.w, f.h).to_frame(&mut dets);
         assert_eq!(dets[0], det);
     }
 
@@ -450,7 +437,7 @@ mod tests {
         }
         let f = DevFrame { ptr: 0, pitch, w, h, fmt: PixFmt::Rgb8 };
         let rois = [
-            Roi::whole(0, &f),
+            Roi::whole(0, f.w, f.h),
             Roi { frame: 0, x0: 13, y0: 5, w: 31, h: 17 },  // off-centre, odd origin and size
             Roi { frame: 0, x0: 0, y0: 0, w: 20, h: 47 },   // left edge, full height (portrait)
             Roi { frame: 0, x0: 40, y0: 30, w: 21, h: 17 }, // bottom-right corner
@@ -478,7 +465,7 @@ mod tests {
         let rgb = nv12_to_rgb8(&nv, w, h, pitch, uv_off);
         let f = DevFrame { ptr: 0, pitch, w, h, fmt: PixFmt::Nv12 { uv_off } };
         let rois = [
-            Roi::whole(0, &f),
+            Roi::whole(0, f.w, f.h),
             Roi { frame: 0, x0: 8, y0: 4, w: 40, h: 20 },   // even origin
             Roi { frame: 0, x0: 7, y0: 3, w: 41, h: 21 },   // odd origin, odd size
             Roi { frame: 0, x0: 1, y0: 0, w: 63, h: 36 },   // odd x, touching three edges
