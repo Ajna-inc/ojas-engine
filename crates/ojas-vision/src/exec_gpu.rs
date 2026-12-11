@@ -179,13 +179,14 @@ fn written(name: &str) -> Option<&'static [bool]> {
         "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_binary_bcast8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
         | "cnn_topk_gather_f16" | "cnn_topk_gather16_f16" | "cnn_scale_ch_nhwc_f16" | "cnn_conv_deepmma_f16" | "cnn_conv_deepmma_fin_f16" => &[false, false, true],
         "cnn_topk_gather2_f16" => &[false, false, true, false, true],
-        "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "cnn_conv_deep8_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" => &[false, false, false, true],
+        "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "cnn_conv_deep8_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" | "cnn_gate_add_nhwc_f16" => &[false, false, false, true],
+        "cnn_pwdw_f16" => &[false, false, false, false, true, true],
         "cnn_instnorm_sums_f16" => &[false, true],
         "cnn_instnorm_apply_f16" => &[false, false, true],
         // in place
         "cnn_bias_act_f16" | "cnn_bias_act_nhwc_f16" => &[true, false],
         "cnn_dwconv_nhwc_f16" => &[false, false, true],
-        "cnn_dwconv2_nhwc_f16" => &[false, false, true, false],
+        "cnn_dwconv2_nhwc_f16" | "cnn_dwconv8_nhwc_f16" => &[false, false, true, false],
         _ => return None,
     })
 }
@@ -950,6 +951,65 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 if *group == 1 {
                     let cin = xs[1];
                     let (mut xp, mut st) = if cin % 16 == 0 { self.spatial(x)? } else { self.spatial_dense(x)? };
+                    // a 1x1 conv and the 3x3 depthwise conv that alone reads it (OSNet's lite 3x3), 64 or 96
+                    // channels, in one kernel with the intermediate in shared memory (`OJAS_PWDW=0` off)
+                    if kh == 1 && kw == 1 && (sh, sw) == (1, 1) && act_code == 0 && node.inputs.len() == 2 && (cin == 64 || cin == 96)
+                        && ws[0] == cin && st.c == cin && st.cs % 8 == 0 && xp.off % 8 == 0
+                        && std::env::var("OJAS_PWDW").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_pwdw_f16")
+                    {
+                        if let Some((di, Node { op: Op::Conv { group: dg, strides: ds, pads: dp, dilations: dd, act: dact }, inputs: dins, outputs: douts, .. })) = self.sole_reader(step, y) {
+                            let dws = g.shape(dins[1]).to_vec();
+                            let dact_code: Option<u32> = match dact { None => Some(0), Some(UnaryOp::Silu) => Some(1), Some(UnaryOp::Sigmoid) => Some(2), Some(UnaryOp::Relu) => Some(3), Some(UnaryOp::HardSigmoid) => Some(8), Some(UnaryOp::HardSwish) => Some(9), _ => None };
+                            if dins[0] == y && *dg == cin && dws == [cin, 1, 3, 3] && ds == &[1, 1] && dp == &[1, 1, 1, 1] && dd == &[1, 1] && dact_code.is_some() {
+                                let (yp, ost) = self.new_spatial(douts[0]);
+                                if ost.cs % 8 == 0 && yp.off % 8 == 0 && st.img() % 8 == 0 && st.pad >= 1 && st.h == xs[2] && st.w == xs[3] {
+                                    let wpw = g.weight(w).unwrap().to_vec();
+                                    let wdw = g.weight(dins[1]).unwrap().to_vec();
+                                    let dbias = dins.get(2).map(|&b| g.weight(b).expect("bias weight").to_vec());
+                                    let wb1 = self.alloc_kind(wpw.len(), Kind::Persistent);
+                                    self.uploads.push((wb1, wpw));
+                                    let wb2 = self.alloc_kind(wdw.len(), Kind::Persistent);
+                                    self.uploads.push((wb2, wdw));
+                                    let has_b = dbias.is_some();
+                                    let bb = match dbias {
+                                        Some(b) => { let bb = self.alloc_kind(b.len(), Kind::Persistent); self.uploads.push((bb, b)); bb }
+                                        None => wb2,
+                                    };
+                                    let (oh, ow) = (ost.h, ost.w);
+                                    self.fused.insert(di);
+                                    // a global average pool of the output, the only other kind of reader besides the gate
+                                    // products: each block writes its partial channel sums, a small kernel adds them
+                                    let gp = if std::env::var("OJAS_PWDW_POOL").map_or(true, |v| v != "0") && self.gpu.has_kernel("cnn_gpool_fin_f16") {
+                                        g.nodes.iter().enumerate().skip(di + 1).find_map(|(j, nd)| match &nd.op {
+                                            Op::AvgPool { kernel, pads, .. } if nd.inputs[0] == douts[0] && (kernel[0], kernel[1]) == (oh, ow)
+                                                && pads.iter().all(|&p| p == 0) && g.shape(nd.outputs[0])[2..] == [1, 1] => Some((j, nd.outputs[0])),
+                                            _ => None,
+                                        })
+                                    } else { None };
+                                    let tiles = ow.div_ceil(8) * oh.div_ceil(8);
+                                    let part = match gp { Some(_) => self.alloc(tiles * n * cin * 2), None => wb2 };
+                                    self.steps.push(Step::Launch {
+                                        name: "cnn_pwdw_f16",
+                                        bufs: vec![xp.at(), (wb1, 0), (wb2, 0), (bb, 0), yp.at(), (part, 0)],
+                                        consts: [cin, st.h, st.w, st.pad, st.wp(), st.img(), st.cs, oh, ow, ost.pad, ost.wp(), ost.img(), ost.cs, dact_code.unwrap() as usize, has_b as usize, gp.is_some() as usize]
+                                            .map(|v| v as u32).to_vec(),
+                                        grid: [tiles as u32, n as u32, 1],
+                                    });
+                                    if let Some((j, gout)) = gp {
+                                        let (gyp, gost) = self.new_spatial(gout);
+                                        self.fused.insert(j);
+                                        self.steps.push(Step::Launch {
+                                            name: "cnn_gpool_fin_f16",
+                                            bufs: vec![(part, 0), gyp.at()],
+                                            consts: [cin, oh * ow, n, tiles, gost.pad, gost.wp(), gost.img(), gost.cs].map(|v| v as u32).to_vec(),
+                                            grid: grid1(n * cin),
+                                        });
+                                    }
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
                     // an inner tensor whose channel count is not a multiple of 4 (RGB after a
                     // normalisation, say) feeding a conv: the conv's vector loads need 4-aligned
                     // channel storage (a 16x16 patch-embed over 3 channels reached kw*cin % 16 == 0
@@ -1120,6 +1180,38 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                             Some(&b) => (self.weight(b), 0),
                             None => (wb, 0),
                         };
+                        // eight channels a thread and a sliding window over four columns, where the
+                        // strides and offsets allow (`OJAS_DW8=1`; measured no faster than the two-channel kernel on the 5070 Ti, same bytes, so off)
+                        if sw == 1 && c % 8 == 0 && c / 8 <= 256 && st.cs % 8 == 0 && ost.cs % 8 == 0 && xp.off % 8 == 0 && yp.off % 8 == 0
+                            && st.img() % 8 == 0 && ost.img() % 8 == 0 && std::env::var("OJAS_DW8").is_ok_and(|v| v == "1")
+                            && self.gpu.has_kernel("cnn_dwconv8_nhwc_f16")
+                        {
+                            // weights tap-major, [kh*kw][c]: eight channels in one 16-byte read
+                            let taps = kh * kw;
+                            let wsrc = g.weight(w).unwrap();
+                            let mut wt8 = vec![0.0f32; taps * c];
+                            for ch in 0..c {
+                                for t in 0..taps {
+                                    wt8[t * c + ch] = wsrc[ch * taps + t];
+                                }
+                            }
+                            let w8 = self.alloc_kind(wt8.len(), Kind::Persistent);
+                            self.uploads.push((w8, wt8));
+                            let cg = c / 8;
+                            let ng = ow.div_ceil(4);
+                            let per = (256 / cg).min(ng);
+                            let rows = (256 / (cg * per)).max(1);
+                            self.steps.push(Step::Launch {
+                                name: "cnn_dwconv8_nhwc_f16",
+                                bufs: vec![xp.at(), (w8, 0), yp.at(), bb],
+                                consts: [c, st.h, st.w, st.pad, st.wp(), st.img(), oh, ow, kh, sh, sw, pads[0], pads[1],
+                                         ost.pad, ost.wp(), ost.img(), st.cs, ost.cs, act_code as usize, bias.is_some() as usize]
+                                    .map(|v| v as u32)
+                                    .to_vec(),
+                                grid: [(n * oh.div_ceil(rows)) as u32, ng.div_ceil(per) as u32, 1],
+                            });
+                            return Ok(());
+                        }
                         self.steps.push(Step::Launch {
                             name: "cnn_dwconv2_nhwc_f16",
                             bufs: vec![xp.at(), (wb, 0), yp.at(), bb],
@@ -1349,6 +1441,26 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     } else {
                         (self.flat(s)?, ost_c(g, y))
                     };
+                    // the sum this product joins (acc + gate(x)·x) goes in the same pass, when the
+                    // other addend is already there
+                    let joined = match self.sole_reader(step, y) {
+                        Some((i, Node { op: Op::Binary(BinaryOp::Add), inputs, outputs, .. }))
+                            if self.gpu.has_kernel("cnn_gate_add_nhwc_f16") && std::env::var("OJAS_GATE_ADD").map_or(true, |v| v != "0") =>
+                        {
+                            let o = if inputs[0] == y { inputs[1] } else { inputs[0] };
+                            (o != y && !g.is_weight(o) && g.shape(o) == ys.as_slice() && self.is_spatial(o)).then_some((i, o, outputs[0]))
+                        }
+                        _ => None,
+                    };
+                    if let Some((i, o, z)) = joined {
+                        let (op, ost_o) = self.spatial(o)?;
+                        let (zp, zst) = self.new_spatial(z);
+                        let n = self.batch(z) * zst.c * zst.h * zst.w;
+                        self.fused.insert(i);
+                        self.launch("cnn_gate_add_nhwc_f16", vec![xp.at(), sb, op.at(), zp.at()],
+                                    vec![n, zst.c, zst.h, zst.w, zst.pad, zst.wp(), xst.cs, xst.img(), ost_o.cs, ost_o.img(), zst.cs, zst.img(), simg], n);
+                        return Ok(());
+                    }
                     let (yp, ost) = self.new_spatial(y);
                     let n = self.batch(y) * ost.c * ost.h * ost.w;
                     self.launch("cnn_scale_ch_nhwc_f16", vec![xp.at(), sb, yp.at()],

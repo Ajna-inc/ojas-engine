@@ -149,6 +149,15 @@ pub(crate) enum Repr {
     Q6K(CuBuf),
     /// Q8_0 blocks as in the file.
     Q80(CuBuf),
+    /// Q5_K super-blocks as in the file.
+    Q5K(CuBuf),
+    /// IQ4_XS super-blocks as in the file.
+    Iq4Xs(CuBuf),
+    /// IQ4_NL blocks as in the file.
+    Iq4Nl(CuBuf),
+    /// A fused weight whose parts are held in different formats: each part's rows are
+    /// computed on their own and scattered into the fused output's columns.
+    Multi(Vec<Lin>),
 }
 
 impl Repr {
@@ -172,13 +181,24 @@ impl Lin {
     pub(crate) fn load_f16(gpu: &CudaGpu, g: &mut Gguf, name: &str) -> Result<Lin> { Self::load_as(gpu, g, &[name.to_string()], false) }
 
     fn load_as(gpu: &CudaGpu, g: &mut Gguf, names: &[String], native: bool) -> Result<Lin> {
-        let (mut raw, mut n, mut k0, mut ty0) = (Vec::new(), 0usize, None, None);
+        if native && names.len() > 1 {
+            let tys: Vec<u32> = names.iter().map(|n| g.tensors.get(n).map(|i| i.ggml_type)).collect::<Option<_>>()
+                .with_context(|| format!("missing tensor in {}", names.join("|")))?;
+            if tys.iter().any(|t| *t != tys[0]) {
+                let parts = names.iter().map(|n| Self::load_as(gpu, g, std::slice::from_ref(n), true)).collect::<Result<Vec<_>>>()?;
+                ensure!(parts.iter().all(|p| p.k == parts[0].k), "{}: parts differ in K", names.join("|"));
+                let (n, k) = (parts.iter().map(|p| p.n).sum(), parts[0].k);
+                return Ok(Lin { w: Repr::Multi(parts), n, k });
+            }
+        }
+        let (mut raw, mut n, mut k0, mut ty0, mut mixed) = (Vec::new(), 0usize, None, None, false);
         for name in names {
             let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
             let k = info.dims.first().copied().unwrap_or(1) as usize;
             let rows = info.dims.get(1).copied().unwrap_or(1) as usize;
             ensure!(k0.is_none_or(|k0| k0 == k), "{name}: K {k} differs from the fused group's");
-            ensure!(ty0.is_none_or(|t| t == info.ggml_type), "{name}: type differs from the fused group's; the group is dequantized");
+            // parts in different formats: the group is dequantized to f16
+            mixed |= ty0.is_some_and(|t| t != info.ggml_type);
             let (_, ty, b) = g.read_tensor_raw(name).with_context(|| format!("reading {name}"))?;
             raw.push(b);
             n += rows;
@@ -186,10 +206,10 @@ impl Lin {
             ty0 = Some(ty);
         }
         let k = k0.unwrap_or(1);
-        let in_place = native && match ty0 {
+        let in_place = native && !mixed && match ty0 {
             Some(12) => k % 256 == 0,
-            Some(14) => k % 256 == 0,
-            Some(8) => k % 32 == 0,
+            Some(14) | Some(13) | Some(23) => k % 256 == 0,
+            Some(8) | Some(20) => k % 32 == 0,
             _ => false,
         };
         let w = if in_place {
@@ -200,6 +220,9 @@ impl Lin {
                     Repr::Q4L { w4: gpu.upload_bytes(&nib)?, qa: gpu.upload_bytes(ojas_formats::quant::bytes_of_u16(&qa))?, qb: gpu.upload_bytes(ojas_formats::quant::bytes_of_u16(&qb))? }
                 }
                 Some(14) => Repr::Q6K(gpu.upload_bytes(&bytes)?),
+                Some(13) => Repr::Q5K(gpu.upload_bytes(&bytes)?),
+                Some(23) => Repr::Iq4Xs(gpu.upload_bytes(&bytes)?),
+                Some(20) => Repr::Iq4Nl(gpu.upload_bytes(&bytes)?),
                 _ => Repr::Q80(gpu.upload_bytes(&bytes)?),
             }
         } else {
@@ -253,6 +276,8 @@ struct Layer {
 struct State {
     /// Fused-projection output rows (see [`Mixer`]).
     comb: CuBuf,
+    /// one part's output of a mixed-format fused weight, before it is scattered into place
+    mix: CuBuf,
     conv: Vec<Option<CuBuf>>,
     ssm: Vec<Option<CuBuf>>,
     kc: Vec<Option<CuBuf>>,
@@ -404,6 +429,15 @@ pub(crate) fn blocks(n: usize, b: usize) -> u32 {
     n.div_ceil(b).max(1) as u32
 }
 
+/// The part of each `(first row, rows)` run of `d`-wide rows that lies in `chunk`, at
+/// its row within the chunk.
+fn given_inside<'a>(given: &[(usize, &'a [f32])], d: usize, chunk: std::ops::Range<usize>) -> Vec<(usize, &'a [f32])> {
+    given.iter().filter_map(|&(at, x)| {
+        let (lo, hi) = (at.max(chunk.start), (at + x.len() / d).min(chunk.end));
+        (lo < hi).then(|| (lo - chunk.start, &x[(lo - at) * d..(hi - at) * d]))
+    }).collect()
+}
+
 impl CudaSsm {
     /// Load with default options and the given context.
     pub fn load(g: &mut Gguf, context: usize) -> Result<CudaSsm> {
@@ -419,7 +453,8 @@ impl CudaSsm {
         }
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("qwen35.{k}")).unwrap_or(0) as usize;
         let d = mu(g, "embedding_length");
-        let n_layers = mu(g, "block_count");
+        // the multi-token-prediction head ships as the file's last block(s): not a layer of the trunk
+        let n_layers = mu(g, "block_count") - g.meta_u32("qwen35.nextn_predict_layers").unwrap_or(0) as usize;
         let n_head = mu(g, "attention.head_count");
         let n_kv = mu(g, "attention.head_count_kv");
         let hd = g.meta_u32("qwen35.attention.key_length").unwrap_or(256) as usize;
@@ -446,7 +481,7 @@ impl CudaSsm {
         ensure!(hd == 256, "q35_attn is compiled for head_dim 256 (got {hd})");
         ensure!(s_st == 128, "deltanet_fused holds a 128-wide state column in registers (got {s_st})");
         ensure!(head_v % 32 == 0 && hd <= 512 && n_rot <= hd && n_rot % 2 == 0, "unsupported head geometry");
-        ensure!(n_kv > 0 && n_head % n_kv == 0 && 32 % (n_head / n_kv) == 0, "GQA group {}/{} must divide 32", n_head, n_kv);
+        ensure!(n_kv > 0 && n_head % n_kv == 0 && n_head / n_kv <= 32, "GQA group {}/{} must be at most 32", n_head, n_kv);
         ensure!(conv_k >= 2 && conv_k <= 9, "conv1d_prefill keeps <= 8 taps of state (K = {conv_k})");
         ensure!(d % 4 == 0 && (n_kv * hd) % 4 == 0, "f32x4 loads need 4-aligned rows");
 
@@ -549,6 +584,7 @@ impl CudaSsm {
         let comb_w = (conv_ch + d_inner + 2 * h_v).max(2 * qdim + 2 * kvdim).max(2 * ffn);
         Ok(State {
             comb: f(c * comb_w)?,
+            mix: f(c * comb_w)?,
             conv, ssm, kc, vc,
             x: f(c * d)?,
             h: f(c * d)?,
@@ -638,6 +674,17 @@ impl CudaSsm {
     /// forms for a few rows and `GemmMode::Exact`; a quantized one always goes through its
     /// tensor-core GEMM, which rounds the activations to f16 (`Exact` has no quantized form).
     fn mm(&self, st: &State, x: &CuBuf, w: &Lin, y: &CuBuf, m: usize, accum: bool) -> Result<()> {
+        if let Repr::Multi(parts) = &w.w {
+            ensure!(!accum, "a fused weight of mixed formats cannot accumulate");
+            let mut off = 0u32;
+            for part in parts {
+                self.mm(st, x, part, &st.mix, m, false)?;
+                let tot = (m * part.n) as u32;
+                self.k("q35_scatter_cols", &[(&st.mix, 0), (y, 0)], &[tot, part.n as u32, w.n as u32, off], [blocks(m * part.n, 256), 1, 1], [256, 1, 1])?;
+                off += part.n as u32;
+            }
+            return Ok(());
+        }
         let (k, n) = (w.k as u32, w.n as u32);
         let gemv_grid = [blocks(w.n, 8), 1, 1];
         let f16 = match &w.w { Repr::F16(b) => Some(b), _ => None };
@@ -665,6 +712,22 @@ impl CudaSsm {
         let h = if self.opts.gemm == GemmMode::Fast { "_h" } else { "" };
         let gemm = |x: &CuBuf, accum: u32| -> Result<()> {
             let mu = m as u32;
+            // one row (decode): a warp a row of W instead of a 64-row tensor-core tile
+            if m == 1 && w.k % 32 == 0 && !matches!(w.w, Repr::F16(_) | Repr::Multi(_)) && std::env::var("OJAS_GEMV").map_or(true, |v| v != "0") {
+                self.k("copy_f32_half", &[(x, 0), (&st.xh, 0)], &[k], [blocks(w.k, 256), 1, 1], [256, 1, 1])?;
+                let xh = &st.xh;
+                let grid = [blocks(w.n, 8), 1, 1];
+                let consts = [k, n, accum];
+                return match &w.w {
+                    Repr::Q4L { w4, qa, qb } => self.k("gemv_q4l", &[(xh, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q6K(wb) => self.k("gemv_q6k", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q80(wb) => self.k("gemv_q8_0", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Q5K(wb) => self.k("gemv_q5k", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Iq4Xs(wb) => self.k("gemv_iq4xs", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    Repr::Iq4Nl(wb) => self.k("gemv_iq4nl", &[(xh, 0), (wb, 0), (y, 0)], &consts, grid, [256, 1, 1]),
+                    _ => unreachable!(),
+                };
+            }
             if nsplit > 1 {
                 let grid = [blocks(w.n, 128), blocks(m, 64), nsplit as u32];
                 let ns = nsplit as u32;
@@ -679,6 +742,10 @@ impl CudaSsm {
                     Repr::Q4L { w4, qa, qb } => self.k(&format!("gemm_mm_q4l_sk{h}"), &[(xh, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Q6K(wb) => self.k("gemm_mm_q6k_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Q80(wb) => self.k(&format!("gemm_mm_q8_0_sk{h}"), &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Q5K(wb) => self.k("gemm_mm_q5k_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
+                    Repr::Multi(_) => unreachable!("handled above"),
                 };
             }
             match &w.w {
@@ -686,6 +753,10 @@ impl CudaSsm {
                 Repr::Q4L { w4, qa, qb } => self.k(&format!("gemm_mm_q4l{h}"), &[(x, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
                 Repr::Q6K(wb) => self.k("gemm_mm_q6k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
                 Repr::Q80(wb) => self.k(&format!("gemm_mm_q8_0{h}"), &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Q5K(wb) => self.k("gemm_mm_q5k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+                Repr::Multi(_) => unreachable!("handled above"),
             }
         };
         gemm(x, accum as u32)?;
@@ -862,6 +933,18 @@ impl CudaSsm {
         Ok(out)
     }
 
+    /// The post-`output_norm` hidden state of the last of `ids`, prefilled as a fresh
+    /// sequence in slot 0: what a decoder trained as an embedder pools. No logits are made.
+    pub fn last_hidden(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!ids.is_empty(), "last_hidden: empty token sequence");
+        self.reset_slot(0);
+        let prompt = ojas_decision::PromptRows { ids, embedded: &[], positions: None };
+        let read = [ids.len() - 1];
+        let job = ojas_decision::SlotPrefill { prompt: &prompt, span: 0..ids.len(), slot: 0, read: &read };
+        let mut rows = self.prefill_hidden_slots(&[job])?;
+        rows.pop().and_then(|mut r| r.pop()).context("the prefill returned no hidden row")
+    }
+
     /// One chunk of several sequences: `tokens` tile the chunk's rows, `segs` are
     /// `(rows, slot, base)` runs of one sequence each, `given` are rows written as
     /// embeddings instead of gathered, `pos3` the rotary coordinate of every row. Returns
@@ -903,10 +986,12 @@ impl CudaSsm {
     // ------------------------------------------------------------- forward
 
     /// Forward `n` rows (ids or injected residual rows) at cache rows `base..base+n`, in
-    /// internal chunks. `pos3 = None` ropes from the scalar cache row. Returns the last row's
-    /// logits when asked.
-    fn forward(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, n: usize, pos3: Option<&[[u32; 4]]>, base: usize,
-               want: Want) -> Result<Option<Vec<f32>>> {
+    /// internal chunks. `given` are `(first row, rows)` runs that replace the gathered
+    /// embedding of id rows. `pos3 = None` ropes from the scalar cache row. Returns the last
+    /// row's logits when asked.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, given: &[(usize, &[f32])], n: usize,
+               pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
         ensure!(base + n <= self.opts.context,
             "rows {base}..{} exceed the CUDA context of {} (raise -c)", base + n, self.opts.context);
         let t0 = std::time::Instant::now();
@@ -918,9 +1003,11 @@ impl CudaSsm {
                 return Ok(None);
             }
             let c1 = (c0 + c).min(n);
+            let inside = given_inside(given, self.d, c0..c1);
             let r = self.forward_chunk(
                 ids.map(|v| &v[c0..c1]),
                 rows.map(|v| &v[c0 * self.d..c1 * self.d]),
+                &inside,
                 c1 - c0,
                 pos3.map(|p| &p[c0..c1]),
                 base + c0,
@@ -943,8 +1030,9 @@ impl CudaSsm {
         Ok(out)
     }
 
-    fn forward_chunk(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, m: usize, pos3: Option<&[[u32; 4]]>, base: usize,
-                     want: Want) -> Result<Option<Vec<f32>>> {
+    #[allow(clippy::too_many_arguments)]
+    fn forward_chunk(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, given: &[(usize, &[f32])], m: usize,
+                     pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
         let d = self.d;
         let st = &mut *self.st.borrow_mut();
         // positions: (t,h,w,e) per row; mode 0 (plain partial rope from t) without coordinates
@@ -958,6 +1046,9 @@ impl CudaSsm {
             (Some(ids), _) => {
                 self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(ids))?;
                 self.embed(st, m)?;
+                for &(row, x) in given {
+                    self.gpu.write_bytes(&mut st.x, row * d * 4, &f32_bytes(x))?;
+                }
             }
             (None, Some(x)) => self.gpu.write_bytes(&mut st.x, 0, &f32_bytes(x))?,
             _ => bail!("forward_chunk needs ids or rows"),
@@ -1163,7 +1254,7 @@ impl CudaSsm {
     pub fn decode_id(&self, token: u32, pos: usize) -> Result<u32> {
         let graphs = std::env::var("OJAS_CUDA_GRAPH").map_or(true, |v| v != "0");
         if !graphs || self.tracer.borrow().is_some() {
-            self.forward(Some(&[token]), None, 1, None, pos, Want::Head)?;
+            self.forward(Some(&[token]), None, &[], 1, None, pos, Want::Head)?;
             return self.argmax_last();
         }
         ensure!(pos < self.opts.context, "position {pos} is past the CUDA context of {}", self.opts.context);
@@ -1204,14 +1295,14 @@ impl CudaSsm {
 
     /// Forward one token at cache row / scalar position `pos` and return its logits.
     pub fn step_logits(&self, token: u32, pos: usize) -> Result<Vec<f32>> {
-        Ok(self.forward(Some(&[token]), None, 1, None, pos, Want::Logits)?.expect("last logits"))
+        Ok(self.forward(Some(&[token]), None, &[], 1, None, pos, Want::Logits)?.expect("last logits"))
     }
 
     /// Forward injected rows at explicit coordinates into cache rows `base..`; returns the
     /// last row's logits (the CUDA twin of `CpuSsm::forward_embeds_logits`).
     pub fn forward_embeds_logits(&self, x: &[f32], pos3: Option<&[[u32; 4]]>, base: usize) -> Result<Vec<f32>> {
         let n = x.len() / self.d;
-        Ok(self.forward(None, Some(x), n, pos3, base, Want::Logits)?.expect("last logits"))
+        Ok(self.forward(None, Some(x), &[], n, pos3, base, Want::Logits)?.expect("last logits"))
     }
 
     /// Encode an image and also return the per-block residual (`layer_out[l]` = `[n_pos, d_v]`
@@ -1233,7 +1324,7 @@ impl Model for CudaSsm {
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
         if tokens.is_empty() { return; }
         if base_pos == 0 { self.reset(); }
-        self.forward(Some(tokens), None, tokens.len(), None, base_pos, Want::Nothing).expect("CUDA qwen35 prefill");
+        self.forward(Some(tokens), None, &[], tokens.len(), None, base_pos, Want::Nothing).expect("CUDA qwen35 prefill");
     }
 
     fn prefill_embeds(&self, tokens: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
@@ -1244,7 +1335,25 @@ impl Model for CudaSsm {
         if tokens.is_empty() { return true; }
         assert_eq!(x.len(), tokens.len() * self.d, "prefill_embeds: x must be tokens.len() * hidden_dim");
         if base_pos == 0 { self.reset(); }
-        self.forward(None, Some(x), tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_embeds");
+        self.forward(None, Some(x), &[], tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_embeds");
+        true
+    }
+
+    /// Rows gathered from their ids with the `given` runs written over them, in the chunks
+    /// a prompt of text takes. This decoder keeps no prefix cache, so `keys` name nothing
+    /// here and `set_prefix_keys` stays unanswered: a prompt with images starts at row 0.
+    fn prefill_rows(&self, tokens: &[u32], keys: &[u32], base_pos: usize, given: &[(usize, &[f32])],
+                    pos3: Option<&[[u32; 4]]>) -> bool {
+        let d = self.d;
+        assert!(keys.len() == tokens.len() && pos3.is_none_or(|p| p.len() == tokens.len()),
+            "prefill_rows: one key and one (t,h,w,e) per row");
+        assert!(given.iter().all(|&(at, x)| x.len().is_multiple_of(d) && at + x.len() / d <= tokens.len()),
+            "prefill_rows: given rows must be whole and inside the span");
+        assert!(tokens.iter().all(|&t| (t as usize) < self.vocab), "prefill_rows: a token id is outside the vocabulary");
+        if pos3.is_some() && self.mrope_sections.iter().all(|&s| s == 0) { return false; }
+        if tokens.is_empty() { return true; }
+        if base_pos == 0 { self.reset(); }
+        self.forward(Some(tokens), None, given, tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_rows");
         true
     }
 
@@ -1572,5 +1681,21 @@ impl CudaVit {
         let mut b = vec![0u8; n_mm * pd * 4];
         gpu.read_bytes(&outb, 0, &mut b)?;
         Ok(VitOut { grid: (pw, ph), post_ln, layer_out, out: bytes_f32(&b) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_given_run_is_cut_at_chunk_boundaries() {
+        // Rows 3..7 of width 2: row r holds [r, -r].
+        let x: Vec<f32> = (3..7).flat_map(|r| [r as f32, -(r as f32)]).collect();
+        let given = [(3usize, x.as_slice())];
+        assert_eq!(given_inside(&given, 2, 0..4), vec![(3, &[3.0, -3.0][..])]);
+        assert_eq!(given_inside(&given, 2, 4..8), vec![(0, &[4.0, -4.0, 5.0, -5.0, 6.0, -6.0][..])]);
+        assert_eq!(given_inside(&given, 2, 2..12), vec![(1, x.as_slice())]);
+        assert!(given_inside(&given, 2, 7..9).is_empty() && given_inside(&given, 2, 0..3).is_empty());
     }
 }

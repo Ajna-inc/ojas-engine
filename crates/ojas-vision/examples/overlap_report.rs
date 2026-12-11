@@ -109,6 +109,7 @@ impl KernelRuntime for Mock {
 }
 
 impl GpuDev for Mock {
+    type Kernel = ();
     type Conv = Conv;
     const BACKEND: &'static str = "mock";
     // as ojas-cuda

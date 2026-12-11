@@ -68,13 +68,14 @@ extern "C" __global__ void cnn_bias_act@S@(@T@* x, const @T@* bias, int n, int p
 
 // cnn_matmul and then cnn_bias_act over its result in one pass, for a 1x1 conv on a
 // 1x1 map: y[r, c] = a[r, :] . bm[:, c], then the bias and the activation, each result
-// rounded to storage before the next reads it, as the two kernels round.
+// rounded to storage before the next reads it, as the two kernels round. astride: the distance of
+// two rows of a (k when packed; the image size when a is a 1x1 padded-NHWC image read where it lies).
 extern "C" __global__ void cnn_matmul_act@S@(const @T@* a, const @T@* bm, const @T@* bias, @T@* y,
-                                           int total, int k, int nn, int act) {
+                                           int total, int k, int nn, int act, int astride) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     int col = i % nn, row = i / nn;
-    const @T@* ar = a + (long long)row * k;
+    const @T@* ar = a + (long long)row * astride;
     const @T@* bc = bm + col;
     float acc = 0.0f;
     for (int kk = 0; kk < k; kk++) acc += LD(ar, kk) * LD(bc, (long long)kk * nn);
@@ -190,10 +191,11 @@ extern "C" __global__ void cnn_upsample_nhwc@S@(const @T@* x, @T@* y, int n, int
 }
 
 // x * s on a padded-NHWC image, s one value per (image, channel) in a contiguous
-// tensor: a channel-attention gate applied without leaving NHWC. n = N*h*w*ch.
+// tensor (or a 1x1 padded-NHWC image: `simg` its image size, `s` at its pixel): a channel-attention
+// gate applied without leaving NHWC. n = N*h*w*ch.
 extern "C" __global__ void cnn_scale_ch_nhwc@S@(const @T@* x, const @T@* s, @T@* y, int n, int ch,
                                               int h, int w, int pad, int wp, int xcs, int ximg,
-                                              int ycs, int yimg) {
+                                              int ycs, int yimg, int simg) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     int c = i % ch, t = i / ch, xx = t % w;
@@ -201,7 +203,25 @@ extern "C" __global__ void cnn_scale_ch_nhwc@S@(const @T@* x, const @T@* s, @T@*
     int yy = t % h, img = t / h;
     long long pix = (long long)(yy + pad) * wp + xx + pad;
     ST(y, (long long)img * yimg + pix * ycs + c,
-       LD(x, (long long)img * ximg + pix * xcs + c) * LD(s, (long long)img * ch + c));
+       LD(x, (long long)img * ximg + pix * xcs + c) * LD(s, (long long)img * simg + c));
+}
+
+// x * s + o on padded-NHWC images: a channel gate and the sum it joins in one pass (OSNet's
+// aggregation gate: acc + gate(x) * x). s as in cnn_scale_ch_nhwc; o has its own channel stride
+// and image size. n = N*h*w*ch.
+extern "C" __global__ void cnn_gate_add_nhwc@S@(const @T@* x, const @T@* s, const @T@* o, @T@* y,
+                                              int n, int ch, int h, int w, int pad, int wp,
+                                              int xcs, int ximg, int ocs, int oimg, int ycs,
+                                              int yimg, int simg) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int c = i % ch, t = i / ch, xx = t % w;
+    t /= w;
+    int yy = t % h, img = t / h;
+    long long pix = (long long)(yy + pad) * wp + xx + pad;
+    float v = LD(x, (long long)img * ximg + pix * xcs + c) * LD(s, (long long)img * simg + c)
+            + LD(o, (long long)img * oimg + pix * ocs + c);
+    ST(y, (long long)img * yimg + pix * ycs + c, v);
 }
 
 // a + b on padded-NHWC channel slices (interior only; borders stay zero).
@@ -813,6 +833,7 @@ __device__ __forceinline__ void cnn_igemm_body(const __half* x, const __half* w,
         sXo[i] = m < M ? (m / opix) * iimg + xoff[m % opix] : -1;
     }
     __syncthreads();
+    const int sTo0 = sTo[0];
     float acc[MW][NI][4];
     unsigned hac[MW][NI][2];  // the f16 sums, two to a register (only one of the two is live)
     #pragma unroll
@@ -850,8 +871,9 @@ __device__ __forceinline__ void cnn_igemm_body(const __half* x, const __half* w,
     }
     #define LOAD(stage, k0) do { \
         int kk = (k0) + seg * 8; \
-        int tap = kk / cin; \
-        int koff = kk < K ? sTo[tap] + (kk - tap * cin) : 0; \
+        int koff; \
+        if (ntaps == 1) { koff = kk < K ? sTo0 + kk : 0; } \
+        else { int tap = kk / cin; koff = kk < K ? sTo[tap] + (kk - tap * cin) : 0; } \
         _Pragma("unroll") \
         for (int it = 0; it < NC; it++) { \
             if (rOn[it]) { \
@@ -982,6 +1004,194 @@ __device__ __forceinline__ void cnn_igemm_body(const __half* x, const __half* w,
                 }
             }
         }
+}
+// The other activations, one copy: unrolled over a thread's 8 values the whole switch of cnn_act_f was
+// inlined eight times in the generic kernel, which is more code than its loop should have to fetch.
+__device__ __noinline__ float cnn_act_slow(float v, int act) { return cnn_act_f(v, act); }
+// The conv as the reference runtime's own kernels shape it (sm80_xmma ... tilesize256x128x32_stage3_warpsize4x2x1):
+// a 256 x 128 x 32 block, 3 stages of cp.async, 8 warps of 64 x 64, shared rows of 64 bytes with the
+// 16-byte chunks swizzled (chunk ^ ((row >> 1) & 3)): no padding and no bank conflicts, on the copies
+// and on ldmatrix. The fragments of the next k16 step are loaded before the mmas of this one; the copies
+// are branch-free (a zero size fills what lies past M, N or K). Arguments and epilogue as cnn_igemm_body;
+// H: sums in f16 (twice the tensor-core rate on this card), as cnn_igemm_body. 256 threads.
+template <bool H, bool MT>
+__device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half* w,
+    __half* y, const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N,
+    int K, int kpad, int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {
+    constexpr int BM = 256, BN = 128, ST = 3, BK = 32, MI = 4, NI = 8;
+    constexpr int AS = BM * 64, BS = BN * 64;
+    extern __shared__ __align__(128) unsigned char smem_t[];
+    const unsigned sbase = (unsigned)__cvta_generic_to_shared(smem_t);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
+    bool nfirst = M > N && (M + BM - 1) / BM <= 65535;
+    const int m0 = (nfirst ? blockIdx.y : blockIdx.x) * BM, n0 = (nfirst ? blockIdx.x : blockIdx.y) * BN;
+    const int ch = tid & 3, rr = tid >> 2;
+    // rows of x: dense (a 1x1 conv over contiguous pixels: row m starts at m * cin) needs no table, whose
+    // loads would sit in front of the first copy of every block; one block to a multiprocessor leaves
+    // nothing to overlap them with
+    const bool dense = !MT && iimg == opix * cin;
+    const __half* asrc[4]; bool aval[4]; unsigned adst[4];
+    #pragma unroll
+    for (int it = 0; it < 4; it++) {
+        int r = rr + it * 64, m = m0 + r;
+        aval[it] = m < M;
+        long long ro = !aval[it] ? 0 : dense ? (long long)m * cin : (long long)(m / opix) * iimg + xoff[m % opix];
+        asrc[it] = x + ro + ch * 8;
+        adst[it] = sbase + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    const __half* bsrc[2]; int bbytes[2]; unsigned bdst[2];
+    #pragma unroll
+    for (int it = 0; it < 2; it++) {
+        int r = rr + it * 64, n = n0 + r;
+        bbytes[it] = n < N ? 16 : 0;
+        bsrc[it] = w + (long long)(n < N ? n : 0) * kpad + ch * 8;
+        bdst[it] = sbase + ST * AS + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    // the source of a copy is asrc (row and this thread's 8 values) plus koff, the offset of k0 in the row
+    #define TN_LOAD(stage, k0) do { \
+        int kk = (k0) + ch * 8, koff = (k0), abytes = kk < K ? 16 : 0; \
+        if (MT) { int tap = kk / cin; koff = toff[tap] + (k0) - tap * cin; } \
+        _Pragma("unroll") \
+        for (int it = 0; it < 4; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(adst[it] + (stage) * AS), "l"(asrc[it] + koff), "r"(aval[it] ? abytes : 0)); \
+        _Pragma("unroll") \
+        for (int it = 0; it < 2; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bdst[it] + (stage) * BS), "l"(bsrc[it] + (k0)), "r"(bbytes[it])); \
+        asm volatile("cp.async.commit_group;\n" ::); \
+    } while (0)
+    float acc[MI][NI][4];
+    unsigned hac[MI][NI][2];
+    #pragma unroll
+    for (int a = 0; a < MI; a++)
+        #pragma unroll
+        for (int b = 0; b < NI; b++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
+            hac[a][b][0] = 0u; hac[a][b][1] = 0u;
+        }
+    const int nk = (K + BK - 1) / BK;
+    #pragma unroll
+    for (int s = 0; s < ST - 1; s++) { if (s < nk) { TN_LOAD(s, s * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
+    const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
+    unsigned aaddr[2], baddr[2];
+    #pragma unroll
+    for (int q = 0; q < 2; q++) {
+        aaddr[q] = sbase + (wm * 64 + (lane & 15)) * 64 + (((2 * q + (lane >> 4)) ^ xa) << 4);
+        baddr[q] = sbase + ST * AS + (wn * 64 + (lane >> 4) * 8 + (lane & 7)) * 64 + (((2 * q + ((lane >> 3) & 1)) ^ xb) << 4);
+    }
+    unsigned fa[2][MI][4], fb[2][NI][2];
+    #define TN_FRAGS(buf, stage, q) do { \
+        _Pragma("unroll") \
+        for (int mi = 0; mi < MI; mi++) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fa[buf][mi][0]), "=r"(fa[buf][mi][1]), "=r"(fa[buf][mi][2]), "=r"(fa[buf][mi][3]) : "r"(aaddr[q] + (stage) * AS + mi * 16 * 64)); \
+        _Pragma("unroll") \
+        for (int ni = 0; ni < NI; ni += 2) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fb[buf][ni][0]), "=r"(fb[buf][ni][1]), "=r"(fb[buf][ni + 1][0]), "=r"(fb[buf][ni + 1][1]) : "r"(baddr[q] + (stage) * BS + ni * 8 * 64)); \
+    } while (0)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+    __syncthreads();
+    TN_FRAGS(0, 0, 0);
+    int cur = 0;
+    #pragma unroll 2
+    for (int kt = 0; kt < nk; ++kt) {
+        #pragma unroll
+        for (int q = 0; q < 2; q++) {
+            if (q == 0) {
+                int nx = kt + ST - 1;
+                if (nx < nk) { TN_LOAD(cur == 0 ? ST - 1 : cur - 1, nx * BK); } else { asm volatile("cp.async.commit_group;\n" ::); }
+                TN_FRAGS(1, cur, 1);
+            } else if (kt + 1 < nk) {
+                asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+                __syncthreads();
+                TN_FRAGS(0, cur + 1 == ST ? 0 : cur + 1, 0);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++) {
+                    if (H) {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                            : "+r"(hac[mi][ni][0]), "+r"(hac[mi][ni][1])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    } else {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    }
+                }
+        }
+        cur = cur + 1 == ST ? 0 : cur + 1;
+    }
+    #undef TN_LOAD
+    #undef TN_FRAGS
+    // Epilogue: the sums go to shared memory (the stages are free once every copy has landed and every
+    // warp has read its fragments), then rows leave 16 bytes to a thread, coalesced, the bias and the
+    // activation applied by a loop of one short body (inlined in each of the 64 fragment pairs the
+    // activation made this kernel 86000 instructions, more than the instruction cache holds).
+    // The arithmetic and its rounding are cnn_igemm_body's, per element.
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    constexpr int EP = BN + 8;  // halves to a row of the staged tile: the 4-byte writes below do not collide
+    __half* et = (__half*)smem_t;
+    const int R = lane >> 2, Q = lane & 3;
+    #pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++)
+            #pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+                unsigned u;
+                if (H) {
+                    u = hac[mi][ni][hh];
+                } else {
+                    __half2 p = __halves2half2(__float2half(acc[mi][ni][hh * 2]), __float2half(acc[mi][ni][hh * 2 + 1]));
+                    u = *reinterpret_cast<unsigned*>(&p);
+                }
+                *(unsigned*)(et + (wm * 64 + mi * 16 + hh * 8 + R) * EP + wn * 64 + ni * 8 + 2 * Q) = u;
+            }
+    __syncthreads();
+    const bool dense_out = oimg == opix * N;  // contiguous output rows
+    const int ec = tid & 15, nc = n0 + ec * 8;  // this thread's 8 channels
+    float eb[8], ef[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        eb[j] = has_bias && nc + j < N ? __half2float(bias[nc + j]) : 0.f;
+        ef[j] = act == CNN_ACT_FLOOR && nc + j < N ? __half2float(bias[N + nc + j]) : 0.f;
+    }
+    #pragma nounroll
+    for (int it = 0; it < BM / 16; it++) {
+        int r = (tid >> 4) + it * 16, m = m0 + r;
+        if (m >= M || nc >= N) continue;
+        long long yo = (dense_out ? (long long)m * N : (long long)(m / opix) * oimg + yoff[m % opix]) + nc;
+        union { uint4 u; __half h[8]; } in, out;
+        in.u = *(const uint4*)(et + r * EP + ec * 8);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float v = __half2float(in.h[j]);
+            if (has_bias) v = __half2float(__float2half(v + eb[j]));
+            if (act == CNN_ACT_FLOOR) v = fmaxf(v, ef[j]);
+            else if (H && act == 1) v = __fdividef(v, 1.f + __expf(-v));   // SiLU, sigmoid: the hardware's exp2 and
+            else if (H && act == 2) v = __fdividef(1.f, 1.f + __expf(-v));  // reciprocal, not libm's (sums are in f16 here anyway)
+            else if (act != 0) v = cnn_act_slow(v, act);
+            out.h[j] = __float2half(v);
+        }
+        if (nc + 8 <= N && ((yo | (long long)(size_t)y) & 7) == 0 && (((size_t)y + yo * 2) & 15) == 0) {
+            *(uint4*)(y + yo) = out.u;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; j++) if (nc + j < N) y[yo + j] = out.h[j];
+        }
+    }
+}
+template <bool H>
+__device__ __forceinline__ void cnn_igemm_tn_body(const __half* x, const __half* w,
+    __half* y, const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N,
+    int K, int kpad, int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {
+    // one tap or several, decided once: each instance has only its own loader (both in one made 188 registers)
+    if (ntaps == 1) cnn_igemm_tn_impl<H, false>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);
+    else cnn_igemm_tn_impl<H, true>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);
 }
 // entries: N tile 128 / 64 / 32 on 128 rows, and N tile 64 / 32 on 64 or 32 rows (a block
 // of two warps per 32 rows) for layers with too few pixels to fill the card with 128;
@@ -1256,6 +1466,140 @@ extern "C" __global__ void cnn_conv_deep_f16(const __half* x, const __half* wt, 
     y[(long long)img * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + c] = r;
 }
 
+// The same long-patch convolution on the tensor cores, split by tap: a warp takes one tap of the
+// kh*kw and sixteen output pixels, runs the cin terms as m16n8k16 products (f32 sums) and writes the
+// 32-wide partial rows part[tap][pixel]; cnn_conv_deepmma_fin_f16 adds the taps in order (so the bytes do
+// not depend on scheduling), rounds to storage, adds the bias and applies the activation. cout <= 32,
+// cin a multiple of 16, ics even. wt as for cnn_conv_deep_f16: [tap][cin][cout].
+extern "C" __global__ void cnn_conv_deepmma_f16(const __half* x, const __half* wt, float* part,
+                                                int cin, int h, int w, int ipad, int iwp, int iimg, int ics,
+                                                int cout, int oh, int ow, int kh, int kw, int sh, int sw,
+                                                int pt, int pl, int npix) {
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int tap = blockIdx.y * 8 + warp;
+    if (tap >= kh * kw) return;
+    int ky = tap / kw, kx = tap % kw, g = lane >> 2, t4 = lane & 3, m0 = blockIdx.x * 16;
+    const __half* arow[2];
+    bool aok[2];
+    for (int r = 0; r < 2; r++) {
+        int m = m0 + g + r * 8;
+        int ox = m % ow, t = m / ow, oy = t % oh, img = t / oh;
+        int iy = oy * sh - pt + ky, ix = ox * sw - pl + kx;
+        aok[r] = m < npix && iy >= 0 && iy < h && ix >= 0 && ix < w;
+        arow[r] = aok[r] ? x + (long long)img * iimg + ((long long)(iy + ipad) * iwp + ix + ipad) * ics : x;
+    }
+    float acc[4][4];
+    for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) acc[a][b] = 0.f;
+    const __half* wtap = wt + (long long)tap * cin * cout;
+    for (int k0 = 0; k0 < cin; k0 += 16) {
+        unsigned a0 = aok[0] ? *(const unsigned*)(arow[0] + k0 + t4 * 2) : 0u;
+        unsigned a1 = aok[1] ? *(const unsigned*)(arow[1] + k0 + t4 * 2) : 0u;
+        unsigned a2 = aok[0] ? *(const unsigned*)(arow[0] + k0 + t4 * 2 + 8) : 0u;
+        unsigned a3 = aok[1] ? *(const unsigned*)(arow[1] + k0 + t4 * 2 + 8) : 0u;
+        #pragma unroll
+        for (int nt = 0; nt < 4; nt++) {
+            if (nt * 8 >= cout) break;
+            int n = nt * 8 + g;
+            unsigned b0 = 0u, b1 = 0u;
+            if (n < cout) {
+                const __half* wp = wtap + (long long)(k0 + t4 * 2) * cout + n;
+                __half2 p0 = __halves2half2(wp[0], wp[cout]);
+                __half2 p1 = __halves2half2(wp[8 * cout], wp[9 * cout]);
+                b0 = *reinterpret_cast<unsigned*>(&p0);
+                b1 = *reinterpret_cast<unsigned*>(&p1);
+            }
+            asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+    #pragma unroll
+    for (int nt = 0; nt < 4; nt++) {
+        int c = nt * 8 + t4 * 2;
+        int m = m0 + g;
+        if (m < npix) *(float2*)(part + ((long long)tap * npix + m) * 32 + c) = make_float2(acc[nt][0], acc[nt][1]);
+        m += 8;
+        if (m < npix) *(float2*)(part + ((long long)tap * npix + m) * 32 + c) = make_float2(acc[nt][2], acc[nt][3]);
+    }
+}
+
+extern "C" __global__ void cnn_conv_deepmma_fin_f16(const float* part, const __half* bias, __half* y,
+                                                    int total, int cout, int ntap, int npix, int oh, int ow,
+                                                    int opad, int owp, int oimg, int ocs, int act, int has_bias) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int c = i % cout, m = i / cout;
+    float sum = 0.0f;
+    for (int tap = 0; tap < ntap; tap++) sum += part[((long long)tap * npix + m) * 32 + c];
+    __half r = __float2half(sum);
+    if (has_bias) r = __float2half(__half2float(r) + __half2float(bias[c]));
+    if (act != 0) r = __float2half(cnn_act_f(__half2float(r), act));
+    int ox = m % ow, t = m / ow, oy = t % oh, img = t / oh;
+    y[(long long)img * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + c] = r;
+}
+
+// cnn_conv_deep_f16 for eight neighbouring output pixels a block: the weights of a patch term are read
+// once and used for all eight, where the block of one pixel read the whole slice of them again (1.4 GB
+// through L2 on a pose head). Each pixel's sum is built exactly as there: the thread's terms in the
+// same order, then the 256 partial sums added in order, so the bytes are the same. npix: output pixels.
+extern "C" __global__ void cnn_conv_deep8_f16(const __half* x, const __half* wt, const __half* bias,
+                                              __half* y, int cin, int h, int w, int ipad, int iwp,
+                                              int iimg, int ics, int cout, int oh, int ow, int opad,
+                                              int owp, int oimg, int ocs, int kh, int kw, int sh,
+                                              int sw, int pt, int pl, int act, int has_bias, int npix) {
+    __shared__ float part[256][33];  // 32 results of a round; 33 floats a row so the writes do not collide
+    int pix0 = blockIdx.x * 8, c0 = blockIdx.y * 8, tid = threadIdx.x;
+    int nc = cout - c0 < 8 ? cout - c0 : 8;
+    int terms = kh * kw * cin;
+    int oyp[8], oxp[8], imp[8];
+    #pragma unroll
+    for (int p = 0; p < 8; p++) {
+        int pixel = pix0 + p < npix ? pix0 + p : npix - 1;  // a pixel past the end repeats the last: not stored
+        oxp[p] = pixel % ow; int t = pixel / ow; oyp[p] = t % oh; imp[p] = t / oh;
+    }
+    float acc[8][8];
+    #pragma unroll
+    for (int p = 0; p < 8; p++)
+        #pragma unroll
+        for (int c = 0; c < 8; c++) acc[p][c] = 0.0f;
+    for (int j = tid; j < terms; j += 256) {
+        int ic = j % cin, tap = j / cin, kx = tap % kw, ky = tap / kw;
+        float wv[8];
+        const __half* wr = wt + (long long)j * cout + c0;
+        #pragma unroll
+        for (int c = 0; c < 8; c++) wv[c] = c < nc ? __half2float(wr[c]) : 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 8; p++) {
+            int iy = oyp[p] * sh - pt + ky, ix = oxp[p] * sw - pl + kx;
+            if (iy < 0 || iy >= h || ix < 0 || ix >= w) continue;
+            float v = __half2float(x[(long long)imp[p] * iimg + ((long long)(iy + ipad) * iwp + ix + ipad) * ics + ic]);
+            #pragma unroll
+            for (int c = 0; c < 8; c++) acc[p][c] += v * wv[c];
+        }
+    }
+    #pragma unroll
+    for (int round = 0; round < 2; round++) {
+        #pragma unroll
+        for (int q = 0; q < 4; q++)
+            #pragma unroll
+            for (int c = 0; c < 8; c++) part[tid][q * 8 + c] = acc[round * 4 + q][c];
+        __syncthreads();
+        if (tid < 32) {
+            int q = tid >> 3, c = tid & 7, p = round * 4 + q, pixel = pix0 + p;
+            float sum = 0.0f;
+            for (int i = 0; i < 256; i++) sum += part[i][tid];
+            if (pixel < npix && c < nc) {
+                int ox = pixel % ow, t = pixel / ow, oy = t % oh, img = t / oh, ch = c0 + c;
+                __half r = __float2half(sum);
+                if (has_bias) r = __float2half(__half2float(r) + __half2float(bias[ch]));
+                if (act != 0) r = __float2half(cnn_act_f(__half2float(r), act));
+                y[(long long)img * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + ch] = r;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // cnn_topk_gather for f16 scores: the k-th largest is found on the 16-bit keys in four
 // passes of a 16-bin count (the radix select above makes 32 passes over float keys), and
 // rows of a multiple of 8 channels copy 16 bytes at a time. The same ranks and ties.
@@ -1315,6 +1659,72 @@ extern "C" __global__ void cnn_topk_gather16_f16(const __half* scores, const __h
 #pragma pop_macro("LD")
 }
 
+// cnn_topk_gather16_f16 for two tensors that share the scores (DETR: the boxes and the
+// features of the queries picked): the k-th largest is found once, and each selected row of
+// both data (B,N,C) and data2 (B,N,C2) is copied. Same ranks and ties as two launches.
+extern "C" __global__ void cnn_topk_gather2_f16(const __half* scores, const __half* data, __half* y,
+                                                const __half* data2, __half* y2, int N, int C, int k, int C2) {
+    __shared__ __half row[CNN_TOPK_SMEM];
+    __shared__ int hist[16];
+    __shared__ unsigned pick, need;
+    int b = blockIdx.x;
+    const __half* s = scores + (long long)b * N;
+    bool staged = N <= CNN_TOPK_SMEM;
+    if (staged) {
+        for (int q = threadIdx.x; q < N; q += blockDim.x) row[q] = s[q];
+        __syncthreads();
+    }
+    const __half* src = staged ? row : s;
+    if (threadIdx.x == 0) { pick = 0; need = k; }
+    for (int shift = 12; shift >= 0; shift -= 4) {
+        if (threadIdx.x < 16) hist[threadIdx.x] = 0;
+        __syncthreads();
+        unsigned prefix = pick;
+        int mine[16];
+        for (int i = 0; i < 16; i++) mine[i] = 0;
+        for (int q = threadIdx.x; q < N; q += blockDim.x) {
+            unsigned h = __half_as_ushort(src[q]);
+            unsigned key = (h & 0x8000u) ? (~h & 0xffffu) : (h | 0x8000u);
+            if ((key >> (shift + 4)) == prefix) mine[(key >> shift) & 15]++;
+        }
+        for (int i = 0; i < 16; i++)
+            if (mine[i]) atomicAdd(&hist[i], mine[i]);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned left = need;
+            int bin = 15;
+            while (bin > 0 && (unsigned)hist[bin] < left) left -= hist[bin--];
+            need = left;
+            pick = (prefix << 4) | bin;
+        }
+        __syncthreads();
+    }
+    unsigned bits = (pick & 0x8000u) ? (pick & 0x7fffu) : (~pick & 0xffffu);
+    unsigned kth = cnn_order_key(__half2float(__ushort_as_half((unsigned short)bits)));
+#define CNN_TOPK_COPY_ROW                                                              \
+    {                                                                                  \
+        const __half* from = data + ((long long)b * N + j) * C;                        \
+        __half* dst = y + ((long long)b * k + rank) * C;                               \
+        if ((C & 7) == 0) {                                                            \
+            for (int c = 0; c < C / 8; c++) ((uint4*)dst)[c] = ((const uint4*)from)[c]; \
+        } else {                                                                       \
+            for (int c = 0; c < C; c++) dst[c] = from[c];                              \
+        }                                                                              \
+        const __half* from2 = data2 + ((long long)b * N + j) * C2;                     \
+        __half* dst2 = y2 + ((long long)b * k + rank) * C2;                            \
+        if ((C2 & 7) == 0) {                                                           \
+            for (int c = 0; c < C2 / 8; c++) ((uint4*)dst2)[c] = ((const uint4*)from2)[c]; \
+        } else {                                                                       \
+            for (int c = 0; c < C2; c++) dst2[c] = from2[c];                           \
+        }                                                                              \
+    }
+#pragma push_macro("LD")
+#undef LD
+#define LD(p, i) __half2float((p)[i])
+    CNN_TOPK_EMIT(src, N, k, kth, CNN_TOPK_COPY_ROW);
+#pragma pop_macro("LD")
+}
+
 // Eight neighbouring elements a thread, loaded and stored 16 bytes at a time: the same
 // activation as cnn_act_f16 (n8 = elements / 8; x and y 16-byte aligned).
 extern "C" __global__ void cnn_act8_f16(const __half* x, __half* y, int n8, int act) {
@@ -1334,6 +1744,35 @@ extern "C" __global__ void cnn_add8_f16(const __half* a, const __half* b, __half
     p.u = ((const uint4*)a)[i];
     q.u = ((const uint4*)b)[i];
     for (int c = 0; c < 8; c++) out.h[c] = __float2half(__half2float(p.h[c]) + __half2float(q.h[c]));
+    ((uint4*)y)[i] = out.u;
+}
+
+// cnn_binary_bcast_f16 eight neighbouring elements a thread (all on one row of the last
+// axis: d3 % 8 == 0). Each operand either walks the last axis (stride 1, the other strides
+// multiples of 8, read 16 bytes at a time) or holds one value across it (stride 0). The
+// same float arithmetic and rounding as the generic kernel. n8 = elements / 8.
+extern "C" __global__ void cnn_binary_bcast8_f16(const __half* a, const __half* b, __half* y, int n8,
+                                                 int d1, int d2, int d3, int a0, int a1, int a2,
+                                                 int a3, int b0, int b1, int b2, int b3, int op) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    int e = i * 8;
+    int i3 = e % d3, t = e / d3, i2 = t % d2;
+    t /= d2;
+    int i1 = t % d1, i0 = t / d1;
+    long long ia = (long long)i0 * a0 + (long long)i1 * a1 + (long long)i2 * a2 + (long long)i3 * a3;
+    long long ib = (long long)i0 * b0 + (long long)i1 * b1 + (long long)i2 * b2 + (long long)i3 * b3;
+    union { uint4 u; __half h[8]; } p, q, out;
+    if (a3) p.u = *(const uint4*)(a + ia);
+    else { __half v = a[ia]; for (int c = 0; c < 8; c++) p.h[c] = v; }
+    if (b3) q.u = *(const uint4*)(b + ib);
+    else { __half v = b[ib]; for (int c = 0; c < 8; c++) q.h[c] = v; }
+    for (int c = 0; c < 8; c++) {
+        float va = __half2float(p.h[c]), vb = __half2float(q.h[c]);
+        float r = op == 0 ? va + vb : op == 1 ? va - vb : op == 2 ? va * vb : op == 3 ? va / vb
+                : op == 4 ? powf(va, vb) : op == 5 ? fmaxf(va, vb) : fminf(va, vb);
+        out.h[c] = __float2half(r);
+    }
     ((uint4*)y)[i] = out.u;
 }
 
@@ -1436,6 +1875,49 @@ extern "C" __global__ void cnn_gpool_nhwc_f16(const __half* x, __half* y, int ch
     y[(long long)img * oimg + ((long long)opad * owp + opad) * ocs + c0 + tid] = __float2half(sum / (h * w));
 }
 
+// Global average over a big padded-NHWC image (thousands of pixels, few channels), spread over the card:
+// grid [images * ceil(ch / 64), slices of 256 pixels]; a thread takes 8 channels of a pixel (16 bytes) and
+// 32 pixels at a time, the 32 pixel lanes meet in shared memory in a fixed order, and the block writes
+// part[slice][image][channel] in f32. cnn_gpool_fin_f16 adds the slices in order, divides and rounds.
+// ch and ics are multiples of 8, x 16-byte aligned.
+extern "C" __global__ void cnn_gpool_split_f16(const __half* x, float* part, int ch, int h, int w,
+                                               int ipad, int iwp, int iimg, int ics, int images, int slices) {
+    __shared__ float sm[32][8][9];
+    int groups = (ch + 63) / 64;
+    int img = blockIdx.x / groups, c0 = (blockIdx.x % groups) * 64;
+    int slice = blockIdx.y, tid = threadIdx.x, c8 = tid & 7, lane = tid >> 3;
+    int c = c0 + c8 * 8;
+    float acc[8];
+    for (int k = 0; k < 8; k++) acc[k] = 0.0f;
+    if (c < ch) {
+        int p0 = slice * 256, p1 = p0 + 256 < h * w ? p0 + 256 : h * w;
+        for (int p = p0 + lane; p < p1; p += 32) {
+            union { uint4 u; __half hh[8]; } in;
+            in.u = *(const uint4*)(x + (long long)img * iimg + ((long long)(p / w + ipad) * iwp + p % w + ipad) * ics + c);
+            for (int k = 0; k < 8; k++) acc[k] += __half2float(in.hh[k]);
+        }
+    }
+    for (int k = 0; k < 8; k++) sm[lane][c8][k] = acc[k];
+    __syncthreads();
+    if (tid < 64) {
+        int cc8 = tid >> 3, k = tid & 7;
+        float sum = 0.0f;
+        for (int l = 0; l < 32; l++) sum += sm[l][cc8][k];
+        int cc = c0 + cc8 * 8 + k;
+        if (cc < ch) part[((long long)slice * images + img) * ch + cc] = sum;
+    }
+}
+
+extern "C" __global__ void cnn_gpool_fin_f16(const float* part, __half* y, int ch, int hw, int images, int slices,
+                                             int opad, int owp, int oimg, int ocs) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= images * ch) return;
+    int img = i / ch, c = i % ch;
+    float sum = 0.0f;
+    for (int s = 0; s < slices; s++) sum += part[((long long)s * images + img) * ch + c];
+    y[(long long)img * oimg + ((long long)opad * owp + opad) * ocs + c] = __float2half(sum / hw);
+}
+
 // Instance normalisation of a padded-NHWC map where it lies, in three launches, so that the
 // work spreads over the card whatever the map's size. 16 channels (two 16-byte loads) at a
 // time; a pixel's channels are stored together and the stored width is a multiple of 8.
@@ -1508,6 +1990,249 @@ extern "C" __global__ void cnn_instnorm_apply_f16(const __half* x, const float4*
     const float4* f = fold + (long long)img * groups * 16 + c0;
     for (int k = 0; k < 8; k++) out.h[k] = __float2half((__half2float(in.h[k]) - f[k].x) * f[k].y + f[k].z);
     *(uint4*)py = out.u;
+}
+
+
+// Depthwise k x k, stride 1 in x, on padded NHWC f16: a thread holds 8 channels (one 16-byte
+// load a tap) and DW8_R consecutive output columns, each input column read once for all the
+// outputs that use it. The sums run in the same order as dw2_body (ky, then kx, taps outside
+// the image adding nothing), so the bytes are the same. Weights come tap-major, [K*K][ch]
+// (eight channels a 16-byte read). Needs ch % 8 == 0 and 16-byte aligned channel strides and
+// offsets (the launcher checks). A block of 256 threads covers cg = ch/8 channel groups x
+// `per` = min(256/cg, ceil(out_w/DW8_R)) column groups x rows = 256/(cg*per) output rows;
+// grid.x = n * ceil(out_h / rows), grid.y = ceil(ceil(out_w/DW8_R) / per).
+#define DW8_R 4
+template <int K>
+__device__ __forceinline__ void dw8_body(const __half* x, const __half* weight, __half* y,
+        const __half* bias, int ch, int h, int w, int ipad, int wp, int img, int out_h,
+        int out_w, int sh, int pt, int pl, int opad, int owp, int oimg, int ics, int ocs,
+        int act, int has_bias) {
+    const int cg = ch >> 3;
+    const int ng = (out_w + DW8_R - 1) / DW8_R;
+    const int per = min(256 / cg, ng);
+    const int rows = max(256 / (cg * per), 1);
+    const int g = threadIdx.x % cg, t1 = threadIdx.x / cg;
+    const int pxg = t1 % per, rsub = t1 / per;
+    if (rsub >= rows) return;
+    const int rblocks = (out_h + rows - 1) / rows;
+    const int n = blockIdx.x / rblocks, oy = (blockIdx.x % rblocks) * rows + rsub;
+    if (oy >= out_h) return;
+    const int c = g * 8;
+    const int x0 = (blockIdx.y * per + pxg) * DW8_R;
+    if (x0 >= out_w) return;
+    float wr[K * K][8];
+    #pragma unroll
+    for (int t = 0; t < K * K; t++) {
+        union { uint4 u; __half2 h2[4]; } wv;
+        wv.u = *(const uint4*)(weight + (long long)t * ch + c);
+        #pragma unroll
+        for (int e = 0; e < 4; e++) { float2 t2 = __half22float2(wv.h2[e]); wr[t][2 * e] = t2.x; wr[t][2 * e + 1] = t2.y; }
+    }
+    float acc[DW8_R][8];
+    #pragma unroll
+    for (int r = 0; r < DW8_R; r++)
+        #pragma unroll
+        for (int e = 0; e < 8; e++) acc[r][e] = 0.f;
+    const __half* xb = x + (long long)n * img + c;
+    #pragma unroll
+    for (int ky = 0; ky < K; ky++) {
+        int iy = oy * sh - pt + ky;
+        if (iy < 0 || iy >= h) continue;
+        const __half* row = xb + (long long)(iy + ipad) * wp * ics;
+        #pragma unroll
+        for (int j = 0; j < DW8_R + K - 1; j++) {
+            int ix = x0 - pl + j;
+            if (ix < 0 || ix >= w) continue;
+            union { uint4 u; __half2 h2[4]; } col;
+            col.u = *(const uint4*)(row + (long long)(ix + ipad) * ics);
+            float f[8];
+            #pragma unroll
+            for (int e = 0; e < 4; e++) { float2 t2 = __half22float2(col.h2[e]); f[2 * e] = t2.x; f[2 * e + 1] = t2.y; }
+            #pragma unroll
+            for (int r = 0; r < DW8_R; r++) {
+                int kx = j - r;
+                if (kx < 0 || kx >= K) continue;
+                #pragma unroll
+                for (int e = 0; e < 8; e++) acc[r][e] += wr[ky * K + kx][e] * f[e];
+            }
+        }
+    }
+    float bs[8];
+    #pragma unroll
+    for (int e = 0; e < 8; e++) bs[e] = has_bias ? __half2float(bias[c + e]) : 0.f;
+    #pragma unroll
+    for (int r = 0; r < DW8_R; r++) {
+        int ox = x0 + r;
+        if (ox >= out_w) break;
+        union { uint4 u; __half2 h2[4]; } o;
+        #pragma unroll
+        for (int e = 0; e < 4; e++) {
+            float a0 = acc[r][2 * e], a1 = acc[r][2 * e + 1];
+            if (has_bias) {
+                a0 = __half2float(__float2half(__half2float(__float2half(a0)) + bs[2 * e]));
+                a1 = __half2float(__float2half(__half2float(__float2half(a1)) + bs[2 * e + 1]));
+            }
+            o.h2[e] = __floats2half2_rn(cnn_act_f(a0, act), cnn_act_f(a1, act));
+        }
+        *(uint4*)(y + (long long)n * oimg + ((long long)(oy + opad) * owp + ox + opad) * ocs + c) = o.u;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) cnn_dwconv8_nhwc_f16(const __half* x,
+        const __half* weight, __half* y, const __half* bias, int ch, int h, int w, int ipad,
+        int wp, int img, int out_h, int out_w, int k, int sh, int sw, int pt, int pl, int opad,
+        int owp, int oimg, int ics, int ocs, int act, int has_bias) {
+    if (k == 5)
+        dw8_body<5>(x, weight, y, bias, ch, h, w, ipad, wp, img, out_h, out_w, sh, pt, pl, opad, owp, oimg, ics, ocs, act, has_bias);
+    else
+        dw8_body<3>(x, weight, y, bias, ch, h, w, ipad, wp, img, out_h, out_w, sh, pt, pl, opad, owp, oimg, ics, ocs, act, has_bias);
+}
+
+
+// A 1x1 conv (no bias, no activation, C -> C channels) and the 3x3 stride-1 depthwise conv that
+// reads it (OSNet's lite 3x3), in one kernel: a block takes an 8x8 tile of outputs, runs the
+// 1x1 conv on the tensor cores over the 10x10 halo of pixels the depthwise conv needs (m16n8k16,
+// f32 sums, rounded to f16 like the stored intermediate would be, zero outside the image as the
+// depthwise conv's padding is), keeps it in shared memory and runs the depthwise conv from there
+// in the same order as dw2_body (ky, kx). The intermediate never reaches memory. C = 64 or 96,
+// 16-byte aligned channel strides; block 256; grid.x = tiles in x * tiles in y, grid.y = images.
+#define PWDW_SR_PAD 8
+__device__ __forceinline__ void pwdw_body(const __half* x, const __half* wpw, const __half* wdw,
+        const __half* bias, __half* y, float* part, int C, int h, int w, int ipad, int iwp, int iimg, int ics,
+        int oh, int ow, int opad, int owp, int oimg, int ocs, int act, int has_bias, int has_part) {
+    __shared__ float Red[8 * 96];
+    __shared__ __align__(16) __half As[112 * (96 + PWDW_SR_PAD)];
+    __shared__ __align__(16) __half Ws[96 * (96 + PWDW_SR_PAD)];
+    __shared__ __align__(16) __half Wd[96 * 9];
+    const int SR = C + PWDW_SR_PAD;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tiles_x = (ow + 7) >> 3;
+    const int ty = blockIdx.x / tiles_x, tx = blockIdx.x % tiles_x, n = blockIdx.y;
+    const int ox0 = tx * 8, oy0 = ty * 8;
+    // pointwise weights [co][ci] and depthwise weights [c][9] to shared memory
+    for (int e = tid; e < C * (C >> 3); e += 256) {
+        int r = e / (C >> 3), c8 = (e % (C >> 3)) * 8;
+        *(uint4*)(Ws + r * SR + c8) = *(const uint4*)(wpw + (long long)r * C + c8);
+    }
+    for (int e = tid; e < C * 9; e += 256) Wd[e] = wdw[e];
+    // the input tile: 10 x 10 pixels around the 8 x 8 outputs, zero outside the image
+    for (int e = tid; e < 112 * (C >> 3); e += 256) {
+        int p = e / (C >> 3), c8 = (e % (C >> 3)) * 8;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (p < 100) {
+            int iy = oy0 - 1 + p / 10, ix = ox0 - 1 + p % 10;
+            if (iy >= 0 && iy < h && ix >= 0 && ix < w)
+                v = *(const uint4*)(x + (long long)n * iimg + ((long long)(iy + ipad) * iwp + ix + ipad) * ics + c8);
+        }
+        *(uint4*)(As + p * SR + c8) = v;
+    }
+    __syncthreads();
+    // the intermediate: warp w < 7 takes 16 pixels (its rows of As, read into registers first,
+    // then overwritten with the f16 result)
+    if (warp < 7) {
+        const int KS = C >> 4, NT = C >> 3;
+        unsigned a[6][4];
+        #pragma unroll
+        for (int ks = 0; ks < 6; ks++) {
+            if (ks >= KS) break;
+            const __half* ap = As + (warp * 16 + (lane & 15)) * SR + ks * 16 + (lane >> 4) * 8;
+            unsigned sa = (unsigned)__cvta_generic_to_shared(ap);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(a[ks][0]), "=r"(a[ks][1]), "=r"(a[ks][2]), "=r"(a[ks][3]) : "r"(sa));
+        }
+        __syncwarp();
+        float acc[12][4];
+        #pragma unroll
+        for (int i = 0; i < 12; i++) { acc[i][0] = 0.f; acc[i][1] = 0.f; acc[i][2] = 0.f; acc[i][3] = 0.f; }
+        #pragma unroll
+        for (int ks = 0; ks < 6; ks++) {
+            if (ks >= KS) break;
+            #pragma unroll
+            for (int ni = 0; ni < 12; ni += 2) {
+                if (ni >= NT) break;
+                unsigned b[4];
+                const __half* bp = Ws + (ni * 8 + (lane >> 4) * 8 + (lane & 7)) * SR + ks * 16 + ((lane >> 3) & 1) * 8;
+                unsigned sb = (unsigned)__cvta_generic_to_shared(bp);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(sb));
+                #pragma unroll
+                for (int q = 0; q < 2; q++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[ni + q][0]), "+f"(acc[ni + q][1]), "+f"(acc[ni + q][2]), "+f"(acc[ni + q][3])
+                        : "r"(a[ks][0]), "r"(a[ks][1]), "r"(a[ks][2]), "r"(a[ks][3]), "r"(b[2 * q]), "r"(b[2 * q + 1]));
+            }
+        }
+        __syncwarp();
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            int p = warp * 16 + hh * 8 + (lane >> 2);
+            bool in = false;
+            if (p < 100) {
+                int iy = oy0 - 1 + p / 10, ix = ox0 - 1 + p % 10;
+                in = iy >= 0 && iy < h && ix >= 0 && ix < w;
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 12; ni++) {
+                if (ni >= NT) break;
+                __half2 v = in ? __floats2half2_rn(acc[ni][hh * 2], acc[ni][hh * 2 + 1]) : __floats2half2_rn(0.f, 0.f);
+                *(__half2*)(As + p * SR + ni * 8 + 2 * (lane & 3)) = v;
+            }
+        }
+    }
+    __syncthreads();
+    // the depthwise conv from the intermediate: a thread takes a channel pair and some pixels
+    const int ncp = C >> 1, npg = 256 / ncp;
+    const int cp = tid % ncp, pg = tid / ncp;
+    const int c = cp * 2;
+    const bool active = pg < npg;
+    float s0 = 0.f, s1 = 0.f;
+    float2 wr[9];
+    if (active) {
+    #pragma unroll
+    for (int t = 0; t < 9; t++) wr[t] = make_float2(__half2float(Wd[c * 9 + t]), __half2float(Wd[(c + 1) * 9 + t]));
+    }
+    float b0 = 0.f, b1 = 0.f;
+    if (has_bias) { b0 = __half2float(bias[c]); b1 = __half2float(bias[c + 1]); }
+    for (int px = pg; active && px < 64; px += npg) {
+        int ly = px >> 3, lx = px & 7;
+        if (oy0 + ly >= oh || ox0 + lx >= ow) continue;
+        float a0 = 0.f, a1 = 0.f;
+        #pragma unroll
+        for (int ky = 0; ky < 3; ky++)
+            #pragma unroll
+            for (int kx = 0; kx < 3; kx++) {
+                // the depthwise conv skips taps outside the image; the zeroed intermediate adds nothing
+                float2 f = __half22float2(*(const __half2*)(As + ((ly + ky) * 10 + lx + kx) * SR + c));
+                a0 += wr[ky * 3 + kx].x * f.x;
+                a1 += wr[ky * 3 + kx].y * f.y;
+            }
+        if (has_bias) {
+            a0 = __half2float(__float2half(__half2float(__float2half(a0)) + b0));
+            a1 = __half2float(__float2half(__half2float(__float2half(a1)) + b1));
+        }
+        __half2 ov = __floats2half2_rn(cnn_act_f(a0, act), cnn_act_f(a1, act));
+        *(__half2*)(y + (long long)n * oimg + ((long long)(oy0 + ly + opad) * owp + ox0 + lx + opad) * ocs + c) = ov;
+        float2 of = __half22float2(ov);
+        s0 += of.x; s1 += of.y;
+    }
+    // this block's sum of the stored outputs, per channel (a global average pool's partial):
+    // part[tile][image][channel], tiles added in order by cnn_gpool_fin_f16
+    if (has_part) {
+        if (active) { Red[pg * C + c] = s0; Red[pg * C + c + 1] = s1; }
+        __syncthreads();
+        if (tid < C) {
+            float t = 0.f;
+            for (int g = 0; g < npg; g++) t += Red[g * C + tid];
+            part[((long long)blockIdx.x * gridDim.y + n) * C + tid] = t;
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) cnn_pwdw_f16(const __half* x, const __half* wpw,
+        const __half* wdw, const __half* bias, __half* y, float* part, int C, int h, int w, int ipad, int iwp,
+        int iimg, int ics, int oh, int ow, int opad, int owp, int oimg, int ocs, int act,
+        int has_bias, int has_part) {
+    pwdw_body(x, wpw, wdw, bias, y, part, C, h, w, ipad, iwp, iimg, ics, oh, ow, opad, owp, oimg, ocs, act, has_bias, has_part);
 }
 
 extern "C" __global__ void cnn_dwconv2_nhwc_f16(const __half* x, const __half* weight, __half* y,
@@ -1873,11 +2598,12 @@ pub(crate) fn spec_source(kind: SpecKind, fixed: &[(&str, u32)]) -> String {
                 (_, 2) => format!(", {bk}"),
                 _ => format!(", {bk}, {mw}"),
             };
+            let call = if mw == 4 { format!("cnn_igemm_tn_body<{acc16}>") } else { format!("cnn_igemm_body<{bm}, {bn}, {stages}{wide}>") };
             out.push_str(&format!(
                 "extern \"C\" __global__ void __launch_bounds__({threads}, 1) {name}(const __half* x, const __half* w, __half* y,\n    \
                  const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N, int K, int kpad,\n    \
                  int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {{\n{set}    \
-                 cnn_igemm_body<{bm}, {bn}, {stages}{wide}>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);\n}}\n"
+                 {call}(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);\n}}\n"
             ));
         }
     }
@@ -1952,17 +2678,22 @@ pub const NAMES: &[&str] = &[
     "cnn_maxpool_nhwc", "cnn_maxpool_nhwc_f16",
     "cnn_avgpool_nhwc", "cnn_avgpool_nhwc_f16",
     "cnn_gpool_nhwc_f16",
+    "cnn_gpool_split_f16", "cnn_gpool_fin_f16",
     "cnn_matmul8_f16",
     "cnn_act8_f16",
     "cnn_add8_f16",
+    "cnn_binary_bcast8_f16",
     "cnn_maxpool8_nhwc_f16",
     "cnn_upsample8_nhwc_f16",
     "cnn_instnorm_sums_f16",
     "cnn_instnorm_fold_f16",
     "cnn_instnorm_apply_f16",
-    "cnn_topk_gather16_f16",
+    "cnn_topk_gather16_f16", "cnn_topk_gather2_f16",
     "cnn_conv_deep_f16",
+    "cnn_conv_deep8_f16",
+    "cnn_conv_deepmma_f16", "cnn_conv_deepmma_fin_f16",
     "cnn_scale_ch_nhwc", "cnn_scale_ch_nhwc_f16",
+    "cnn_gate_add_nhwc", "cnn_gate_add_nhwc_f16",
     "cnn_matmul_act", "cnn_matmul_act_f16",
     "cnn_reduce_long_f16",
     "cnn_upsample_nhwc", "cnn_upsample_nhwc_f16",
@@ -1992,7 +2723,7 @@ pub const NAMES: &[&str] = &[
     "cnn_igemm32m32k32s2w16_f16", "cnn_igemm32m32k32s3w16_f16", "cnn_igemm32m32k64s2w16_f16", "cnn_igemm16m32k32s2w16_f16", "cnn_igemm16m32k32s3w16_f16", "cnn_igemm16m32k64s2w16_f16",
     "cnn_igemm128m32k32s3_f16", "cnn_igemm128m32k64s2_f16", "cnn_igemm128m32k64s4_f16", "cnn_igemm64m32k32s3_f16", "cnn_igemm64m32k64s2_f16",
     "cnn_igemm64m32k64s5_f16", "cnn_igemm32m32k32s3_f16", "cnn_igemm32m32k64s2_f16", "cnn_igemm32m32k64s5_f16",
-    "cnn_dwconv2_nhwc_f16", "cnn_deform_attn_f16",
+    "cnn_dwconv2_nhwc_f16", "cnn_dwconv8_nhwc_f16", "cnn_pwdw_f16", "cnn_deform_attn_f16",
     "cnn_crop_resize_u8", "cnn_frame_rgb8",
     "cnn_det_filter_f16",
 ];

@@ -88,6 +88,7 @@ fn main() -> anyhow::Result<()> {
                 ConvVariant::GemmFused(b) => format!("GF{b}"),
                 ConvVariant::Deep { m, k, stages, fused } => format!("G{}{m}k{k}s{stages}", if fused { "F" } else { "" }),
                 ConvVariant::Narrow { m, k, stages, fused } => format!("N{}{m}k{k}s{stages}", if fused { "F" } else { "" }),
+                ConvVariant::Tn { fused } => format!("T{}", if fused { "F" } else { "" }),
                 ConvVariant::Small { m, n, fused } => format!("G{}{m}x{n}", if fused { "F" } else { "" }),
             };
             let bad = if err > 2e-2 { format!(" BAD {err:.1e}") } else { String::new() };

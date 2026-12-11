@@ -197,7 +197,7 @@ impl Backend for Cuda {
         out
     }
     fn len(&self, b: &CuBuf) -> usize {
-        b.bytes.len() / 4
+        b.len() / 4
     }
 
     fn fill(&self, y: &CuBuf, v: f32) {

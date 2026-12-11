@@ -23,6 +23,7 @@ pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
 pub mod own;
 pub mod qwen35;
+pub mod speech;
 
 pub use bert::CudaBert;
 pub use decision::CudaDecision;
@@ -31,3 +32,4 @@ pub use expert_cache::{ExpertCache, GatherStats};
 pub use inkling2::{CudaInkling, SparseOptions};
 pub use kv_store::{KvOptions, KvSpill, KvType};
 pub use qwen35::{CudaSsm, CudaSsmOpts, CudaVit, GemmMode, VitAttn};
+pub use speech::CudaSpeechEncoder;

@@ -12,7 +12,7 @@ use crate::gpu::GpuDev;
 use crate::gpu_pre::{DevFrame, Placement, Roi};
 use crate::person::DetrHead;
 use crate::pipeline::{detect, run_stage, upload_rgb, BucketsOf, DetHead, HostRgb};
-use crate::plate_ocr::{ctc_greedy, Dictionary, PlateRead};
+use crate::plate_ocr::{ctc_greedy_topk, Dictionary, PlateRead};
 use crate::yolo::{DecodeCfg, Detection};
 use crate::{bind_input_dims, DetectorCfg, Frame, OcrCfg};
 
@@ -51,9 +51,38 @@ fn plan<G: GpuDev>(model: &ojas_formats::onnx::OnnxModel, batches: &[usize], wid
 
 /// The detector head on the device: a dense YOLO head (letterbox, GPU score
 /// filter, host NMS) or a DETR head (stretch, no NMS).
-enum GpuHead<G: GpuDev> {
+pub(crate) enum GpuHead<G: GpuDev> {
     Dense(DetHead<G>),
     Detr(DetrHead<G>),
+}
+
+impl<G: GpuDev> GpuHead<G> {
+    /// The head `model`'s outputs describe (two: DETR logits + boxes), over its plans.
+    pub(crate) fn of(model: &ojas_formats::onnx::OnnxModel, plans: BucketsOf<G>) -> Result<Self> {
+        Ok(match model.graph.outputs.len() {
+            2 => GpuHead::Detr(DetrHead::of_buckets(&model.graph.name, plans)?),
+            _ => GpuHead::Dense(DetHead::new(plans)?),
+        })
+    }
+
+    pub(crate) fn gpu(&self) -> &G {
+        match self {
+            GpuHead::Dense(h) => h.plans.largest().gpu(),
+            GpuHead::Detr(h) => h.plans.largest().gpu(),
+        }
+    }
+
+    /// Detections of each whole frame, in frame pixels.
+    pub(crate) fn detect_frames(&mut self, dev: &[DevFrame], decode: &DecodeCfg) -> Result<Vec<Vec<Detection>>> {
+        if dev.is_empty() {
+            return Ok(vec![]);
+        }
+        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi::whole(i, f.w, f.h)).collect();
+        match self {
+            GpuHead::Dense(h) => detect(h, dev, &whole, decode),
+            GpuHead::Detr(h) => h.detect(dev, &whole, decode),
+        }
+    }
 }
 
 pub(crate) struct GpuDetector<G: GpuDev> {
@@ -65,10 +94,7 @@ pub(crate) struct GpuDetector<G: GpuDev> {
 impl<G: GpuDev> GpuDetector<G> {
     pub(crate) fn load(model: &ojas_formats::onnx::OnnxModel, cfg: &DetectorCfg, ordinal: usize) -> Result<Self> {
         let plans = plan(model, &DETECTOR_BATCHES, None, None, ordinal)?;
-        let head = match model.graph.outputs.len() {
-            2 => GpuHead::Detr(DetrHead::of_buckets(&model.graph.name, plans)?),
-            _ => GpuHead::Dense(DetHead::new(plans)?),
-        };
+        let head = GpuHead::of(model, plans)?;
         let decode = DecodeCfg { conf: cfg.conf, iou: cfg.iou, max_det: cfg.max_det, classes: cfg.classes.clone(), class_agnostic_nms: cfg.class_agnostic_nms };
         Ok(GpuDetector { head, decode, frames: None })
     }
@@ -100,24 +126,13 @@ impl<G: GpuDev> GpuDetector<G> {
         }
         let hs: Vec<HostRgb> = frames.iter().map(host).collect();
         let (head, frames_buf) = (&mut self.head, &mut self.frames);
-        let gpu = match &*head {
-            GpuHead::Dense(h) => h.plans.largest().gpu(),
-            GpuHead::Detr(h) => h.plans.largest().gpu(),
-        };
-        let dev = upload_rgb(gpu, frames_buf, &hs)?;
+        let dev = upload_rgb(head.gpu(), frames_buf, &hs)?;
         self.run_device(&dev)
     }
 
     /// The same on frames already on this device, which must stay valid until this returns.
     pub(crate) fn run_device(&mut self, dev: &[DevFrame]) -> Result<Vec<Vec<Detection>>> {
-        if dev.is_empty() {
-            return Ok(vec![]);
-        }
-        let whole: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi { frame: i, x0: 0, y0: 0, w: f.w, h: f.h }).collect();
-        match &mut self.head {
-            GpuHead::Dense(h) => detect(h, dev, &whole, &self.decode),
-            GpuHead::Detr(h) => h.detect(dev, &whole, &self.decode),
-        }
+        self.head.detect_frames(dev, &self.decode)
     }
 
     /// Median device forward time (ms) of the batch-1 plan.
@@ -174,7 +189,7 @@ impl<G: GpuDev> GpuOcr<G> {
             run_stage(exec, &dev, chunk, place).context("ocr stage")?;
             let probs = exec.read_output(0, chunk.len())?;
             for i in 0..chunk.len() {
-                out.push(ctc_greedy(&probs[i * per..(i + 1) * per], self.steps, self.classes, &self.dict)?);
+                out.push(ctc_greedy_topk(&probs[i * per..(i + 1) * per], self.steps, self.classes, &self.dict, self.cfg.top_k)?);
             }
         }
         Ok(out)
@@ -299,14 +314,15 @@ impl<G: GpuDev> GpuTensor<G> {
         Ok(GpuTensor { plans, spec: *spec, outs, frames: None })
     }
 
-    /// Per crop: the head's outputs, each one image's values.
-    pub(crate) fn run(&mut self, crops: &[Frame]) -> Result<Vec<Vec<Vec<f32>>>> {
+    /// Per crop, `(frame, box [x0, y0, w, h] within it)`: the head's outputs, each one
+    /// image's values.
+    pub(crate) fn run(&mut self, crops: &[(Frame, [usize; 4])]) -> Result<Vec<Vec<Vec<f32>>>> {
         if crops.is_empty() {
             return Ok(vec![]);
         }
-        let hs: Vec<HostRgb> = crops.iter().map(host).collect();
+        let hs: Vec<HostRgb> = crops.iter().map(|c| host(&c.0)).collect();
         let dev = upload_rgb(self.plans.largest().gpu(), &mut self.frames, &hs)?;
-        let rois: Vec<Roi> = dev.iter().enumerate().map(|(i, f)| Roi { frame: i, x0: 0, y0: 0, w: f.w, h: f.h }).collect();
+        let rois: Vec<Roi> = crops.iter().enumerate().map(|(i, (_, [x0, y0, w, h]))| Roi { frame: i, x0: *x0, y0: *y0, w: *w, h: *h }).collect();
         let place = self.spec.placement();
         let mut out: Vec<Vec<Vec<f32>>> = Vec::with_capacity(crops.len());
         let mut at = 0;
@@ -354,7 +370,7 @@ impl AnyGpuTensor {
             Self::Vulkan(_) => <ojas_vulkan::VkGpu as GpuDev>::BACKEND,
         }
     }
-    pub(crate) fn run(&mut self, crops: &[Frame]) -> Result<Vec<Vec<Vec<f32>>>> {
+    pub(crate) fn run(&mut self, crops: &[(Frame, [usize; 4])]) -> Result<Vec<Vec<Vec<f32>>>> {
         each!(self, g => g.run(crops))
     }
 }

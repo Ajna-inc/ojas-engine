@@ -106,6 +106,10 @@ fn gemm_consts(geom: &ConvGeom, input: &Storage, output: &Storage, n: usize, act
 
 /// Dynamic shared bytes of a block: `stages` of an A and a B tile with padded rows.
 fn gemm_shared(bm: u16, bn: u16, bk: u16, stages: u16) -> u32 {
+    if bm == 256 {
+        // the swizzled rows of `Tn` have no padding
+        return stages as u32 * (bm as u32 + bn as u32) * bk as u32 * 2;
+    }
     stages as u32 * (bm as u32 + bn as u32) * (bk as u32 + 8) * 2
 }
 
@@ -131,13 +135,13 @@ fn shape_source(geom: &ConvGeom, input: &Storage, output: &Storage, variant: Con
             (cnn::spec_source(cnn::SpecKind::Direct { fused }, &fixed), name.into())
         }
         ConvVariant::Gemm(_) | ConvVariant::GemmFused(_) | ConvVariant::Small { .. } | ConvVariant::Deep { .. }
-        | ConvVariant::Narrow { .. } => {
+        | ConvVariant::Narrow { .. } | ConvVariant::Tn { .. } => {
             let (_, bn, fused) = variant.tile().expect("a tiled variant");
             let (act, hb) = if fused { (act, has_bias) } else { (0, false) };
             let c = gemm_consts(geom, input, output, 0, act, hb);
             let names = ["M", "N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"];
             let fixed: Vec<(&str, u32)> = names.into_iter().zip(c).filter(|&(n, _)| n != "M").collect();
-            tile_source(variant, bn, acc16, &fixed)
+            tile_source(variant, bn, acc16 || matches!(variant, ConvVariant::Tn { .. }), &fixed)
         }
     }
 }
@@ -182,7 +186,7 @@ struct GemmPart {
 /// output is rounded to f16 before the bias in every one), but they accumulate in
 /// fp32 in different orders, so a few outputs can round differently between them.
 /// Speed differs per layer, so executors autotune (`ConvPlan::variants`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ConvVariant {
     /// direct kernel with the bias/activation epilogue fused in
     DirectFused,
@@ -202,6 +206,9 @@ pub enum ConvVariant {
     /// an `m` (32 or 16) x 32 tile with a warp to every 16 rows in place of 32: twice the
     /// warps in flight for a layer with too few tiles to fill the card. Same bytes again.
     Narrow { m: u16, k: u16, stages: u16, fused: bool },
+    /// the 256 x 128 x 32 block of 8 warps of 64 x 64 with 3 stages and swizzled shared rows,
+    /// sums in f16 (`cnn_igemm_tn_body`; on by default, `OJAS_GEMM_TN=0` turns it off)
+    Tn { fused: bool },
 }
 
 /// `(M tile, K step, load stages)` of the `Narrow` variants.
@@ -219,6 +226,7 @@ impl ConvVariant {
             ConvVariant::GemmFused(n) => Some((128, n, true)),
             ConvVariant::Small { m, n, fused } => Some((m, n, fused)),
             ConvVariant::Deep { m, fused, .. } | ConvVariant::Narrow { m, fused, .. } => Some((m, 32, fused)),
+            ConvVariant::Tn { fused } => Some((256, 128, fused)),
             ConvVariant::DirectFused | ConvVariant::DirectSplit => None,
         }
     }
@@ -227,6 +235,7 @@ impl ConvVariant {
     fn depth(self) -> (u16, u16) {
         match self {
             ConvVariant::Deep { k, stages, .. } | ConvVariant::Narrow { k, stages, .. } => (k, stages),
+            ConvVariant::Tn { .. } => (32, 3),
             _ => (32, 2),
         }
     }
@@ -235,6 +244,7 @@ impl ConvVariant {
     fn warp_rows(self) -> u16 {
         match self {
             ConvVariant::Narrow { .. } => 1,
+            ConvVariant::Tn { .. } => 4,
             _ => 2,
         }
     }
@@ -263,6 +273,28 @@ pub struct ConvPlan {
     tpi: usize,
     /// tiled variants sum in f16 (`OJAS_GEMM_ACC16`)
     acc16: bool,
+    /// the `Tn` variants with this conv's geometry compiled in, made on first use: the generic form
+    /// is a fifth slower, so the tuner and the run both use the compiled-in one
+    tn_spec: std::sync::Mutex<std::collections::HashMap<ConvVariant, crate::CuPipeline>>,
+    /// the conv on int8 (`enable_q8`), which then runs in place of every variant
+    q8: Option<Q8Plan>,
+}
+
+/// What a plan needs to run as an int8 conv: the kernel plan, the int8 copy of its input image (a
+/// shadow of the f16 buffer: same layout, one byte a value) and, when a conv that feeds this one
+/// writes the copy, `quantise_input` is off; else this plan makes the copy itself before it runs.
+struct Q8Plan {
+    conv: Q8Conv,
+    x8: Option<std::sync::Arc<CuBuf>>,
+    /// where the channels read start in the image, in values (the f16 buffer's own offset in its
+    /// arena is not the copy's)
+    x_at: u64,
+    quantise_input: bool,
+    y8: Option<(std::sync::Arc<CuBuf>, f32)>,
+    y_at: u64,
+    /// the f16 output is not written: only int8 convs read it
+    skip_f16: bool,
+    quant: std::sync::Mutex<Option<crate::CuPipeline>>,
 }
 
 impl ConvPlan {
@@ -353,12 +385,86 @@ impl ConvPlan {
             lg,
             tpi,
             acc16: acc16_asked(),
+            tn_spec: Default::default(),
+            q8: None,
         })
+    }
+
+    /// Run this conv on int8 values (see `Q8Conv`), its input quantised by `input_scale`. `w` and `bias`
+    /// as given to `with_storage`. False (and nothing changes) when the int8 kernel cannot take this
+    /// conv. The input copy comes from `q8_input`, the output copy (for a following int8 conv) from
+    /// `q8_output`.
+    pub fn enable_q8(&mut self, g: &CudaGpu, w: &[f32], bias: Option<&[f32]>, input_scale: f32) -> Result<bool> {
+        if !Q8Conv::fits(&self.geom, &self.input, &self.output) || !(input_scale > 0.0 && input_scale.is_finite()) {
+            return Ok(false);
+        }
+        let conv = Q8Conv::new(g, self.geom, w, bias, self.act, self.input, self.output, input_scale)?;
+        self.q8 = Some(Q8Plan { conv, x8: None, x_at: 0, quantise_input: true, y8: None, y_at: 0, skip_f16: false, quant: Default::default() });
+        Ok(true)
+    }
+
+    /// The int8 copy of the input image; `quantise`: this conv makes it from the f16 input each run.
+    pub fn q8_input(&mut self, shadow: std::sync::Arc<CuBuf>, quantise: bool, at: u64) {
+        if let Some(q) = &mut self.q8 {
+            q.x_at = at;
+            q.x8 = Some(shadow);
+            q.quantise_input = quantise;
+        }
+    }
+
+    /// Also write the output as int8 values `round(v / scale)` into `shadow`, which has the output
+    /// buffer's layout.
+    pub fn q8_output(&mut self, shadow: std::sync::Arc<CuBuf>, scale: f32, at: u64) {
+        if let Some(q) = &mut self.q8 {
+            q.y_at = at;
+            q.y8 = Some((shadow, scale));
+        }
+    }
+
+    /// Leave the f16 output unwritten (when every reader of it is an int8 conv fed through `q8_output`).
+    pub fn q8_skip_f16(&mut self) {
+        if let Some(q) = &mut self.q8 {
+            if q.y8.is_some() {
+                q.skip_f16 = true;
+            }
+        }
+    }
+
+    pub fn q8_on(&self) -> bool {
+        self.q8.is_some()
+    }
+
+    fn dispatch_q8(&self, g: &CudaGpu, q: &Q8Plan, x: (&CuBuf, u64), y: (&CuBuf, u64), n: usize) -> Result<()> {
+        let x8 = q.x8.as_ref().ok_or_else(|| anyhow::anyhow!("int8 conv without its input copy"))?;
+        // OJAS_INT8_NOQUANT: leave the quantise pass out (timing only: the result is wrong) to see what an
+        // input made for free would save
+        if q.quantise_input && std::env::var_os("OJAS_INT8_NOQUANT").is_none() {
+            let st = &self.input;
+            let count = n * st.hp() * st.wp() * st.c;
+            // 8 values a thread when the rows and offsets allow 16-byte reads
+            let wide = st.c % 8 == 0 && st.cs % 8 == 0 && x.1 % 16 == 0 && q.x_at % 8 == 0;
+            let f = {
+                let mut p = q.quant.lock().unwrap_or_else(|e| e.into_inner());
+                if p.is_none() {
+                    let entry = if wide { crate::kernels::q8::QUANT8_ENTRY } else { crate::kernels::q8::QUANT_ENTRY };
+                    *p = Some(g.kept_pipeline(intern(crate::kernels::q8::source()), entry)?);
+                }
+                p.clone().unwrap()
+            };
+            let consts = [count as u32, st.c as u32, st.cs as u32, (1.0 / q.conv.input_scale).to_bits()];
+            let threads = if wide { count / 8 } else { count };
+            g.dispatch_pipeline(&f, &[(x.0, x.1), (x8, q.x_at)], &consts, [threads.div_ceil(256).min(8192) as u32, 1, 1], [256, 1, 1], 0)?;
+        }
+        let y8 = q.y8.as_ref().map(|(b, s)| (&**b, q.y_at, *s));
+        q.conv.dispatch(g, (x8, q.x_at), (!q.skip_f16 || y8.is_none()).then_some(y), y8, n)
     }
 
     /// Device bytes held by this plan (weights in every packed form, tables).
     pub fn device_bytes(&self) -> usize {
         let mut n = [&self.wpk, &self.bias, &self.tpo, &self.tpy].iter().map(|b| b.len()).sum::<usize>();
+        if let Some(q) = &self.q8 {
+            n += q.conv.tables().iter().map(|b| b.len()).sum::<usize>();
+        }
         if let Some(gp) = &self.gemm {
             n += [&gp.w, &gp.xoff, &gp.yoff, &gp.toff].iter().map(|b| b.len()).sum::<usize>();
         }
@@ -368,6 +474,9 @@ impl ConvPlan {
     /// The plan's own buffers, which its launches only read.
     pub fn tables(&self) -> Vec<&CuBuf> {
         let mut v = vec![&self.wpk, &self.bias, &self.tpo, &self.tpy];
+        if let Some(q) = &self.q8 {
+            v.extend(q.conv.tables());
+        }
         if let Some(gp) = &self.gemm {
             v.extend([&gp.w, &gp.xoff, &gp.yoff, &gp.toff]);
         }
@@ -376,6 +485,9 @@ impl ConvPlan {
 
     /// Variants this plan can run (for autotuning).
     pub fn variants(&self) -> Vec<ConvVariant> {
+        if self.q8.is_some() {
+            return vec![self.variant];
+        }
         let mut v = vec![ConvVariant::DirectFused, ConvVariant::DirectSplit];
         if self.gemm.is_some() {
             let epi = self.has_bias || self.act != 0;
@@ -401,6 +513,14 @@ impl ConvPlan {
                     if epi {
                         v.push(ConvVariant::Narrow { m, k, stages, fused: true });
                     }
+                }
+            }
+            let (oh, ow) = self.geom.out_hw();
+            let tn_fits = self.geom.cout >= 128 && self.geom.cout % 8 == 0 && self.geom.kh * self.geom.kw * self.geom.cin >= 128 && oh * ow >= 400;
+            if tn_fits && std::env::var("OJAS_GEMM_TN").map_or(true, |s| s != "0") {
+                v.push(ConvVariant::Tn { fused: false });
+                if epi {
+                    v.push(ConvVariant::Tn { fused: true });
                 }
             }
             if std::env::var("OJAS_GEMM_DEEP").map_or(true, |s| s != "0") {
@@ -432,7 +552,7 @@ impl ConvPlan {
     /// kept on disk between processes (`kernel_cache`; `OJAS_KERNEL_CACHE=0` turns that off).
     pub fn specialize(&mut self, g: &CudaGpu, on: bool) -> Result<()> {
         self.spec = None;
-        if on {
+        if on && self.q8.is_none() {
             let (source, entry) = shape_source(&self.geom, &self.input, &self.output, self.variant, self.act, self.has_bias, self.acc16);
             // kept on disk: a model has dozens of these, and each takes NVRTC a moment
             let pipeline = g.kept_pipeline(intern(source), &entry)?;
@@ -455,6 +575,9 @@ impl ConvPlan {
     /// `dispatch` with byte offsets into the input/output buffers (channel
     /// slices: offset = first channel × 2 bytes).
     pub fn dispatch_at(&self, g: &CudaGpu, enc: &<CudaGpu as ojas_core::Device>::Enc, x: (&CuBuf, u64), y: (&CuBuf, u64), n: usize) -> Result<()> {
+        if let Some(q) = &self.q8 {
+            return self.dispatch_q8(g, q, x, y, n);
+        }
         let geom = &self.geom;
         let (oh, ow) = geom.out_hw();
         let (ng, tpb) = (1usize << self.lg, 8usize >> self.lg);
@@ -474,13 +597,34 @@ impl ConvPlan {
                 let _ = enc;
                 let bufs = [x, (&gp.w, 0), y, (&gp.xoff, 0), (&gp.yoff, 0), (&gp.toff, 0), (&self.bias, 0)];
                 let grid = cnn::igemm_grid(m, geom.cout, bm, bn);
-                match spec {
+                let tn = if matches!(variant, ConvVariant::Tn { .. }) {
+                    let mut map = self.tn_spec.lock().unwrap_or_else(|e| e.into_inner());
+                    if !map.contains_key(&variant) {
+                        let (source, entry) = shape_source(geom, &self.input, &self.output, variant, self.act, self.has_bias, true);
+                        map.insert(variant, g.kept_pipeline(intern(source), &entry)?);
+                    }
+                    map.get(&variant).cloned()
+                } else {
+                    None
+                };
+                match spec.or(tn.as_ref()) {
                     Some(f) => g.dispatch_pipeline(f, &bufs, &gc, grid, block, smem)?,
                     // the family has the f32-sum entries only: the f16 ones are compiled
                     // on first use, one for every shape
-                    None if self.acc16 => {
-                        let (source, entry) = tile_source(variant, bn, true, &[]);
-                        let f = g.kept_pipeline(intern(source), &entry)?;
+                    None if self.acc16 || matches!(variant, ConvVariant::Tn { .. }) => {
+                        // one compile for every shape, and one source built for the process:
+                        // building and hashing it for each launch cost more than the kernel
+                        static GENERIC16: std::sync::Mutex<Option<std::collections::HashMap<String, crate::CuPipeline>>> = std::sync::Mutex::new(None);
+                        let cached = GENERIC16.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&name).cloned());
+                        let f = match cached {
+                            Some(f) => f,
+                            None => {
+                                let (source, entry) = tile_source(variant, bn, true, &[]);
+                                let f = g.kept_pipeline(intern(source), &entry)?;
+                                GENERIC16.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(name.clone(), f.clone());
+                                f
+                            }
+                        };
                         g.dispatch_pipeline(&f, &bufs, &gc, grid, block, smem)?
                     }
                     None => g.dispatch_dyn_shared(&name, &bufs, &gc, grid, block, smem)?,
@@ -514,6 +658,126 @@ impl ConvPlan {
                        [(total as u32).div_ceil(256), 1, 1], [256, 1, 1])?;
         }
         Ok(())
+    }
+}
+
+/// A convolution on 8-bit integers (`kernels::q8`): the weights quantised per output channel
+/// (`scale = max|w| / 127`), the input an int8 image of the plan's input storage made with
+/// `input_scale` (`q = round(x / input_scale)`), the sums scaled back per channel in the epilogue.
+/// It writes f16 and/or int8 (`output_scale`) images of the output storage.
+pub struct Q8Conv {
+    pub geom: ConvGeom,
+    pub input: Storage,
+    pub output: Storage,
+    w8: CuBuf,
+    wsc: CuBuf,
+    bias: CuBuf,
+    xoff: CuBuf,
+    yoff: CuBuf,
+    toff: CuBuf,
+    dummy: CuBuf,
+    kpad: usize,
+    act: u32,
+    has_bias: bool,
+    pub input_scale: f32,
+    pipe: std::sync::Mutex<Option<crate::CuPipeline>>,
+}
+
+/// The conv's weights `[cout, cin, kh, kw]` as int8 rows `[cout][kpad]` in tap-major order (the layout
+/// of the implicit GEMM), and the scale of each output channel.
+pub fn quantize_weights(geom: &ConvGeom, w: &[f32], kpad: usize) -> (Vec<u8>, Vec<f32>) {
+    let (cin, cout, taps) = (geom.cin, geom.cout, geom.kh * geom.kw);
+    let mut q = vec![0u8; cout * kpad];
+    let mut sc = vec![0f32; cout];
+    for oc in 0..cout {
+        let mut mx = 0f32;
+        for i in 0..cin * taps {
+            mx = mx.max(w[oc * cin * taps + i].abs());
+        }
+        let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+        sc[oc] = s;
+        for ic in 0..cin {
+            for t in 0..taps {
+                let v = (w[(oc * cin + ic) * taps + t] / s).round().clamp(-127.0, 127.0) as i8;
+                q[oc * kpad + t * cin + ic] = v as u8;
+            }
+        }
+    }
+    (q, sc)
+}
+
+impl Q8Conv {
+    /// Whether the kernel can run this conv: whole 16-byte chunks per tap, at least one block of columns.
+    pub fn fits(geom: &ConvGeom, input: &Storage, output: &Storage) -> bool {
+        geom.cin % 16 == 0 && input.cs % 16 == 0 && output.cs % 8 == 0 && geom.kh * geom.kw <= 64 && geom.cout % 8 == 0
+    }
+
+    pub fn new(g: &CudaGpu, geom: ConvGeom, w: &[f32], bias: Option<&[f32]>, act: u32, input: Storage, output: Storage, input_scale: f32) -> Result<Self> {
+        ensure!(Self::fits(&geom, &input, &output), "conv {geom:?} does not fit the int8 kernel");
+        ensure!(w.len() == geom.cout * geom.cin * geom.kh * geom.kw, "weight length");
+        ensure!(input.c == geom.cin && input.h == geom.h && input.w == geom.w, "input storage {input:?} vs {geom:?}");
+        let [pt, pl, _, pr] = geom.pads;
+        ensure!(input.pad >= geom.max_pad() && input.pad + input.spare >= pr + geom.spare_cols(), "input storage too small for {geom:?}");
+        let (oh, ow) = geom.out_hw();
+        ensure!(output.c == geom.cout && output.h == oh && output.w == ow, "output storage {output:?} vs {geom:?}");
+        let (cin, cout, taps) = (geom.cin, geom.cout, geom.kh * geom.kw);
+        let kpad = (taps * cin).div_ceil(64) * 64;
+        let (q, sw) = quantize_weights(&geom, w, kpad);
+        let wsc: Vec<f32> = sw.iter().map(|s| s * input_scale).collect();
+        let (offy, offx) = (input.pad - pt, input.pad - pl);
+        let opix = oh * ow;
+        let (mut xo, mut yo) = (vec![0f32; opix], vec![0f32; opix]);
+        for p in 0..opix {
+            let (oy, ox) = (p / ow, p % ow);
+            xo[p] = f32::from_bits((((oy * geom.sh + offy) * input.wp() + ox * geom.sw + offx) * input.cs) as u32);
+            yo[p] = f32::from_bits((((oy + output.pad) * output.wp() + ox + output.pad) * output.cs) as u32);
+        }
+        let to: Vec<f32> = (0..taps).map(|t| f32::from_bits((((t / geom.kw) * input.wp() + t % geom.kw) * input.cs) as u32)).collect();
+        // the activation FLOOR keeps its floors after the bias
+        let mut b = bias.map(|b| b.to_vec()).unwrap_or_else(|| vec![0.0]);
+        b.resize(b.len().max(cout), 0.0);
+        Ok(Q8Conv {
+            geom, input, output,
+            w8: g.upload_bytes(&q)?,
+            wsc: g.upload(&wsc),
+            bias: g.upload(&b),
+            xoff: g.upload(&xo), yoff: g.upload(&yo), toff: g.upload(&to),
+            dummy: g.upload(&[0.0; 4]),
+            kpad, act, has_bias: bias.is_some(), input_scale,
+            pipe: Default::default(),
+        })
+    }
+
+    /// The plan's own buffers, which its launches only read.
+    pub fn tables(&self) -> Vec<&CuBuf> {
+        vec![&self.w8, &self.wsc, &self.bias, &self.xoff, &self.yoff, &self.toff]
+    }
+
+    /// Enqueue for `n` images. `x`: the int8 input image; `y`: the f16 output image, `y8`: the int8
+    /// output image with the scale it is quantised by (`q = round(v / scale)`); either may be absent.
+    pub fn dispatch(&self, g: &CudaGpu, x: (&CuBuf, u64), y: Option<(&CuBuf, u64)>, y8: Option<(&CuBuf, u64, f32)>, n: usize) -> Result<()> {
+        ensure!(y.is_some() || y8.is_some(), "a conv with no output");
+        let f = {
+            let mut p = self.pipe.lock().unwrap_or_else(|e| e.into_inner());
+            if p.is_none() {
+                *p = Some(g.kept_pipeline(intern(crate::kernels::q8::source()), crate::kernels::q8::Q8_ENTRY)?);
+            }
+            p.clone().unwrap()
+        };
+        let geom = &self.geom;
+        let (oh, ow) = geom.out_hw();
+        let m = n * oh * ow;
+        let taps = geom.kh * geom.kw;
+        let inv = y8.map_or(0.0, |(_, _, s)| 1.0 / s);
+        let outs = y.is_some() as u32 | (y8.is_some() as u32) << 1;
+        let consts = [m, geom.cout, taps * geom.cin, self.kpad, oh * ow, self.input.img(), self.output.img(), geom.cin, taps,
+                      self.act as usize, self.has_bias as usize].map(|c| c as u32);
+        let consts = [consts.as_slice(), &[outs, inv.to_bits()]].concat();
+        let dm = (&self.dummy, 0);
+        let bufs = [x, (&self.w8, 0), y.unwrap_or(dm), y8.map_or(dm, |(b, o, _)| (b, o)),
+                    (&self.xoff, 0), (&self.yoff, 0), (&self.toff, 0), (&self.wsc, 0), (&self.bias, 0)];
+        let grid = cnn::igemm_grid(m, geom.cout, 256, 128);
+        g.dispatch_pipeline(&f, &bufs, &consts, grid, [256, 1, 1], crate::kernels::q8::Q8_SHARED)
     }
 }
 
@@ -736,5 +1000,19 @@ mod tests {
         assert!(s.contains("    K = (int)144u;\n") && s.contains("    act = (int)0u;\n"));
         assert!(!s.contains("    M = (int)"));
         assert_eq!(s.matches("__global__").count(), 1);
+    }
+
+    /// The `Tn` variant: its entry is the 256-thread block with f16 sums, whatever the activation, and a
+    /// launch needs the unpadded shared rows of 3 stages.
+    #[test]
+    fn the_tn_variant_is_one_block_of_256_threads_with_f16_sums() {
+        let v = ConvVariant::Tn { fused: true };
+        assert_eq!(v.tile(), Some((256, 128, true)));
+        assert_eq!(gemm_shared(256, 128, 32, 3), 3 * 384 * 64);
+        let (source, entry) = tile_source(v, 128, true, &[("N", 512), ("ntaps", 1)]);
+        assert_eq!(entry, "cnn_igemm256m128k32s3_f16");
+        assert!(source.contains("__launch_bounds__(256, 1) cnn_igemm256m128k32s3_f16("));
+        assert!(source.contains("cnn_igemm_tn_body<true>(") && source.contains("    ntaps = (int)1u;\n"));
+        assert_eq!(source.matches("__global__").count(), 1);
     }
 }
