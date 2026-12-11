@@ -451,6 +451,16 @@ impl Gguf {
         Ok((info.dims, info.ggml_type, buf))
     }
 
+    /// A whole tensor as f32, in stored order: for the small tensors a host-side head
+    /// reads, whatever type the file keeps them in.
+    pub fn read_f32(&mut self, name: &str) -> Result<Vec<f32>> {
+        let (_, ty, bytes) = self.read_tensor(name)?;
+        Ok(match ty {
+            0 => bytes.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+            _ => bytes.as_chunks::<2>().0.iter().map(|&c| half::f16::from_le_bytes(c).to_f32()).collect(),
+        })
+    }
+
     /// Rows `rows` of a 2-D tensor as f32, reading only those rows. A row is the
     /// tensor's first dimension, `dims[0]` weights stored contiguously, as in a
     /// token-embedding or output table.

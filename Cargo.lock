@@ -600,6 +600,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-diffusion"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ojas-formats",
+ "serde_json",
+]
+
+[[package]]
 name = "ojas-formats"
 version = "0.1.0"
 dependencies = [

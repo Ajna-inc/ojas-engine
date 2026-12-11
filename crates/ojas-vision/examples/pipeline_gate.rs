@@ -4,10 +4,15 @@
 //! `pipeline_gate veh_cpu.onnx veh_gpu.onnx plate_cpu.onnx plate_gpu.onnx rec.onnx dict.txt batch image...`
 //! (CPU detectors take batch-1 exports; the GPU side takes batched ones:
 //! vehicle at `batch`, plate/OCR with a bindable `batch` dim, planned at 32).
+//!
+//! With `EMBED=<image tower.onnx>` the vehicle embedding lane is loaded too and each
+//! vehicle's embedding is compared, by cosine, with the CPU `Model` API on the same crop.
 
 use std::time::Instant;
 
 use anyhow::Result;
+use ojas_vision::model::{ModelKind, Output};
+use ojas_vision::person::siglip_spec;
 use ojas_vision::pipeline::{plan_buckets, Buckets, PipelineCfg, PlatePipeline, RgbFrame};
 use ojas_vision::plate_ocr::Dictionary;
 use ojas_vision::pre::OcrNorm;
@@ -65,6 +70,10 @@ fn main() -> Result<()> {
     let [v, pl, o]: [Buckets; 3] = plan_buckets(&[(&a[2], &[1, 4, batch]), (&a[4], &[1, 4, 8, 16, 32]), (&a[5], &[1, 4, 8, 16, 32])])?
         .try_into().map_err(|_| anyhow::anyhow!("three models"))?;
     let mut pipe = PlatePipeline::new(v, pl, o, Dictionary::load(&a[6])?, PipelineCfg::default())?;
+    let embed = std::env::var("EMBED").ok();
+    if let Some(path) = &embed {
+        pipe = pipe.with_embedder(path, siglip_spec(), &[1, 4, 8], 0, None)?;
+    }
     println!("GPU plans: {:.1} s", t.elapsed().as_secs_f64());
     let frames: Vec<RgbFrame> = images.iter().map(|(w, h, d)| RgbFrame { w: *w, h: *h, data: d }).collect();
     let res = pipe.run(&frames)?;
@@ -77,6 +86,23 @@ fn main() -> Result<()> {
         agree &= texts(&gpu) == texts(cpu);
     }
     println!("plate texts CPU == GPU: {agree}");
+    if let Some(path) = &embed {
+        let mut tower = rt.model(path, ModelKind::Tensor(siglip_spec()))?;
+        let (mut worst, mut n) = (1.0f32, 0usize);
+        for (r, (w, h, rgb)) in res.iter().zip(&images) {
+            assert_eq!(r.embeddings.len(), r.vehicles.len());
+            for (d, e) in r.vehicles.iter().zip(&r.embeddings) {
+                let Some(e) = e else { continue };
+                // the lane's crop: the box clipped to the frame on whole pixels
+                let (_, _, cw, ch, c) = crop(rgb, *w, *h, d, 0.0);
+                if let Output::Vector(cpu) = &tower.run(&[Frame::Rgb8 { w: cw, h: ch, data: &c }])?[0] {
+                    worst = worst.min(e.iter().zip(cpu).map(|(x, y)| x * y).sum());
+                    n += 1;
+                }
+            }
+        }
+        println!("vehicle embeddings: {n} compared, lowest cosine GPU vs CPU {worst:.4}");
+    }
 
     // --- throughput: `batch` frames per call, cycling the images ---
     let many: Vec<RgbFrame> = (0..batch).map(|i| { let (w, h, d) = &images[i % images.len()]; RgbFrame { w: *w, h: *h, data: d } }).collect();
@@ -89,7 +115,7 @@ fn main() -> Result<()> {
     }
     ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
     let st = &pipe.times;
-    println!("GPU pipeline, {batch} frames/call: median {:.2} ms = {:.0} frames/s | upload {:.2} vehicle {:.2} plate {:.2} ({} crops) ocr {:.2} ({} crops) ms",
-             ts[10], batch as f64 * 1e3 / ts[10], st.upload, st.vehicle, st.plate, st.plate_crops, st.ocr, st.ocr_crops);
+    println!("GPU pipeline, {batch} frames/call: median {:.2} ms = {:.0} frames/s | upload {:.2} vehicle {:.2} plate {:.2} ({} crops) ocr {:.2} ({} crops) embed {:.2} ({} crops) ms",
+             ts[10], batch as f64 * 1e3 / ts[10], st.upload, st.vehicle, st.plate, st.plate_crops, st.ocr, st.ocr_crops, st.embed, st.embed_crops);
     Ok(())
 }

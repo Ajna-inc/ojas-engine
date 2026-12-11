@@ -210,6 +210,7 @@ pub struct Done {
     pub tokens: Vec<u32>,
     /// Tokens the model produced, stop id included — what the budget counts, and what
     /// `EngineCore::generate_with` would have returned.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub produced: usize,
     /// Decode rounds this page was resident for. A live slot steps in every round, so
     /// this equals `produced` today; it is carried separately so a policy that ever

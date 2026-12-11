@@ -15,6 +15,7 @@ members = [
     "crates/ojas-tokenize",
     "crates/ojas-infer",
     "crates/ojas-grammar",
+    "crates/ojas-diffusion",
     "crates/ojas-cuda",
     "crates/ojas-gpu-rm",
     "crates/ojas-video",
