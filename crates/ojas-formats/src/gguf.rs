@@ -295,6 +295,49 @@ impl Gguf {
     /// True when this model was opened from descriptors and has no paths.
     pub fn is_fd_backed(&self) -> bool { self.path.is_empty() }
 
+    /// A safetensors file read through the same interface: tensors keep their names less
+    /// `strip`, take the GGUF type of their dtype and list their dimensions innermost
+    /// first; the header's `__metadata__` strings become the metadata. Tensors of a dtype
+    /// with no GGUF type are left out.
+    pub fn open_safetensors(path: &str, strip: &str) -> Result<Self> {
+        let mut file = File::open(path)?;
+        let length = file.metadata()?.len();
+        let mut n = [0u8; 8];
+        file.read_exact(&mut n)?;
+        let n = u64::from_le_bytes(n);
+        ensure!(n <= MAX_HEADER_BYTES && n + 8 <= length, "{path}: not a safetensors header");
+        let mut header = vec![0u8; n as usize];
+        file.read_exact(&mut header)?;
+        let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)?;
+        let data = 8 + n;
+        let (mut meta, mut tensors) = (HashMap::new(), HashMap::new());
+        for (name, v) in &header {
+            if name == "__metadata__" {
+                let strings = v.as_object().into_iter().flatten();
+                meta.extend(strings.filter_map(|(k, v)| Some((k.clone(), Meta::Str(v.as_str()?.to_string())))));
+                continue;
+            }
+            let ggml_type = match v["dtype"].as_str() {
+                Some("F32") => 0,
+                Some("F16") => 1,
+                Some("I8") => 24,
+                Some("BF16") => 30,
+                _ => continue,
+            };
+            let numbers = |key: &str| -> Option<Vec<u64>> { v[key].as_array()?.iter().map(serde_json::Value::as_u64).collect() };
+            let mut dims = numbers("shape").ok_or_else(|| anyhow!("{path}: {name} has no shape"))?;
+            dims.reverse();
+            let at = numbers("data_offsets").filter(|o| o.len() == 2).ok_or_else(|| anyhow!("{path}: {name} has no offsets"))?;
+            let bytes = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).and_then(|e| stored_bytes(ggml_type, e));
+            ensure!(bytes == at[1].checked_sub(at[0]), "{path}: {name} is not the size its shape says");
+            let name = name.strip_prefix(strip).unwrap_or(name).to_string();
+            tensors.insert(name, TensorInfo { dims, ggml_type, rel_offset: at[0], part: 0 });
+        }
+        let model = Self { files: vec![file], path: path.to_string(), meta, tensors, data_offsets: vec![data], part_paths: vec![path.to_string()], sidecars: false };
+        model.validate_extents()?;
+        Ok(model)
+    }
+
     pub fn open(path: &str) -> Result<Self> {
         let mut file = File::open(path)?;
         let path_owned = path.to_string();
@@ -573,6 +616,7 @@ impl Gguf {
 fn stored_bytes(ty: u32, elems: u64) -> Option<u64> {
     Some(match ty {
         0 => elems * 4,          // F32
+        24 => elems,             // I8
         1 => elems * 2,          // F16
         2 => elems / 32 * 18,    // Q4_0
         3 => elems / 32 * 20,    // Q4_1

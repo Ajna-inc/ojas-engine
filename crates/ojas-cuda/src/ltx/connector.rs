@@ -106,7 +106,7 @@ mod tests {
         let (Ok(gg), Ok(dir)) = (std::env::var("OJAS_LTX_GGUF"), std::env::var("OJAS_LTX_DUMP")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let mut g = Gguf::open(&gg).unwrap();
+        let mut g = LtxConfig::open_weights(&gg).unwrap();
         let c = LtxConfig::from_gguf(&g).unwrap();
         let text = SafeTensors::open(&format!("{dir}/text1.safetensors")).unwrap().f32("out").unwrap();
         let want = SafeTensors::open(&format!("{dir}/dit0.in.safetensors")).unwrap().f32("context").unwrap();

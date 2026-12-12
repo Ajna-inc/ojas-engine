@@ -1201,8 +1201,10 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
         // a matrix multiply writes f32, its bias added here
         float* to = (float*)y + yo;
         #pragma unroll
-        for (int j = 0; j < 8; j++)
-            if (nc + j < N) to[j] = __half2float(in.h[j]) + eb[j];
+        for (int j = 0; j < 8; j += 4)
+            if (nc + j + 4 <= N)  // N and the row's start are multiples of 4 for every matrix here
+                *(float4*)(to + j) = make_float4(__half2float(in.h[j]) + eb[j], __half2float(in.h[j + 1]) + eb[j + 1],
+                    __half2float(in.h[j + 2]) + eb[j + 2], __half2float(in.h[j + 3]) + eb[j + 3]);
         continue;
 #endif
         #pragma unroll

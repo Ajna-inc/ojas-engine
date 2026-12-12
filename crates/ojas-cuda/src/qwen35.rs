@@ -143,6 +143,8 @@ struct Tracer {
 /// them in place (`gemm_q.rs`), else f16.
 pub(crate) enum Repr {
     F16(CuBuf),
+    /// Int8 rows `[n][k]` in a rotated basis, one f32 scale a row, for int8 inputs.
+    S8 { w: CuBuf, scale: CuBuf },
     /// Q4_K relaid by `quant::relayout_q4k_q4l`: nibbles and per-32 f16 `qa`, `qb`.
     Q4L { w4: CuBuf, qa: CuBuf, qb: CuBuf },
     /// Q6_K super-blocks as in the file.
@@ -206,6 +208,17 @@ impl Lin {
             ty0 = Some(ty);
         }
         let k = k0.unwrap_or(1);
+        if native && !mixed && ty0 == Some(24) {
+            ensure!(k % 256 == 0, "{}: int8 weights {k} wide, not in runs of 256", names.join("|"));
+            let mut scales = Vec::new();
+            for name in names {
+                let stem = name.strip_suffix(".weight").with_context(|| format!("{name}: no scale to go with it"))?;
+                scales.extend(g.read_f32(&format!("{stem}.weight_scale"))?);
+            }
+            ensure!(scales.len() == n, "{}: {} scales for {n} rows", names.join("|"), scales.len());
+            let scale = gpu.upload_bytes(&crate::qwen35::f32_bytes(&scales))?;
+            return Ok(Lin { w: Repr::S8 { w: gpu.upload_bytes(&raw.concat())?, scale }, n, k });
+        }
         let in_place = native && !mixed && match ty0 {
             Some(12) => k % 256 == 0,
             Some(14) | Some(13) | Some(23) => k % 256 == 0,
@@ -444,6 +457,8 @@ pub(crate) fn gemm_rows(w: &Lin, x: &CuBuf, y: &CuBuf, m: usize, accum: u32, h: 
         Repr::Iq4Xs(wb) => launch("gemm_mm_iq4xs", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
         Repr::Iq4Nl(wb) => launch("gemm_mm_iq4nl", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
         Repr::Multi(_) => unreachable!("handled above"),
+        // its rows have to be rotated and quantised first; only the video transformer does
+        Repr::S8 { .. } => bail!("int8 by int8 weights have no kernel on this path"),
     }
 }
 
@@ -768,6 +783,7 @@ impl CudaSsm {
                     Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Multi(_) => unreachable!("handled above"),
+                    Repr::S8 { .. } => bail!("int8 by int8 weights have no kernel on this path"),
                 };
             }
             gemm_rows(w, x, y, m, accum, h, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))

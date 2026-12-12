@@ -8,7 +8,7 @@
 //! 16 read them; their weights are zero). Output goes into an NHWC image with
 //! its own padding `out_pad` (so the next layer can read it in place).
 
-use anyhow::{bail, ensure, Result};
+use anyhow::{Context, bail, ensure, Result};
 use ojas_core::{Device, KernelRuntime};
 
 use crate::kernels::cnn;
@@ -158,6 +158,28 @@ fn tile_source(variant: ConvVariant, bn: u16, acc16: bool, fixed: &[(&str, u32)]
 /// asked for. The direct variants keep f32 sums either way.
 fn acc16_asked() -> bool {
     std::env::var("OJAS_GEMM_ACC16").is_ok_and(|v| v == "1")
+}
+
+/// `y[m, n] = scale[m] * (x[m, k] · w[n, k]ᵀ) * wscale[n] + bias`, `x` and `w` int8, the
+/// rest f32: the int8 convolution as a dense 1x1 over `m` pixels in a row, on the int8
+/// tensor cores. `k` is a multiple of 64.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_int8(g: &CudaGpu, x: &CuBuf, scale: &CuBuf, w: &CuBuf, wscale: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
+    ensure!(k % 64 == 0, "a width of {k} is not a multiple of 64");
+    static MADE: std::sync::Mutex<Option<crate::CuPipeline>> = std::sync::Mutex::new(None);
+    let f = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        if made.is_none() {
+            let source = format!("#define OJAS_Q8_MATMUL 1\n{}", crate::kernels::q8::source());
+            *made = Some(g.kept_pipeline(intern(source), crate::kernels::q8::Q8_ENTRY)?);
+        }
+        made.clone().context("the int8 kernel")?
+    };
+    // M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias, outs (f16), inv_sy
+    let consts = [m, n, k, k, 1, k, n, k, 1, 0, usize::from(bias.is_some()), 1, 0].map(|c| c as u32);
+    // x, w, y, y8, xoff (here the row scales), yoff, toff, wsc, bias
+    let bufs = [(x, 0), (w, 0), (y, 0), (y, 0), (scale, 0), (w, 0), (w, 0), (wscale, 0), (bias.unwrap_or(wscale), 0)];
+    g.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(m, n, 256, 128), [256, 1, 1], crate::kernels::q8::Q8_SHARED)
 }
 
 /// `OJAS_GEMM_EXACT=1`: [`matmul_half`] keeps f32 sums, at about three quarters of the speed.

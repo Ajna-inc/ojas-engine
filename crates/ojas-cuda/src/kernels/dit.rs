@@ -163,6 +163,76 @@ extern "C" __global__ void dit_mul(const float* a, const float* b, float* out, u
 
 // The normalised regular Hadamard rotation of size 256 (four 4x4 levels) over every run of
 // 256 values; one block per run.
+// One 256-run through the Hadamard rotation inside a warp: a lane holds 16 consecutive
+// values, turns the strides 1 and 4 by itself and 16 and 64 by shuffles; no shared memory.
+__device__ __forceinline__ void dit_turn_warp(const float* x, float* v) {
+    const int lane = threadIdx.x & 31;
+    const bool in = lane < 16;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) *(float4*)(v + 4 * i) = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (in) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) *(float4*)(v + 4 * i) = *(const float4*)(x + 16 * lane + 4 * i);
+    }
+    #pragma unroll
+    for (int stride = 1; stride < 16; stride *= 4) {
+        #pragma unroll
+        for (int g = 0; g < 16; g += 4 * stride)
+            #pragma unroll
+            for (int f = g; f < g + stride; f++) {
+                const float a = v[f], b = v[f + stride], c = v[f + 2 * stride], d = v[f + 3 * stride];
+                const float h = 0.5f * (a + b + c + d);
+                v[f] = h - d; v[f + stride] = h - c; v[f + 2 * stride] = h - b; v[f + 3 * stride] = h - a;
+            }
+    }
+    #pragma unroll
+    for (int step = 1; step < 16; step *= 4) {
+        const int p = (lane / step) % 4, first = lane - p * step;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            const float a = __shfl_sync(~0u, v[j], first), b = __shfl_sync(~0u, v[j], first + step);
+            const float c = __shfl_sync(~0u, v[j], first + 2 * step), d = __shfl_sync(~0u, v[j], first + 3 * step);
+            const float mirrored = p == 0 ? d : p == 1 ? c : p == 2 ? b : a;
+            v[j] = 0.5f * (a + b + c + d) - mirrored;
+        }
+    }
+}
+// The inputs of an int8 matrix whose weights were quantised in the rotated basis: rows of
+// `k` values, rotated, then each row scaled to int8. Two passes over x: the first finds
+// each row's largest magnitude (`top`, zeroed by the caller, as the bits of an f32: they
+// order as the values do), the second quantises. A warp takes a run of 256;
+// grid = ceil(rows * k / 256 / 8).
+extern "C" __global__ void __launch_bounds__(256) dit_turn_top(const float* x, int* top, int rows, int k) {
+    const long long run = (long long)blockIdx.x * 8 + (threadIdx.x >> 5), base = run * 256;
+    if (base >= (long long)rows * k) return;
+    float v[16];
+    dit_turn_warp(x + base, v);
+    float most = 0.f;
+    if ((threadIdx.x & 31) < 16) {
+        #pragma unroll
+        for (int i = 0; i < 16; i++) most = fmaxf(most, fabsf(v[i]));
+    }
+    #pragma unroll
+    for (int s = 8; s; s >>= 1) most = fmaxf(most, __shfl_xor_sync(~0u, most, s));
+    if ((threadIdx.x & 31) == 0) atomicMax(top + base / k, __float_as_int(most));
+}
+extern "C" __global__ void __launch_bounds__(256) dit_turn_q8(const float* x, const int* top, float* scale, signed char* y, int rows, int k) {
+    const int lane = threadIdx.x & 31;
+    const long long run = (long long)blockIdx.x * 8 + (threadIdx.x >> 5), base = run * 256;
+    if (base >= (long long)rows * k) return;
+    const long long row = base / k;
+    float v[16];
+    dit_turn_warp(x + base, v);
+    const float most = __int_as_float(top[row]);
+    const float to = most > 0.f ? 127.f / most : 0.f;
+    if (lane < 16) {
+        union { uint4 u; signed char b[16]; } out;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) out.b[i] = (signed char)max(-127, min(127, __float2int_rn(v[i] * to)));
+        *(uint4*)(y + base + 16 * lane) = out.u;
+    }
+    if (lane == 0 && base % k == 0) scale[row] = most / 127.f;
+}
 extern "C" __global__ void dit_hadamard256(const float* x, float* y) {
     __shared__ float a[256];
     __shared__ float b[256];
@@ -229,4 +299,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];

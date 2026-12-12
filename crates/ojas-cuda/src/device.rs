@@ -62,6 +62,8 @@ pub struct CuBuf {
 }
 
 enum Mem {
+    /// Nothing: the place of weights that are off the device.
+    Gone,
     Cuda(CudaSlice<u8>),
     #[cfg(target_os = "linux")]
     Own(OwnBuf),
@@ -73,9 +75,15 @@ impl CuBuf {
     #[cfg(target_os = "linux")]
     fn own_driver(buf: OwnBuf, f16: bool) -> CuBuf { CuBuf { mem: Mem::Own(buf), f16 } }
 
+    /// A buffer that holds no memory, for weights that have left the device. It takes no
+    /// allocation: under the driver's memory pool even a few bytes would keep a whole
+    /// block of freed memory from being given back.
+    pub(crate) fn gone() -> CuBuf { CuBuf { mem: Mem::Gone, f16: false } }
+
     /// Length in bytes.
     pub fn len(&self) -> usize {
         match &self.mem {
+            Mem::Gone => 0,
             Mem::Cuda(b) => b.len(),
             #[cfg(target_os = "linux")]
             Mem::Own(b) => b.len(),
@@ -86,6 +94,7 @@ impl CuBuf {
 
     fn cuda(&self) -> Result<&CudaSlice<u8>> {
         match &self.mem {
+            Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Cuda(b) => Ok(b),
             #[cfg(target_os = "linux")]
             Mem::Own(_) => Err(mixed()),
@@ -94,6 +103,7 @@ impl CuBuf {
 
     fn cuda_mut(&mut self) -> Result<&mut CudaSlice<u8>> {
         match &mut self.mem {
+            Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Cuda(b) => Ok(b),
             #[cfg(target_os = "linux")]
             Mem::Own(_) => Err(mixed()),
@@ -103,6 +113,7 @@ impl CuBuf {
     #[cfg(target_os = "linux")]
     fn own(&self) -> Result<&OwnBuf> {
         match &self.mem {
+            Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Own(b) => Ok(b),
             Mem::Cuda(_) => Err(mixed()),
         }

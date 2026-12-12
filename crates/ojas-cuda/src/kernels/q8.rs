@@ -161,6 +161,20 @@ __device__ __forceinline__ void cnn_igemm_q8_impl(const s8* x, const s8* w, __ha
             long long yo = (dense_out ? (long long)m * N : (long long)(m / opix) * oimg + yoff[m % opix]) + nc;
             int4 s0 = *(const int4*)(et + r * EP + ec * 8), s1 = *(const int4*)(et + r * EP + ec * 8 + 4);
             int sv[8] = {s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w};
+#ifdef OJAS_Q8_MATMUL
+            // rows were quantised one by one: each has its own scale (in the slot a dense
+            // conv leaves unread), and the result is f32
+            const float sx = ((const float*)xoff)[m];
+            float* to = (float*)y + yo;
+            #pragma unroll
+            for (int j = 0; j < 8; j += 4) {
+                const float4 r4 = make_float4((float)sv[j] * es[j] * sx + eb[j], (float)sv[j + 1] * es[j + 1] * sx + eb[j + 1],
+                    (float)sv[j + 2] * es[j + 2] * sx + eb[j + 2], (float)sv[j + 3] * es[j + 3] * sx + eb[j + 3]);
+                // N and the row's start are multiples of 4 for every matrix here
+                if (nc + j + 4 <= N) *(float4*)(to + j) = r4;
+            }
+            continue;
+#endif
             union { uint4 u; __half h[8]; } o16;
             union { uint2 u; s8 b[8]; } o8;
             #pragma unroll

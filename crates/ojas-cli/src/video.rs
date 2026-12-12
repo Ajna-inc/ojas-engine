@@ -64,7 +64,7 @@ mod imp {
             let need = |words: &[&str]| find(words, ".safetensors").cloned().with_context(|| format!("no .safetensors file named like {words:?} under {dir}"));
             let transformer = match dit {
                 Some(p) => p.clone(),
-                None => find(&["ltx", "q4_k"], ".gguf").or_else(|| find(&["ltx", "transformer"], ".gguf")).context("no transformer .gguf found; name one with --dit")?.clone(),
+                None => find(&["ltx", "q4_k"], ".gguf").or_else(|| find(&["ltx", "transformer"], ".gguf")).or_else(|| find(&["ltx", "transformer"], ".safetensors")).context("no transformer (.gguf or .safetensors) found; name one with --dit")?.clone(),
             };
             Ok(Files { transformer, upscaler: need(&["upscaler"])?, video_vae: need(&["video-vae"])?, audio_vae: need(&["audio-vae"])?, text_encoder: need(&["gemma", "ltx"])?, enhancer: find(&["gemma", "e2b"], ".safetensors").cloned() })
         }
@@ -137,10 +137,10 @@ mod imp {
         Ok(())
     }
 
-    /// `MemAvailable` in bytes, or 0 where the system does not say.
-    fn available_memory() -> u64 {
+    /// A `/proc/meminfo` figure in bytes, or 0 where the system does not say.
+    fn memory(figure: &str) -> u64 {
         let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let line = info.lines().find_map(|l| l.strip_prefix("MemAvailable:"));
+        let line = info.lines().find_map(|l| l.strip_prefix(figure)?.strip_prefix(':'));
         line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok()).map_or(0, |kb| kb * 1024)
     }
 
@@ -191,8 +191,12 @@ mod imp {
         let mut gpu = ojas_cuda::CudaGpu::new(0)?;
         let ltx = LtxGpu::new(&mut gpu)?;
         let mut log = |l: String| eprintln!("{l}");
-        // the encoder's weights take 15 GB of host memory; the rest of the server about 8
-        let keep_text = available_memory() > 24 << 30;
+        // The encoder's weights take 15 GB of host memory and the rest of the server about 8.
+        // The blocks moved off the device to decode are held there too: a transformer file
+        // larger than 16 GB leaves that much more of itself, which swap may cover.
+        let extra = std::fs::metadata(&files.transformer).map_or(0, |m| m.len().saturating_sub(16_000_000_000));
+        let available = memory("MemAvailable");
+        let keep_text = available > 24 << 30 && available + memory("SwapFree") > (24 << 30) + extra;
         if !keep_text {
             log("not enough free memory to hold the text encoder: it is read from disk for each new prompt".into());
         }

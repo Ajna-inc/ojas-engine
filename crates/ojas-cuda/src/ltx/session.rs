@@ -36,6 +36,7 @@ pub(crate) trait Weights {
 fn lin_buffers<'a>(l: &'a mut Lin, out: &mut Vec<&'a mut CuBuf>) {
     match &mut l.w {
         Repr::F16(b) | Repr::Q6K(b) | Repr::Q80(b) | Repr::Q5K(b) | Repr::Iq4Xs(b) | Repr::Iq4Nl(b) => out.push(b),
+        Repr::S8 { w, scale } => out.extend([w, scale]),
         Repr::Q4L { w4, qa, qb } => out.extend([w4, qa, qb]),
         Repr::Multi(parts) => parts.iter_mut().for_each(|p| lin_buffers(p, out)),
     }
@@ -119,7 +120,7 @@ impl LtxGpu<'_> {
         }
         for b in m.item.buffers() {
             let f16 = b.f16;
-            *b = self.gpu.alloc_bytes(4)?;
+            *b = CuBuf::gone();
             b.f16 = f16;
         }
         m.host = Some(host);
@@ -159,7 +160,7 @@ impl LtxGpu<'_> {
     pub fn load_session(&self, files: &LtxFiles, keep_text: bool, log: &mut dyn FnMut(String)) -> Result<Session> {
         let clock = std::time::Instant::now();
         let mut lap = |log: &mut dyn FnMut(String), what: &str| log(format!("{what}: {:.1} s", clock.elapsed().as_secs_f64()));
-        let mut g = Gguf::open(files.transformer).with_context(|| format!("opening {}", files.transformer))?;
+        let mut g = LtxConfig::open_weights(files.transformer).with_context(|| format!("opening {}", files.transformer))?;
         let config = LtxConfig::from_gguf(&g)?;
         let mut connectors = Movable::new(self.load_connectors(&mut g, &config)?);
         self.park(&mut connectors)?;

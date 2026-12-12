@@ -125,6 +125,14 @@ impl LtxConfig {
     }
 
     /// Read the `config` key of an open GGUF.
+    /// The transformer's weights, from a GGUF or from a the reference implementation-layout safetensors file.
+    pub fn open_weights(path: &str) -> Result<Gguf> {
+        match path.ends_with(".safetensors") {
+            true => Gguf::open_safetensors(path, "model.diffusion_model."),
+            false => Gguf::open(path),
+        }
+    }
+
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         match g.meta.get("config") {
             Some(Meta::Str(s)) => Self::from_json(s),

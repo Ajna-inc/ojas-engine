@@ -108,6 +108,10 @@ fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize)
 /// Row counts from here on are multiplied through half (see [`LtxGpu::mm_half`]).
 const LARGE_M: usize = 1024;
 
+fn through_half(m: usize, k: usize) -> bool {
+    m >= LARGE_M && k % 32 == 0
+}
+
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na"] {
@@ -143,10 +147,61 @@ impl<'a> LtxGpu<'a> {
         self.mm_at((x, 0), l, y, m)
     }
 
+    /// The rows of an int8 product: rotated into the weights' basis and scaled, one by
+    /// one. Returns them with their scales.
+    fn rows_int8(&self, (x, at): (&CuBuf, u64), m: usize, k: usize) -> Result<(CuBuf, CuBuf)> {
+        ensure!(k % 256 == 0, "a width of {k} cannot be rotated in runs of 256");
+        let top = self.gpu.alloc_bytes(m * 4)?;
+        let scale = self.alloc(m)?;
+        let rows = self.gpu.alloc_uninit((m * k).div_ceil(4))?;
+        let grid = [blocks(m * k / 256, 8), 1, 1];
+        let turn = |name: &str, bufs: &[(&CuBuf, u64)]| self.k(name, bufs, &[m as u32, k as u32], grid, [256, 1, 1]);
+        turn("dit_turn_top", &[(x, at), (&top, 0)])?;
+        turn("dit_turn_q8", &[(x, at), (&top, 0), (&scale, 0), (&rows, 0)])?;
+        Ok((rows, scale))
+    }
+
+    fn mm_int8(&self, (rows, scale): &(CuBuf, CuBuf), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+        let Repr::S8 { w, scale: wscale } = &l.w.w else { anyhow::bail!("these weights are not int8") };
+        let (k, n) = (l.w.k, l.w.n);
+        self.profile.span(self.gpu, &format!("gemm_int8 {m}x{k}x{n}"), || crate::conv::matmul_int8(self.gpu, rows, scale, w, wscale, y, l.bias.as_ref(), m, n, k))
+    }
+
+    /// Several products of the same `m` rows: what each path does to the rows before it
+    /// multiplies them is done once.
+    fn mm_shared(&self, x: &CuBuf, products: &[(&GpuLin, &CuBuf)], m: usize) -> Result<()> {
+        let (mut int8, mut half) = (None, None);
+        for &(l, y) in products {
+            let k = l.w.k;
+            match l.w.w {
+                Repr::S8 { .. } => {
+                    if int8.is_none() {
+                        int8 = Some(self.rows_int8((x, 0), m, k)?);
+                    }
+                    self.mm_int8(int8.as_ref().expect("just made"), l, y, m)?;
+                }
+                Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_) if through_half(m, k) => {
+                    if half.is_none() {
+                        half = Some(self.rows_half((x, 0), m, k)?);
+                    }
+                    self.mm_half(half.as_ref().expect("just made"), &l.w, l.bias.as_ref(), y, m)?;
+                }
+                _ => self.mm(x, l, y, m)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn rows_half(&self, (x, at): (&CuBuf, u64), m: usize, k: usize) -> Result<CuBuf> {
+        let rows = self.gpu.alloc_uninit(m * k / 2)?;
+        self.k("copy_f32_half", &[(x, at), (&rows, 0)], &[(m * k) as u32], [blocks(m * k, 256), 1, 1], [256, 1, 1])?;
+        Ok(rows)
+    }
+
     /// The product through half: the weights unpacked once, the rows converted once, then
     /// the large tile. A block-quantised kernel unpacks its weights again for every 128
     /// rows and tops out at under half the rate.
-    fn mm_half(&self, (x, at): (&CuBuf, u64), l: &Lin, bias: Option<&CuBuf>, y: &CuBuf, m: usize) -> Result<()> {
+    fn mm_half(&self, rows: &CuBuf, l: &Lin, bias: Option<&CuBuf>, y: &CuBuf, m: usize) -> Result<()> {
         let (k, n) = (l.k, l.n);
         let weights = self.gpu.alloc_uninit(k * n / 2)?;
         let grid = [blocks(k * n / 32, 256), 1, 1];
@@ -157,20 +212,23 @@ impl<'a> LtxGpu<'a> {
             Repr::Q6K(w) => self.k("unpack_q6k", &[(w, 0), (&weights, 0)], &consts, grid, [256, 1, 1])?,
             _ => anyhow::bail!("these weights are not block-quantised"),
         }
-        let rows = self.gpu.alloc_uninit(m * k / 2)?;
-        self.k("copy_f32_half", &[(x, at), (&rows, 0)], &[(m * k) as u32], [blocks(m * k, 256), 1, 1], [256, 1, 1])?;
-        self.profile.span(self.gpu, &format!("gemm_half {m}x{k}x{n}"), || crate::conv::matmul_half(self.gpu, &rows, &weights, y, bias, m, n, k))
+        self.profile.span(self.gpu, &format!("gemm_half {m}x{k}x{n}"), || crate::conv::matmul_half(self.gpu, rows, &weights, y, bias, m, n, k))
     }
 
     /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
     fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
         // the block-quantised formats take the wide-tile entries; the rest the shared ones
+        if let Repr::S8 { .. } = l.w.w {
+            let rows = self.rows_int8((x, at), m, l.w.k)?;
+            return self.mm_int8(&rows, l, y, m);
+        }
         let (k, n) = (l.w.k as u32, l.w.n as u32);
         let grid = [blocks(l.w.n, 128), blocks(m, 128), 1];
         let consts = [k, n, 0, m as u32];
-        if m >= LARGE_M && l.w.k % 32 == 0 && matches!(l.w.w, Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_)) {
-            return self.mm_half((x, at), &l.w, l.bias.as_ref(), y, m);
+        if through_half(m, l.w.k) && matches!(l.w.w, Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_)) {
+            let rows = self.rows_half((x, at), m, l.w.k)?;
+            return self.mm_half(&rows, &l.w, l.bias.as_ref(), y, m);
         } else { match &l.w.w {
             Repr::Q4L { w4, qa, qb } => self.k("gemm_mm_q4l_wide", &[(x, at), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
@@ -304,9 +362,12 @@ impl<'a> LtxGpu<'a> {
     fn attention(&self, a: &Attn, x: &CuBuf, tq: usize, ctx: &CuBuf, tk: usize, pe_q: Option<&(CuBuf, CuBuf)>, pe_k: Option<&(CuBuf, CuBuf)>, eps: f32) -> Result<CuBuf> {
         let inner = a.heads * a.hd;
         let (q, k, v) = (self.alloc(tq * inner)?, self.alloc(tk * inner)?, self.alloc(tk * inner)?);
-        self.mm(x, &a.to_q, &q, tq)?;
-        self.mm(ctx, &a.to_k, &k, tk)?;
-        self.mm(ctx, &a.to_v, &v, tk)?;
+        if std::ptr::eq(x, ctx) {
+            self.mm_shared(x, &[(&a.to_q, &q), (&a.to_k, &k), (&a.to_v, &v)], tq)?;
+        } else {
+            self.mm(x, &a.to_q, &q, tq)?;
+            self.mm_shared(ctx, &[(&a.to_k, &k), (&a.to_v, &v)], tk)?;
+        }
         let (qn, kn) = (self.alloc(tq * inner)?, self.alloc(tk * inner)?);
         for (src, w, dst, rows) in [(&q, &a.q_norm, &qn, tq), (&k, &a.k_norm, &kn, tk)] {
             self.k("rmsnorm_m", &[(src, 0), (w, 0), (dst, 0)], &[inner as u32, eps.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
@@ -432,7 +493,7 @@ mod tests {
         let idx: usize = std::env::var("OJAS_LTX_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let mut g = Gguf::open(&gg).unwrap();
+        let mut g = LtxConfig::open_weights(&gg).unwrap();
         let cfg = LtxConfig::from_gguf(&g).unwrap();
         let blk = ltx.load_block(&mut g, idx, &cfg).unwrap();
         let st = SafeTensors::open(&format!("{dir}/dit0.block{idx}.safetensors")).unwrap();
@@ -479,7 +540,7 @@ mod tests {
         let (Ok(gg), Ok(dir)) = (std::env::var("OJAS_LTX_GGUF"), std::env::var("OJAS_LTX_DUMP")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let mut g = Gguf::open(&gg).unwrap();
+        let mut g = LtxConfig::open_weights(&gg).unwrap();
         let c = LtxConfig::from_gguf(&g).unwrap();
         let t = std::time::Instant::now();
         let blocks: Vec<LtxBlock> = (0..c.layers).map(|i| ltx.load_block(&mut g, i, &c).unwrap()).collect();
