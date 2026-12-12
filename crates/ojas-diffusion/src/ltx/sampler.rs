@@ -40,6 +40,29 @@ impl Noise {
     pub fn fill(&mut self, n: usize) -> Vec<f32> {
         (0..n).map(|_| self.next()).collect()
     }
+
+    /// `n` values from streams of their own, one per block of a fixed size, drawn on all
+    /// cores: for the pixel noise, hundreds of millions of values. The result depends on the
+    /// seed alone, not on the number of cores.
+    pub fn fill_wide(&mut self, n: usize) -> Vec<f32> {
+        const BLOCK: usize = 1 << 16;
+        let mut seed = || (self.uniform() * (1u64 << 53) as f64) as u64;
+        let seeds: Vec<u64> = (0..n.div_ceil(BLOCK)).map(|_| seed()).collect();
+        let mut out = vec![0.0f32; n];
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let share = seeds.len().div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (part, seeds) in out.chunks_mut(share * BLOCK).zip(seeds.chunks(share)) {
+                s.spawn(move || {
+                    for (block, &seed) in part.chunks_mut(BLOCK).zip(seeds) {
+                        let mut noise = Noise::new(seed);
+                        block.iter_mut().for_each(|v| *v = noise.next());
+                    }
+                });
+            }
+        });
+        out
+    }
 }
 
 /// The starting point of a stage: `sigma · noise + (1 - sigma) · latent`.
@@ -120,6 +143,16 @@ mod tests {
     fn noise_is_standard_normal_and_repeatable() {
         let a = Noise::new(1).fill(100_000);
         assert_eq!(a, Noise::new(1).fill(100_000));
+        let mean = a.iter().sum::<f32>() / a.len() as f32;
+        let var = a.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / a.len() as f32;
+        assert!(mean.abs() < 0.02 && (var - 1.0).abs() < 0.02, "{mean} {var}");
+    }
+
+    #[test]
+    fn wide_noise_is_standard_normal_and_repeatable() {
+        let a = Noise::new(3).fill_wide(200_000);
+        assert_eq!(a, Noise::new(3).fill_wide(200_000));
+        assert_ne!(a[..1000], a[65536..66536]);
         let mean = a.iter().sum::<f32>() / a.len() as f32;
         let var = a.iter().map(|x| (x - mean) * (x - mean)).sum::<f32>() / a.len() as f32;
         assert!(mean.abs() < 0.02 && (var - 1.0).abs() < 0.02, "{mean} {var}");

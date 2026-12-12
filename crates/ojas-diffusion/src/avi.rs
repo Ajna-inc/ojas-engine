@@ -29,12 +29,28 @@ pub fn encode(rgb: &[u8], width: usize, height: usize, fps: u32, audio: &[f32], 
     ensure!(width > 0 && height > 0 && fps > 0, "empty video");
     ensure!(!rgb.is_empty() && rgb.len().is_multiple_of(size), "{} bytes are not {width}x{height} frames", rgb.len());
     let frames = rgb.len() / size;
-    let mut jpegs = Vec::with_capacity(frames);
-    for f in rgb.chunks_exact(size) {
-        let mut j = Vec::new();
-        JpegEncoder::new_with_quality(&mut j, quality).encode(f, width as u32, height as u32, image::ExtendedColorType::Rgb8)?;
-        jpegs.push(j);
-    }
+    // one JPEG per frame, a share of the frames per core
+    let pictures: Vec<&[u8]> = rgb.chunks_exact(size).collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let share = pictures.len().div_ceil(threads).max(1);
+    let jpegs = std::thread::scope(|s| {
+        let jobs: Vec<_> = pictures
+            .chunks(share)
+            .map(|part| {
+                s.spawn(move || {
+                    part.iter()
+                        .map(|f| {
+                            let mut j = Vec::new();
+                            JpegEncoder::new_with_quality(&mut j, quality).encode(f, width as u32, height as u32, image::ExtendedColorType::Rgb8)?;
+                            Ok(j)
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        jobs.into_iter().map(|j| j.join().expect("a JPEG thread panicked")).collect::<Result<Vec<_>>>()
+    })?
+    .concat();
     let pcm: Vec<u8> = audio.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect();
     let samples = audio.len() / 2;
     let biggest = jpegs.iter().map(Vec::len).max().unwrap_or(0) as u32;

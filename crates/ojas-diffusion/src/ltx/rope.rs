@@ -40,22 +40,28 @@ pub fn table(positions: &[Pos], max_pos: &[f64], theta: f64, width: usize, middl
     let used = grid.len() * axes;
     ensure!(used <= half, "{used} angles do not fit in {half}");
     let pad = half - used;
-    let mut cos = Vec::with_capacity(positions.len() * half);
-    let mut sin = Vec::with_capacity(positions.len() * half);
-    for p in positions {
-        ensure!(p.len() == axes, "a token has {} axes, expected {axes}", p.len());
-        cos.extend(std::iter::repeat(1.0f32).take(pad));
-        sin.extend(std::iter::repeat(0.0f32).take(pad));
-        for f in &grid {
-            for (d, (s, e)) in p.iter().enumerate() {
-                let at = if middle { (s + e) / 2.0 } else { *s };
-                let frac = at / max_pos[d] as f32;
-                let a = f * (frac * 2.0 - 1.0);
-                cos.push(a.cos());
-                sin.push(a.sin());
-            }
+    ensure!(positions.iter().all(|p| p.len() == axes), "every token needs {axes} axes");
+    let mut cos = vec![1.0f32; positions.len() * half];
+    let mut sin = vec![0.0f32; positions.len() * half];
+    // a table has millions of angles and is built every step: one share of tokens per core
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let share = positions.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for ((tokens, cos), sin) in positions.chunks(share).zip(cos.chunks_mut(share * half)).zip(sin.chunks_mut(share * half)) {
+            let grid = &grid;
+            scope.spawn(move || {
+                for (p, (cos, sin)) in tokens.iter().zip(cos.chunks_exact_mut(half).zip(sin.chunks_exact_mut(half))) {
+                    let angles = grid.iter().flat_map(|f| p.iter().enumerate().map(move |(d, (s, e))| {
+                        let at = if middle { (s + e) / 2.0 } else { *s };
+                        f * (at / max_pos[d] as f32 * 2.0 - 1.0)
+                    }));
+                    for (a, (c, s)) in angles.zip(cos[pad..].iter_mut().zip(&mut sin[pad..])) {
+                        (*c, *s) = (a.cos(), a.sin());
+                    }
+                }
+            });
         }
-    }
+    });
     Ok(RopeTable { half, cos, sin })
 }
 

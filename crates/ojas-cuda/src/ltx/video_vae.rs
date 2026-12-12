@@ -59,6 +59,22 @@ fn silu(v: &mut [f32]) {
     v.iter_mut().for_each(|v| *v /= 1.0 + (-*v).exp());
 }
 
+/// Run `each` over `jobs` on as many threads as there are cores, a contiguous share each.
+fn in_parallel<T: Send>(mut jobs: Vec<T>, each: impl Fn(T) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let share = jobs.len().div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        while !jobs.is_empty() {
+            let part: Vec<T> = jobs.drain(..share.min(jobs.len())).collect();
+            let each = &each;
+            s.spawn(move || part.into_iter().for_each(each));
+        }
+    });
+}
+
+/// Tokens a feed-forward takes at a time.
+const FF_TOKENS: usize = 1 << 16;
+
 impl LtxGpu<'_> {
     fn linear(&self, st: &SafeTensors, prefix: &str) -> Result<GpuLin> {
         let name = format!("{prefix}.weight");
@@ -146,30 +162,36 @@ impl LtxGpu<'_> {
     }
 
     /// `x += proj(attention(pre))`, where `pre` is the block's (modulated) first norm of `x`.
-    fn na_attention(&self, b: &Block, x: &Tensor, pre: &CuBuf, kernel: [usize; 3]) -> Result<()> {
+    fn na_attention(&self, b: &Block, x: &Tensor, pre: CuBuf, kernel: [usize; 3]) -> Result<()> {
         let (n, d) = (x.tokens(), x.c);
         let [t, h, w] = x.shape;
         let heads = d / HD;
         let rows = n * heads;
-        let q = self.matmul(pre, &b.qkv[0], n)?;
-        let k = self.matmul(pre, &b.qkv[1], n)?;
-        let v = self.matmul(pre, &b.qkv[2], n)?;
+        // every buffer here is a tile's worth of tokens: each is dropped at its last use
+        let q = self.matmul(&pre, &b.qkv[0], n)?;
+        let k = self.matmul(&pre, &b.qkv[1], n)?;
+        let v = self.matmul(&pre, &b.qkv[2], n)?;
+        drop(pre);
         // 16 of the head's 64 dimensions turn with the frame, 24 each with row and column
         let (dt, dh) = (16u32, 24u32);
-        let turned = |src: &CuBuf, weight: &CuBuf| -> Result<CuBuf> {
+        let turned = |src: CuBuf, weight: &CuBuf| -> Result<CuBuf> {
             let out = self.alloc(n * d)?;
-            self.k("na_rms_head", &[(src, 0), (weight, 0), (&out, 0)], &[EPS.to_bits(), rows as u32], [blocks(rows, 8), 1, 1], [256, 1, 1])?;
+            self.k("na_rms_head", &[(&src, 0), (weight, 0), (&out, 0)], &[EPS.to_bits(), rows as u32], [blocks(rows, 8), 1, 1], [256, 1, 1])?;
             let total = n * heads * HD / 2;
             self.k("na_rope", &[(&out, 0)], &[heads as u32, h as u32, w as u32, dt, dh, dh, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
             Ok(out)
         };
-        let (q, k) = (turned(&q, &b.q_norm)?, turned(&k, &b.k_norm)?);
+        let q = turned(q, &b.q_norm)?;
+        let k = turned(k, &b.k_norm)?;
         let half = |src: &CuBuf| -> Result<CuBuf> {
             let dst = self.gpu.alloc_bytes(n * d * 2)?;
             self.map("copy_f32_half", &[(src, 0), (&dst, 0)], n * d)?;
             Ok(dst)
         };
-        let (kh, vh) = (half(&k)?, half(&v)?);
+        let kh = half(&k)?;
+        drop(k);
+        let vh = half(&v)?;
+        drop(v);
         let out = self.alloc(n * d)?;
         // wider boxes want cubic query tiles; the 3-frame ones waste less with flat tiles
         let tile: [usize; 3] = if kernel[0] > 3 { [4, 4, 4] } else { [2, 4, 8] };
@@ -178,19 +200,31 @@ impl LtxGpu<'_> {
         let mut consts = vec![heads as u32, scale.to_bits(), t as u32, h as u32, w as u32];
         consts.extend(kernel.iter().chain(&tile).map(|&v| v as u32));
         self.k("na_attention_64", &[(&q, 0), (&kh, 0), (&vh, 0), (&out, 0)], &consts, [nblocks as u32, heads as u32, 1], [128, 1, 1])?;
+        drop((q, kh, vh));
         let y = self.matmul(&out, &b.proj, n)?;
         self.map("na_add", &[(&x.buf, 0), (&y, 0)], n * d)
     }
 
-    fn swiglu(&self, b: &Block, x: &Tensor, pre: &CuBuf) -> Result<()> {
-        let n = x.tokens();
-        let up = self.matmul(pre, &b.up, n)?;
-        let gate = self.matmul(pre, &b.gate, n)?;
-        let total = n * b.up.w.n;
-        let hidden = self.alloc(total)?;
-        self.map("na_silu_mul", &[(&gate, 0), (&up, 0), (&hidden, 0)], total)?;
-        let y = self.matmul(&hidden, &b.down, n)?;
-        self.map("na_add", &[(&x.buf, 0), (&y, 0)], n * x.c)
+    /// `x += down(silu(gate(pre)) * up(pre))`, a run of tokens at a time: the hidden width is
+    /// four times the block's, far the largest thing here. Token by token, so no change in
+    /// the result.
+    fn swiglu(&self, b: &Block, x: &Tensor, pre: CuBuf) -> Result<()> {
+        let (n, c) = (x.tokens(), x.c);
+        for at in (0..n).step_by(FF_TOKENS) {
+            let m = FF_TOKENS.min(n - at);
+            let from = (at * c * 4) as u64;
+            let up = self.alloc(m * b.up.w.n)?;
+            self.mm_at((&pre, from), &b.up, &up, m)?;
+            let gate = self.alloc(m * b.up.w.n)?;
+            self.mm_at((&pre, from), &b.gate, &gate, m)?;
+            let total = m * b.up.w.n;
+            // element by element, so the gate's buffer takes the product
+            self.map("na_silu_mul", &[(&gate, 0), (&up, 0), (&gate, 0)], total)?;
+            drop(up);
+            let y = self.matmul(&gate, &b.down, m)?;
+            self.map("na_add", &[(&x.buf, from), (&y, 0)], m * c)?;
+        }
+        Ok(())
     }
 
     /// Frames, rows and columns multiplied by `by`, channels taken from the projection.
@@ -199,18 +233,17 @@ impl LtxGpu<'_> {
         let c = cin / per;
         let out = [shape[0] * by[0], shape[1] * by[1], shape[2] * by[2]];
         let first = usize::from(drop_first && by[0] == 2);
-        let mut off = Vec::with_capacity((out[0] - first) * out[1] * out[2]);
-        for t in first..out[0] {
-            for y in 0..out[1] {
-                for z in 0..out[2] {
-                    let src = ((t / by[0]) * shape[1] + y / by[1]) * shape[2] + z / by[2];
-                    let sub = ((t % by[0]) * by[1] + y % by[1]) * by[2] + z % by[2];
-                    let at = src * cin + sub;
-                    ensure!(at <= i32::MAX as usize, "tensor too large to index");
-                    off.push(at as i32);
-                }
+        ensure!(shape.iter().product::<usize>() * cin <= i32::MAX as usize, "tensor too large to index");
+        let mut off = vec![0i32; (out[0] - first) * out[1] * out[2]];
+        in_parallel(off.chunks_exact_mut(out[1] * out[2]).enumerate().collect(), |(i, frame)| {
+            let t = first + i;
+            for (j, o) in frame.iter_mut().enumerate() {
+                let (y, z) = (j / out[2], j % out[2]);
+                let src = ((t / by[0]) * shape[1] + y / by[1]) * shape[2] + z / by[2];
+                let sub = ((t % by[0]) * by[1] + y % by[1]) * by[2] + z % by[2];
+                *o = (src * cin + sub) as i32;
             }
-        }
+        });
         Ok(Tensor { buf: self.gather(x, &off, c, per)?, shape: [out[0] - first, out[1], out[2]], c })
     }
 
@@ -236,9 +269,9 @@ impl LtxGpu<'_> {
         for (s, (stage, up)) in d.stages.iter().enumerate() {
             for (i, b) in stage.iter().enumerate() {
                 let pre = self.row_norm(&x.buf, &b.norm1, x.c, x.tokens())?;
-                self.na_attention(b, &x, &pre, KERNELS[s])?;
+                self.na_attention(b, &x, pre, KERNELS[s])?;
                 let pre = self.row_norm(&x.buf, &b.norm2, x.c, x.tokens())?;
-                self.swiglu(b, &x, &pre)?;
+                self.swiglu(b, &x, pre)?;
                 if s == 0 {
                     trace(&format!("stage0.block{i}"), &x)?;
                 }
@@ -271,6 +304,8 @@ impl LtxGpu<'_> {
         let c = z.len() / (f * h * w);
         let (frames, hp, wp) = (8 * f - 7, h * 32, w * 32);
         ensure!(noise.len() == 3 * frames * hp * wp, "noise does not match the video");
+        // every tile allocates the same sizes: keep them mapped between tiles
+        self.gpu.keep_pool_memory()?;
         let starts = |len: usize, size: usize, over: usize| -> Vec<usize> {
             if len <= size {
                 return vec![0];
@@ -298,15 +333,14 @@ impl LtxGpu<'_> {
                     let first = if origin { 0 } else { 8 * t0 - 7 };
                     let count = if origin { 8 * n - 7 } else { 8 * n };
                     let (ph, pw) = (th * 32, tw * 32);
-                    let mut cropped = Vec::with_capacity(3 * count * ph * pw);
-                    for k in 0..3 {
-                        for t in first..first + count {
-                            for y in y0 * 32..y0 * 32 + ph {
-                                let at = ((k * frames + t) * hp + y) * wp + x0 * 32;
-                                cropped.extend_from_slice(&noise[at..at + pw]);
-                            }
+                    let mut cropped = vec![0.0f32; 3 * count * ph * pw];
+                    in_parallel(cropped.chunks_exact_mut(ph * pw).enumerate().collect(), |(i, plane)| {
+                        let (k, t) = (i / count, first + i % count);
+                        for (y, row) in plane.chunks_exact_mut(pw).enumerate() {
+                            let at = ((k * frames + t) * hp + y0 * 32 + y) * wp + x0 * 32;
+                            row.copy_from_slice(&noise[at..at + pw]);
                         }
-                    }
+                    });
                     let px = self.decode_chunk(d, &part, [n, th, tw], &cropped, (origin, t0 + n == f), &mut |_, _| Ok(()))?;
                     // weights fall off towards every face that has a neighbouring tile
                     let ramp = |i: usize, len: usize, over: usize, low: bool, high: bool| -> f32 {
@@ -319,26 +353,38 @@ impl LtxGpu<'_> {
                         }
                         v
                     };
-                    for t in 0..count {
+                    // one job per output frame: its weights and its three colour planes
+                    let (red, rest) = sum.split_at_mut(frames * hp * wp);
+                    let (green, blue) = rest.split_at_mut(frames * hp * wp);
+                    let at = first * hp * wp..(first + count) * hp * wp;
+                    let jobs: Vec<_> = weight[at.clone()]
+                        .chunks_exact_mut(hp * wp)
+                        .zip(red[at.clone()].chunks_exact_mut(hp * wp))
+                        .zip(green[at.clone()].chunks_exact_mut(hp * wp))
+                        .zip(blue[at].chunks_exact_mut(hp * wp))
+                        .enumerate()
+                        .collect();
+                    in_parallel(jobs, |(t, (((weight, red), green), blue))| {
                         let wt = ramp(t, count, 8 * overlap[0], !origin, t0 + n < f);
                         for y in 0..ph {
                             let wy = wt * ramp(y, ph, 32 * overlap[1], y0 > 0, y0 + th < h);
                             for x in 0..pw {
                                 let wx = wy * ramp(x, pw, 32 * overlap[2], x0 > 0, x0 + tw < w);
-                                let to = ((first + t) * hp + y0 * 32 + y) * wp + x0 * 32 + x;
+                                let to = (y0 * 32 + y) * wp + x0 * 32 + x;
                                 weight[to] += wx;
-                                for k in 0..3 {
-                                    sum[k * frames * hp * wp + to] += wx * px[((k * count + t) * ph + y) * pw + x];
+                                for (k, plane) in [&mut *red, &mut *green, &mut *blue].into_iter().enumerate() {
+                                    plane[to] += wx * px[((k * count + t) * ph + y) * pw + x];
                                 }
                             }
                         }
-                    }
+                    });
                 }
             }
         }
-        for plane in sum.chunks_exact_mut(weight.len()) {
-            plane.iter_mut().zip(&weight).for_each(|(v, w)| *v /= w);
-        }
+        in_parallel(sum.chunks_exact_mut(hp * wp).enumerate().collect(), |(i, plane)| {
+            let t = i % frames;
+            plane.iter_mut().zip(&weight[t * hp * wp..(t + 1) * hp * wp]).for_each(|(v, w)| *v /= w);
+        });
         Ok(sum)
     }
 
@@ -354,41 +400,38 @@ impl LtxGpu<'_> {
             let (colour, dx, dy) = (k / 16, (k / 4) % 4, k % 4);
             ((colour * f + t) * hp + y * PATCH + dy) * wp + x * PATCH + dx
         };
-        let mut patches = Vec::with_capacity(n * cp);
-        for t in 0..f {
-            for y in 0..h {
-                for x in 0..w {
-                    patches.extend((0..cp).map(|k| noise[pixel(t, y, x, k)]));
-                }
+        let mut patches = vec![0.0f32; n * cp];
+        in_parallel(patches.chunks_exact_mut(h * w * cp).enumerate().collect(), |(t, frame)| {
+            for (i, patch) in frame.chunks_exact_mut(cp).enumerate() {
+                patch.iter_mut().enumerate().for_each(|(k, v)| *v = noise[pixel(t, i / w, i % w, k)]);
             }
-        }
+        });
         let buf = self.f32(&patches)?;
         let x = Tensor { buf: self.matmul(&buf, &d.conv_in_x_t, n)?, shape: context.shape, c: d.conv_in_x_t.w.n };
         for b in &d.diff {
             let chunk = |i: usize| -> Vec<f32> { (0..c).map(|k| d.modulation[i * c + k] + b.table[i * c + k]).collect() };
             let projected = self.matmul(&context.buf, &b.context, n)?;
             self.map("na_add", &[(&x.buf, 0), (&projected, 0)], n * c)?;
+            drop(projected);
             let pre = self.row_norm(&x.buf, &b.block.norm1, c, n)?;
             let pre = self.modulate(&pre, &chunk(0), &chunk(1), c, n, n)?;
-            self.na_attention(&b.block, &x, &pre, KERNELS[4])?;
+            self.na_attention(&b.block, &x, pre, KERNELS[4])?;
             let pre = self.row_norm(&x.buf, &b.block.norm2, c, n)?;
             let pre = self.modulate(&pre, &chunk(3), &chunk(4), c, n, n)?;
-            self.swiglu(&b.block, &x, &pre)?;
+            self.swiglu(&b.block, &x, pre)?;
         }
         let normed = self.row_norm(&x.buf, &d.norm_out, c, n)?;
         let y = self.matmul(&normed, &d.conv_out, n)?;
         let out = self.download(&y, n * cp)?;
         let mut pixels = vec![0.0f32; noise.len()];
-        for t in 0..f {
-            for y in 0..h {
-                for x in 0..w {
-                    let at = ((t * h + y) * w + x) * cp;
-                    for k in 0..cp {
-                        pixels[pixel(t, y, x, k)] = out[at + k];
-                    }
-                }
+        in_parallel(pixels.chunks_exact_mut(hp * wp).enumerate().collect(), |(i, plane)| {
+            let (colour, t) = (i / f, i % f);
+            for (j, v) in plane.iter_mut().enumerate() {
+                let (row, col) = (j / wp, j % wp);
+                let at = ((t * h + row / PATCH) * w + col / PATCH) * cp;
+                *v = out[at + (colour * PATCH + col % PATCH) * PATCH + row % PATCH];
             }
-        }
+        });
         Ok(pixels)
     }
 }

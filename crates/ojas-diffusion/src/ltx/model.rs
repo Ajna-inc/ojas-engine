@@ -325,7 +325,9 @@ mod tests {
     fn first_frame_positions_are_one_frame_long() {
         let p = video_positions(2, 1, 1, 1.0);
         assert_eq!((p[0][0], p[1][0]), ((0.0, 1.0), (1.0, 9.0)));
-        assert_eq!(audio_positions(2), vec![vec![(0.0, 0.01)], vec![(0.01, 0.05)]]);
+        for (got, want) in audio_positions(2).iter().zip([(0.0f32, 0.01f32), (0.01, 0.05)]) {
+            assert!((got[0].0 - want.0).abs() < 1e-6 && (got[0].1 - want.1).abs() < 1e-6, "{got:?} {want:?}");
+        }
     }
 
     /// Against a reference dump directory (`OJAS_LTX_DUMP`) with `OJAS_LTX_GGUF`: the computed

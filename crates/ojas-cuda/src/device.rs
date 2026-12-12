@@ -1089,6 +1089,28 @@ impl CudaGpu {
         Ok(())
     }
 
+    /// Undo [`Self::keep_pool_memory`]: give the pool's free memory back to the driver,
+    /// after waiting for queued work.
+    pub fn release_pool_memory(&self) -> Result<()> {
+        use cudarc::driver::sys;
+        self.sync()?;
+        let c = match &self.imp {
+            Imp::Cuda(c) => c,
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => return Ok(()),
+        };
+        unsafe {
+            let mut pool: sys::CUmemoryPool = std::ptr::null_mut();
+            sys::cuDeviceGetDefaultMemPool(&mut pool, c.ctx.cu_device()).result().map_err(|e| anyhow!("default mem pool: {e:?}"))?;
+            let mut threshold: u64 = 0;
+            sys::cuMemPoolSetAttribute(pool, sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD, &mut threshold as *mut u64 as *mut std::ffi::c_void)
+                .result()
+                .map_err(|e| anyhow!("mem pool release threshold: {e:?}"))?;
+            sys::cuMemPoolTrimTo(pool, 0).result().map_err(|e| anyhow!("mem pool trim: {e:?}"))?;
+        }
+        Ok(())
+    }
+
     /// Device buffer of `len_f32` floats with unspecified contents — for outputs
     /// a kernel overwrites completely (skips the zero-fill memset).
     pub fn alloc_uninit(&self, len_f32: usize) -> Result<CuBuf> {

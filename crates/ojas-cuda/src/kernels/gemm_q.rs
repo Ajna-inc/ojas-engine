@@ -853,6 +853,27 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_q5k(const float* x,
     gq_core<GqQ5K, 64, false, false, false, 8>(x, wf, y, K, N, M, accum, 0, K);
 }
 
+// 128-row tiles with f16 partial sums, for long f32 batches (video transformers): the
+// weights are dequantised half as often; 4e-4 relative against the f32-accumulating entries.
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_q4l_wide(const float* x,
+    const unsigned char* w4, float* y, const __half* qa, const __half* qb, int K, int N,
+    int accum, int M) {
+    GqQ4L wf; wf.w = w4; wf.qa = qa; wf.qb = qb; wf.K = K;
+    gq_core<GqQ4L, 128, false, false, true, 8>(x, wf, y, K, N, M, accum, 0, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_q5k_wide(const float* x,
+    const unsigned char* w, float* y, int K, int N, int accum, int M) {
+    GqQ5K wf; wf.w = w; wf.K = K;
+    gq_core<GqQ5K, 128, false, false, true, 8>(x, wf, y, K, N, M, accum, 0, K);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_q6k_wide(const float* x,
+    const unsigned char* w, float* y, int K, int N, int accum, int M) {
+    GqQ6K wf; wf.w = w; wf.K = K;
+    gq_core<GqQ6K, 128, false, false, true, 8>(x, wf, y, K, N, M, accum, 0, K);
+}
+
 extern "C" __global__ void __launch_bounds__(256) gemm_mm_q5k_sk(const __half* x,
     const unsigned char* w, float* y, int K, int N, int M, int nsplit) {
     GqQ5K wf; wf.w = w; wf.K = K;
@@ -973,7 +994,7 @@ pub const NAMES: &[&str] = &[
     "gemm_mm_q8_0_sk_h",
     "gemv_q4l", "gemv_q6k", "gemv_q8_0", "gemv_q5k", "gemv_iq4xs", "gemv_iq4nl",
     "gemm_mm_q5k",
-    "gemm_mm_q5k_sk",
+    "gemm_mm_q5k_sk", "gemm_mm_q4l_wide", "gemm_mm_q5k_wide", "gemm_mm_q6k_wide",
     "gemm_mm_iq4xs",
     "gemm_mm_iq4xs_sk",
     "gemm_mm_iq4nl",

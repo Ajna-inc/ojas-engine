@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ojas video</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+  label { display: block; margin: 0.8rem 0 0.2rem; }
+  textarea, input, select, button { font: inherit; box-sizing: border-box; }
+  textarea { width: 100%; height: 6rem; }
+  .row { display: flex; gap: 1rem; flex-wrap: wrap; }
+  button { margin-top: 1rem; padding: 0.4rem 1.2rem; }
+  #status { margin-top: 1rem; white-space: pre-wrap; }
+</style>
+<h1>Ojas video</h1>
+<form id="form">
+  <label for="prompt">What happens in the clip, including its sounds</label>
+  <textarea id="prompt" required></textarea>
+  <label for="image">Start from a picture (optional)</label>
+  <input id="image" type="file" accept="image/*">
+  <div class="row">
+    <span><label for="size">Size</label>
+      <select id="size"><option>1280x704</option><option>704x1280</option><option>960x576</option><option>640x384</option><option>1920x1088</option></select></span>
+    <span><label for="frames">Length</label>
+      <select id="frames"><option value="121">5 s</option><option value="49">2 s</option><option value="73">3 s</option><option value="193">8 s</option></select></span>
+    <span><label for="seed">Seed</label><input id="seed" type="number" min="0" placeholder="random" style="width: 8rem"></span>
+  </div>
+  <label for="token">Access token (only if the server asks for one)</label>
+  <input id="token" type="password" autocomplete="off">
+  <div><button>Generate</button></div>
+</form>
+<div id="status"></div>
+<script>
+const $ = id => document.getElementById(id);
+const read = file => new Promise((ok, fail) => {
+  const r = new FileReader();
+  r.onload = () => ok(r.result);
+  r.onerror = () => fail(r.error);
+  r.readAsDataURL(file);
+});
+$("form").onsubmit = async event => {
+  event.preventDefault();
+  const button = event.target.querySelector("button");
+  const [width, height] = $("size").value.split("x").map(Number);
+  const body = { prompt: $("prompt").value, width, height, frames: Number($("frames").value) };
+  if ($("seed").value !== "") body.seed = Number($("seed").value);
+  button.disabled = true;
+  const start = Date.now();
+  const tick = setInterval(() => $("status").textContent = `Generating… ${Math.round((Date.now() - start) / 1000)} s`, 500);
+  try {
+    if ($("image").files[0]) body.image = await read($("image").files[0]);
+    const headers = { "Content-Type": "application/json" };
+    if ($("token").value) headers.Authorization = `Bearer ${$("token").value}`;
+    const res = await fetch("/v1/videos", { method: "POST", headers, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error((await res.json()).error);
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = `clip-${Date.now()}.avi`;
+    link.textContent = "Download the clip (AVI, plays in VLC)";
+    clearInterval(tick);
+    $("status").replaceChildren(`Done in ${Math.round((Date.now() - start) / 1000)} s. `, link);
+  } catch (e) {
+    clearInterval(tick);
+    $("status").textContent = `Failed: ${e.message}`;
+  } finally {
+    button.disabled = false;
+  }
+};
+</script>

@@ -26,7 +26,9 @@ mod video_enc;
 mod audio_vae;
 pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
-pub use pipeline::{Picture, Clip, Generated, LtxFiles};
+pub use pipeline::{Picture, Clip, Generated};
+mod session;
+pub use session::{LtxFiles, Session};
 
 const ACT_GELU_TANH: u32 = 1;
 
@@ -131,8 +133,27 @@ impl<'a> LtxGpu<'a> {
 
     /// `y[m, n] = x[m, k] · Wᵀ + bias`
     fn mm(&self, x: &CuBuf, l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+        self.mm_at((x, 0), l, y, m)
+    }
+
+    /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
+    fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
-        gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))?;
+        // the block-quantised formats take the wide-tile entries; the rest the shared ones
+        let (k, n) = (l.w.k as u32, l.w.n as u32);
+        let grid = [blocks(l.w.n, 128), blocks(m, 128), 1];
+        let consts = [k, n, 0, m as u32];
+        match &l.w.w {
+            Repr::Q4L { w4, qa, qb } => self.k("gemm_mm_q4l_wide", &[(x, at), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1])?,
+            Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
+            Repr::Q6K(w) => self.k("gemm_mm_q6k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
+            // the shared dispatch launches over `x` from its start: move the first buffer along
+            _ => gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| {
+                let mut bufs = bufs.to_vec();
+                bufs[0].1 += at;
+                self.k(name, &bufs, consts, grid, block)
+            })?,
+        }
         if let Some(b) = &l.bias {
             let t = m * l.w.n;
             self.k("add_rowbias_m", &[(y, 0), (b, 0)], &[l.w.n as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
@@ -185,7 +206,7 @@ impl<'a> LtxGpu<'a> {
 
     /// One whole denoising step with every block resident on the device. The input and
     /// output stages are small and run on the host.
-    pub fn denoise(&self, host: &model::Host, c: &LtxConfig, blocks: &[LtxBlock], x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
+    pub fn denoise(&self, host: &model::Host, c: &LtxConfig, blocks: &[impl std::borrow::Borrow<LtxBlock>], x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
         ensure!(blocks.len() == c.layers, "{} blocks loaded, the model has {}", blocks.len(), c.layers);
         let p = model::prepare(host, c, x)?;
         let b = p.block_in();
@@ -193,7 +214,7 @@ impl<'a> LtxGpu<'a> {
         let (vx, ax) = (self.f32(&p.vx)?, self.f32(&p.ax)?);
         let s = self.step(&b, c.video.width())?;
         for blk in blocks {
-            self.forward(blk, &vx, vt, &ax, at, &s, &b)?;
+            self.forward(blk.borrow(), &vx, vt, &ax, at, &s, &b)?;
         }
         let (vx, ax) = (self.download(&vx, p.vx.len())?, self.download(&ax, p.ax.len())?);
         model::finish(host, c, x, &p, &vx, &ax)

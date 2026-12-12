@@ -250,7 +250,8 @@ extern "C" __global__ void na_rope(float* x, unsigned heads, int H, int W,
     if (i < dt / 2) { pos = tok / (H * W); j = i; d = dt; }
     else if (i < (dt + dh) / 2) { pos = (tok / W) % H; j = i - dt / 2; d = dh; }
     else { pos = tok % W; j = i - (dt + dh) / 2; d = dw; }
-    float ang = (float)pos * (float)pow(10000.0, -(double)(2 * j) / (double)d);
+    // single precision: a double pow here cost more than the attention itself
+    float ang = (float)pos * expf(-9.210340372f * (float)(2 * j) / (float)d);
     float cs = cosf(ang), sn = sinf(ang);
     float* p = x + 2ull * gi;
     float a = p[0], b = p[1];

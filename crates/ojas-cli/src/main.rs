@@ -35,6 +35,7 @@ usage:
   ojas vision-serve <model.onnx>        HTTP detector (remote inference)
   ojas bench  <model.gguf> [prompt]     measure tokens/s
   ojas video  <model folder> <prompt>   LTX audio-video (CUDA; --image --size --frames --out)
+  ojas video-serve <model folder>       the same over HTTP, models kept loaded (port 8731)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata
@@ -148,6 +149,7 @@ fn main() -> Result<()> {
         Some("bench") => cmds::bench(need(2)?, &opts, positional(3), context),
         Some("tokenize") => cmds::tokenize(need(2)?, &opts, positional(3)),
         Some("video") => video::video(need(2)?, positional(3), &opts),
+        Some("video-serve") => video::video_serve(need(2)?, &opts),
         Some("ocr") => ocr::ocr(need(2)?, need(3)?, &opts, ctx_flag.unwrap_or(ocr::DEFAULT_CTX)),
         Some("info") => cmds::info(need(2)?),
         Some("detect") => vision::detect(need(2)?, need(3)?, &opts),

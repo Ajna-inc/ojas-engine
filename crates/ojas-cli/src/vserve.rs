@@ -34,19 +34,21 @@ use crate::flags::RunOpts;
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 /// A parsed request: the bits this server acts on.
-struct Request {
-    method: String,
-    path: String,
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) path: String,
     query: String,
-    bearer: Option<String>,
-    body: Vec<u8>,
+    pub(crate) bearer: Option<String>,
+    /// The body was declared `application/json`.
+    pub(crate) json: bool,
+    pub(crate) body: Vec<u8>,
 }
 
 /// Read one HTTP/1.1 request, answering `Expect: 100-continue` before reading the
 /// body. curl announces it for any body over 1 KB and a frame always exceeds
 /// that; a client that announced it waits for the interim response, so without
 /// one every request pays curl's one-second timeout, 13× the inference itself.
-fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Option<Request>> {
+pub(crate) fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Option<Request>> {
     let mut line = String::new();
     if stream.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -60,7 +62,7 @@ fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Option<Request>> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
-    let (mut len, mut bearer, mut expect_continue) = (0usize, None, false);
+    let (mut len, mut bearer, mut expect_continue, mut json) = (0usize, None, false, false);
     loop {
         let mut h = String::new();
         if stream.read_line(&mut h)? == 0 {
@@ -75,6 +77,8 @@ fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Option<Request>> {
                 len = v.trim().parse().unwrap_or(0);
             } else if k.eq_ignore_ascii_case("authorization") {
                 bearer = v.trim().strip_prefix("Bearer ").map(|t| t.trim().to_string());
+            } else if k.eq_ignore_ascii_case("content-type") {
+                json = v.trim().to_ascii_lowercase().starts_with("application/json");
             } else if k.eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue") {
                 expect_continue = true;
             }
@@ -90,10 +94,10 @@ fn read_request(stream: &mut BufReader<&TcpStream>) -> Result<Option<Request>> {
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, query, bearer, body }))
+    Ok(Some(Request { method, path, query, bearer, json, body }))
 }
 
-fn send(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+pub(crate) fn send(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
@@ -103,11 +107,11 @@ fn send(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let _ = stream.flush();
 }
 
-fn send_json(stream: &mut TcpStream, status: &str, v: &Value) {
+pub(crate) fn send_json(stream: &mut TcpStream, status: &str, v: &Value) {
     send(stream, status, "application/json", v.to_string().as_bytes());
 }
 
-fn send_err(stream: &mut TcpStream, status: &str, msg: &str) {
+pub(crate) fn send_err(stream: &mut TcpStream, status: &str, msg: &str) {
     send_json(stream, status, &json!({ "error": msg }));
 }
 
