@@ -1,0 +1,533 @@
+//! The autoencoders on CUDA: `ojas_diffusion::vae`'s networks over f16 volumes.
+//!
+//! A convolution of any of the shapes (2-D, causal 3-D, strided) is one implicit GEMM with f32
+//! sums: the `cnn` family's kernels take, for every output pixel, the offset of its patch and,
+//! for every tap, the offset from there, so a 3-D tap is one more offset. Normalisations,
+//! upsampling and the rest write straight into the padded layout the next convolution reads.
+//! Attention is two such GEMMs around a softmax, a run of query rows at a time.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use anyhow::{ensure, Context, Result};
+use ojas_core::KernelRuntime;
+use ojas_diffusion::vae::{Backend, ConvDef, NormDef, Shape};
+
+use crate::kernels::cnn;
+use crate::qwen35::{blocks, f32_bytes};
+use crate::{CuBuf, CuPipeline, CudaGpu};
+
+/// Query rows an attention scores at a time.
+const QUERY_ROWS: usize = 1024;
+/// Pixels a block of `vae_sums` adds up.
+const SUM_PIXELS: usize = 4096;
+/// Output pixels from which the 256 x 128 tile is used.
+const WIDE_PIXELS: usize = 2048;
+
+/// Zero borders around a volume.
+#[derive(Debug, Clone, Copy, Default)]
+struct Pad {
+    front: usize,
+    top: usize,
+    left: usize,
+    bottom: usize,
+    right: usize,
+}
+
+impl Pad {
+    /// What `conv` reads past its input.
+    fn of(conv: &Conv) -> Pad {
+        let front = if conv.stride_t == 1 { conv.kernel[0] - 1 } else { 0 };
+        let (before, after) = match (conv.kernel[1], conv.stride) {
+            (1, _) => (0, 0),
+            (_, 1) => (1, 1),
+            _ => (0, 1),
+        };
+        Pad { front, top: before, left: before, bottom: after, right: after }
+    }
+
+    fn covers(&self, o: &Pad) -> bool {
+        self.front >= o.front && self.top >= o.top && self.left >= o.left && self.bottom >= o.bottom && self.right >= o.right
+    }
+}
+
+pub struct Tensor {
+    buf: CuBuf,
+    shape: Shape,
+    /// channels stored to a pixel: a multiple of 8
+    cs: usize,
+    pad: Pad,
+}
+
+/// Offset of pixel (0, 0, 0) and the steps of a frame, a row and a pixel, in elements.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    base: usize,
+    t: usize,
+    y: usize,
+    x: usize,
+}
+
+impl View {
+    fn consts(&self) -> [u32; 4] {
+        [self.base, self.t, self.y, self.x].map(|v| v as u32)
+    }
+}
+
+impl Tensor {
+    fn view(&self) -> View {
+        let x = self.cs;
+        let y = (self.shape.w + self.pad.left + self.pad.right) * x;
+        let t = (self.shape.h + self.pad.top + self.pad.bottom) * y;
+        View { base: self.pad.front * t + self.pad.top * y + self.pad.left * x, t, y, x }
+    }
+
+    fn pixels(&self) -> usize {
+        self.shape.t * self.shape.h * self.shape.w
+    }
+}
+
+pub struct Conv {
+    /// `[n][kpad]`, a row's values in tap-major order
+    w: CuBuf,
+    bias: CuBuf,
+    cout: usize,
+    /// input channels as stored, the file's padded with zero weights
+    cin: usize,
+    kernel: [usize; 3],
+    stride: usize,
+    stride_t: usize,
+}
+
+pub enum Norm {
+    Group { w: CuBuf, b: CuBuf, groups: usize, eps: f32, c: usize },
+    Rms { w: CuBuf, c: usize },
+}
+
+/// The device side of the autoencoders.
+pub struct CudaVae<'a> {
+    gpu: &'a CudaGpu,
+    /// the 256 x 128 tile compiled for a conv's numbers: `[n, k, taps, cin, bias]`
+    wide: RefCell<HashMap<[usize; 5], CuPipeline>>,
+    /// `OJAS_VAE_TN=0`: the 128-row tile only
+    use_wide: bool,
+}
+
+/// One implicit GEMM: `y[p][n] = x[taps of p] . w[n] + bias`.
+struct Gemm<'a> {
+    x: (&'a CuBuf, u64),
+    w: &'a CuBuf,
+    y: &'a CuBuf,
+    xoff: &'a CuBuf,
+    yoff: &'a CuBuf,
+    toff: &'a CuBuf,
+    bias: Option<&'a CuBuf>,
+    m: usize,
+    n: usize,
+    k: usize,
+    /// rows to an image and the distance of two images: a dense matrix is images of one row
+    opix: usize,
+    iimg: usize,
+    oimg: usize,
+    cin: usize,
+    taps: usize,
+}
+
+fn i32_bytes(v: &[i32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+fn f16_bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect()
+}
+
+impl<'a> CudaVae<'a> {
+    pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
+        for family in ["cnn", "vae"] {
+            gpu.ensure_family(family).with_context(|| format!("compiling CUDA family {family}"))?;
+        }
+        // chunks of a clip allocate the same sizes again and again
+        gpu.keep_pool_memory()?;
+        let use_wide = std::env::var("OJAS_VAE_TN").map_or(true, |v| v != "0");
+        Ok(CudaVae { gpu, wide: Default::default(), use_wide })
+    }
+
+    pub fn gpu(&self) -> &CudaGpu {
+        self.gpu
+    }
+
+    fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: u32) -> Result<()> {
+        self.gpu.dispatch_dyn_shared(name, bufs, consts, [grid, 1, 1], [256, 1, 1], 0).with_context(|| format!("launching {name}"))
+    }
+
+    /// `elements` of f16, not initialised.
+    fn scratch(&self, elements: usize) -> Result<CuBuf> {
+        self.gpu.alloc_uninit(elements.div_ceil(2))
+    }
+
+    /// A volume for a kernel to fill: borders and channels past `shape.c` are zero.
+    fn volume(&self, shape: Shape, pad: Pad) -> Result<Tensor> {
+        let cs = shape.c.div_ceil(8) * 8;
+        let len = (shape.t + pad.front) * (shape.h + pad.top + pad.bottom) * (shape.w + pad.left + pad.right) * cs;
+        ensure!(len <= i32::MAX as usize, "a volume of {len} values cannot be indexed");
+        let bordered = cs != shape.c || pad.front + pad.top + pad.left + pad.bottom + pad.right > 0;
+        let buf = if bordered { self.gpu.alloc_bytes(len * 2)? } else { self.scratch(len)? };
+        Ok(Tensor { buf, shape, cs, pad })
+    }
+
+    /// `[t][h][w]` pixels of `cs` channels of `x` at `from` into `y` at `to`, rows and
+    /// columns read `fs` times.
+    fn copy(&self, (x, from): (&CuBuf, View), (y, to): (&CuBuf, View), [t, h, w]: [usize; 3], cs: usize, fs: usize) -> Result<()> {
+        let cv = cs / 8;
+        let total = t * h * w * cv;
+        let mut consts = vec![total as u32, h as u32, w as u32, cv as u32, fs as u32];
+        consts.extend(from.consts().into_iter().chain(to.consts()));
+        self.k("vae_copy", &[(x, 0), (y, 0)], &consts, blocks(total, 256))
+    }
+
+    /// `x` copied into a volume with `pad` around it.
+    fn padded(&self, x: &Tensor, pad: Pad) -> Result<Tensor> {
+        let y = self.volume(x.shape, pad)?;
+        self.copy((&x.buf, x.view()), (&y.buf, y.view()), [x.shape.t, x.shape.h, x.shape.w], x.cs, 1)?;
+        Ok(y)
+    }
+
+    fn gemm(&self, g: &Gemm) -> Result<()> {
+        let kpad = g.k.div_ceil(32) * 32;
+        let has_bias = g.bias.is_some();
+        let consts = [g.m, g.n, g.k, kpad, g.opix, g.iimg, g.oimg, g.cin, g.taps, 0, usize::from(has_bias)].map(|c| c as u32);
+        let bias = g.bias.unwrap_or(g.w);
+        let bufs = [g.x, (g.w, 0), (g.y, 0), (g.xoff, 0), (g.yoff, 0), (g.toff, 0), (bias, 0)];
+        if self.use_wide && g.m >= WIDE_PIXELS && g.n >= 128 && g.n % 8 == 0 && g.k >= 128 {
+            let key = [g.n, g.k, g.taps, g.cin, usize::from(has_bias)];
+            let entry = cnn::igemm_entry(256, 128, 32, 3, 4);
+            let cached = self.wide.borrow().get(&key).cloned();
+            let f = match cached {
+                Some(f) => f,
+                None => {
+                    let kind = cnn::SpecKind::Igemm { bm: 256, bn: 128, stages: 3, bk: 32, mw: 4, acc16: false };
+                    let fixed = [("N", g.n), ("K", g.k), ("kpad", kpad), ("cin", g.cin), ("ntaps", g.taps), ("act", 0), ("has_bias", usize::from(has_bias))].map(|(n, v)| (n, v as u32));
+                    let f = self.gpu.kept_pipeline(&cnn::spec_source(kind, &fixed), &entry)?;
+                    self.wide.borrow_mut().insert(key, f.clone());
+                    f
+                }
+            };
+            // 3 stages of 256 + 128 rows of 32 halves
+            return self.gpu.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(g.m, g.n, 256, 128), [256, 1, 1], 3 * 384 * 64);
+        }
+        let bn: u16 = match g.n {
+            0..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        };
+        // 2 stages of 128 + bn rows of 40 halves
+        let shared = 2 * (128 + u32::from(bn)) * 40 * 2;
+        let name = cnn::igemm_entry(128, bn, 32, 2, 2);
+        self.gpu.dispatch_dyn_shared(&name, &bufs, &consts, cnn::igemm_grid(g.m, g.n, 128, bn), [256, 1, 1], shared).with_context(|| format!("launching {name}"))
+    }
+
+    /// `y[m][n] = x[m][k] . w[n][k]`, all f16, `x` starting at a byte offset.
+    fn matmul(&self, x: (&CuBuf, u64), w: &CuBuf, y: &CuBuf, m: usize, n: usize, k: usize) -> Result<()> {
+        ensure!(k % 32 == 0, "a width of {k} is not a multiple of 32");
+        let zero = self.gpu.upload_bytes(&i32_bytes(&[0; 64]))?;
+        self.gemm(&Gemm { x, w, y, xoff: &zero, yoff: &zero, toff: &zero, bias: None, m, n, k, opix: 1, iimg: k, oimg: n, cin: k, taps: 1 })
+    }
+}
+
+impl Backend for CudaVae<'_> {
+    type T = Tensor;
+    type Conv = Conv;
+    type Norm = Norm;
+
+    fn conv_def(&self, def: ConvDef) -> Result<Conv> {
+        let [cout, file_cin, kt, kh, kw] = def.dims;
+        let cin = file_cin.div_ceil(8) * 8;
+        let taps = kt * kh * kw;
+        ensure!(taps <= 64, "a kernel of {taps} taps");
+        let kpad = (taps * cin).div_ceil(32) * 32;
+        let npad = cout.div_ceil(128) * 128;
+        let mut w = vec![0.0f32; npad * kpad];
+        for o in 0..cout {
+            for i in 0..file_cin {
+                for t in 0..taps {
+                    w[o * kpad + t * cin + i] = def.weight[(o * file_cin + i) * taps + t];
+                }
+            }
+        }
+        let mut bias = def.bias;
+        bias.resize(npad, 0.0);
+        Ok(Conv {
+            w: self.gpu.upload_bytes(&f16_bytes(&w))?,
+            bias: self.gpu.upload_bytes(&f16_bytes(&bias))?,
+            cout,
+            cin,
+            kernel: [kt, kh, kw],
+            stride: def.stride,
+            stride_t: def.stride_t,
+        })
+    }
+
+    fn norm_def(&self, def: NormDef) -> Result<Norm> {
+        let f32s = |v: &[f32]| self.gpu.upload_bytes(&f32_bytes(v));
+        Ok(match def {
+            NormDef::Group { weight, bias, groups, eps } => {
+                ensure!(weight.len() % 8 == 0 && weight.len() % groups == 0, "{} channels in {groups} groups", weight.len());
+                Norm::Group { c: weight.len(), w: f32s(&weight)?, b: f32s(&bias)?, groups, eps }
+            }
+            NormDef::Rms { weight } => {
+                ensure!(weight.len() % 8 == 0, "a norm over {} channels", weight.len());
+                Norm::Rms { c: weight.len(), w: f32s(&weight)? }
+            }
+        })
+    }
+
+    fn upload(&self, x: &[f32], shape: Shape) -> Result<Tensor> {
+        ensure!(x.len() == shape.len() && !shape.is_empty(), "{} values for {shape:?}", x.len());
+        let cs = shape.c.div_ceil(8) * 8;
+        let mut bytes = vec![0u8; shape.t * shape.h * shape.w * cs * 2];
+        for (from, to) in x.chunks_exact(shape.c).zip(bytes.chunks_exact_mut(cs * 2)) {
+            for (v, b) in from.iter().zip(to.chunks_exact_mut(2)) {
+                b.copy_from_slice(&half::f16::from_f32(*v).to_bits().to_le_bytes());
+            }
+        }
+        Ok(Tensor { buf: self.gpu.upload_bytes(&bytes)?, shape, cs, pad: Pad::default() })
+    }
+
+    fn download(&self, x: &Tensor) -> Result<Vec<f32>> {
+        let packed;
+        let x = if x.pad.front + x.pad.top + x.pad.left + x.pad.bottom + x.pad.right > 0 {
+            packed = self.padded(x, Pad::default())?;
+            &packed
+        } else {
+            x
+        };
+        let mut bytes = vec![0u8; x.pixels() * x.cs * 2];
+        self.gpu.read_bytes(&x.buf, 0, &mut bytes)?;
+        let mut out = Vec::with_capacity(x.shape.len());
+        for px in bytes.chunks_exact(x.cs * 2) {
+            out.extend(px[..x.shape.c * 2].chunks_exact(2).map(|b| half::f16::from_le_bytes([b[0], b[1]]).to_f32()));
+        }
+        Ok(out)
+    }
+
+    fn shape(&self, x: &Tensor) -> Shape {
+        x.shape
+    }
+
+    fn conv(&self, x: &Tensor, conv: &Conv, history: Option<&mut Option<Tensor>>) -> Result<Tensor> {
+        ensure!(x.cs == conv.cin, "{} channels into a convolution of {}", x.shape.c, conv.cin);
+        let need = Pad::of(conv);
+        let s = x.shape;
+        let moved;
+        let x = if x.pad.covers(&need) {
+            x
+        } else {
+            moved = self.padded(x, need)?;
+            &moved
+        };
+        let [kt, kh, kw] = conv.kernel;
+        let view = x.view();
+        // the first tap of output pixel (0, 0, 0)
+        let origin = View { base: view.base - need.front * view.t - need.top * view.y - need.left * view.x, ..view };
+        if let (Some(history), true) = (history, need.front > 0) {
+            let lead = need.front;
+            let shape = Shape { t: lead, ..s };
+            if let Some(h) = history.as_ref() {
+                ensure!(h.shape == shape, "a history of {:?} before {s:?}", h.shape);
+                let front = View { base: view.base - lead * view.t, ..view };
+                self.copy((&h.buf, h.view()), (&x.buf, front), [lead, s.h, s.w], x.cs, 1)?;
+            }
+            let keep = self.volume(shape, Pad::default())?;
+            let last = View { base: view.base + s.t * view.t - lead * view.t, ..view };
+            self.copy((&x.buf, last), (&keep.buf, keep.view()), [lead, s.h, s.w], x.cs, 1)?;
+            *history = Some(keep);
+        }
+        let frames = s.t + need.front;
+        ensure!(frames >= kt, "{frames} frames for a kernel of {kt}");
+        let out_shape = Shape::new(
+            (frames - kt) / conv.stride_t + 1,
+            (s.h + need.top + need.bottom - kh) / conv.stride + 1,
+            (s.w + need.left + need.right - kw) / conv.stride + 1,
+            conv.cout,
+        );
+        let out = self.volume(out_shape, Pad::default())?;
+        let m = out.pixels();
+        let (xoff, yoff) = (self.gpu.alloc_uninit(m)?, self.gpu.alloc_uninit(m)?);
+        let mut consts = vec![m as u32, out_shape.h as u32, out_shape.w as u32, conv.stride_t as u32, conv.stride as u32];
+        consts.extend(origin.consts().into_iter().chain(out.view().consts()));
+        self.k("vae_offsets", &[(&xoff, 0), (&yoff, 0)], &consts, blocks(m, 256))?;
+        // room past the taps for the reads of a K padded to 32
+        let mut toff = vec![0i32; 128];
+        for (i, o) in toff.iter_mut().take(kt * kh * kw).enumerate() {
+            *o = ((i / (kh * kw)) * view.t + (i / kw % kh) * view.y + (i % kw) * view.x) as i32;
+        }
+        let toff = self.gpu.upload_bytes(&i32_bytes(&toff))?;
+        let taps = kt * kh * kw;
+        self.gemm(&Gemm {
+            x: (&x.buf, 0),
+            w: &conv.w,
+            y: &out.buf,
+            xoff: &xoff,
+            yoff: &yoff,
+            toff: &toff,
+            bias: Some(&conv.bias),
+            m,
+            n: conv.cout,
+            k: taps * conv.cin,
+            opix: m,
+            iimg: 0,
+            oimg: 0,
+            cin: conv.cin,
+            taps,
+        })?;
+        Ok(out)
+    }
+
+    fn norm(&self, x: &Tensor, norm: &Norm, silu: bool, next: Option<&Conv>) -> Result<Tensor> {
+        let out = self.volume(x.shape, next.map(Pad::of).unwrap_or_default())?;
+        let s = x.shape;
+        let pixels = x.pixels();
+        let cv = x.cs / 8;
+        let views = x.view().consts().into_iter().chain(out.view().consts());
+        match norm {
+            Norm::Group { w, b, groups, eps, c } => {
+                ensure!(*c == s.c && *c == x.cs, "a norm of {c} channels over {}", s.c);
+                let nb = pixels.div_ceil(SUM_PIXELS);
+                let part = self.gpu.alloc_uninit(nb * c * 2)?;
+                let mut consts = vec![pixels as u32, SUM_PIXELS as u32, s.h as u32, s.w as u32, cv as u32];
+                consts.extend(x.view().consts());
+                self.k("vae_sums", &[(&x.buf, 0), (&part, 0)], &consts, nb as u32)?;
+                let stats = self.gpu.alloc_uninit(groups * 2)?;
+                let gc = c / groups;
+                self.k("vae_gn_stats", &[(&part, 0), (&stats, 0)], &[nb as u32, *c as u32, gc as u32, pixels as u32, eps.to_bits()], *groups as u32)?;
+                let total = pixels * cv;
+                let mut consts = vec![total as u32, s.h as u32, s.w as u32, cv as u32, gc as u32, u32::from(silu)];
+                consts.extend(views);
+                self.k("vae_gn_apply", &[(&x.buf, 0), (&stats, 0), (w, 0), (b, 0), (&out.buf, 0)], &consts, blocks(total, 256))?;
+            }
+            Norm::Rms { w, c } => {
+                ensure!(*c == s.c && *c == x.cs, "a norm of {c} channels over {}", s.c);
+                let mut consts = vec![pixels as u32, s.h as u32, s.w as u32, cv as u32, u32::from(silu)];
+                consts.extend(views);
+                self.k("vae_rms", &[(&x.buf, 0), (w, 0), (&out.buf, 0)], &consts, blocks(pixels, 8))?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn add(&self, a: Tensor, b: &Tensor) -> Result<Tensor> {
+        ensure!(a.shape == b.shape, "{:?} + {:?}", a.shape, b.shape);
+        let s = a.shape;
+        let total = a.pixels() * a.cs / 8;
+        let mut consts = vec![total as u32, s.h as u32, s.w as u32, (a.cs / 8) as u32];
+        consts.extend(a.view().consts().into_iter().chain(b.view().consts()));
+        self.k("vae_add", &[(&a.buf, 0), (&b.buf, 0)], &consts, blocks(total, 256))?;
+        Ok(a)
+    }
+
+    fn upsample(&self, x: &Tensor, next: Option<&Conv>) -> Result<Tensor> {
+        let s = x.shape;
+        let out = self.volume(Shape { h: 2 * s.h, w: 2 * s.w, ..s }, next.map(Pad::of).unwrap_or_default())?;
+        self.copy((&x.buf, x.view()), (&out.buf, out.view()), [s.t, 2 * s.h, 2 * s.w], x.cs, 2)?;
+        Ok(out)
+    }
+
+    fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
+        let s = q.shape;
+        ensure!(k.shape == s && v.shape == s, "q, k and v differ");
+        ensure!(s.c % 32 == 0, "attention over {} channels", s.c);
+        ensure!([q, k, v].iter().all(|x| x.view().base == 0 && x.view().t == s.h * s.w * s.c), "q, k and v are packed");
+        let (n, c) = (s.h * s.w, s.c);
+        let np = n.div_ceil(32) * 32;
+        let scale = 1.0 / (c as f32).sqrt();
+        let out = self.volume(s, Pad::default())?;
+        for t in 0..s.t {
+            let frame = View { base: t * n * c, t: n * c, y: s.w * c, x: c };
+            // zero keys past n: their scores are computed and then left out by the softmax
+            let keys = self.gpu.alloc_bytes(np * c * 2)?;
+            let packed = View { base: 0, t: n * c, y: s.w * c, x: c };
+            self.copy((&k.buf, frame), (&keys, packed), [1, s.h, s.w], c, 1)?;
+            let values = self.scratch(c * np)?;
+            {
+                // [n][c] to [c][np]
+                let from = self.scratch(n * c)?;
+                self.copy((&v.buf, frame), (&from, packed), [1, s.h, s.w], c, 1)?;
+                let total = c * np;
+                self.k("vae_transpose", &[(&from, 0), (&values, 0)], &[total as u32, n as u32, c as u32, np as u32], blocks(total, 256))?;
+            }
+            for q0 in (0..n).step_by(QUERY_ROWS) {
+                let m = QUERY_ROWS.min(n - q0);
+                let scores = self.scratch(m * np)?;
+                self.matmul((&q.buf, ((t * n + q0) * c * 2) as u64), &keys, &scores, m, np, c)?;
+                let weights = self.scratch(m * np)?;
+                self.k("vae_softmax", &[(&scores, 0), (&weights, 0)], &[n as u32, np as u32, scale.to_bits()], m as u32)?;
+                let attended = self.scratch(m * c)?;
+                self.matmul((&weights, 0), &values, &attended, m, c, np)?;
+                let to = View { base: (t * n + q0) * c, t: m * c, y: m * c, x: c };
+                self.copy((&attended, View { base: 0, t: m * c, y: m * c, x: c }), (&out.buf, to), [1, 1, m], c, 1)?;
+            }
+        }
+        Ok(out)
+    }
+
+    fn split_frames(&self, x: &Tensor) -> Result<Tensor> {
+        let s = x.shape;
+        ensure!(x.cs == s.c && s.c % 16 == 0, "{} channels do not split", s.c);
+        let out = self.volume(Shape { t: 2 * s.t, c: s.c / 2, ..s }, Pad::default())?;
+        let (from, to) = (x.view(), out.view());
+        for half in 0..2 {
+            let from = View { base: from.base + half * out.cs, ..from };
+            let to = View { base: to.base + half * to.t, t: 2 * to.t, ..to };
+            self.copy((&x.buf, from), (&out.buf, to), [s.t, s.h, s.w], out.cs, 1)?;
+        }
+        Ok(out)
+    }
+
+    fn frames(&self, x: &Tensor, first: usize, count: usize) -> Result<Tensor> {
+        let s = x.shape;
+        ensure!(first + count <= s.t, "frames {first}+{count} of {}", s.t);
+        let out = self.volume(Shape { t: count, ..s }, Pad::default())?;
+        let from = x.view();
+        let from = View { base: from.base + first * from.t, ..from };
+        self.copy((&x.buf, from), (&out.buf, out.view()), [count, s.h, s.w], x.cs, 1)?;
+        Ok(out)
+    }
+
+    fn concat_frames(&self, a: &Tensor, b: &Tensor) -> Result<Tensor> {
+        ensure!(Shape { t: 0, ..a.shape } == Shape { t: 0, ..b.shape }, "{:?} and {:?}", a.shape, b.shape);
+        let s = a.shape;
+        let out = self.volume(Shape { t: s.t + b.shape.t, ..s }, Pad::default())?;
+        let to = out.view();
+        self.copy((&a.buf, a.view()), (&out.buf, to), [s.t, s.h, s.w], a.cs, 1)?;
+        let after = View { base: to.base + s.t * to.t, ..to };
+        self.copy((&b.buf, b.view()), (&out.buf, after), [b.shape.t, s.h, s.w], b.cs, 1)?;
+        Ok(out)
+    }
+
+    fn dup_up(&self, x: &Tensor, c: usize, ft: usize, fs: usize, skip: usize) -> Result<Tensor> {
+        let s = x.shape;
+        let factor = ft * fs * fs;
+        ensure!(c * factor % s.c == 0 && skip < ft * s.t, "{} channels do not repeat into {c} x {factor}", s.c);
+        let out = self.volume(Shape::new(ft * s.t - skip, fs * s.h, fs * s.w, c), Pad::default())?;
+        let o = out.shape;
+        let total = out.pixels() * c;
+        let mut consts = [total, o.h, o.w, c, ft, fs, skip, c * factor / s.c].map(|v| v as u32).to_vec();
+        consts.extend(x.view().consts().into_iter().chain(out.view().consts()));
+        self.k("vae_dup_up", &[(&x.buf, 0), (&out.buf, 0)], &consts, blocks(total, 256))?;
+        Ok(out)
+    }
+
+    fn avg_down(&self, x: &Tensor, c: usize, ft: usize, fs: usize) -> Result<Tensor> {
+        let s = x.shape;
+        let factor = ft * fs * fs;
+        ensure!(s.c * factor % c == 0 && s.h % fs == 0 && s.w % fs == 0, "{s:?} does not fold into {c}");
+        let lead = (ft - s.t % ft) % ft;
+        let out = self.volume(Shape::new((s.t + lead) / ft, s.h / fs, s.w / fs, c), Pad::default())?;
+        let o = out.shape;
+        let total = out.pixels() * c;
+        let mut consts = [total, o.h, o.w, c, ft, fs, lead, s.c * factor / c].map(|v| v as u32).to_vec();
+        consts.extend(x.view().consts().into_iter().chain(out.view().consts()));
+        self.k("vae_avg_down", &[(&x.buf, 0), (&out.buf, 0)], &consts, blocks(total, 256))?;
+        Ok(out)
+    }
+}

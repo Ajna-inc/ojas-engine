@@ -7,3 +7,4 @@
 pub mod avi;
 pub mod ltx;
 pub mod zimage;
+pub mod vae;

@@ -1,0 +1,244 @@
+//! The autoencoders' operators around the convolution (which is `cnn`'s implicit GEMM with
+//! tables of its own), over f16 volumes. A volume is read and written through a view: the
+//! element offset of pixel (0, 0, 0) and the steps of a frame, a row and a pixel, so that the
+//! padded layouts a convolution reads and packed ones are the same to these kernels. Channels
+//! are stored in runs of 8, the last run zero-filled. `ojas_diffusion::vae::cpu` is the
+//! reference.
+
+pub const BODY: &str = r#"
+__device__ __forceinline__ long long vae_at(int t, int y, int x, int base, int st, int sy, int sx) {
+    return (long long)base + (long long)t * st + (long long)y * sy + x * sx;
+}
+
+__device__ __forceinline__ float vae_silu(float v) { return v / (1.0f + expf(-v)); }
+
+union Vae8 { uint4 u; __half h[8]; };
+
+// Every pixel of a t x h x w volume takes the 8 `cv` channels of pixel (y / fs, x / fs).
+// A thread per run of 8 channels.
+extern "C" __global__ void vae_copy(const __half* x, __half* y, int total, int h, int w, int cv, int fs,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    *(uint4*)(y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8) =
+        *(const uint4*)(x + vae_at(pt, py / fs, px / fs, xb, xt, xy, xx) + k * 8);
+}
+
+// y += b
+extern "C" __global__ void vae_add(__half* y, const __half* b, int total, int h, int w, int cv,
+    int yb, int yt, int yy, int yx, int bb, int bt, int by, int bx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    __half* to = y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8;
+    Vae8 a, c;
+    a.u = *(const uint4*)to;
+    c.u = *(const uint4*)(b + vae_at(pt, py, px, bb, bt, by, bx) + k * 8);
+    #pragma unroll
+    for (int j = 0; j < 8; j++) a.h[j] = __float2half(__half2float(a.h[j]) + __half2float(c.h[j]));
+    *(uint4*)to = a.u;
+}
+
+// The offsets an implicit GEMM reads its rows at: for output pixel p = (t, y, x), of its first
+// tap in the input and of its place in the output.
+extern "C" __global__ void vae_offsets(int* xoff, int* yoff, int total, int h, int w, int st, int s,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= total) return;
+    int px = p % w, py = p / w % h, pt = p / w / h;
+    xoff[p] = (int)vae_at(pt * st, py * s, px * s, xb, xt, xy, xx);
+    yoff[p] = (int)vae_at(pt, py, px, yb, yt, yy, yx);
+}
+
+// Sums and sums of squares of each channel over a run of `per_block` pixels: part[block][c].
+// The threads of a block are split between the runs of 8 channels, the pixels between the
+// threads of a run.
+extern "C" __global__ void __launch_bounds__(256) vae_sums(const __half* x, float2* part, int pixels,
+    int per_block, int h, int w, int cv, int xb, int xt, int xy, int xx) {
+    __shared__ float sum[256][8];
+    __shared__ float sq[256][8];
+    const int tid = threadIdx.x, per = 256 / cv, k = tid % cv, j = tid / cv;
+    float s[8] = {0, 0, 0, 0, 0, 0, 0, 0}, q[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int first = blockIdx.x * per_block, last = min(first + per_block, pixels);
+    if (j < per) {
+        for (int p = first + j; p < last; p += per) {
+            int px = p % w, py = p / w % h, pt = p / w / h;
+            Vae8 v;
+            v.u = *(const uint4*)(x + vae_at(pt, py, px, xb, xt, xy, xx) + k * 8);
+            #pragma unroll
+            for (int c = 0; c < 8; c++) { float f = __half2float(v.h[c]); s[c] += f; q[c] += f * f; }
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; c++) { sum[tid][c] = s[c]; sq[tid][c] = q[c]; }
+    __syncthreads();
+    if (tid >= cv) return;
+    float2* to = part + (long long)blockIdx.x * cv * 8 + tid * 8;
+    #pragma unroll
+    for (int c = 0; c < 8; c++) {
+        float a = 0.f, b = 0.f;
+        for (int r = 0; r < per; r++) { a += sum[r * cv + tid][c]; b += sq[r * cv + tid][c]; }
+        to[c] = make_float2(a, b);
+    }
+}
+
+// Mean and reciprocal deviation of each group of `gc` channels from the runs' sums.
+extern "C" __global__ void __launch_bounds__(256) vae_gn_stats(const float2* part, float2* stats,
+    int blocks, int c, int gc, int pixels, float eps) {
+    __shared__ double sum[256];
+    __shared__ double sq[256];
+    const int tid = threadIdx.x, g = blockIdx.x;
+    double s = 0.0, q = 0.0;
+    for (int i = tid; i < blocks * gc; i += 256) {
+        float2 v = part[(long long)(i / gc) * c + g * gc + i % gc];
+        s += v.x;
+        q += v.y;
+    }
+    sum[tid] = s; sq[tid] = q;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) { sum[tid] += sum[tid + o]; sq[tid] += sq[tid + o]; }
+        __syncthreads();
+    }
+    if (tid) return;
+    double n = (double)pixels * gc, mean = sum[0] / n, var = sq[0] / n - mean * mean;
+    stats[g] = make_float2((float)mean, rsqrtf((float)(var > 0.0 ? var : 0.0) + eps));
+}
+
+extern "C" __global__ void vae_gn_apply(const __half* x, const float2* stats, const float* wt,
+    const float* bias, __half* y, int total, int h, int w, int cv, int gc, int silu,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    Vae8 v;
+    v.u = *(const uint4*)(x + vae_at(pt, py, px, xb, xt, xy, xx) + k * 8);
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int c = k * 8 + j;
+        float2 s = stats[c / gc];
+        float f = (__half2float(v.h[j]) - s.x) * s.y * wt[c] + bias[c];
+        if (silu) f = vae_silu(f);
+        v.h[j] = __float2half(f);
+    }
+    *(uint4*)(y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8) = v.u;
+}
+
+// Each pixel to unit L2 norm over its channels, times sqrt(channels) and the weight; a warp
+// per pixel.
+extern "C" __global__ void __launch_bounds__(256) vae_rms(const __half* x, const float* wt, __half* y,
+    int pixels, int h, int w, int cv, int silu,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int p = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (p >= pixels) return;
+    int px = p % w, py = p / w % h, pt = p / w / h;
+    const __half* from = x + vae_at(pt, py, px, xb, xt, xy, xx);
+    float s = 0.f;
+    for (int k = lane; k < cv; k += 32) {
+        Vae8 v;
+        v.u = *(const uint4*)(from + k * 8);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) { float f = __half2float(v.h[j]); s += f * f; }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    float scale = sqrtf((float)(cv * 8)) / fmaxf(sqrtf(s), 1e-12f);
+    __half* to = y + vae_at(pt, py, px, yb, yt, yy, yx);
+    for (int k = lane; k < cv; k += 32) {
+        Vae8 v;
+        v.u = *(const uint4*)(from + k * 8);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float f = __half2float(v.h[j]) * scale * wt[k * 8 + j];
+            if (silu) f = vae_silu(f);
+            v.h[j] = __float2half(f);
+        }
+        *(uint4*)(to + k * 8) = v.u;
+    }
+}
+
+// Softmax of scale * s over the first n of each row of np; the rest of the row zero.
+// A block per row.
+extern "C" __global__ void __launch_bounds__(256) vae_softmax(const __half* s, __half* out, int n,
+    int np, float scale) {
+    __shared__ float red[256];
+    const int tid = threadIdx.x;
+    const __half* row = s + (long long)blockIdx.x * np;
+    __half* to = out + (long long)blockIdx.x * np;
+    float top = -3.4e38f;
+    for (int i = tid; i < n; i += 256) top = fmaxf(top, __half2float(row[i]) * scale);
+    red[tid] = top;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] = fmaxf(red[tid], red[tid + o]);
+        __syncthreads();
+    }
+    top = red[0];
+    __syncthreads();
+    float total = 0.f;
+    for (int i = tid; i < n; i += 256) total += __expf(__half2float(row[i]) * scale - top);
+    red[tid] = total;
+    __syncthreads();
+    for (int o = 128; o > 0; o >>= 1) {
+        if (tid < o) red[tid] += red[tid + o];
+        __syncthreads();
+    }
+    float inv = 1.f / red[0];
+    for (int i = tid; i < np; i += 256)
+        to[i] = __float2half(i < n ? __expf(__half2float(row[i]) * scale - top) * inv : 0.f);
+}
+
+// [rows][c] to [c][np], zero past the rows.
+extern "C" __global__ void vae_transpose(const __half* x, __half* y, int total, int rows, int c, int np) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int r = i % np, k = i / np;
+    y[i] = r < rows ? x[(long long)r * c + k] : __float2half(0.f);
+}
+
+// The shortcut of an upsampling block: output channel k of pixel (t, y, x) is input channel
+// (k ft fs fs + sub) / repeats of pixel (t' / ft, y / fs, x / fs), where t' = t + skip.
+extern "C" __global__ void vae_dup_up(const __half* x, __half* y, int total, int h, int w, int c,
+    int ft, int fs, int skip, int repeats,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % c, p = i / c, px = p % w, py = p / w % h, pt = p / w / h;
+    int t = pt + skip, sub = ((t % ft) * fs + py % fs) * fs + px % fs;
+    y[vae_at(pt, py, px, yb, yt, yy, yx) + k] =
+        x[vae_at(t / ft, py / fs, px / fs, xb, xt, xy, xx) + (k * ft * fs * fs + sub) / repeats];
+}
+
+// The shortcut of a downsampling block: `group` of the c_in * ft * fs * fs values of a box of
+// pixels averaged into each channel; `lead` zero frames in front.
+extern "C" __global__ void vae_avg_down(const __half* x, __half* y, int total, int h, int w, int c,
+    int ft, int fs, int lead, int group,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % c, p = i / c, px = p % w, py = p / w % h, pt = p / w / h;
+    const int factor = ft * fs * fs;
+    float sum = 0.f;
+    for (int m = k * group; m < (k + 1) * group; m++) {
+        int ci = m / factor, sub = m % factor, frame = pt * ft + sub / (fs * fs);
+        if (frame < lead) continue;
+        sum += __half2float(x[vae_at(frame - lead, py * fs + sub / fs % fs, px * fs + sub % fs, xb, xt, xy, xx) + ci]);
+    }
+    y[vae_at(pt, py, px, yb, yt, yy, yx) + k] = __float2half(sum / group);
+}
+"#;
+
+pub const NAMES: &[&str] = &[
+    "vae_copy",
+    "vae_add",
+    "vae_offsets",
+    "vae_sums",
+    "vae_gn_stats",
+    "vae_gn_apply",
+    "vae_rms",
+    "vae_softmax",
+    "vae_transpose",
+    "vae_dup_up",
+    "vae_avg_down",
+];

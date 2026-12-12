@@ -29,6 +29,7 @@ pub mod q8;
 pub mod qwen35;
 pub mod rope_m;
 pub mod ssm;
+pub mod vae;
 pub mod vision;
 
 use std::collections::HashMap;
@@ -58,6 +59,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("bert", bert::BODY, bert::NAMES),
     ("qwen35", qwen35::BODY, qwen35::NAMES),
     ("inkling2", inkling2::BODY, inkling2::NAMES),
+    ("vae", vae::BODY, vae::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded
