@@ -26,6 +26,7 @@ pub mod own;
 pub mod qwen35;
 pub mod speech;
 pub mod vae;
+pub mod textenc;
 pub mod zimage;
 
 pub use bert::CudaBert;

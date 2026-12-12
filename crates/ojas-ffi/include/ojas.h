@@ -37,4 +37,33 @@ int ojas_ltx_take_context(OjasLtx *model, float *out, size_t len);
 
 int ojas_ltx_step(OjasLtx *model, const OjasStep *step, float *video_velocity, float *audio_velocity);
 
+/* The image and video autoencoders: ae, FLUX.2, Wan 2.1 (also Qwen-Image), Wan 2.2 and
+ * Qwen-Image 2.1, from their the reference implementation files. Arrays are channel-major, [channels, frames,
+ * height, width]; latents are those after the model's latent format, pixels are -1..1.
+ * decode gives [colours, 1 + time_scale (frames - 1), height scale, width scale]; encode takes
+ * 1 + time_scale n frames. encode's noise (as long as out) samples ae's and FLUX.2's latent,
+ * NULL takes the mean. */
+typedef struct OjasVae OjasVae;
+
+OjasVae *ojas_vae_open(const char *vae_path, int cuda_device, int with_encoder); /* NULL on failure */
+void ojas_vae_close(OjasVae *vae); /* frees its device memory */
+int ojas_vae_info(OjasVae *vae, size_t *channels, size_t *scale, size_t *time_scale, size_t *colours);
+int ojas_vae_decode(OjasVae *vae, const float *latent, size_t frames, size_t height, size_t width, float *out, size_t out_len);
+int ojas_vae_encode(OjasVae *vae, const float *pixels, size_t frames, size_t height, size_t width, const float *noise, float *out, size_t out_len);
+/* The text encoders of picture and video models. target is one of "z-image", "flux2-klein",
+ * "krea2", "qwen-image-2.1", "wan", "minimax-h3"; tokenizer_dir holds vocab.json, merges.txt
+ * and tokenizer_config.json for the Qwen encoders and is NULL for Wan (UMT5). */
+typedef struct OjasText OjasText;
+
+OjasText *ojas_text_open(const char *encoder_path, const char *tokenizer_dir, const char *target,
+                         int cuda_device); /* NULL on failure */
+void ojas_text_close(OjasText *encoder);
+/* Keep the layers that fit in bytes of device memory between prompts; 0 gives them back. */
+int64_t ojas_text_hold(OjasText *encoder, uint64_t bytes);
+/* Returns the number of values (rows * width), then ojas_text_take copies them out. attended
+ * is the leading rows that are not padding (the reference implementation's attention_mask). */
+int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, size_t *width,
+                         size_t *attended);
+int ojas_text_take(OjasText *encoder, float *out, size_t len);
+
 #endif

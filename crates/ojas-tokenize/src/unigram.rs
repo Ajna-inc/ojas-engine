@@ -14,9 +14,55 @@ use ojas_formats::gguf::{Gguf, Meta};
 
 const SPACE: &str = "\u{2581}"; // ▁
 
-// `tokenizer.ggml.token_type` values that match text.
+// `tokenizer.ggml.token_type` values, which are SentencePiece's piece types; the first
+// two match text.
 const T_NORMAL: i64 = 1;
 const T_USER: i64 = 4;
+const T_UNKNOWN: i64 = 2;
+const T_BYTE: i64 = 6;
+
+/// A protobuf field's value, of the wire types a SentencePiece model uses.
+enum Field<'a> {
+    Varint(u64),
+    Fixed32(u32),
+    Bytes(&'a [u8]),
+}
+
+/// `(field number, value)` of a message; `None` when it is cut short.
+fn fields(mut b: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+    fn varint(b: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (&byte, rest) = b.split_first()?;
+            *b = rest;
+            v |= u64::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 { return Some(v); }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    while !b.is_empty() {
+        let key = varint(&mut b)?;
+        let value = match key & 7 {
+            0 => Field::Varint(varint(&mut b)?),
+            1 => { b = b.get(8..)?; continue }
+            2 => {
+                let n = usize::try_from(varint(&mut b)?).ok()?;
+                let (head, rest) = (b.get(..n)?, b.get(n..)?);
+                b = rest;
+                Field::Bytes(head)
+            }
+            5 => {
+                let head = b.first_chunk::<4>()?;
+                b = &b[4..];
+                Field::Fixed32(u32::from_le_bytes(*head))
+            }
+            _ => return None,
+        };
+        out.push((key >> 3, value));
+    }
+    Some(out)
+}
 
 /// What an unknown character costs below the least likely piece.
 const UNK_PENALTY: f32 = 10.0;
@@ -104,6 +150,8 @@ pub struct Unigram {
     unk: u32,
     unk_score: f32,
     norm: Normalizer,
+    /// Ids of the `<0xXX>` pieces, when an unknown character is spelled in bytes.
+    byte_ids: Option<Box<[u32; 256]>>,
 }
 
 impl Unigram {
@@ -129,7 +177,65 @@ impl Unigram {
         sorted.dedup_by(|b, a| pieces[*a as usize] == pieces[*b as usize]);
         let least = sorted.iter().map(|&i| score[i as usize]).fold(f32::INFINITY, f32::min);
         let unk_score = if least.is_finite() { least - UNK_PENALTY } else { -UNK_PENALTY };
-        Unigram { pieces, score, sorted, unk, unk_score, norm }
+        Unigram { pieces, score, sorted, unk, unk_score, norm, byte_ids: None }
+    }
+
+    /// A SentencePiece unigram model file (`spiece.model`, a `ModelProto`). `None` when
+    /// the bytes are not one. Text is followed by no special token.
+    pub fn from_spm(model: &[u8]) -> Option<Unigram> {
+        // ModelProto: 1 = repeated piece {1 piece, 2 score, 3 type}, 3 = normalizer
+        // {2 precompiled_charsmap, 3 add_dummy_prefix, 4 remove_extra_whitespaces}
+        let (mut pieces, mut score, mut types) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut blob, mut prefix, mut squeeze) = (Vec::new(), true, true);
+        for (field, value) in fields(model)? {
+            match (field, value) {
+                (1, Field::Bytes(b)) => {
+                    let (mut text, mut s, mut kind) = (String::new(), 0.0f32, T_NORMAL);
+                    for (field, value) in fields(b)? {
+                        match (field, value) {
+                            (1, Field::Bytes(b)) => text = String::from_utf8(b.to_vec()).ok()?,
+                            (2, Field::Fixed32(v)) => s = f32::from_bits(v),
+                            (3, Field::Varint(v)) => kind = v as i64,
+                            _ => {}
+                        }
+                    }
+                    pieces.push(text);
+                    score.push(s);
+                    types.push(kind);
+                }
+                (3, Field::Bytes(b)) => {
+                    for (field, value) in fields(b)? {
+                        match (field, value) {
+                            (2, Field::Bytes(b)) => blob = b.to_vec(),
+                            (3, Field::Varint(v)) => prefix = v != 0,
+                            (4, Field::Varint(v)) => squeeze = v != 0,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if pieces.is_empty() { return None; }
+        let unk = types.iter().position(|&t| t == T_UNKNOWN)? as u32;
+        // A user-defined symbol wins over any segmentation of its characters, as
+        // SentencePiece scores it: its length times the best piece score, less 0.1.
+        let best = score.iter().zip(&types).filter(|(_, &t)| t == T_NORMAL).map(|(&s, _)| s).fold(f32::NEG_INFINITY, f32::max);
+        for i in 0..pieces.len() {
+            if types[i] == T_USER { score[i] = pieces[i].len() as f32 * best.min(0.0) - 0.1; }
+        }
+        let mut byte_ids = Box::new([unk; 256]);
+        let mut spelled = false;
+        for (i, piece) in pieces.iter().enumerate() {
+            if types[i] != T_BYTE { continue; }
+            let byte = u8::from_str_radix(piece.strip_prefix("<0x")?.strip_suffix('>')?, 16).ok()?;
+            byte_ids[byte as usize] = i as u32;
+            spelled = true;
+        }
+        let norm = Normalizer::new(&blob, prefix, squeeze);
+        let mut t = Unigram::new(pieces, score, |i| matches!(types[i], T_NORMAL | T_USER), unk, norm);
+        t.byte_ids = spelled.then_some(byte_ids);
+        Some(t)
     }
 
     /// Token ids of `text`, without special tokens.
@@ -167,8 +273,13 @@ impl Unigram {
         let mut end = n;
         while end > 0 {
             let Some((_, start, id)) = best[end] else { break };
-            // A run of unknown characters is one unknown token.
-            if !(id == self.unk && ids.last() == Some(&self.unk)) { ids.push(id); }
+            match &self.byte_ids {
+                // Built backwards, so a character's bytes go in last first.
+                Some(bytes_of) if id == self.unk => ids.extend(bytes[start..end].iter().rev().map(|&b| bytes_of[b as usize])),
+                // A run of unknown characters is one unknown token.
+                _ if id == self.unk && ids.last() == Some(&self.unk) => {}
+                _ => ids.push(id),
+            }
             end = start;
         }
         ids.reverse();

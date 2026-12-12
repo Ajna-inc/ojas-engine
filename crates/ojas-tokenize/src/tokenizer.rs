@@ -117,6 +117,16 @@ impl Bpe {
         Bpe { tokens, vocab, ranks, g4: true, ..Bpe::default() }
     }
 
+    /// Byte-level (GPT-2 alphabet) BPE under the pre-tokenizer `pre` (`"qwen2"`), from a
+    /// vocabulary and merge list that do not come from a GGUF. It knows no special
+    /// tokens: the caller splits them off.
+    pub fn byte_level(tokens: Vec<String>, merges: &[(String, String)], pre: &str) -> Self {
+        let vocab: HashMap<String, usize> = tokens.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
+        let ranks = Merges::new(merges.iter().enumerate().map(|(rank, (a, b))| (rank, (a.as_str(), b.as_str()))), &vocab);
+        let (enc, dec) = byte_maps();
+        Bpe { tokens, vocab, ranks, enc, dec, split: PreSplit::for_pre(pre), ..Bpe::default() }
+    }
+
     pub fn from_gguf(g: &ojas_formats::gguf::Gguf) -> Self {
         let tokens = g.str_arr("tokenizer.ggml.tokens").cloned().unwrap_or_default();
         let vocab: HashMap<String, usize> = tokens.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();

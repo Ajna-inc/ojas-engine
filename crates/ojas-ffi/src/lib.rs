@@ -4,6 +4,8 @@
 //! All of a model's device state lives on one thread the library owns, so the caller may use
 //! any of its own threads. Arrays are copied across the boundary.
 
+mod vae;
+
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -14,6 +16,9 @@ use anyhow::{anyhow, bail, ensure, Result};
 use ojas_cuda::ltx::{LtxGpu, Transformer};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::ltx::model::StepIn;
+
+mod textenc;
+pub use textenc::*;
 
 type Job = Box<dyn FnOnce(&LtxGpu, &mut Transformer) + Send>;
 

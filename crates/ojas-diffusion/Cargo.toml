@@ -11,4 +11,7 @@ anyhow = "1"
 image = { workspace = true }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-formats = { path = "../ojas-formats" }
+ojas-tokenize = { path = "../ojas-tokenize" }
 serde_json = "1"
+# Qwen's tokenizer normalizes its input to NFC.
+unicode-normalization = "0.1"

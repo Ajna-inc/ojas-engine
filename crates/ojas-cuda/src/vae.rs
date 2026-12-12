@@ -531,3 +531,172 @@ impl Backend for CudaVae<'_> {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ojas_diffusion::vae::cpu::Cpu;
+    use ojas_diffusion::vae::{Planar, Vae};
+    use ojas_formats::safetensors::SafeTensors;
+
+    use super::*;
+
+    /// NVRTC needs no device, so this runs anywhere the compiler library is.
+    #[test]
+    #[ignore = "needs libnvrtc (CUDA_PATH)"]
+    fn the_kernels_compile_without_a_device() {
+        let include = [format!("{}/include", std::env::var("CUDA_PATH").expect("CUDA_PATH"))];
+        let compile = |source: &str| crate::compile_cubin(source, "sm_86", &include).unwrap_or_else(|e| panic!("{e:#}"));
+        compile(crate::kernels::family_source("vae").unwrap());
+        // the wide tile as `gemm` specialises it: a 3-D and a 1 x 1 convolution
+        for (n, k, taps, cin, bias) in [(512, 27 * 512, 27, 512, 1), (128, 9 * 128, 9, 128, 1), (4096, 512, 1, 512, 0)] {
+            let kind = cnn::SpecKind::Igemm { bm: 256, bn: 128, stages: 3, bk: 32, mw: 4, acc16: false };
+            let fixed = [("N", n), ("K", k), ("kpad", k), ("cin", cin), ("ntaps", taps), ("act", 0), ("has_bias", bias)];
+            compile(&cnn::spec_source(kind, &fixed));
+        }
+    }
+
+    fn planar(r: &SafeTensors, name: &str) -> Planar {
+        let s = r.shape(name).unwrap().to_vec();
+        let shape = match s[..] {
+            [_, c, h, w] => Shape::new(1, h, w, c),
+            [_, c, t, h, w] => Shape::new(t, h, w, c),
+            _ => panic!("{name}: {s:?}"),
+        };
+        Planar::new(r.f32(name).unwrap(), shape).unwrap()
+    }
+
+    fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+        assert_eq!(got.len(), want.len());
+        let (n, d) = got.iter().zip(want).fold((0.0f64, 0.0f64), |(n, d), (a, b)| (n + ((a - b) as f64).powi(2), d + (*b as f64).powi(2)));
+        (n / d).sqrt()
+    }
+
+    /// Every case of `OJAS_VAE_REF` (see `tools/vae/reference.py`), device against the
+    /// published modules' outputs.
+    #[test]
+    #[ignore = "needs a CUDA device and the folder tools/vae/reference.py writes (OJAS_VAE_REF)"]
+    fn the_device_matches_the_reference() {
+        let dir = std::env::var("OJAS_VAE_REF").expect("OJAS_VAE_REF");
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let b = CudaVae::new(&mut gpu).unwrap();
+        let mut cases: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.unwrap().file_name().into_string().ok()?.strip_suffix(".ref.safetensors").map(String::from))
+            .collect();
+        cases.sort();
+        assert!(!cases.is_empty(), "no cases in {dir}");
+        let mut failed = vec![];
+        for case in cases {
+            let r = SafeTensors::open(&format!("{dir}/{case}.ref.safetensors")).unwrap();
+            let own = format!("{dir}/{case}.safetensors");
+            let file = std::fs::read_to_string(format!("{dir}/{case}.path")).map(|p| p.trim().to_string()).unwrap_or(own);
+            let has = |n: &str| r.shape(n).is_ok();
+            let vae = Vae::load(&b, &file, has("pixels"), has("image")).unwrap();
+            let mut check = |what: &str, got: &Planar, want: Planar| {
+                let error = rel_l2(&got.data, &want.data);
+                eprintln!("{case} {what} {:?}: rel-L2 {error:.2e}", got.shape);
+                // f16 activations; the reference is f32
+                if !(error < 2e-2) {
+                    failed.push(format!("{case} {what}: {error}"));
+                }
+            };
+            if has("pixels") {
+                check("decode", &vae.decode(&b, &planar(&r, "latent")).unwrap(), planar(&r, "pixels"));
+            }
+            if has("image") {
+                let got = vae.encode(&b, &planar(&r, "image")).unwrap();
+                check("encode", &vae.latent_of(&got, None).unwrap(), planar(&r, "mean"));
+            }
+        }
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    /// Every operator on the device against the host, on values with no structure.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn the_operators_match_the_host() {
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let b = CudaVae::new(&mut gpu).unwrap();
+        let noise = |n: usize, seed: usize| -> Vec<f32> { (0..n).map(|i| (((i + seed) * 7919 % 1009) as f32 - 504.0) / 504.0).collect() };
+        let def = |cout: usize, cin: usize, kt: usize, k: usize, stride: usize, stride_t: usize| ConvDef {
+            weight: noise(cout * cin * kt * k * k, 3).iter().map(|v| v * 0.05).collect(),
+            dims: [cout, cin, kt, k, k],
+            bias: noise(cout, 5),
+            stride,
+            stride_t,
+        };
+        let same = |what: &str, got: &Tensor, want: &ojas_diffusion::vae::cpu::Tensor| {
+            assert_eq!(b.shape(got), Cpu.shape(want), "{what}");
+            let error = rel_l2(&b.download(got).unwrap(), &Cpu.download(want).unwrap());
+            eprintln!("{what} {:?}: rel-L2 {error:.2e}", b.shape(got));
+            assert!(error < 5e-3, "{what}: {error}");
+        };
+        let both = |shape: Shape, seed: usize| {
+            let x = noise(shape.len(), seed);
+            (b.upload(&x, shape).unwrap(), Cpu.upload(&x, shape).unwrap())
+        };
+        // shapes on both sides of the wide tile, and three colours in and out
+        for (shape, cout, kt, k, stride, stride_t) in [
+            (Shape::new(1, 7, 9, 16), 24, 1, 3, 1, 1),
+            (Shape::new(1, 64, 48, 128), 256, 1, 3, 1, 1),
+            (Shape::new(5, 24, 32, 64), 128, 3, 3, 1, 1),
+            (Shape::new(1, 16, 20, 3), 128, 1, 3, 1, 1),
+            (Shape::new(1, 40, 56, 128), 3, 1, 3, 1, 1),
+            (Shape::new(1, 30, 44, 64), 64, 1, 3, 2, 1),
+            (Shape::new(5, 6, 7, 32), 32, 3, 1, 1, 2),
+        ] {
+            let (x, hx) = both(shape, 1);
+            let (c, hc) = (b.conv_def(def(cout, shape.c, kt, k, stride, stride_t)).unwrap(), Cpu.conv_def(def(cout, shape.c, kt, k, stride, stride_t)).unwrap());
+            same("conv", &b.conv(&x, &c, None).unwrap(), &Cpu.conv(&hx, &hc, None).unwrap());
+            if kt > 1 && stride_t == 1 {
+                let (mut h, mut hh) = (None, None);
+                for round in 0..2 {
+                    let (x, hx) = both(Shape { t: 1, ..shape }, 11 + round);
+                    same("conv after history", &b.conv(&x, &c, Some(&mut h)).unwrap(), &Cpu.conv(&hx, &hc, Some(&mut hh)).unwrap());
+                }
+            }
+        }
+        let (x, hx) = both(Shape::new(2, 33, 70, 128), 2);
+        let group = || NormDef::Group { weight: noise(128, 7), bias: noise(128, 9), groups: 32, eps: 1e-6 };
+        let rms = || NormDef::Rms { weight: noise(128, 7) };
+        for (name, d, hd) in [("group norm", group(), group()), ("rms norm", rms(), rms())] {
+            let (n, hn) = (b.norm_def(d).unwrap(), Cpu.norm_def(hd).unwrap());
+            same(name, &b.norm(&x, &n, true, None).unwrap(), &Cpu.norm(&hx, &hn, true, None).unwrap());
+        }
+        same("upsample", &b.upsample(&x, None).unwrap(), &Cpu.upsample(&hx, None).unwrap());
+        same("split", &b.split_frames(&x).unwrap(), &Cpu.split_frames(&hx).unwrap());
+        same("frames", &b.frames(&x, 1, 1).unwrap(), &Cpu.frames(&hx, 1, 1).unwrap());
+        same("concat", &b.concat_frames(&x, &x).unwrap(), &Cpu.concat_frames(&hx, &hx).unwrap());
+        same("add", &b.add(b.frames(&x, 0, 2).unwrap(), &x).unwrap(), &Cpu.add(hx.clone(), &hx).unwrap());
+        same("dup up", &b.dup_up(&x, 64, 2, 2, 1).unwrap(), &Cpu.dup_up(&hx, 64, 2, 2, 1).unwrap());
+        let (e, he) = both(Shape::new(3, 8, 12, 32), 4);
+        same("avg down", &b.avg_down(&e, 64, 2, 2).unwrap(), &Cpu.avg_down(&he, 64, 2, 2).unwrap());
+        for shape in [Shape::new(1, 9, 11, 64), Shape::new(2, 40, 40, 512)] {
+            let ((q, hq), (k, hk), (v, hv)) = (both(shape, 1), both(shape, 2), both(shape, 3));
+            same("attention", &b.attention(&q, &k, &v).unwrap(), &Cpu.attention(&hq, &hk, &hv).unwrap());
+        }
+    }
+
+    /// One picture decoded and encoded, timed: `OJAS_VAE_FILE` an autoencoder file,
+    /// `OJAS_VAE_SIDE` its pixels per side (1024), `OJAS_VAE_FRAMES` latent frames (1).
+    #[test]
+    #[ignore = "needs a CUDA device and a model file (OJAS_VAE_FILE)"]
+    fn decode_cost() {
+        let file = std::env::var("OJAS_VAE_FILE").expect("OJAS_VAE_FILE");
+        let env = |n: &str, d: usize| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let (side, frames) = (env("OJAS_VAE_SIDE", 1024), env("OJAS_VAE_FRAMES", 1));
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let b = CudaVae::new(&mut gpu).unwrap();
+        let vae = Vae::load(&b, &file, true, false).unwrap();
+        let shape = Shape::new(frames, side / vae.scale, side / vae.scale, vae.z);
+        let z = Planar::new((0..shape.len()).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect(), shape).unwrap();
+        let free = b.gpu().mem_info().unwrap().0;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let px = vae.decode(&b, &z).unwrap();
+            assert!(px.data.iter().all(|v| v.is_finite()));
+            eprintln!("{:?}: {:.2?}", px.shape, t.elapsed());
+        }
+        eprintln!("device memory taken: {:.2} GB", (free - b.gpu().mem_info().unwrap().0) as f64 / 1e9);
+    }
+}

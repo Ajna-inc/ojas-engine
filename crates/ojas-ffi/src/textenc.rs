@@ -1,0 +1,174 @@
+//! The text encoders through the C interface; `include/ojas.h` is the contract.
+
+use std::ffi::{c_char, c_int, CStr};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use ojas_cuda::ltx::LtxGpu;
+use ojas_cuda::textenc::TextEncoder;
+use ojas_cuda::CudaGpu;
+use ojas_diffusion::textenc::{prompt, QwenTokenizer, Target, Tokenizer};
+use ojas_tokenize::Unigram;
+
+use crate::guard;
+
+struct Loaded {
+    encoder: TextEncoder,
+    target: Target,
+    qwen: Option<QwenTokenizer>,
+    spiece: Option<Unigram>,
+}
+
+type Job = Box<dyn FnOnce(&LtxGpu, &mut Loaded) + Send>;
+
+pub struct OjasText {
+    jobs: Option<mpsc::Sender<Job>>,
+    worker: Option<JoinHandle<()>>,
+    /// the last prompt's features, until the caller takes them
+    features: Vec<f32>,
+}
+
+impl OjasText {
+    fn open(path: String, tokenizer: Option<String>, target: Target, device: usize) -> Result<OjasText> {
+        let (jobs, inbox) = mpsc::channel::<Job>();
+        let (ready, opened) = mpsc::channel::<Result<()>>();
+        let worker = std::thread::Builder::new().name("ojas-text".into()).spawn(move || {
+            let loaded = || -> Result<Loaded> {
+                let encoder = TextEncoder::open(&path)?;
+                ensure!(encoder.is_umt5() == (target == Target::Wan), "{} does not run on this encoder", target.name());
+                let spiece = encoder.is_umt5().then(|| encoder.spiece()).transpose()?;
+                let qwen = match spiece {
+                    Some(_) => None,
+                    None => Some(QwenTokenizer::open(&tokenizer.context("a Qwen encoder needs a tokenizer directory")?)?),
+                };
+                Ok(Loaded { encoder, target, qwen, spiece })
+            };
+            let mut gpu = match CudaGpu::new(device) {
+                Ok(g) => g,
+                Err(e) => return drop(ready.send(Err(e))),
+            };
+            match LtxGpu::new(&mut gpu).and_then(|ltx| Ok((ltx, loaded()?))) {
+                Ok((ltx, mut loaded)) => {
+                    let _ = ready.send(Ok(()));
+                    for job in inbox {
+                        job(&ltx, &mut loaded);
+                    }
+                }
+                Err(e) => drop(ready.send(Err(e))),
+            }
+        })?;
+        opened.recv().map_err(|_| anyhow!("the ojas thread ended while opening"))??;
+        Ok(OjasText { jobs: Some(jobs), worker: Some(worker), features: Vec::new() })
+    }
+
+    /// `f` on the encoder's thread.
+    fn call<R: Send + 'static>(&self, f: impl FnOnce(&LtxGpu, &mut Loaded) -> Result<R> + Send + 'static) -> Result<R> {
+        let (answer, answered) = mpsc::channel();
+        let job: Job = Box::new(move |ltx, l| {
+            let out = catch_unwind(AssertUnwindSafe(|| f(ltx, l))).unwrap_or_else(|_| Err(anyhow!("ojas panicked")));
+            let _ = answer.send(out);
+        });
+        self.jobs.as_ref().and_then(|j| j.send(job).ok()).ok_or_else(|| anyhow!("the ojas thread has ended"))?;
+        answered.recv().map_err(|_| anyhow!("the ojas thread has ended"))?
+    }
+}
+
+impl Drop for OjasText {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// # Safety
+/// `p` is null or came from [`ojas_text_open`] and was not closed.
+unsafe fn handle<'a>(p: *mut OjasText) -> Result<&'a mut OjasText> {
+    p.as_mut().ok_or_else(|| anyhow!("no encoder"))
+}
+
+/// # Safety
+/// `p` is a NUL-terminated string.
+unsafe fn text(p: *const c_char) -> Result<String> {
+    ensure!(!p.is_null(), "a null string");
+    Ok(CStr::from_ptr(p).to_str()?.to_string())
+}
+
+/// # Safety
+/// `path` and `target` are NUL-terminated strings; `tokenizer_dir` is one or null.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_open(path: *const c_char, tokenizer_dir: *const c_char, target: *const c_char, device: c_int) -> *mut OjasText {
+    guard(std::ptr::null_mut(), || {
+        ensure!(device >= 0, "a device");
+        let name = text(target)?;
+        let target = Target::from_name(&name).with_context(|| format!("no target {name:?}"))?;
+        let tokenizer = if tokenizer_dir.is_null() { None } else { Some(text(tokenizer_dir)?) };
+        Ok(Box::into_raw(Box::new(OjasText::open(text(path)?, tokenizer, target, device as usize)?)))
+    })
+}
+
+/// # Safety
+/// `p` is null or a handle not yet closed.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_close(p: *mut OjasText) {
+    if !p.is_null() {
+        guard((), || {
+            drop(Box::from_raw(p));
+            Ok(())
+        });
+    }
+}
+
+/// Keeps the layers that fit `bytes` on the device (0 gives them all back); returns how
+/// many, or -1.
+///
+/// # Safety
+/// `p` is an open handle.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_hold(p: *mut OjasText, bytes: u64) -> i64 {
+    guard(-1, || Ok(handle(p)?.call(move |ltx, l| ltx.hold_text_layers(&mut l.encoder, bytes))? as i64))
+}
+
+/// Encodes a prompt; returns the number of values, or -1. `attended` is the leading rows
+/// that are not padding.
+///
+/// # Safety
+/// `p` is an open handle, `prompt_text` a NUL-terminated string, the outputs writable.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const c_char, rows: *mut usize, width: *mut usize, attended: *mut usize) -> i64 {
+    guard(-1, || {
+        ensure!(!rows.is_null() && !width.is_null() && !attended.is_null(), "a null output");
+        let words = text(prompt_text)?;
+        let h = handle(p)?;
+        let (features, shape) = h.call(move |ltx, l| {
+            let tokenizer = match (&l.spiece, &l.qwen) {
+                (Some(t), _) => Tokenizer::Umt5(t),
+                (None, Some(t)) => Tokenizer::Qwen(t),
+                (None, None) => bail!("no tokenizer"),
+            };
+            let made = prompt(l.target, &tokenizer, &words)?;
+            let (features, width) = ltx.encode_prompt(&l.encoder, l.target, &made)?;
+            Ok((features, (made.rows, width, made.real.saturating_sub(made.from).min(made.rows))))
+        })?;
+        h.features = features;
+        (*rows, *width, *attended) = shape;
+        Ok(h.features.len() as i64)
+    })
+}
+
+/// # Safety
+/// `p` is an open handle and `out` holds `len` values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_take(p: *mut OjasText, out: *mut f32, len: usize) -> c_int {
+    guard(-1, || {
+        let h = handle(p)?;
+        if out.is_null() || len != h.features.len() {
+            bail!("the features have {} values, asked for {len}", h.features.len());
+        }
+        std::slice::from_raw_parts_mut(out, len).copy_from_slice(&std::mem::take(&mut h.features));
+        Ok(0)
+    })
+}
