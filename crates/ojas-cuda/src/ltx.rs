@@ -20,6 +20,8 @@ mod upscaler;
 pub use upscaler::Upscaler;
 mod video_vae;
 pub use video_vae::VideoDecoder;
+mod connector;
+mod text;
 mod audio_vae;
 pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
@@ -39,7 +41,7 @@ struct Attn {
     to_k: GpuLin,
     to_v: GpuLin,
     to_out: GpuLin,
-    gate: GpuLin,
+    gate: Option<GpuLin>,
     heads: usize,
     hd: usize,
 }
@@ -145,7 +147,7 @@ impl<'a> LtxGpu<'a> {
             to_k: self.lin(g, &format!("{p}.to_k"))?,
             to_v: self.lin(g, &format!("{p}.to_v"))?,
             to_out: self.lin(g, &format!("{p}.to_out.0"))?,
-            gate: self.lin(g, &format!("{p}.to_gate_logits"))?,
+            gate: g.tensors.contains_key(&format!("{p}.to_gate_logits.weight")).then(|| self.lin(g, &format!("{p}.to_gate_logits"))).transpose()?,
             heads,
             hd,
         })
@@ -281,10 +283,12 @@ impl<'a> LtxGpu<'a> {
             grid,
             block,
         )?;
-        let logits = self.alloc(tq * a.heads)?;
-        self.mm(x, &a.gate, &logits, tq)?;
-        let t = tq * inner;
-        self.k("dit_head_gate", &[(&out, 0), (&logits, 0)], &[a.heads as u32, a.hd as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        if let Some(gate) = &a.gate {
+            let logits = self.alloc(tq * a.heads)?;
+            self.mm(x, gate, &logits, tq)?;
+            let t = tq * inner;
+            self.k("dit_head_gate", &[(&out, 0), (&logits, 0)], &[a.heads as u32, a.hd as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        }
         let y = self.alloc(tq * a.to_out.w.n)?;
         self.mm(&out, &a.to_out, &y, tq)?;
         Ok(y)

@@ -67,7 +67,7 @@ impl LtxGpu<'_> {
         {
             let mut g = Gguf::open(files.transformer)?;
             let c = LtxConfig::from_gguf(&g)?;
-            let context = model::connect(&mut g, &c, features)?;
+            let context = self.connect(&mut g, &c, features)?;
             lap(log, "text connectors");
             let host = model::Host::load(&mut g, &c)?;
             let blocks: Vec<LtxBlock> = (0..c.layers).map(|i| self.load_block(&mut g, i, &c)).collect::<Result<_>>()?;

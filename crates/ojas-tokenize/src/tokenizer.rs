@@ -109,6 +109,14 @@ pub struct Bpe {
 }
 
 impl Bpe {
+    /// The gemma-4 rules (spaces as `▁`, merges by rank, `<0xXX>` bytes) over a vocabulary
+    /// and merge list that do not come from a GGUF.
+    pub fn gemma4(tokens: Vec<String>, merges: &[(String, String)]) -> Self {
+        let vocab: HashMap<String, usize> = tokens.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();
+        let ranks = Merges::new(merges.iter().enumerate().map(|(rank, (a, b))| (rank, (a.as_str(), b.as_str()))), &vocab);
+        Bpe { tokens, vocab, ranks, g4: true, ..Bpe::default() }
+    }
+
     pub fn from_gguf(g: &ojas_formats::gguf::Gguf) -> Self {
         let tokens = g.str_arr("tokenizer.ggml.tokens").cloned().unwrap_or_default();
         let vocab: HashMap<String, usize> = tokens.iter().enumerate().map(|(i, s)| (s.clone(), i)).collect();

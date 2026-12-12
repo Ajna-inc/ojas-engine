@@ -227,6 +227,44 @@ impl SafeIndex {
         Ok(SafeIndex { dir, tensors, metadata, shard_base })
     }
 
+    /// One `.safetensors` file whatever its name, read tensor by tensor like a directory.
+    pub fn open_file(path: impl AsRef<Path>) -> Result<SafeIndex> {
+        let path = path.as_ref();
+        let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let shard = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("not a file path"))?.to_string();
+        let (base, hdr) = read_header(path)?;
+        let mut tensors = HashMap::new();
+        for (k, v) in hdr.as_object().ok_or_else(|| anyhow!("{shard}: header not an object"))? {
+            if k == "__metadata__" {
+                continue;
+            }
+            let offs = v["data_offsets"].as_array().filter(|o| o.len() == 2).ok_or_else(|| anyhow!("{shard}:{k}: no data_offsets"))?;
+            let (Some(begin), Some(end)) = (offs[0].as_u64(), offs[1].as_u64()) else { bail!("{shard}:{k}: bad offsets") };
+            if begin > end {
+                bail!("{shard}:{k}: data_offsets begin {begin} > end {end}");
+            }
+            let dtype = v["dtype"].as_str().unwrap_or("").to_string();
+            let shape = v["shape"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect()).unwrap_or_default();
+            tensors.insert(k.clone(), STensor { dtype, shape, shard: shard.clone(), begin: begin as usize, end: end as usize });
+        }
+        let shard_base = HashMap::from([(shard, base)]);
+        Ok(SafeIndex { dir, tensors, metadata: HashMap::new(), shard_base })
+    }
+
+    /// `len` bytes of a tensor from byte `offset`.
+    pub fn read_slice(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
+        let t = self.tensors.get(name).ok_or_else(|| anyhow!("{name} not found"))?;
+        if offset.checked_add(len).is_none_or(|end| end > t.nbytes()) {
+            bail!("{name}: bytes {offset}+{len} are outside its {}", t.nbytes());
+        }
+        let base = *self.shard_base.get(&t.shard).ok_or_else(|| anyhow!("{name}: shard {} not indexed", t.shard))?;
+        let mut f = std::fs::File::open(self.dir.join(&t.shard))?;
+        f.seek(SeekFrom::Start((base + t.begin + offset) as u64))?;
+        let mut out = vec![0; len];
+        f.read_exact(&mut out)?;
+        Ok(out)
+    }
+
     /// Checkpoint directory.
     pub fn dir(&self) -> &Path { &self.dir }
 

@@ -17,6 +17,8 @@ ojas-core = { path = "../ojas-core" }
 ojas-formats = { path = "../ojas-formats" }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-diffusion = { path = "../ojas-diffusion" }
+ojas-tokenize = { path = "../ojas-tokenize" }
+serde_json = { workspace = true }
 # The text encoder's shape (`ojas_arch::text_encoder`), shared with Metal.
 ojas-arch = { path = "../ojas-arch" }
 # The decision models' backend traits, implemented here on `CudaSsm` and `CudaBert`.

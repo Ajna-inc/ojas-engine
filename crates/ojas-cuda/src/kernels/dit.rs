@@ -154,6 +154,74 @@ extern "C" __global__ void dit_fir_down(const float* x, const float* f, float* o
     }
     out[g] = y;
 }
+
+// out = a * b
+extern "C" __global__ void dit_mul(const float* a, const float* b, float* out, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < total) out[g] = a[g] * b[g];
+}
+
+// The normalised regular Hadamard rotation of size 256 (four 4x4 levels) over every run of
+// 256 values; one block per run.
+extern "C" __global__ void dit_hadamard256(const float* x, float* y) {
+    __shared__ float a[256];
+    __shared__ float b[256];
+    const unsigned long long base = (unsigned long long)blockIdx.x * 256;
+    const int i = threadIdx.x;
+    a[i] = x[base + i];
+    __syncthreads();
+    float* from = a;
+    float* to = b;
+    for (int stride = 1; stride < 256; stride *= 4) {
+        const int p = (i / stride) % 4, first = i - p * stride;
+        float s = from[first] + from[first + stride] + from[first + 2 * stride] + from[first + 3 * stride];
+        to[i] = 0.5f * s - from[first + (3 - p) * stride];
+        __syncthreads();
+        float* t = from; from = to; to = t;
+    }
+    y[base + i] = from[i];
+}
+
+// Self-attention of each row over itself and the `window - 1` rows before it, unscaled. One
+// block per (row, head): scores first, then each thread sums its own dimensions.
+extern "C" __global__ void dit_causal_attention(const float* q, const float* k, const float* v,
+    float* out, unsigned hd, unsigned heads, unsigned kv_heads, unsigned window) {
+    __shared__ float prob[4096];
+    __shared__ float part[8];
+    const unsigned row = blockIdx.x, head = blockIdx.y, kvh = head / (heads / kv_heads);
+    const unsigned first = row + 1 > window ? row + 1 - window : 0, n = row + 1 - first;
+    const float* qr = q + ((unsigned long long)row * heads + head) * hd;
+    const unsigned tid = threadIdx.x, ts = blockDim.x;
+    for (unsigned j = tid; j < n; j += ts) {
+        const float* kr = k + ((unsigned long long)(first + j) * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (unsigned d = 0; d < hd; d++) s += qr[d] * kr[d];
+        prob[j] = s;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (unsigned j = tid; j < n; j += ts) mx = fmaxf(mx, prob[j]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) part[tid >> 5] = mx;
+    __syncthreads();
+    for (unsigned w = 0; w < (ts >> 5); w++) mx = fmaxf(mx, part[w]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned j = tid; j < n; j += ts) { float p = expf(prob[j] - mx); prob[j] = p; sum += p; }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((tid & 31) == 0) part[tid >> 5] = sum;
+    __syncthreads();
+    sum = 0.0f;
+    for (unsigned w = 0; w < (ts >> 5); w++) sum += part[w];
+    float* or_ = out + ((unsigned long long)row * heads + head) * hd;
+    for (unsigned d = tid; d < hd; d += ts) {
+        float acc = 0.0f;
+        for (unsigned j = 0; j < n; j++) acc += prob[j] * v[((unsigned long long)(first + j) * kv_heads + kvh) * hd + d];
+        or_[d] = acc / sum;
+    }
+}
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_hadamard256", "dit_causal_attention"];

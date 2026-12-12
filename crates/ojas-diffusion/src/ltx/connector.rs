@@ -6,7 +6,7 @@ use ojas_formats::gguf::Gguf;
 
 use super::block::{Attn, Ff};
 use super::ops::rms_row;
-use super::rope::{self, Pos};
+use super::rope::{self, RopeTable, Pos};
 
 const MIN_LEN: usize = 1024;
 const MAX_POS: f64 = 4096.0;
@@ -18,6 +18,24 @@ pub struct Connector {
     theta: f64,
     norm_eps: f32,
     qk_eps: f32,
+}
+
+/// The sequence a connector reads: the text, then the learnt registers tiled out to at least
+/// 1024 positions, each position taking its own.
+pub fn padded(text: &[f32], registers: &[f32], d: usize) -> Vec<f32> {
+    let (n, regs) = (text.len() / d, registers.len() / d);
+    let mut x = text.to_vec();
+    for i in n..MIN_LEN.max(n) {
+        let r = i % regs;
+        x.extend_from_slice(&registers[r * d..(r + 1) * d]);
+    }
+    x
+}
+
+/// The 1-D rotary table over `len` positions of a `d`-wide connector.
+pub fn positions_table(len: usize, theta: f64, d: usize) -> Result<RopeTable> {
+    let positions: Vec<Pos> = (0..len).map(|i| vec![(i as f32, i as f32)]).collect();
+    rope::table(&positions, &[MAX_POS], theta, d, false)
 }
 
 fn rms(x: &[f32], d: usize, eps: f32) -> Vec<f32> {
@@ -46,16 +64,9 @@ impl Connector {
     pub fn forward(&self, text: &[f32]) -> Result<Vec<f32>> {
         let d = self.width;
         let n = text.len() / d;
-        let regs = self.registers.len() / d;
-        let len = MIN_LEN.max(n);
-        let mut x = text.to_vec();
-        // the registers are tiled to cover the length; positions past the text take theirs
-        for i in n..len {
-            let r = i % regs;
-            x.extend_from_slice(&self.registers[r * d..(r + 1) * d]);
-        }
-        let positions: Vec<Pos> = (0..len).map(|i| vec![(i as f32, i as f32)]).collect();
-        let pe = rope::table(&positions, &[MAX_POS], self.theta, d, false)?;
+        let mut x = padded(text, &self.registers, d);
+        let pe = positions_table(x.len() / d, self.theta, d)?;
+        debug_assert_eq!(x.len() / d, MIN_LEN.max(n));
         for (attn, ff) in &self.blocks {
             let h = rms(&x, d, self.norm_eps);
             let o = attn.forward(&h, &h, Some(&pe), Some(&pe), self.qk_eps);

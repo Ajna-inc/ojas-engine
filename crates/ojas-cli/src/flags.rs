@@ -74,6 +74,13 @@ pub struct RunOpts {
     /// Vision (`plate`): OCR input normalization — "signed" (default) or
     /// "unit" for exports with normalization folded in-graph (see MANIFEST).
     pub ocr_norm: Option<String>,
+    /// `video`: the file written, `WIDTHxHEIGHT`, frame count and rate, and the
+    /// transformer file when the folder holds several.
+    pub out: Option<String>,
+    pub size: Option<String>,
+    pub frames: Option<usize>,
+    pub fps: Option<u32>,
+    pub dit: Option<String>,
     /// Vision (`plate --json`): classes kept per CTC timestep of each read; 0 = none.
     pub ctc_topk: usize,
     /// `serve` and `vision-serve`: bearer token, or the file holding one; callers
@@ -128,6 +135,11 @@ impl Default for RunOpts {
             conf: None,
             iou: None,
             json: false,
+            out: None,
+            size: None,
+            frames: None,
+            fps: None,
+            dit: None,
             state: None,
             state_file: None,
             questions: None,
@@ -394,6 +406,11 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "--drain-secs" => o.drain_secs = num!(&mut i),
             "-r" | "--reps" => o.reps = num!(&mut i),
             "--conf" => o.conf = Some(num!(&mut i)),
+            "--out" => o.out = Some(take(&mut i)?),
+            "--size" => o.size = Some(take(&mut i)?),
+            "--frames" => o.frames = Some(num!(&mut i)),
+            "--fps" => o.fps = Some(num!(&mut i)),
+            "--dit" => o.dit = Some(take(&mut i)?),
             "--iou" => o.iou = Some(num!(&mut i)),
             "--json" => o.json = true,
             "--state" => o.state = Some(take(&mut i)?),

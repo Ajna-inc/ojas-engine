@@ -35,6 +35,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 sha2 = { workspace = true }
 # The CUDA decoders (`--device cuda`, and `auto` on an NVIDIA box): built with `--features cuda`.
 ojas-cuda = { path = "../ojas-cuda", optional = true }
+ojas-diffusion = { path = "../ojas-diffusion" }
 
 # Metal-only. `ojas-models` (the Flash/qwen4exp decoder) and `ojas-swarm` both
 # depend unconditionally on `ojas-metal`, which needs the macOS-only `metal` and

@@ -526,6 +526,7 @@ dependencies = [
  "ojas-cpu",
  "ojas-cuda",
  "ojas-decision",
+ "ojas-diffusion",
  "ojas-formats",
  "ojas-grammar",
  "ojas-infer",

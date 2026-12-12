@@ -18,6 +18,7 @@ mod flags;
 mod ocr;
 mod sched;
 mod serve;
+mod video;
 mod vserve;
 mod vision;
 
@@ -33,6 +34,7 @@ usage:
   ojas serve  <model.gguf>              OpenAI-compatible HTTP server
   ojas vision-serve <model.onnx>        HTTP detector (remote inference)
   ojas bench  <model.gguf> [prompt]     measure tokens/s
+  ojas video  <model folder> <prompt>   LTX audio-video generation (CUDA; --size --frames --out)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata
@@ -145,6 +147,7 @@ fn main() -> Result<()> {
         Some("serve" | "server") => serve::serve(need(2)?, &opts, context),
         Some("bench") => cmds::bench(need(2)?, &opts, positional(3), context),
         Some("tokenize") => cmds::tokenize(need(2)?, &opts, positional(3)),
+        Some("video") => video::video(need(2)?, positional(3), &opts),
         Some("ocr") => ocr::ocr(need(2)?, need(3)?, &opts, ctx_flag.unwrap_or(ocr::DEFAULT_CTX)),
         Some("info") => cmds::info(need(2)?),
         Some("detect") => vision::detect(need(2)?, need(3)?, &opts),
