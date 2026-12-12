@@ -255,18 +255,15 @@ impl AvBlock {
         let shift_q = ada(table, ts, frames, 9, d, 6);
         let scale_q = ada(table, ts, frames, 9, d, 7);
         let gate = ada(table, ts, frames, 9, d, 8);
-        let shift_kv = ada(ptable, pts, frames, 2, d, 0);
-        let scale_kv = ada(ptable, pts, frames, 2, d, 1);
+        // the prompt timestep is one for the whole grid
+        let shift_kv = ada(ptable, pts, 1, 2, d, 0);
+        let scale_kv = ada(ptable, pts, 1, 2, d, 1);
         let mut q = vec![0.0; x.len()];
         rms_adaln(x, &scale_q, &shift_q, d, tpf, self.norm_eps, &mut q);
-        // the context is modulated per frame of the *query* grid: the tables hold one row per
-        // frame and the reference broadcasts them over the context tokens (1 frame here)
         let mut kv = ctx.to_vec();
-        let ctpf = ctx.len() / d / frames.max(1);
-        for (t, row) in kv.chunks_exact_mut(d).enumerate() {
-            let f = (t / ctpf.max(1)).min(frames - 1);
+        for row in kv.chunks_exact_mut(d) {
             for (i, v) in row.iter_mut().enumerate() {
-                *v = *v * (1.0 + scale_kv[f * d + i]) + shift_kv[f * d + i];
+                *v = *v * (1.0 + scale_kv[i]) + shift_kv[i];
             }
         }
         let mut out = attn.forward(&q, &kv, None, None, self.qk_eps);

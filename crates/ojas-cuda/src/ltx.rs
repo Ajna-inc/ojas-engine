@@ -22,10 +22,11 @@ mod video_vae;
 pub use video_vae::VideoDecoder;
 mod connector;
 mod text;
+mod video_enc;
 mod audio_vae;
 pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
-pub use pipeline::{Clip, Generated, LtxFiles};
+pub use pipeline::{Picture, Clip, Generated, LtxFiles};
 
 const ACT_GELU_TANH: u32 = 1;
 
@@ -309,8 +310,9 @@ impl<'a> LtxGpu<'a> {
         let tpf = rows / frames;
         let col = |i| ada(table, ts, frames, 9, d, i);
         let q = self.rms_adaln(x, &col(7), &col(6), d, rows, tpf, blk.norm_eps)?;
-        let (shift_kv, scale_kv) = (ada(ptable, pts, frames, 2, d, 0), ada(ptable, pts, frames, 2, d, 1));
-        let kv = self.modulate(ctx, &scale_kv, &shift_kv, d, ctx_rows, (ctx_rows / frames).max(1))?;
+        // the prompt timestep is one for the whole grid
+        let (shift_kv, scale_kv) = (ada(ptable, pts, 1, 2, d, 0), ada(ptable, pts, 1, 2, d, 1));
+        let kv = self.modulate(ctx, &scale_kv, &shift_kv, d, ctx_rows, ctx_rows)?;
         let out = self.attention(a, &q, rows, &kv, ctx_rows, None, None, blk.qk_eps)?;
         self.addcmul(x, &out, &col(8), d, rows, tpf)
     }
@@ -445,6 +447,7 @@ mod tests {
                 sigma: i.f32("timestep.0").unwrap()[0],
                 context: &context,
                 fps: 24.0,
+                first_frame: 1.0,
             };
             let mut out = None;
             let mut secs = vec![];

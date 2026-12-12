@@ -520,6 +520,7 @@ name = "ojas-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "libc",
  "ojas-arch",
  "ojas-core",

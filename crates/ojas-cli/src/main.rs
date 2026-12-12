@@ -34,7 +34,7 @@ usage:
   ojas serve  <model.gguf>              OpenAI-compatible HTTP server
   ojas vision-serve <model.onnx>        HTTP detector (remote inference)
   ojas bench  <model.gguf> [prompt]     measure tokens/s
-  ojas video  <model folder> <prompt>   LTX audio-video generation (CUDA; --size --frames --out)
+  ojas video  <model folder> <prompt>   LTX audio-video (CUDA; --image --size --frames --out)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata

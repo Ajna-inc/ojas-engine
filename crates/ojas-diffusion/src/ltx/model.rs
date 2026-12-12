@@ -66,7 +66,10 @@ pub fn positions(c: &LtxConfig, frames: usize, h: usize, w: usize, audio_tokens:
 /// LayerNorm without weights, then `x * (1 + scale) + shift`, then the projection.
 fn head(x: &[f32], d: usize, table: &[f32], embedded: &[f32], proj: &Lin) -> Vec<f32> {
     let mut y = x.to_vec();
-    for row in y.chunks_exact_mut(d) {
+    // `embedded` holds one row per frame of the grid
+    let per = (x.len() / d / (embedded.len() / d)).max(1);
+    for (t, row) in y.chunks_exact_mut(d).enumerate() {
+        let embedded = &embedded[(t / per) * d..];
         let mean = row.iter().sum::<f32>() / d as f32;
         let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / d as f32;
         let r = 1.0 / (var + 1e-6).sqrt();
@@ -91,6 +94,9 @@ pub struct StepIn<'a> {
     /// Connector output, `[tokens][video width + audio width]`.
     pub context: &'a [f32],
     pub fps: f32,
+    /// Share of `sigma` the first latent frame is denoised at: 1 is an ordinary frame,
+    /// below 1 the frame holds a picture the clip starts from.
+    pub first_frame: f32,
 }
 
 pub fn step(g: &mut Gguf, c: &LtxConfig, x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -129,6 +135,7 @@ pub struct Prepared {
     v_gate: Vec<f32>,
     a_gate: Vec<f32>,
     pe: Positions,
+    v_frames: usize,
 }
 
 impl Prepared {
@@ -148,7 +155,7 @@ impl Prepared {
             a_pe: &self.pe.audio,
             v_cross_pe: &self.pe.video_cross,
             a_cross_pe: &self.pe.audio_cross,
-            v_frames: 1,
+            v_frames: self.v_frames,
             a_frames: 1,
         }
     }
@@ -241,16 +248,30 @@ pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
         }
     }
 
+    ensure!((0.0..=1.0).contains(&x.first_frame), "first_frame is not in 0..=1");
     let ts = x.sigma * c.timestep_scale;
     let av = c.av_ca_timestep_scale / c.timestep_scale;
-    let (v_mod, v_emb) = host.ada[0].forward(ts);
+    // One video timestep for the whole grid, or one per latent frame when the first differs.
+    let v_ts: Vec<f32> = if x.first_frame == 1.0 { vec![ts] } else { (0..frames).map(|f| if f == 0 { ts * x.first_frame } else { ts }).collect() };
+    let v_frames = v_ts.len();
+    let ts_max = v_ts.iter().copied().fold(0.0f32, f32::max);
+    let per_frame = |a: &AdaSingle| -> (Vec<f32>, Vec<f32>) {
+        let (mut m, mut e) = (Vec::new(), Vec::new());
+        for &t in &v_ts {
+            let (mm, ee) = a.forward(t);
+            m.extend(mm);
+            e.extend(ee);
+        }
+        (m, e)
+    };
+    let (v_mod, v_emb) = per_frame(&host.ada[0]);
     let (a_mod, a_emb) = host.ada[1].forward(ts);
-    let (v_prompt, _) = host.ada[2].forward(ts);
+    let (v_prompt, _) = host.ada[2].forward(ts_max);
     let (a_prompt, _) = host.ada[3].forward(ts);
     let (a_cross_ss, _) = host.ada[4].forward(ts);
-    let (v_cross_ss, _) = host.ada[5].forward(ts);
-    let (v_gate, _) = host.ada[6].forward(ts * av);
-    let (a_gate, _) = host.ada[7].forward(ts * av);
+    let (v_cross_ss, _) = per_frame(&host.ada[5]);
+    let v_gate = host.ada[6].forward(ts * av).0.repeat(v_frames);
+    let (a_gate, _) = host.ada[7].forward(ts_max * av);
 
     let pe = positions(c, frames, h, w, atok, x.fps)?;
     let width = vd + ad;
@@ -258,7 +279,7 @@ pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
     let v_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[..vd].iter().copied()).collect();
     let a_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[vd..].iter().copied()).collect();
 
-    Ok(Prepared { vx, ax, v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe })
+    Ok(Prepared { vx, ax, v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe, v_frames })
 }
 
 /// The output heads: the streams leaving the last block to channel-major velocity latents.
@@ -362,6 +383,7 @@ mod tests {
             sigma: i.f32("timestep.0").unwrap()[0],
             context: &context,
             fps: 24.0,
+            first_frame: 1.0,
         };
         let (v, a) = step_traced(&mut g, &c, &x, &mut |i, vx, ax| {
             let (file, key) = match i {
@@ -437,7 +459,7 @@ mod tests {
         let (i, b0) = (open("dit0.in"), open("dit0.block0"));
         let (video, audio, context) = (i.f32("x.0").unwrap(), i.f32("x.1").unwrap(), i.f32("context").unwrap());
         let (vs, as_) = (i.shape("x.0").unwrap().to_vec(), i.shape("x.1").unwrap().to_vec());
-        let x = StepIn { video: &video, video_shape: [vs[2], vs[3], vs[4]], audio: &audio, audio_shape: [as_[1], as_[2], as_[3]], sigma: i.f32("timestep.0").unwrap()[0], context: &context, fps: 24.0 };
+        let x = StepIn { video: &video, video_shape: [vs[2], vs[3], vs[4]], audio: &audio, audio_shape: [as_[1], as_[2], as_[3]], sigma: i.f32("timestep.0").unwrap()[0], context: &context, fps: 24.0, first_frame: 1.0 };
         let p = prepare(&Host::load(&mut g, &c).unwrap(), &c, &x).unwrap();
         let b = p.block_in();
         for (name, got) in [

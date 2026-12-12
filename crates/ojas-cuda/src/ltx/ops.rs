@@ -84,6 +84,27 @@ impl LtxGpu<'_> {
         Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, bias.as_deref())?, kernel, cin })
     }
 
+    /// A 3-D convolution as it acts on a clip that repeats one frame: the frame slices summed.
+    pub(crate) fn conv_still(&self, st: &SafeTensors, prefix: &str) -> Result<Conv> {
+        let name = format!("{prefix}.weight");
+        let s = st.shape(&name)?.to_vec();
+        ensure!(s.len() == 5, "{name}: {} dimensions", s.len());
+        let (cout, cin, frames, taps) = (s[0], s[1], s[2], s[3] * s[4]);
+        let src = st.f32(&name)?;
+        let mut w = vec![0.0f32; cout * taps * cin];
+        for o in 0..cout {
+            for i in 0..cin {
+                for f in 0..frames {
+                    for t in 0..taps {
+                        w[o * taps * cin + t * cin + i] += src[((o * cin + i) * frames + f) * taps + t];
+                    }
+                }
+            }
+        }
+        let bias = st.f32(&format!("{prefix}.bias"))?;
+        Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, Some(&bias))?, kernel: [1, s[3], s[4]], cin })
+    }
+
     /// A 1-D transposed convolution `[in, out, k]` with stride `s`, held as one matrix from
     /// `taps` input samples to the `s` output samples they share.
     pub(crate) fn conv_transpose(&self, st: &SafeTensors, prefix: &str, stride: usize) -> Result<ConvTranspose> {

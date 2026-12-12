@@ -31,6 +31,26 @@ pub struct Clip {
     pub seed: u64,
 }
 
+/// The picture a clip starts from, `[3, height, width]` in -1..1 at both stage sizes.
+pub struct Picture {
+    /// half the clip's size
+    pub half: Vec<f32>,
+    pub full: Vec<f32>,
+}
+
+/// How far each stage holds the first frame to the picture: the distilled workflow lets the
+/// half-size stage move it and pins it after upscaling.
+const HOLD: [f32; 2] = [0.7, 1.0];
+
+/// The first frame of a channel-major latent `[channels, f, h, w]`, `plane = h * w`.
+fn first_frame(x: &mut [f32], plane: usize, frames: usize, mut each: impl FnMut(&mut f32, usize)) {
+    for (c, channel) in x.chunks_exact_mut(plane * frames).enumerate() {
+        for (i, v) in channel[..plane].iter_mut().enumerate() {
+            each(v, c * plane + i);
+        }
+    }
+}
+
 pub struct Generated {
     /// frames back to back, 8-bit RGB
     pub rgb: Vec<u8>,
@@ -40,7 +60,7 @@ pub struct Generated {
 
 impl LtxGpu<'_> {
     /// `features` is the text encoder's `[tokens][6144]`. `log` receives one line per phase.
-    pub fn generate(&self, files: &LtxFiles, features: &[f32], clip: &Clip, log: &mut dyn FnMut(String)) -> Result<Generated> {
+    pub fn generate(&self, files: &LtxFiles, features: &[f32], picture: Option<&Picture>, clip: &Clip, log: &mut dyn FnMut(String)) -> Result<Generated> {
         let Clip { width, height, frames, fps, seed } = *clip;
         ensure!(width % 64 == 0 && height % 64 == 0 && width > 0 && height > 0, "width and height must be multiples of 64");
         ensure!(frames % 8 == 1, "frames must be 8k + 1");
@@ -62,6 +82,16 @@ impl LtxGpu<'_> {
         let std = stats.f32("per_channel_statistics.std-of-means")?;
         drop(stats);
 
+        let start = picture
+            .map(|p| -> Result<[Vec<f32>; 2]> {
+                let e = self.load_video_encoder(files.video_vae)?;
+                Ok([self.encode_picture(&e, &p.half, width / 2, height / 2)?, self.encode_picture(&e, &p.full, width, height)?])
+            })
+            .transpose()?;
+        if start.is_some() {
+            lap(log, "picture encoded");
+        }
+
         let mut video = noise.fill(CHANNELS * f * h1 * w1);
         let mut audio = noise.fill(AUDIO_CHANNELS * t_audio * AUDIO_BINS);
         {
@@ -72,21 +102,39 @@ impl LtxGpu<'_> {
             let host = model::Host::load(&mut g, &c)?;
             let blocks: Vec<LtxBlock> = (0..c.layers).map(|i| self.load_block(&mut g, i, &c)).collect::<Result<_>>()?;
             lap(log, "transformer loaded");
-            let mut run = |video: &mut Vec<f32>, audio: &mut Vec<f32>, shape: [usize; 3], sigmas: &[f32], noise: &mut Noise| {
+            // `image` and its strength: the model sees the first frame blended towards the
+            // picture at a lower noise level, and its prediction is blended the same way
+            let mut run = |video: &mut Vec<f32>, audio: &mut Vec<f32>, shape: [usize; 3], sigmas: &[f32], noise: &mut Noise, image: Option<(&[f32], f32)>| {
+                let plane = shape[1] * shape[2];
                 sampler::sample(video, audio, sigmas, noise, |v, a, sigma| {
+                    let mut fed = v.to_vec();
+                    let free = image.map_or(1.0, |(_, hold)| 1.0 - hold);
+                    if let Some((image, _)) = image {
+                        first_frame(&mut fed, plane, shape[0], |x, i| *x = free * *x + (1.0 - free) * image[i]);
+                    }
                     let x = StepIn {
-                        video: v,
+                        video: &fed,
                         video_shape: shape,
                         audio: a,
                         audio_shape: [AUDIO_CHANNELS, t_audio, AUDIO_BINS],
                         sigma,
                         context: &context,
                         fps: fps as f32,
+                        first_frame: free,
                     };
-                    self.denoise(&host, &c, &blocks, &x)
+                    let (mut velocity, audio) = self.denoise(&host, &c, &blocks, &x)?;
+                    if let Some((image, _)) = image {
+                        // the velocity that takes the sampler's own state to the blended result
+                        first_frame(&mut velocity, plane, shape[0], |out, i| {
+                            let at = shape[0] * plane * (i / plane) + i % plane;
+                            let clean = free * (fed[at] - sigma * *out) + (1.0 - free) * image[i];
+                            *out = (v[at] - clean) / sigma;
+                        });
+                    }
+                    Ok::<_, anyhow::Error>((velocity, audio))
                 })
             };
-            run(&mut video, &mut audio, [f, h1, w1], &STAGE1_SIGMAS, &mut noise)?;
+            run(&mut video, &mut audio, [f, h1, w1], &STAGE1_SIGMAS, &mut noise, start.as_ref().map(|s| (&s[0][..], HOLD[0])))?;
             lap(log, "stage 1 (8 steps)");
 
             let upscaler = self.load_upscaler(files.upscaler)?;
@@ -96,9 +144,12 @@ impl LtxGpu<'_> {
             drop(upscaler);
             lap(log, "latent upscaled");
 
+            if let Some(s) = &start {
+                first_frame(&mut up, h2 * w2, f, |x, i| *x = s[1][i]);
+            }
             video = sampler::renoise(&up, STAGE2_SIGMAS[0], &mut noise);
             audio = sampler::renoise(&audio, STAGE2_SIGMAS[0], &mut noise);
-            run(&mut video, &mut audio, [f, h2, w2], &STAGE2_SIGMAS, &mut noise)?;
+            run(&mut video, &mut audio, [f, h2, w2], &STAGE2_SIGMAS, &mut noise, start.as_ref().map(|s| (&s[1][..], HOLD[1])))?;
             lap(log, "stage 2 (3 steps)");
         }
         self.sync()?;
@@ -149,7 +200,7 @@ mod tests {
         let ltx = LtxGpu::new(&mut gpu).unwrap();
         let files = LtxFiles { transformer: &transformer, upscaler: &upscaler, video_vae: &video_vae, audio_vae: &audio_vae };
         let start = std::time::Instant::now();
-        let g = ltx.generate(&files, &features, &clip, &mut |l| eprintln!("{l}")).unwrap();
+        let g = ltx.generate(&files, &features, None, &clip, &mut |l| eprintln!("{l}")).unwrap();
         eprintln!("total: {:.1} s", start.elapsed().as_secs_f64());
         let avi = ojas_diffusion::avi::encode(&g.rgb, clip.width, clip.height, clip.fps, &g.audio, crate::ltx::SAMPLE_RATE as u32, 92).unwrap();
         std::fs::write(&out, avi).unwrap();
