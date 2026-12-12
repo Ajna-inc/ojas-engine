@@ -1,0 +1,453 @@
+//! The LTX audio-video transformer block on CUDA. Weights stay in the file's quantised formats
+//! (Q4_K relaid, Q5_K, Q6_K, Q8_0, F16) and run through the shared GEMMs; attention is the
+//! text encoder's bidirectional tensor-core flash kernel. `ojas_diffusion::ltx::block` is the
+//! CPU reference, operation for operation.
+
+use anyhow::{ensure, Context, Result};
+use ojas_core::KernelRuntime;
+use ojas_diffusion::ltx::block::BlockIn;
+use ojas_diffusion::ltx::model::{self, StepIn};
+use ojas_diffusion::ltx::rope::RopeTable;
+use ojas_diffusion::ltx::LtxConfig;
+use ojas_formats::gguf::Gguf;
+
+use crate::kernels::attn_bidir::mma_bidir_launch;
+use crate::qwen35::{blocks, bytes_f32, f32_bytes, gemm_rows, Lin, Repr};
+use crate::{CuBuf, CudaGpu};
+
+const ACT_GELU_TANH: u32 = 1;
+
+struct GpuLin {
+    w: Lin,
+    bias: Option<CuBuf>,
+}
+
+struct Attn {
+    q_norm: CuBuf,
+    k_norm: CuBuf,
+    to_q: GpuLin,
+    to_k: GpuLin,
+    to_v: GpuLin,
+    to_out: GpuLin,
+    gate: GpuLin,
+    heads: usize,
+    hd: usize,
+}
+
+struct Ff {
+    up: GpuLin,
+    down: GpuLin,
+}
+
+pub struct LtxBlock {
+    attn1: Attn,
+    attn2: Attn,
+    audio_attn1: Attn,
+    audio_attn2: Attn,
+    a2v: Attn,
+    v2a: Attn,
+    ff: Ff,
+    audio_ff: Ff,
+    scale_shift: Vec<f32>,
+    audio_scale_shift: Vec<f32>,
+    prompt_scale_shift: Vec<f32>,
+    audio_prompt_scale_shift: Vec<f32>,
+    ca_audio: Vec<f32>,
+    ca_video: Vec<f32>,
+    vd: usize,
+    ad: usize,
+    norm_eps: f32,
+    qk_eps: f32,
+}
+
+/// The parts of a step's inputs that every block reads, uploaded once.
+pub struct LtxStep {
+    v_context: CuBuf,
+    a_context: CuBuf,
+    ctx_rows: usize,
+    v_pe: (CuBuf, CuBuf),
+    a_pe: (CuBuf, CuBuf),
+    v_cross_pe: (CuBuf, CuBuf),
+    a_cross_pe: (CuBuf, CuBuf),
+}
+
+/// The CUDA side of the block: the device and the launch helpers.
+pub struct LtxGpu<'a> {
+    gpu: &'a CudaGpu,
+    profile: crate::KernelProfile,
+}
+
+fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(frames * d);
+    for f in 0..frames {
+        let t = &ts[f * n * d + idx * d..f * n * d + (idx + 1) * d];
+        out.extend(table[idx * d..(idx + 1) * d].iter().zip(t).map(|(a, b)| a + b));
+    }
+    out
+}
+
+impl<'a> LtxGpu<'a> {
+    pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
+        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit"] {
+            gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
+        }
+        Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })
+    }
+
+    fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
+        self.gpu.dispatch_profiled(&self.profile, name, bufs, consts, grid, block).with_context(|| format!("launching {name}"))
+    }
+
+    fn f32(&self, v: &[f32]) -> Result<CuBuf> {
+        self.gpu.upload_bytes(&f32_bytes(v))
+    }
+
+    fn alloc(&self, len: usize) -> Result<CuBuf> {
+        self.gpu.alloc_uninit(len)
+    }
+
+    fn lin(&self, g: &mut Gguf, prefix: &str) -> Result<GpuLin> {
+        let name = format!("{prefix}.weight");
+        let dims = g.tensors.get(&name).map(|t| t.dims.clone()).with_context(|| format!("no tensor {name}"))?;
+        let w = Lin::load(self.gpu, g, std::slice::from_ref(&name))?;
+        ensure!(w.k as u64 == dims[0] && w.n as u64 == dims[1], "{name}: loaded {}x{}", w.n, w.k);
+        let bname = format!("{prefix}.bias");
+        let bias = if g.tensors.contains_key(&bname) { Some(self.f32(&g.read_f32(&bname)?)?) } else { None };
+        Ok(GpuLin { w, bias })
+    }
+
+    /// `y[m, n] = x[m, k] · Wᵀ + bias`
+    fn mm(&self, x: &CuBuf, l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+        ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
+        gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))?;
+        if let Some(b) = &l.bias {
+            let t = m * l.w.n;
+            self.k("add_rowbias_m", &[(y, 0), (b, 0)], &[l.w.n as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        }
+        Ok(())
+    }
+
+    fn attn(&self, g: &mut Gguf, p: &str, heads: usize, hd: usize) -> Result<Attn> {
+        Ok(Attn {
+            q_norm: self.f32(&g.read_f32(&format!("{p}.q_norm.weight"))?)?,
+            k_norm: self.f32(&g.read_f32(&format!("{p}.k_norm.weight"))?)?,
+            to_q: self.lin(g, &format!("{p}.to_q"))?,
+            to_k: self.lin(g, &format!("{p}.to_k"))?,
+            to_v: self.lin(g, &format!("{p}.to_v"))?,
+            to_out: self.lin(g, &format!("{p}.to_out.0"))?,
+            gate: self.lin(g, &format!("{p}.to_gate_logits"))?,
+            heads,
+            hd,
+        })
+    }
+
+    fn ff(&self, g: &mut Gguf, p: &str) -> Result<Ff> {
+        Ok(Ff { up: self.lin(g, &format!("{p}.net.0.proj"))?, down: self.lin(g, &format!("{p}.net.2"))? })
+    }
+
+    pub fn load_block(&self, g: &mut Gguf, i: usize, c: &LtxConfig) -> Result<LtxBlock> {
+        let p = format!("transformer_blocks.{i}");
+        let (v, a) = (&c.video, &c.audio);
+        Ok(LtxBlock {
+            attn1: self.attn(g, &format!("{p}.attn1"), v.heads, v.head_dim)?,
+            attn2: self.attn(g, &format!("{p}.attn2"), v.heads, v.head_dim)?,
+            audio_attn1: self.attn(g, &format!("{p}.audio_attn1"), a.heads, a.head_dim)?,
+            audio_attn2: self.attn(g, &format!("{p}.audio_attn2"), a.heads, a.head_dim)?,
+            a2v: self.attn(g, &format!("{p}.audio_to_video_attn"), a.heads, a.head_dim)?,
+            v2a: self.attn(g, &format!("{p}.video_to_audio_attn"), a.heads, a.head_dim)?,
+            ff: self.ff(g, &format!("{p}.ff"))?,
+            audio_ff: self.ff(g, &format!("{p}.audio_ff"))?,
+            scale_shift: g.read_f32(&format!("{p}.scale_shift_table"))?,
+            audio_scale_shift: g.read_f32(&format!("{p}.audio_scale_shift_table"))?,
+            prompt_scale_shift: g.read_f32(&format!("{p}.prompt_scale_shift_table"))?,
+            audio_prompt_scale_shift: g.read_f32(&format!("{p}.audio_prompt_scale_shift_table"))?,
+            ca_audio: g.read_f32(&format!("{p}.scale_shift_table_a2v_ca_audio"))?,
+            ca_video: g.read_f32(&format!("{p}.scale_shift_table_a2v_ca_video"))?,
+            vd: v.width(),
+            ad: a.width(),
+            norm_eps: c.norm_eps,
+            qk_eps: c.qk_norm_eps,
+        })
+    }
+
+    /// One whole denoising step with every block resident on the device. The input and
+    /// output stages are small and run on the host.
+    pub fn denoise(&self, host: &model::Host, c: &LtxConfig, blocks: &[LtxBlock], x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(blocks.len() == c.layers, "{} blocks loaded, the model has {}", blocks.len(), c.layers);
+        let p = model::prepare(host, c, x)?;
+        let b = p.block_in();
+        let (vt, at) = (p.vx.len() / c.video.width(), p.ax.len() / c.audio.width());
+        let (vx, ax) = (self.f32(&p.vx)?, self.f32(&p.ax)?);
+        let s = self.step(&b, c.video.width())?;
+        for blk in blocks {
+            self.forward(blk, &vx, vt, &ax, at, &s, &b)?;
+        }
+        let (vx, ax) = (self.download(&vx, p.vx.len())?, self.download(&ax, p.ax.len())?);
+        model::finish(host, c, x, &p, &vx, &ax)
+    }
+
+    pub fn step(&self, b: &BlockIn, vd: usize) -> Result<LtxStep> {
+        let pe = |t: &RopeTable| -> Result<(CuBuf, CuBuf)> { Ok((self.f32(&t.cos)?, self.f32(&t.sin)?)) };
+        Ok(LtxStep {
+            v_context: self.f32(b.v_context)?,
+            a_context: self.f32(b.a_context)?,
+            ctx_rows: b.v_context.len() / vd,
+            v_pe: pe(b.v_pe)?,
+            a_pe: pe(b.a_pe)?,
+            v_cross_pe: pe(b.v_cross_pe)?,
+            a_cross_pe: pe(b.a_cross_pe)?,
+        })
+    }
+
+    /// Wait for the queued kernels.
+    pub fn sync(&self) -> Result<()> {
+        self.gpu.sync()
+    }
+
+    pub fn upload(&self, v: &[f32]) -> Result<CuBuf> {
+        self.f32(v)
+    }
+
+    pub fn download(&self, b: &CuBuf, len: usize) -> Result<Vec<f32>> {
+        let mut out = vec![0u8; len * 4];
+        self.gpu.read_bytes(b, 0, &mut out)?;
+        Ok(bytes_f32(&out))
+    }
+
+    fn rms_adaln(&self, x: &CuBuf, scale: &[f32], shift: &[f32], d: usize, rows: usize, tpf: usize, eps: f32) -> Result<CuBuf> {
+        let out = self.alloc(rows * d)?;
+        let (sc, sh) = (self.f32(scale)?, self.f32(shift)?);
+        self.k("dit_rms_adaln", &[(x, 0), (&sc, 0), (&sh, 0), (&out, 0)], &[d as u32, tpf as u32, eps.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+        Ok(out)
+    }
+
+    fn modulate(&self, x: &CuBuf, scale: &[f32], shift: &[f32], d: usize, rows: usize, tpf: usize) -> Result<CuBuf> {
+        let out = self.alloc(rows * d)?;
+        let (sc, sh) = (self.f32(scale)?, self.f32(shift)?);
+        let t = rows * d;
+        self.k("dit_modulate", &[(x, 0), (&sc, 0), (&sh, 0), (&out, 0)], &[d as u32, tpf as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        Ok(out)
+    }
+
+    fn addcmul(&self, x: &CuBuf, y: &CuBuf, gate: &[f32], d: usize, rows: usize, tpf: usize) -> Result<()> {
+        let g = self.f32(gate)?;
+        let t = rows * d;
+        self.k("dit_addcmul", &[(x, 0), (y, 0), (&g, 0)], &[d as u32, tpf as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])
+    }
+
+    /// Attention of `x`'s rows over `ctx`'s rows; returns `[tq, query width]`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(&self, a: &Attn, x: &CuBuf, tq: usize, ctx: &CuBuf, tk: usize, pe_q: Option<&(CuBuf, CuBuf)>, pe_k: Option<&(CuBuf, CuBuf)>, eps: f32) -> Result<CuBuf> {
+        let inner = a.heads * a.hd;
+        let (q, k, v) = (self.alloc(tq * inner)?, self.alloc(tk * inner)?, self.alloc(tk * inner)?);
+        self.mm(x, &a.to_q, &q, tq)?;
+        self.mm(ctx, &a.to_k, &k, tk)?;
+        self.mm(ctx, &a.to_v, &v, tk)?;
+        let (qn, kn) = (self.alloc(tq * inner)?, self.alloc(tk * inner)?);
+        for (src, w, dst, rows) in [(&q, &a.q_norm, &qn, tq), (&k, &a.k_norm, &kn, tk)] {
+            self.k("rmsnorm_m", &[(src, 0), (w, 0), (dst, 0)], &[inner as u32, eps.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+        }
+        for (buf, pe, rows) in [(&qn, pe_q, tq), (&kn, pe_k, tk)] {
+            if let Some((c, s)) = pe {
+                let t = rows * a.heads * a.hd / 2;
+                self.k("dit_rope_split", &[(buf, 0), (c, 0), (s, 0)], &[a.heads as u32, a.hd as u32, rows as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+            }
+        }
+        // K and V as f16, with the slack the tiled attention kernels read into
+        let half = |src: &CuBuf| -> Result<CuBuf> {
+            let t = tk * inner;
+            let dst = self.gpu.alloc_bytes((tk + 64) * inner * 2)?;
+            self.k("copy_f32_half", &[(src, 0), (&dst, 0)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+            Ok(dst)
+        };
+        let (kh, vh) = (half(&kn)?, half(&v)?);
+        let out = self.alloc(tq * inner)?;
+        let (grid, block) = mma_bidir_launch(a.heads as u32, tq as u32);
+        let scale = 1.0 / (a.hd as f32).sqrt();
+        self.k(
+            &format!("attention_m_mma_bidir_{}", a.hd),
+            &[(&qn, 0), (&kh, 0), (&vh, 0), (&out, 0)],
+            &[a.hd as u32, inner as u32, tk as u32, 1, scale.to_bits(), a.heads as u32, tq as u32],
+            grid,
+            block,
+        )?;
+        let logits = self.alloc(tq * a.heads)?;
+        self.mm(x, &a.gate, &logits, tq)?;
+        let t = tq * inner;
+        self.k("dit_head_gate", &[(&out, 0), (&logits, 0)], &[a.heads as u32, a.hd as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        let y = self.alloc(tq * a.to_out.w.n)?;
+        self.mm(&out, &a.to_out, &y, tq)?;
+        Ok(y)
+    }
+
+    fn feed_forward(&self, f: &Ff, x: &CuBuf, rows: usize) -> Result<CuBuf> {
+        let h = self.alloc(rows * f.up.w.n)?;
+        self.mm(x, &f.up, &h, rows)?;
+        let t = rows * f.up.w.n;
+        self.k("act_m", &[(&h, 0), (&h, 0)], &[t as u32, ACT_GELU_TANH], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        let y = self.alloc(rows * f.down.w.n)?;
+        self.mm(&h, &f.down, &y, rows)?;
+        Ok(y)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn text_ca(&self, blk: &LtxBlock, a: &Attn, x: &CuBuf, rows: usize, ctx: &CuBuf, ctx_rows: usize, table: &[f32], ptable: &[f32], ts: &[f32], pts: &[f32], d: usize, frames: usize) -> Result<()> {
+        let tpf = rows / frames;
+        let col = |i| ada(table, ts, frames, 9, d, i);
+        let q = self.rms_adaln(x, &col(7), &col(6), d, rows, tpf, blk.norm_eps)?;
+        let (shift_kv, scale_kv) = (ada(ptable, pts, frames, 2, d, 0), ada(ptable, pts, frames, 2, d, 1));
+        let kv = self.modulate(ctx, &scale_kv, &shift_kv, d, ctx_rows, (ctx_rows / frames).max(1))?;
+        let out = self.attention(a, &q, rows, &kv, ctx_rows, None, None, blk.qk_eps)?;
+        self.addcmul(x, &out, &col(8), d, rows, tpf)
+    }
+
+    /// Run one block in place on the two streams (`vx` is `[v_rows, vd]`, `ax` `[a_rows, ad]`).
+    pub fn forward(&self, blk: &LtxBlock, vx: &CuBuf, v_rows: usize, ax: &CuBuf, a_rows: usize, s: &LtxStep, b: &BlockIn) -> Result<()> {
+        let (vd, ad, e, qe) = (blk.vd, blk.ad, blk.norm_eps, blk.qk_eps);
+        let (vf, af) = (b.v_frames, b.a_frames);
+        let (vt, at) = (v_rows / vf, a_rows / af);
+        let v = |i| ada(&blk.scale_shift, b.v_timestep, vf, 9, vd, i);
+        let a = |i| ada(&blk.audio_scale_shift, b.a_timestep, af, 9, ad, i);
+
+        let n = self.rms_adaln(vx, &v(1), &v(0), vd, v_rows, vt, e)?;
+        let o = self.attention(&blk.attn1, &n, v_rows, &n, v_rows, Some(&s.v_pe), Some(&s.v_pe), qe)?;
+        self.addcmul(vx, &o, &v(2), vd, v_rows, vt)?;
+        self.text_ca(blk, &blk.attn2, vx, v_rows, &s.v_context, s.ctx_rows, &blk.scale_shift, &blk.prompt_scale_shift, b.v_timestep, b.v_prompt_timestep, vd, vf)?;
+
+        let n = self.rms_adaln(ax, &a(1), &a(0), ad, a_rows, at, e)?;
+        let o = self.attention(&blk.audio_attn1, &n, a_rows, &n, a_rows, Some(&s.a_pe), Some(&s.a_pe), qe)?;
+        self.addcmul(ax, &o, &a(2), ad, a_rows, at)?;
+        self.text_ca(blk, &blk.audio_attn2, ax, a_rows, &s.a_context, s.ctx_rows, &blk.audio_scale_shift, &blk.audio_prompt_scale_shift, b.a_timestep, b.a_prompt_timestep, ad, af)?;
+
+        // audio <-> video
+        let zero = vec![0.0f32; af * ad];
+        let ax_norm = self.rms_adaln(ax, &zero, &zero, ad, a_rows, at, e)?;
+        let ca_a = |i| ada(&blk.ca_audio, b.a_cross_scale_shift, af, 4, ad, i);
+        let ca_v = |i| ada(&blk.ca_video, b.v_cross_scale_shift, vf, 4, vd, i);
+        let vs = self.rms_adaln(vx, &ca_v(0), &ca_v(1), vd, v_rows, vt, e)?;
+        let as_ = self.modulate(&ax_norm, &ca_a(0), &ca_a(1), ad, a_rows, at)?;
+        let o = self.attention(&blk.a2v, &vs, v_rows, &as_, a_rows, Some(&s.v_cross_pe), Some(&s.a_cross_pe), qe)?;
+        self.addcmul(vx, &o, &ada(&blk.ca_video[4 * vd..], b.v_cross_gate, vf, 1, vd, 0), vd, v_rows, vt)?;
+        let as_ = self.modulate(&ax_norm, &ca_a(2), &ca_a(3), ad, a_rows, at)?;
+        let vs = self.rms_adaln(vx, &ca_v(2), &ca_v(3), vd, v_rows, vt, e)?;
+        let o = self.attention(&blk.v2a, &as_, a_rows, &vs, v_rows, Some(&s.a_cross_pe), Some(&s.v_cross_pe), qe)?;
+        self.addcmul(ax, &o, &ada(&blk.ca_audio[4 * ad..], b.a_cross_gate, af, 1, ad, 0), ad, a_rows, at)?;
+
+        let n = self.rms_adaln(vx, &v(4), &v(3), vd, v_rows, vt, e)?;
+        let o = self.feed_forward(&blk.ff, &n, v_rows)?;
+        self.addcmul(vx, &o, &v(5), vd, v_rows, vt)?;
+        let n = self.rms_adaln(ax, &a(4), &a(3), ad, a_rows, at, e)?;
+        let o = self.feed_forward(&blk.audio_ff, &n, a_rows)?;
+        self.addcmul(ax, &o, &a(5), ad, a_rows, at)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_formats::safetensors::SafeTensors;
+
+    fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len(), "length");
+        let num: f32 = a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum();
+        let den: f32 = b.iter().map(|y| y * y).sum();
+        (num / den).sqrt()
+    }
+
+    /// Block `OJAS_LTX_BLOCK` on the GPU against a reference dump (`OJAS_LTX_GGUF`,
+    /// `OJAS_LTX_DUMP`):
+    /// `cargo test -p ojas-cuda --release -- --ignored ltx_block --nocapture`
+    #[test]
+    #[ignore]
+    fn ltx_block_matches_the_reference() {
+        let (Ok(gg), Ok(dir)) = (std::env::var("OJAS_LTX_GGUF"), std::env::var("OJAS_LTX_DUMP")) else { return };
+        let idx: usize = std::env::var("OJAS_LTX_BLOCK").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let mut g = Gguf::open(&gg).unwrap();
+        let cfg = LtxConfig::from_gguf(&g).unwrap();
+        let blk = ltx.load_block(&mut g, idx, &cfg).unwrap();
+        let st = SafeTensors::open(&format!("{dir}/dit0.block{idx}.safetensors")).unwrap();
+        let f = |n: &str| st.f32(n).unwrap();
+        let (vx0, ax0) = (f("in.0.0"), f("in.0.1"));
+        let (vt, at) = (vx0.len() / cfg.video.width(), ax0.len() / cfg.audio.width());
+        let tab = |n: &str, t: usize, hd: usize| RopeTable::from_matrices(&f(n), t, 32, hd / 2);
+        let (v_pe, a_pe) = (tab("kw.v_pe.0", vt, 128), tab("kw.a_pe.0", at, 64));
+        let (vc, ac) = (tab("kw.v_cross_pe.0", vt, 64), tab("kw.a_cross_pe.0", at, 64));
+        let (v_ctx, a_ctx) = (f("kw.v_context"), f("kw.a_context"));
+        let (vts, ats, vpt, apt) = (f("kw.v_timestep"), f("kw.a_timestep"), f("kw.v_prompt_timestep"), f("kw.a_prompt_timestep"));
+        let (vss, ass, vg, ag) = (f("kw.v_cross_scale_shift_timestep"), f("kw.a_cross_scale_shift_timestep"), f("kw.v_cross_gate_timestep"), f("kw.a_cross_gate_timestep"));
+        let b = BlockIn {
+            v_context: &v_ctx, a_context: &a_ctx, v_timestep: &vts, a_timestep: &ats,
+            v_prompt_timestep: &vpt, a_prompt_timestep: &apt, v_cross_scale_shift: &vss, a_cross_scale_shift: &ass,
+            v_cross_gate: &vg, a_cross_gate: &ag, v_pe: &v_pe, a_pe: &a_pe, v_cross_pe: &vc, a_cross_pe: &ac,
+            v_frames: 1, a_frames: 1,
+        };
+        let step = ltx.step(&b, cfg.video.width()).unwrap();
+        let mut times = vec![];
+        let (mut v, mut a) = (vec![], vec![]);
+        for _ in 0..4 {
+            let (vx, ax) = (ltx.upload(&vx0).unwrap(), ltx.upload(&ax0).unwrap());
+            ltx.sync().unwrap();
+            let t = std::time::Instant::now();
+            ltx.forward(&blk, &vx, vt, &ax, at, &step, &b).unwrap();
+            ltx.sync().unwrap();
+            times.push(t.elapsed().as_secs_f64() * 1e3);
+            v = ltx.download(&vx, vx0.len()).unwrap();
+            a = ltx.download(&ax, ax0.len()).unwrap();
+        }
+        let (rv, ra) = (f("out.0"), f("out.1"));
+        assert!(rv.iter().all(|x| x.is_finite()) && rv.iter().any(|x| *x != 0.0), "reference output is empty");
+        let (ev, ea) = (rel_l2(&v, &rv), rel_l2(&a, &ra));
+        eprintln!("block {idx}: video rel-L2 {ev:.5}, audio rel-L2 {ea:.5}; ms per forward {times:.1?}");
+        assert!(ev < 0.03 && ea < 0.03, "video {ev}, audio {ea}");
+    }
+
+    /// All blocks on the device, one step, against the reference's output. `OJAS_LTX_FPS`
+    /// is the frame rate the dump was made at (24).
+    #[test]
+    #[ignore]
+    fn ltx_step_matches_the_reference() {
+        let (Ok(gg), Ok(dir)) = (std::env::var("OJAS_LTX_GGUF"), std::env::var("OJAS_LTX_DUMP")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let mut g = Gguf::open(&gg).unwrap();
+        let c = LtxConfig::from_gguf(&g).unwrap();
+        let t = std::time::Instant::now();
+        let blocks: Vec<LtxBlock> = (0..c.layers).map(|i| ltx.load_block(&mut g, i, &c).unwrap()).collect();
+        eprintln!("loaded {} blocks in {:.0?}", blocks.len(), t.elapsed());
+        let host = model::Host::load(&mut g, &c).unwrap();
+        for tag in ["dit0", "dit1"].into_iter().filter(|t| std::path::Path::new(&format!("{dir}/{t}.in.safetensors")).exists()) {
+            let i = SafeTensors::open(&format!("{dir}/{tag}.in.safetensors")).unwrap();
+            let o = SafeTensors::open(&format!("{dir}/{tag}.out.safetensors")).unwrap();
+            let (video, audio, context) = (i.f32("x.0").unwrap(), i.f32("x.1").unwrap(), i.f32("context").unwrap());
+            let (vs, as_) = (i.shape("x.0").unwrap().to_vec(), i.shape("x.1").unwrap().to_vec());
+            let x = StepIn {
+                video: &video,
+                video_shape: [vs[2], vs[3], vs[4]],
+                audio: &audio,
+                audio_shape: [as_[1], as_[2], as_[3]],
+                sigma: i.f32("timestep.0").unwrap()[0],
+                context: &context,
+                fps: 24.0,
+            };
+            let mut out = None;
+            let mut secs = vec![];
+            for _ in 0..2 {
+                let t = std::time::Instant::now();
+                out = Some(ltx.denoise(&host, &c, &blocks, &x).unwrap());
+                secs.push(t.elapsed().as_secs_f64());
+            }
+            let (v, a) = out.unwrap();
+            if std::env::var_os("OJAS_LTX_VS_CPU").is_some() {
+                let (cv, ca) = model::step(&mut g, &c, &x).unwrap();
+                eprintln!("{tag}: GPU against CPU: video rel-L2 {:.5}, audio {:.5}", rel_l2(&v, &cv), rel_l2(&a, &ca));
+            }
+            let (rv, ra) = (o.f32("out.0").unwrap(), o.f32("out.1").unwrap());
+            assert!(rv.iter().all(|x| x.is_finite()) && rv.iter().any(|x| *x != 0.0), "reference output is empty");
+            let (ev, ea) = (rel_l2(&v, &rv), rel_l2(&a, &ra));
+            eprintln!("{tag}: {} video tokens, sigma {:.3}: video rel-L2 {ev:.5}, audio rel-L2 {ea:.5}; seconds per step {secs:.2?}", vs[2] * vs[3] * vs[4], x.sigma);
+        }
+    }
+}

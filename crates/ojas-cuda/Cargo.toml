@@ -16,6 +16,7 @@ ojas-core = { path = "../ojas-core" }
 # shared so the two towers cannot disagree about layout.
 ojas-formats = { path = "../ojas-formats" }
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-diffusion = { path = "../ojas-diffusion" }
 # The text encoder's shape (`ojas_arch::text_encoder`), shared with Metal.
 ojas-arch = { path = "../ojas-arch" }
 # The decision models' backend traits, implemented here on `CudaSsm` and `CudaBert`.

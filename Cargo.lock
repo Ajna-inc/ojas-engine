@@ -576,6 +576,7 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-decision",
+ "ojas-diffusion",
  "ojas-formats",
  "ojas-gpu-rm",
  "ojas-metal",

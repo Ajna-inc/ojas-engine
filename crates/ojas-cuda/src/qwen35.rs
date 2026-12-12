@@ -425,6 +425,25 @@ pub(crate) fn u32s_bytes(v: &[u32]) -> Vec<u8> {
 /// `b` moved `r0` rows of `stride` f32 down: a segment's view of a `[M, stride]` buffer.
 fn at_rows(b: (&CuBuf, u64), r0: u64, stride: usize) -> (&CuBuf, u64) { (b.0, b.1 + r0 * stride as u64 * 4) }
 
+/// A launcher: `(entry, buffers with byte offsets, constants, grid, block)`.
+pub(crate) type Launch<'a> = dyn Fn(&str, &[(&CuBuf, u64)], &[u32], [u32; 3], [u32; 3]) -> Result<()> + 'a;
+
+/// `y[m, n] (+)= x[m, :] · W[n, :]` with the tensor-core GEMM that reads `w`'s format.
+/// `h` is `"_h"` for the f16-partial-sum entries, else empty.
+pub(crate) fn gemm_rows(w: &Lin, x: &CuBuf, y: &CuBuf, m: usize, accum: u32, h: &str, launch: &Launch) -> Result<()> {
+    let (k, n, mu) = (w.k as u32, w.n as u32, m as u32);
+    match &w.w {
+        Repr::F16(wb) => launch("gemm_mm_f16", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 128), 1], [256, 1, 1]),
+        Repr::Q4L { w4, qa, qb } => launch(&format!("gemm_mm_q4l{h}"), &[(x, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Q6K(wb) => launch("gemm_mm_q6k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Q80(wb) => launch(&format!("gemm_mm_q8_0{h}"), &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Q5K(wb) => launch("gemm_mm_q5k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Iq4Xs(wb) => launch("gemm_mm_iq4xs", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Iq4Nl(wb) => launch("gemm_mm_iq4nl", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
+        Repr::Multi(_) => unreachable!("handled above"),
+    }
+}
+
 pub(crate) fn blocks(n: usize, b: usize) -> u32 {
     n.div_ceil(b).max(1) as u32
 }
@@ -748,16 +767,7 @@ impl CudaSsm {
                     Repr::Multi(_) => unreachable!("handled above"),
                 };
             }
-            match &w.w {
-                Repr::F16(wb) => self.k("gemm_mm_f16", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 128), 1], [256, 1, 1]),
-                Repr::Q4L { w4, qa, qb } => self.k(&format!("gemm_mm_q4l{h}"), &[(x, 0), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Q6K(wb) => self.k("gemm_mm_q6k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Q80(wb) => self.k(&format!("gemm_mm_q8_0{h}"), &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Q5K(wb) => self.k("gemm_mm_q5k", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl", &[(x, 0), (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-                Repr::Multi(_) => unreachable!("handled above"),
-            }
+            gemm_rows(w, x, y, m, accum, h, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))
         };
         gemm(x, accum as u32)?;
         if self.opts.gemm == GemmMode::Split {

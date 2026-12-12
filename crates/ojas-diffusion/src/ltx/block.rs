@@ -459,4 +459,52 @@ mod tests {
         }
         assert!(worst < 0.02, "worst {worst}");
     }
+
+    /// Every block on the reference's own input, so each one's error is its own:
+    /// `OJAS_LTX_DUMP` holds `dit0.block0` (the inputs all blocks share) and
+    /// `dit0.streams<i>`, the streams entering block i.
+    #[test]
+    #[ignore]
+    fn every_block_matches_on_its_own_input() {
+        let (Ok(gg), Ok(dir)) = (std::env::var("OJAS_LTX_GGUF"), std::env::var("OJAS_LTX_DUMP")) else { return };
+        let mut g = Gguf::open(&gg).unwrap();
+        let cfg = LtxConfig::from_gguf(&g).unwrap();
+        let open = |n: String| SafeTensors::open(&format!("{dir}/{n}.safetensors")).unwrap();
+        let st = open("dit0.block0".into());
+        let f = |n: &str| st.f32(n).unwrap();
+        let (vt, at) = (st.shape("in.0.0").unwrap()[1], st.shape("in.0.1").unwrap()[1]);
+        let tab = |n: &str, t: usize, hd: usize| RopeTable::from_matrices(&f(n), t, 32, hd / 2);
+        let (v_pe, a_pe) = (tab("kw.v_pe.0", vt, 128), tab("kw.a_pe.0", at, 64));
+        let (vc, ac) = (tab("kw.v_cross_pe.0", vt, 64), tab("kw.a_cross_pe.0", at, 64));
+        let (v_ctx, a_ctx) = (f("kw.v_context"), f("kw.a_context"));
+        let (vts, ats, vpt, apt) = (f("kw.v_timestep"), f("kw.a_timestep"), f("kw.v_prompt_timestep"), f("kw.a_prompt_timestep"));
+        let (vss, ass, vg, ag) = (f("kw.v_cross_scale_shift_timestep"), f("kw.a_cross_scale_shift_timestep"), f("kw.v_cross_gate_timestep"), f("kw.a_cross_gate_timestep"));
+        let b = BlockIn {
+            v_context: &v_ctx, a_context: &a_ctx, v_timestep: &vts, a_timestep: &ats,
+            v_prompt_timestep: &vpt, a_prompt_timestep: &apt, v_cross_scale_shift: &vss, a_cross_scale_shift: &ass,
+            v_cross_gate: &vg, a_cross_gate: &ag, v_pe: &v_pe, a_pe: &a_pe, v_cross_pe: &vc, a_cross_pe: &ac,
+            v_frames: 1, a_frames: 1,
+        };
+        // the error relative to what the block changed, which is the harsher measure
+        let change = |got: &[f32], want: &[f32], from: &[f32]| -> f32 {
+            let num: f32 = got.iter().zip(want).map(|(x, y)| (x - y) * (x - y)).sum();
+            let den: f32 = want.iter().zip(from).map(|(y, x)| (y - x) * (y - x)).sum();
+            (num / den).sqrt()
+        };
+        let mut worst = (0usize, 0.0f32);
+        for i in 0..cfg.layers - 1 {
+            let (a, z) = (open(format!("dit0.streams{i}")), open(format!("dit0.streams{}", i + 1)));
+            let (v0, a0) = (a.f32("v").unwrap(), a.f32("a").unwrap());
+            let (mut vx, mut ax) = (v0.clone(), a0.clone());
+            AvBlock::load(&mut g, i, &cfg).unwrap().forward(&mut vx, &mut ax, &b).unwrap();
+            let (rv, ra) = (z.f32("v").unwrap(), z.f32("a").unwrap());
+            let (ev, ea) = (rel_l2(&vx, &rv), rel_l2(&ax, &ra));
+            let (cv, ca) = (change(&vx, &rv, &v0), change(&ax, &ra, &a0));
+            eprintln!("block {i:2}: video {ev:.5} (of change {cv:.4}), audio {ea:.5} (of change {ca:.4})");
+            if cv.max(ca) > worst.1 {
+                worst = (i, cv.max(ca));
+            }
+        }
+        eprintln!("worst: block {} at {:.4} of its change", worst.0, worst.1);
+    }
 }

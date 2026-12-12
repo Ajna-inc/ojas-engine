@@ -13,6 +13,7 @@ pub mod decision;
 pub mod device;
 pub mod expert_cache;
 pub mod inkling2;
+pub mod ltx;
 mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;
