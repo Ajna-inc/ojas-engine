@@ -15,7 +15,6 @@ __device__ __forceinline__ void na_cp16(unsigned dst, const void* src, bool vali
 }
 
 
-__device__ __forceinline__ float2 na_load2(const float* p) { return *reinterpret_cast<const float2*>(p); }
 __device__ __forceinline__ void na_store2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
 
 __device__ __forceinline__ int na_start(int q, int k, int len) {
@@ -24,7 +23,7 @@ __device__ __forceinline__ int na_start(int q, int k, int len) {
     return s < 0 || hi < 0 ? 0 : (s > hi ? hi : s);
 }
 
-extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q,
+extern "C" __global__ void __launch_bounds__(128) na_attention_64(const __half* q,
     const __half* kc, const __half* vc, float* out, unsigned n_head, float scale,
     int T, int H, int W, int kt, int kh, int kw, int tt, int th, int tw) {
     constexpr int HD = 64, BKV = 64, NW = 4;
@@ -48,6 +47,8 @@ extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q
     const int uh = na_start(min(oh + th, H) - 1, kh, H) + eh - lh;
     const int uw = na_start(min(ow + tw, W) - 1, kw, W) + ew - lw;
     const int nkey = ut * uh * uw;
+    // key -> (frame, row, column) of the union by multiply-high, exact for keys below 2^16
+    const unsigned plane_inv = 0xffffffffu / (unsigned)(uh * uw) + 1u, width_inv = 0xffffffffu / (unsigned)uw + 1u;
 
     // this lane's two query rows: position, token index, box start relative to the union
     int qt[2], qh[2], qw[2], bt[2], bh[2], bw[2];
@@ -86,19 +87,15 @@ extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q
 
     unsigned qa[KC][4];
     {
-        const float* qp0 = q + at[0] * R + head * HD;
-        const float* qp1 = q + at[1] * R + head * HD;
+        const __half* qp0 = q + at[0] * R + head * HD;
+        const __half* qp1 = q + at[1] * R + head * HD;
         #pragma unroll
         for (int kk = 0; kk < KC; kk++) {
             int col = kk * 16 + c * 2;
-            float2 x00 = in[0] ? na_load2(qp0 + col) : make_float2(0.f, 0.f);
-            float2 x10 = in[1] ? na_load2(qp1 + col) : make_float2(0.f, 0.f);
-            float2 x01 = in[0] ? na_load2(qp0 + col + 8) : make_float2(0.f, 0.f);
-            float2 x11 = in[1] ? na_load2(qp1 + col + 8) : make_float2(0.f, 0.f);
-            qa[kk][0] = na_pack_h2(x00.x, x00.y);
-            qa[kk][1] = na_pack_h2(x10.x, x10.y);
-            qa[kk][2] = na_pack_h2(x01.x, x01.y);
-            qa[kk][3] = na_pack_h2(x11.x, x11.y);
+            qa[kk][0] = in[0] ? *reinterpret_cast<const unsigned*>(qp0 + col) : 0u;
+            qa[kk][1] = in[1] ? *reinterpret_cast<const unsigned*>(qp1 + col) : 0u;
+            qa[kk][2] = in[0] ? *reinterpret_cast<const unsigned*>(qp0 + col + 8) : 0u;
+            qa[kk][3] = in[1] ? *reinterpret_cast<const unsigned*>(qp1 + col + 8) : 0u;
         }
     }
 
@@ -118,6 +115,12 @@ extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q
         __syncthreads();
         const __half* K = sK[buf];
         const __half* V = sV[buf];
+        // a warp's sixteen queries lie in one frame or two: a run of keys wholly outside
+        // their boxes' frames adds nothing to any of them
+        if ((j + 1) * BKV <= min(bt[0], bt[1]) * (uh * uw) || j * BKV >= (max(bt[0], bt[1]) + et) * (uh * uw)) {
+            __syncthreads();
+            continue;
+        }
 
         // S = Q K^T  (16 x BKV per warp)
         float s[NS][4];
@@ -152,7 +155,9 @@ extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q
                 float v = s[n][e] * sl2;
                 const int u = j * BKV + n * 8 + c * 2 + (e & 1);
                 const int r = e >> 1;
-                const int a = u / (uh * uw) - bt[r], b = (u / uw) % uh - bh[r], d = u % uw - bw[r];
+                const int f = uh * uw == 1 ? u : (int)__umulhi((unsigned)u, plane_inv), rest = u - f * (uh * uw);
+                const int y = uw == 1 ? rest : (int)__umulhi((unsigned)rest, width_inv);  // the reciprocal of 1 does not fit
+                const int a = f - bt[r], b = y - bh[r], d = rest - y * uw - bw[r];
                 const bool keep = u < nkey && (unsigned)a < (unsigned)et && (unsigned)b < (unsigned)eh && (unsigned)d < (unsigned)ew;
                 s[n][e] = keep ? v : -__int_as_float(0x7f800000);
             }
@@ -221,49 +226,70 @@ extern "C" __global__ void __launch_bounds__(128) na_attention_64(const float* q
     }
 }
 
-// RMS norm of every 64-wide head row, times the head weight; a warp per row.
-extern "C" __global__ void na_rms_head(const float* x, const float* w, float* out,
-    float eps, unsigned rows) {
-    unsigned warp = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (warp >= rows) return;
-    const float* p = x + (unsigned long long)warp * 64;
-    float a = p[lane], b = p[lane + 32];
-    float s = a * a + b * b;
+// A query or key on its way into the attention, in one pass: the RMS norm of every 64-wide
+// head row times the head weight, then the rotary over (t, h, w) on interleaved pairs (of a
+// head's 32 pairs the first dt / 2 turn with the frame, the next dh / 2 with the row and the
+// rest with the column), written as f16. A warp per head row, a lane per pair.
+extern "C" __global__ void __launch_bounds__(256) na_prep(const float* x, const float* w, __half* out,
+    unsigned heads, int H, int W, int dt, int dh, int dw, unsigned rows, float eps, unsigned first) {
+    const int i = threadIdx.x & 31;
+    // the pair's axis and frequency are the same for every row
+    const int axis = i < dt / 2 ? 0 : (i < (dt + dh) / 2 ? 1 : 2);
+    const int j = axis == 0 ? i : (axis == 1 ? i - dt / 2 : i - (dt + dh) / 2);
+    const int d = axis == 0 ? dt : (axis == 1 ? dh : dw);
+    const float freq = expf(-9.210340372f * (float)(2 * j) / (float)d);
+    const float2 wt = reinterpret_cast<const float2*>(w)[i];
+    for (unsigned row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5); row < rows;
+         row += gridDim.x * (blockDim.x >> 5)) {
+        const float2 v = reinterpret_cast<const float2*>(x + (unsigned long long)row * 64)[i];
+        float s = v.x * v.x + v.y * v.y;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        const float inv = rsqrtf(s / 64.0f + eps);
+        const unsigned tok = first + row / heads;  // x starts at token `first`
+        const int pos = axis == 0 ? tok / (H * W) : (axis == 1 ? (tok / W) % H : tok % W);
+        const float ang = (float)pos * freq;
+        const float cs = cosf(ang), sn = sinf(ang);
+        const float a = v.x * inv * wt.x, b = v.y * inv * wt.y;
+        reinterpret_cast<__half2*>(out + (unsigned long long)row * 64)[i] = __floats2half2_rn(cs * a - sn * b, sn * a + cs * b);
+    }
+}
+
+// `rmsnorm_m` and the modulation in one pass: rms(x) * w, then * (1 + scale) + shift, f16 out.
+extern "C" __global__ void na_norm_mod(const float* x, const float* w, const float* scale,
+    const float* shift, __half* out, int d, float eps) {
+    int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
+    __shared__ float part[32];
+    const float* xr = x + (long long)m * d;
+    __half* outr = out + (long long)m * d;
+    float s = 0.0f;
+    for (int i = lid; i < d; i += ts) { float v = xr[i]; s += v * v; }
     #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    float inv = rsqrtf(s / 64.0f + eps);
-    float* q = out + (unsigned long long)warp * 64;
-    q[lane] = a * inv * w[lane];
-    q[lane + 32] = b * inv * w[lane + 32];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+    if (lane == 0) part[sg] = s;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int j = 0; j < (ts >> 5); j++) tot += part[j];
+    const float inv = rsqrtf(tot / (float)d + eps);
+    for (int i = lid; i < d; i += ts) outr[i] = __float2half(xr[i] * inv * w[i] * (1.0f + scale[i]) + shift[i]);
 }
 
-// Rotary over (t, h, w) on interleaved pairs: of the 32 pairs of a head, the first dt / 2
-// turn with the frame, the next dh / 2 with the row and the rest with the column.
-extern "C" __global__ void na_rope(float* x, unsigned heads, int H, int W,
-    int dt, int dh, int dw, unsigned total) {
-    unsigned gi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gi >= total) return;
-    unsigned per = heads * 32;
-    unsigned tok = gi / per, pr = gi % per;
-    int i = pr % 32;
-    int pos, j, d;
-    if (i < dt / 2) { pos = tok / (H * W); j = i; d = dt; }
-    else if (i < (dt + dh) / 2) { pos = (tok / W) % H; j = i - dt / 2; d = dh; }
-    else { pos = tok % W; j = i - (dt + dh) / 2; d = dw; }
-    // single precision: a double pow here cost more than the attention itself
-    float ang = (float)pos * expf(-9.210340372f * (float)(2 * j) / (float)d);
-    float cs = cosf(ang), sn = sinf(ang);
-    float* p = x + 2ull * gi;
-    float a = p[0], b = p[1];
-    p[0] = cs * a - sn * b;
-    p[1] = sn * a + cs * b;
+// A row-scaled int8 matrix as Q8_0 blocks {half scale, 32 x int8}, the row's scale in each:
+// one thread a block.
+extern "C" __global__ void na_q8_blocks(const unsigned short* w, const float* scale,
+    unsigned short* out, unsigned blocks_per_row, unsigned total) {
+    unsigned b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= total) return;
+    unsigned short* to = out + (size_t)b * 17;
+    const unsigned short* from = w + (size_t)b * 16;
+    to[0] = __half_as_ushort(__float2half_rn(scale[b / blocks_per_row]));
+    for (int i = 0; i < 16; i++) to[1 + i] = from[i];
 }
 
-// out = silu(gate) * up
-extern "C" __global__ void na_silu_mul(const float* gate, const float* up, float* out,
-    unsigned total) {
+// BF16 to IEEE half.
+extern "C" __global__ void na_bf16_half(const unsigned short* x, __half* out, unsigned total) {
     unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g < total) out[g] = gate[g] / (1.0f + expf(-gate[g])) * up[g];
+    if (g < total) out[g] = __float2half_rn(__uint_as_float((unsigned)x[g] << 16));
 }
 
 // x += y
@@ -273,4 +299,4 @@ extern "C" __global__ void na_add(float* x, const float* y, unsigned total) {
 }
 "#;
 
-pub const NAMES: &[&str] = &["na_attention_64", "na_rms_head", "na_rope", "na_silu_mul", "na_add"];
+pub const NAMES: &[&str] = &["na_attention_64", "na_prep", "na_norm_mod", "na_add", "na_q8_blocks", "na_bf16_half"];

@@ -7,7 +7,7 @@ use ojas_formats::safetensors::SafeTensors;
 
 use super::ops::Tensor;
 use super::{GpuLin, LtxGpu};
-use crate::qwen35::blocks;
+use crate::qwen35::{blocks, Repr};
 use crate::CuBuf;
 
 const HD: usize = 64;
@@ -71,6 +71,9 @@ fn in_parallel<T: Send>(mut jobs: Vec<T>, each: impl Fn(T) + Sync) {
         }
     });
 }
+
+/// Tokens a projection of the attention takes at a time.
+const PROJECT_TOKENS: usize = 1 << 17;
 
 /// Tokens a feed-forward takes at a time.
 const FF_TOKENS: usize = 1 << 16;
@@ -155,10 +158,38 @@ impl LtxGpu<'_> {
         Ok(y)
     }
 
-    fn row_norm(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
-        let out = self.alloc(rows * d)?;
-        self.k("rmsnorm_m", &[(x, 0), (w, 0), (&out, 0)], &[d as u32, EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+    /// `y[rows, n] = x[rows, k] · Wᵀ + bias` over an f16 `x`, added to what `y` holds when
+    /// `onto` is set; `x` and `y` start at byte offsets into their buffers.
+    fn half_product(&self, (x, from_x): (&CuBuf, u64), l: &GpuLin, (y, from_y): (&CuBuf, u64), rows: usize, onto: bool) -> Result<()> {
+        let Repr::F16(w) = &l.w.w else { anyhow::bail!("the decoder's weights are held in f16") };
+        ensure!(l.w.k % 8 == 0, "an f16 input {} wide", l.w.k);
+        let grid = [blocks(l.w.n, 128), blocks(rows, 128), 1];
+        let consts = [l.w.k as u32, l.w.n as u32, u32::from(onto), rows as u32];
+        match &l.bias {
+            Some(bias) => self.k("gemm_mm_f16_h_bias", &[(x, from_x), (w, 0), (y, from_y), (bias, 0)], &consts, grid, [256, 1, 1]),
+            None => self.k("gemm_mm_f16_h", &[(x, from_x), (w, 0), (y, from_y)], &consts, grid, [256, 1, 1]),
+        }
+    }
+
+    /// `x` in f16.
+    fn halved(&self, x: &CuBuf, total: usize) -> Result<CuBuf> {
+        let out = self.gpu.alloc_uninit(total.div_ceil(2))?;
+        self.map("copy_f32_half", &[(x, 0), (&out, 0)], total)?;
         Ok(out)
+    }
+
+    /// The rms norm of every row times `w`, then `* (1 + scale) + shift`, one scale and shift
+    /// for every token; f16, which is what the multiplies that read it take.
+    fn norm_modulate(&self, x: &CuBuf, w: &CuBuf, (scale, shift): (&[f32], &[f32]), d: usize, rows: usize) -> Result<CuBuf> {
+        let out = self.gpu.alloc_uninit((rows * d).div_ceil(2))?;
+        let (sc, sh) = (self.f32(scale)?, self.f32(shift)?);
+        self.k("na_norm_mod", &[(x, 0), (w, 0), (&sc, 0), (&sh, 0), (&out, 0)], &[d as u32, EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+        Ok(out)
+    }
+
+    fn row_norm(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
+        let none = vec![0.0f32; d];
+        self.norm_modulate(x, w, (&none, &none), d, rows)
     }
 
     /// `x += proj(attention(pre))`, where `pre` is the block's (modulated) first norm of `x`.
@@ -166,32 +197,32 @@ impl LtxGpu<'_> {
         let (n, d) = (x.tokens(), x.c);
         let [t, h, w] = x.shape;
         let heads = d / HD;
-        let rows = n * heads;
-        // every buffer here is a tile's worth of tokens: each is dropped at its last use
-        let q = self.matmul(&pre, &b.qkv[0], n)?;
-        let k = self.matmul(&pre, &b.qkv[1], n)?;
-        let v = self.matmul(&pre, &b.qkv[2], n)?;
-        drop(pre);
+        // every buffer here is a tile's worth of tokens: each is dropped at its last use.
         // 16 of the head's 64 dimensions turn with the frame, 24 each with row and column
         let (dt, dh) = (16u32, 24u32);
-        let turned = |src: CuBuf, weight: &CuBuf| -> Result<CuBuf> {
-            let out = self.alloc(n * d)?;
-            self.k("na_rms_head", &[(&src, 0), (weight, 0), (&out, 0)], &[EPS.to_bits(), rows as u32], [blocks(rows, 8), 1, 1], [256, 1, 1])?;
-            let total = n * heads * HD / 2;
-            self.k("na_rope", &[(&out, 0)], &[heads as u32, h as u32, w as u32, dt, dh, dh, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        // each projection a run of tokens at a time, so that only the f16 the attention
+        // reads is ever held whole
+        let projected = |linear: &GpuLin, norm: Option<&CuBuf>| -> Result<CuBuf> {
+            let out = self.gpu.alloc_uninit(n * d / 2)?;
+            let src = self.alloc(PROJECT_TOKENS.min(n) * d)?;
+            for at in (0..n).step_by(PROJECT_TOKENS) {
+                let m = PROJECT_TOKENS.min(n - at);
+                self.half_product((&pre, (at * d * 2) as u64), linear, (&src, 0), m, false)?;
+                let to = (&out, (at * d * 2) as u64);
+                match norm {
+                    Some(weight) => {
+                        let consts = [heads as u32, h as u32, w as u32, dt, dh, dh, (m * heads) as u32, EPS.to_bits(), at as u32];
+                        self.k("na_prep", &[(&src, 0), (weight, 0), to], &consts, [blocks(m * heads, 8), 1, 1], [256, 1, 1])?;
+                    }
+                    None => self.map("copy_f32_half", &[(&src, 0), to], m * d)?,
+                }
+            }
             Ok(out)
         };
-        let q = turned(q, &b.q_norm)?;
-        let k = turned(k, &b.k_norm)?;
-        let half = |src: &CuBuf| -> Result<CuBuf> {
-            let dst = self.gpu.alloc_bytes(n * d * 2)?;
-            self.map("copy_f32_half", &[(src, 0), (&dst, 0)], n * d)?;
-            Ok(dst)
-        };
-        let kh = half(&k)?;
-        drop(k);
-        let vh = half(&v)?;
-        drop(v);
+        let q = projected(&b.qkv[0], Some(&b.q_norm))?;
+        let kh = projected(&b.qkv[1], Some(&b.k_norm))?;
+        let vh = projected(&b.qkv[2], None)?;
+        drop(pre);
         let out = self.alloc(n * d)?;
         // wider boxes want cubic query tiles; the 3-frame ones waste less with flat tiles
         let tile: [usize; 3] = if kernel[0] > 3 { [4, 4, 4] } else { [2, 4, 8] };
@@ -201,8 +232,8 @@ impl LtxGpu<'_> {
         consts.extend(kernel.iter().chain(&tile).map(|&v| v as u32));
         self.k("na_attention_64", &[(&q, 0), (&kh, 0), (&vh, 0), (&out, 0)], &consts, [nblocks as u32, heads as u32, 1], [128, 1, 1])?;
         drop((q, kh, vh));
-        let y = self.matmul(&out, &b.proj, n)?;
-        self.map("na_add", &[(&x.buf, 0), (&y, 0)], n * d)
+        let out = self.halved(&out, n * d)?;
+        self.half_product((&out, 0), &b.proj, (&x.buf, 0), n, true)
     }
 
     /// `x += down(silu(gate(pre)) * up(pre))`, a run of tokens at a time: the hidden width is
@@ -212,17 +243,17 @@ impl LtxGpu<'_> {
         let (n, c) = (x.tokens(), x.c);
         for at in (0..n).step_by(FF_TOKENS) {
             let m = FF_TOKENS.min(n - at);
-            let from = (at * c * 4) as u64;
+            let (from, from_half) = ((at * c * 4) as u64, (at * c * 2) as u64);
             let up = self.alloc(m * b.up.w.n)?;
-            self.mm_at((&pre, from), &b.up, &up, m)?;
-            let gate = self.alloc(m * b.up.w.n)?;
-            self.mm_at((&pre, from), &b.gate, &gate, m)?;
-            let total = m * b.up.w.n;
-            // element by element, so the gate's buffer takes the product
-            self.map("na_silu_mul", &[(&gate, 0), (&up, 0), (&gate, 0)], total)?;
+            self.half_product((&pre, from_half), &b.up, (&up, 0), m, false)?;
+            // the gate's product takes its silu and meets `up` as it is written
+            let Repr::F16(gate) = &b.gate.w.w else { anyhow::bail!("the decoder's weights are held in f16") };
+            ensure!(b.gate.bias.is_none() && b.gate.w.n == b.up.w.n, "a gate like this has no kernel");
+            let consts = [b.gate.w.k as u32, b.gate.w.n as u32, 0, m as u32];
+            let gated = self.gpu.alloc_uninit((m * b.up.w.n).div_ceil(2))?;
+            self.k("gemm_mm_f16_h_gate", &[(&pre, from_half), (gate, 0), (&gated, 0), (&up, 0)], &consts, [blocks(b.gate.w.n, 128), blocks(m, 128), 1], [256, 1, 1])?;
             drop(up);
-            let y = self.matmul(&gate, &b.down, m)?;
-            self.map("na_add", &[(&x.buf, from), (&y, 0)], m * c)?;
+            self.half_product((&gated, 0), &b.down, (&x.buf, from), m, true)?;
         }
         Ok(())
     }
@@ -408,20 +439,19 @@ impl LtxGpu<'_> {
         });
         let buf = self.f32(&patches)?;
         let x = Tensor { buf: self.matmul(&buf, &d.conv_in_x_t, n)?, shape: context.shape, c: d.conv_in_x_t.w.n };
+        let held = self.halved(&context.buf, n * c)?;
+        drop(context);
         for b in &d.diff {
             let chunk = |i: usize| -> Vec<f32> { (0..c).map(|k| d.modulation[i * c + k] + b.table[i * c + k]).collect() };
-            let projected = self.matmul(&context.buf, &b.context, n)?;
-            self.map("na_add", &[(&x.buf, 0), (&projected, 0)], n * c)?;
-            drop(projected);
-            let pre = self.row_norm(&x.buf, &b.block.norm1, c, n)?;
-            let pre = self.modulate(&pre, &chunk(0), &chunk(1), c, n, n)?;
+            self.half_product((&held, 0), &b.context, (&x.buf, 0), n, true)?;
+            let pre = self.norm_modulate(&x.buf, &b.block.norm1, (&chunk(0), &chunk(1)), c, n)?;
             self.na_attention(&b.block, &x, pre, KERNELS[4])?;
-            let pre = self.row_norm(&x.buf, &b.block.norm2, c, n)?;
-            let pre = self.modulate(&pre, &chunk(3), &chunk(4), c, n, n)?;
+            let pre = self.norm_modulate(&x.buf, &b.block.norm2, (&chunk(3), &chunk(4)), c, n)?;
             self.swiglu(&b.block, &x, pre)?;
         }
         let normed = self.row_norm(&x.buf, &d.norm_out, c, n)?;
-        let y = self.matmul(&normed, &d.conv_out, n)?;
+        let y = self.alloc(n * cp)?;
+        self.half_product((&normed, 0), &d.conv_out, (&y, 0), n, false)?;
         let out = self.download(&y, n * cp)?;
         let mut pixels = vec![0.0f32; noise.len()];
         in_parallel(pixels.chunks_exact_mut(hp * wp).enumerate().collect(), |(i, plane)| {
@@ -445,6 +475,30 @@ mod tests {
         assert_eq!(a.len(), b.len());
         let (n, d) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(n, d), (a, b)| (n + ((a - b) as f64).powi(2), d + (*b as f64).powi(2)));
         (n / d).sqrt()
+    }
+
+    /// One 704x704 tile of the size a 1280x704 clip is decoded in, timed, with the device
+    /// memory it took: `OJAS_LTX_VAE` is the video autoencoder file.
+    #[test]
+    #[ignore]
+    fn decode_tile_cost() {
+        let Ok(file) = std::env::var("OJAS_LTX_VAE") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let d = ltx.load_video_decoder(&file).unwrap();
+        ltx.gpu.keep_pool_memory().unwrap();
+        let shape = [6usize, 22, 22];
+        let z: Vec<f32> = (0..128 * 6 * 22 * 22).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
+        let noise: Vec<f32> = (0..3 * 48 * 704 * 704).map(|i| ((i * 29 % 97) as f32 - 48.0) / 48.0).collect();
+        let free = ltx.gpu.mem_info().unwrap().0;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let px = ltx.decode_chunk(&d, &z, shape, &noise[..3 * 48 * 704 * 704], (false, false), &mut |_, _| Ok(())).unwrap();
+            assert!(px.iter().all(|v| v.is_finite()));
+            eprintln!("tile: {:.2?}", t.elapsed());
+            ltx.profile.report(ltx.gpu, "tile");
+        }
+        eprintln!("device memory taken: {:.2} GB", (free - ltx.gpu.mem_info().unwrap().0) as f64 / 1e9);
     }
 
     /// `OJAS_LTX_VAE` is the video autoencoder file, `OJAS_LTX_DUMP` a folder with

@@ -13,7 +13,7 @@ use ojas_diffusion::ltx::sampler::Noise;
 use super::session::Session;
 use super::text::{Cache, Layer, TextEncoder};
 use super::{GpuLin, LtxGpu};
-use crate::qwen35::{blocks, Lin, Repr};
+use crate::qwen35::blocks;
 use crate::CuBuf;
 
 const D: usize = 1536;
@@ -103,13 +103,6 @@ fn conversation(e: &TextEncoder, system: &str, request: &str, looks: usize) -> (
 impl LtxGpu<'_> {
     fn weight(&self, e: &TextEncoder, name: &str) -> Result<CuBuf> {
         self.f32(&e.floats(name)?)
-    }
-
-    /// A BF16 `[n][k]` matrix as half.
-    fn half_lin(&self, e: &TextEncoder, name: &str, n: usize, k: usize) -> Result<GpuLin> {
-        let bytes = e.f16(name)?;
-        ensure!(bytes.len() == n * k * 2, "{name}: not {n}x{k}");
-        Ok(GpuLin { w: Lin { w: Repr::F16(self.gpu.upload_bytes(&bytes)?), n, k }, bias: None })
     }
 
     fn load_enhancer(&self, e: &TextEncoder) -> Result<Model> {
@@ -345,7 +338,7 @@ impl LtxGpu<'_> {
         self.gpu.release_pool_memory()?;
         self.make_room(s, ROOM)?;
         let written = (|| -> Result<String> {
-            let e = TextEncoder::open(&path, false)?;
+            let e = TextEncoder::open(&path)?;
             let tokens = look.map(|l| self.picture_tokens(&e, l)).transpose()?;
             let m = self.load_enhancer(&e)?;
             let system = if look.is_some() { WRITE_FROM_PICTURE } else { WRITE_FROM_TEXT };
@@ -363,6 +356,7 @@ impl LtxGpu<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen35::{Lin, Repr};
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
@@ -403,7 +397,7 @@ mod tests {
         let (Ok(file), Ok(dir)) = (std::env::var("OJAS_LTX_ENHANCER"), std::env::var("OJAS_LTX_DUMP")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let e = TextEncoder::open(&file, false).unwrap();
+        let e = TextEncoder::open(&file).unwrap();
         let st = SafeTensors::open(&format!("{dir}/enhance.safetensors")).unwrap();
         let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(format!("{dir}/enhance.json")).unwrap()).unwrap();
         let pixels = st.f32("pixels").unwrap();

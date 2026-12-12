@@ -1,10 +1,7 @@
 //! The text encoder: Gemma 4 12B (unified), every layer's hidden state, and the dual linear
 //! projection to the two connector widths. Weights are int8 with a scale per output row and
-//! a Hadamard rotation of the input; they are repacked to Q8_0 blocks, which run through the
-//! shared GEMM, and one layer is on the device at a time.
-
-use std::collections::HashMap;
-use std::sync::Arc;
+//! a Hadamard rotation of the input; the device repacks them to Q8_0 blocks, which run
+//! through the shared GEMM, and one layer is on the device at a time.
 
 use anyhow::{ensure, Context, Result};
 use ojas_formats::safetensors::SafeIndex;
@@ -28,84 +25,39 @@ fn bf16(b: &[u8]) -> Vec<f32> {
     b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect()
 }
 
-/// The encoder file, its tokenizer, and, when kept, every weight it needs in the form the
-/// device takes.
+/// The encoder file, mapped, and its tokenizer. A layer's weights go to the device straight
+/// from the mapping and are repacked there, so none of them is held in process memory: while
+/// the system's file cache has the file, a layer costs a copy and no disk.
 pub struct TextEncoder {
     pub(super) st: SafeIndex,
     pub(super) bpe: Bpe,
-    held: HashMap<String, Arc<Vec<u8>>>,
+    file: memmap2::Mmap,
+    path: String,
 }
 
 impl TextEncoder {
-    pub fn open(path: &str, keep: bool) -> Result<TextEncoder> {
+    pub fn open(path: &str) -> Result<TextEncoder> {
         let st = SafeIndex::open_file(path).with_context(|| format!("opening {path}"))?;
         let bpe = tokenizer(&st)?;
-        let mut e = TextEncoder { st, bpe, held: HashMap::new() };
-        if keep {
-            let mut names = vec!["model.norm.weight".to_string()];
-            let mut matrices = Vec::new();
-            for i in 0..LAYERS {
-                let p = format!("model.layers.{i}");
-                for n in ["input_layernorm", "self_attn.q_norm", "self_attn.k_norm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"] {
-                    names.push(format!("{p}.{n}.weight"));
-                }
-                names.push(format!("{p}.layer_scalar"));
-                for n in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
-                    matrices.push(format!("{p}.{n}"));
-                }
-            }
-            // in file order, so a spinning disk reads straight through
-            for name in &names {
-                if e.st.shape(name).is_ok() {
-                    let bytes = e.st.read_raw(name)?;
-                    e.held.insert(name.clone(), Arc::new(bytes));
-                }
-            }
-            for name in &matrices {
-                if e.st.shape(&format!("{name}.weight")).is_ok() {
-                    let bytes = e.q8(name)?;
-                    e.held.insert(format!("{name}.q8"), bytes);
-                }
-            }
-            for width in ["video_aggregate_embed", "audio_aggregate_embed"] {
-                let prefix = format!("text_embedding_projection.{width}");
-                let f16 = e.f16(&format!("{prefix}.weight"))?;
-                e.held.insert(format!("{prefix}.weight.f16"), f16);
-                let bias = e.raw(&format!("{prefix}.bias"))?;
-                e.held.insert(format!("{prefix}.bias"), bias);
-            }
-        }
-        Ok(e)
+        // SAFETY: a model file, read only, that nothing rewrites while it is in use
+        let file = unsafe { memmap2::Mmap::map(&std::fs::File::open(path)?) }.with_context(|| format!("mapping {path}"))?;
+        Ok(TextEncoder { st, bpe, file, path: path.to_string() })
     }
 
-    pub(super) fn raw(&self, name: &str) -> Result<Arc<Vec<u8>>> {
-        match self.held.get(name) {
-            Some(b) => Ok(b.clone()),
-            None => Ok(Arc::new(self.st.read_raw(name)?)),
-        }
+    /// A tensor's bytes in the mapping.
+    fn mapped(&self, name: &str) -> Result<&[u8]> {
+        let (_, span) = self.st.span(name)?;
+        self.file.get(span).with_context(|| format!("{name} ends past the file"))
+    }
+
+    /// Read the file through once, in order, so the first prompt finds it in the file cache.
+    pub fn warm(&self) -> Result<()> {
+        std::io::copy(&mut std::fs::File::open(&self.path)?, &mut std::io::sink())?;
+        Ok(())
     }
 
     pub(super) fn floats(&self, name: &str) -> Result<Vec<f32>> {
-        Ok(bf16(&self.raw(name)?))
-    }
-
-    /// A rotated int8 matrix as Q8_0 blocks.
-    fn q8(&self, name: &str) -> Result<Arc<Vec<u8>>> {
-        if let Some(b) = self.held.get(&format!("{name}.q8")) {
-            return Ok(b.clone());
-        }
-        let weight = format!("{name}.weight");
-        let k = *self.st.shape(&weight)?.last().context("no shape")?;
-        Ok(Arc::new(q8_blocks(&self.st.read_raw(&weight)?, &self.st.read_raw(&format!("{name}.weight_scale"))?, k)))
-    }
-
-    /// A BF16 tensor as IEEE half.
-    pub(super) fn f16(&self, name: &str) -> Result<Arc<Vec<u8>>> {
-        if let Some(b) = self.held.get(&format!("{name}.f16")) {
-            return Ok(b.clone());
-        }
-        let bytes = bf16(&self.st.read_raw(name)?).iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect();
-        Ok(Arc::new(bytes))
+        Ok(bf16(&self.st.read_raw(name)?))
     }
 }
 
@@ -132,31 +84,6 @@ fn tokenizer(st: &SafeIndex) -> Result<Bpe> {
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Bpe::gemma4(tokens, &merges))
-}
-
-/// Per-row-scaled int8 to Q8_0 blocks `{f16 scale, 32 x i8}`, the row's scale in each.
-fn q8_blocks(weight: &[u8], scale: &[u8], k: usize) -> Vec<u8> {
-    let rows = weight.len() / k;
-    let out_row = k / 32 * 34;
-    let mut out = vec![0u8; rows * out_row];
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
-    let per = rows.div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (t, part) in out.chunks_mut(per * out_row).enumerate() {
-            s.spawn(move || {
-                for (r, row) in part.chunks_exact_mut(out_row).enumerate() {
-                    let r = t * per + r;
-                    let sc = f32::from_le_bytes([scale[r * 4], scale[r * 4 + 1], scale[r * 4 + 2], scale[r * 4 + 3]]);
-                    let half = half::f16::from_f32(sc).to_bits().to_le_bytes();
-                    for (b, block) in row.chunks_exact_mut(34).enumerate() {
-                        block[..2].copy_from_slice(&half);
-                        block[2..].copy_from_slice(&weight[r * k + b * 32..r * k + (b + 1) * 32]);
-                    }
-                }
-            });
-        }
-    });
-    out
 }
 
 /// Head width of a sliding-window layer and of a full-window one.
@@ -218,7 +145,22 @@ impl LtxGpu<'_> {
         let s = st.shape(&weight)?.to_vec();
         ensure!(s.len() == 2 && s[1] % 256 == 0 && st.dtype(&weight)? == "I8", "{weight}: {s:?} is not a rotated int8 matrix");
         let (n, k) = (s[0], s[1]);
-        Ok(GpuLin { w: Lin { w: Repr::Q80(self.gpu.upload_bytes(&e.q8(name)?)?), n, k }, bias: None })
+        let raw = self.gpu.upload_bytes(e.mapped(&weight)?)?;
+        let scale = self.gpu.upload_bytes(e.mapped(&format!("{name}.weight_scale"))?)?;
+        let total = n * k / 32;
+        let out = self.gpu.alloc_bytes(total * 34)?;
+        let consts = [(k / 32) as u32, total as u32];
+        self.k("na_q8_blocks", &[(&raw, 0), (&scale, 0), (&out, 0)], &consts, [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        Ok(GpuLin { w: Lin { w: Repr::Q80(out), n, k }, bias: None })
+    }
+
+    /// A BF16 `[n][k]` matrix as half.
+    pub(super) fn half_lin(&self, e: &TextEncoder, name: &str, n: usize, k: usize) -> Result<GpuLin> {
+        ensure!(e.st.dtype(name)? == "BF16" && e.st.shape(name)? == [n, k], "{name}: not a BF16 {n}x{k}");
+        let raw = self.gpu.upload_bytes(e.mapped(name)?)?;
+        let out = self.gpu.alloc_bytes(n * k * 2)?;
+        self.k("na_bf16_half", &[(&raw, 0), (&out, 0)], &[(n * k) as u32], [blocks(n * k, 256), 1, 1], [256, 1, 1])?;
+        Ok(GpuLin { w: Lin { w: Repr::F16(out), n, k }, bias: None })
     }
 
     pub(super) fn weighted_rms(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
@@ -418,10 +360,8 @@ impl LtxGpu<'_> {
         }
         let project = |name: &str, width: usize| -> Result<Vec<f32>> {
             let prefix = format!("text_embedding_projection.{name}");
-            let f16 = e.f16(&format!("{prefix}.weight"))?;
-            let k = D * n;
-            ensure!(f16.len() == width * k * 2, "{prefix}: unexpected size");
-            let lin = GpuLin { w: Lin { w: Repr::F16(self.gpu.upload_bytes(&f16)?), n: width, k }, bias: Some(self.f32(&weight(&format!("{prefix}.bias"))?)?) };
+            let mut lin = self.half_lin(e, &format!("{prefix}.weight"), width, D * n)?;
+            lin.bias = Some(self.f32(&weight(&format!("{prefix}.bias"))?)?);
             let gain = (width as f32 / D as f32).sqrt();
             let input: Vec<f32> = features.iter().map(|v| v * gain).collect();
             let y = self.alloc(t * width)?;
@@ -448,7 +388,7 @@ mod tests {
         let (Ok(file), Ok(dir)) = (std::env::var("OJAS_LTX_TEXT"), std::env::var("OJAS_LTX_DUMP")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let encoder = TextEncoder::open(&file, std::env::var_os("OJAS_LTX_KEEP").is_some()).unwrap();
+        let encoder = TextEncoder::open(&file).unwrap();
         for (tag, prompt) in [("text1", "A red ceramic mug on a wooden table, steam rising, soft window light, static camera"), ("text0", "pc game, console game, video game, cartoon, childish, ugly")] {
             let want = SafeTensors::open(&format!("{dir}/{tag}.safetensors")).unwrap().f32("out").unwrap();
             let clock = std::time::Instant::now();

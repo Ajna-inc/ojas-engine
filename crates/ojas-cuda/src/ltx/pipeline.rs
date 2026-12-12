@@ -1,8 +1,8 @@
 //! Text features to a clip with sound: the two sampling stages around the latent upscaler,
 //! then both decoders. The transformer leaves the device before decoding starts.
 
-use anyhow::{ensure, Context, Result};
-use ojas_diffusion::ltx::model::{self, StepIn};
+use anyhow::{ensure, Result};
+use ojas_diffusion::ltx::model::StepIn;
 use ojas_diffusion::ltx::sampler::{self, Noise, STAGE1_SIGMAS, STAGE2_SIGMAS};
 
 use super::session::Session;
@@ -13,7 +13,7 @@ const AUDIO_CHANNELS: usize = 8;
 const AUDIO_BINS: usize = 16;
 
 /// Free device memory the tiled video decode wants.
-const DECODE_ROOM: usize = 12 << 30;
+const DECODE_ROOM: usize = 8 << 30;
 
 pub struct Clip {
     pub width: usize,
@@ -87,7 +87,7 @@ impl LtxGpu<'_> {
         let mut video = noise.fill(CHANNELS * f * h1 * w1);
         let mut audio = noise.fill(AUDIO_CHANNELS * t_audio * AUDIO_BINS);
         {
-            let (host, c) = (&s.host, &s.config);
+            let (host, ends, c) = (&s.host, &s.ends, &s.config);
             let blocks: Vec<&super::LtxBlock> = s.blocks.iter().map(|b| &b.item).collect();
             // `image` and its strength: the model sees the first frame blended towards the
             // picture at a lower noise level, and its prediction is blended the same way
@@ -109,7 +109,7 @@ impl LtxGpu<'_> {
                         fps: fps as f32,
                         first_frame: free,
                     };
-                    let (mut velocity, audio) = self.denoise(host, c, &blocks, &x)?;
+                    let (mut velocity, audio) = self.denoise(host, ends, c, &blocks, &x)?;
                     if let Some((image, _)) = image {
                         // the velocity that takes the sampler's own state to the blended result
                         first_frame(&mut velocity, plane, shape[0], |out, i| {
@@ -135,6 +135,7 @@ impl LtxGpu<'_> {
             video = sampler::renoise(&up, STAGE2_SIGMAS[0], &mut noise);
             audio = sampler::renoise(&audio, STAGE2_SIGMAS[0], &mut noise);
             run(&mut video, &mut audio, [f, h2, w2], &STAGE2_SIGMAS, &mut noise, start.as_ref().map(|s| (&s[1][..], HOLD[1])))?;
+            ends.forget();
             lap(log, "stage 2 (3 steps)");
         }
         self.sync()?;
@@ -201,7 +202,7 @@ mod tests {
         let ltx = LtxGpu::new(&mut gpu).unwrap();
         let files = LtxFiles { transformer: &transformer, upscaler: &upscaler, video_vae: &video_vae, audio_vae: &audio_vae, text_encoder: &text_encoder, enhancer: None };
         let mut log = |l: String| eprintln!("{l}");
-        let mut session = ltx.load_session(&files, false, &mut log).unwrap();
+        let mut session = ltx.load_session(&files, &mut log).unwrap();
         let context = ltx.context_from_features(&mut session, &features).unwrap();
         let start = std::time::Instant::now();
         let g = ltx.generate(&mut session, &context, None, &clip, &mut log).unwrap();

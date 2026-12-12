@@ -127,7 +127,7 @@ mod imp {
         let mut gpu = ojas_cuda::CudaGpu::new(0)?;
         let ltx = LtxGpu::new(&mut gpu)?;
         let mut log = |l: String| eprintln!("{l}");
-        let mut session = ltx.load_session(&files.refs(), false, &mut log)?;
+        let mut session = ltx.load_session(&files.refs(), &mut log)?;
         let prompt = if o.enhance { write_out(&ltx, &mut session, &prompt, image.as_deref(), &clip, &mut log)? } else { prompt };
         let context = ltx.prompt_context(&mut session, &prompt)?;
         log(format!("prompt encoded at {:.1} s", start.elapsed().as_secs_f64()));
@@ -135,13 +135,6 @@ mod imp {
         std::fs::write(out, avi(&g, &clip)?).with_context(|| format!("writing {out}"))?;
         eprintln!("{out}: {} frames of {}x{} in {:.1} s", clip.frames, clip.width, clip.height, start.elapsed().as_secs_f64());
         Ok(())
-    }
-
-    /// A `/proc/meminfo` figure in bytes, or 0 where the system does not say.
-    fn memory(figure: &str) -> u64 {
-        let info = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let line = info.lines().find_map(|l| l.strip_prefix(figure)?.strip_prefix(':'));
-        line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok()).map_or(0, |kb| kb * 1024)
     }
 
     struct Request {
@@ -191,16 +184,11 @@ mod imp {
         let mut gpu = ojas_cuda::CudaGpu::new(0)?;
         let ltx = LtxGpu::new(&mut gpu)?;
         let mut log = |l: String| eprintln!("{l}");
-        // The encoder's weights take 15 GB of host memory and the rest of the server about 8.
-        // The blocks moved off the device to decode are held there too: a transformer file
-        // larger than 16 GB leaves that much more of itself, which swap may cover.
-        let extra = std::fs::metadata(&files.transformer).map_or(0, |m| m.len().saturating_sub(16_000_000_000));
-        let available = memory("MemAvailable");
-        let keep_text = available > 24 << 30 && available + memory("SwapFree") > (24 << 30) + extra;
-        if !keep_text {
-            log("not enough free memory to hold the text encoder: it is read from disk for each new prompt".into());
-        }
-        let mut session = ltx.load_session(&files.refs(), keep_text, &mut log)?;
+        let mut session = ltx.load_session(&files.refs(), &mut log)?;
+        // last, so it is what the file cache holds on to
+        let clock = std::time::Instant::now();
+        ltx.warm_text(&session)?;
+        log(format!("text encoder read: {:.1} s", clock.elapsed().as_secs_f64()));
         eprintln!("ojas video-serve: http://{host}:{port}  ({})", auth.describe());
 
         let mut served = 0u64;
@@ -230,7 +218,7 @@ mod imp {
             match (req.method.as_str(), req.path.as_str()) {
                 // the page and the health check say nothing about any clip
                 ("GET", "/") => send(&mut stream, "200 OK", "text/html; charset=utf-8", include_bytes!("video.html")),
-                ("GET", "/v1/health") => send_json(&mut stream, "200 OK", &json!({"ok": true, "served": served, "text_encoder_held": keep_text})),
+                ("GET", "/v1/health") => send_json(&mut stream, "200 OK", &json!({"ok": true, "served": served})),
                 ("POST", route @ ("/v1/videos" | "/v1/prompts")) => {
                     let prompt_only = route == "/v1/prompts";
                     if let Err(why) = auth.check(peer, req.bearer.as_deref()) {

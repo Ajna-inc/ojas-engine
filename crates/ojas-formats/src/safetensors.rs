@@ -265,6 +265,13 @@ impl SafeIndex {
         Ok(out)
     }
 
+    /// Where a tensor's bytes are: its file, and their range in it.
+    pub fn span(&self, name: &str) -> Result<(PathBuf, std::ops::Range<usize>)> {
+        let t = self.tensors.get(name).ok_or_else(|| anyhow!("{name} not found"))?;
+        let base = *self.shard_base.get(&t.shard).ok_or_else(|| anyhow!("{name}: shard {} not indexed", t.shard))? as usize;
+        Ok((self.dir.join(&t.shard), base + t.begin..base + t.end))
+    }
+
     /// Checkpoint directory.
     pub fn dir(&self) -> &Path { &self.dir }
 

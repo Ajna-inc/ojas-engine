@@ -9,6 +9,8 @@ license.workspace = true
 anyhow = "1"
 half = "2"
 libloading = "0.8"
+# The LTX text encoder reads its weights out of a mapping of the file.
+memmap2 = "0.9"
 sha2 = "0.10"
 ojas-core = { path = "../ojas-core" }
 # The qwen35 (surya-2) model runner: GGUF loading, and the CPU ViT's pure index helpers

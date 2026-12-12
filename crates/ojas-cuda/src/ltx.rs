@@ -3,6 +3,10 @@
 //! text encoder's bidirectional tensor-core flash kernel. `ojas_diffusion::ltx::block` is the
 //! CPU reference, operation for operation.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use anyhow::{ensure, Context, Result};
 use ojas_core::KernelRuntime;
 use ojas_diffusion::ltx::block::BlockIn;
@@ -84,6 +88,11 @@ pub struct LtxStep {
     v_context: CuBuf,
     a_context: CuBuf,
     ctx_rows: usize,
+    pe: Rc<Rotary>,
+}
+
+/// The rotary tables on the device, `(cos, sin)`.
+struct Rotary {
     v_pe: (CuBuf, CuBuf),
     a_pe: (CuBuf, CuBuf),
     v_cross_pe: (CuBuf, CuBuf),
@@ -110,6 +119,31 @@ const LARGE_M: usize = 1024;
 
 fn through_half(m: usize, k: usize) -> bool {
     m >= LARGE_M && k % 32 == 0
+}
+
+/// The projections into the block stack and out of it.
+pub struct Ends {
+    patchify: Dense,
+    audio_patchify: Dense,
+    proj_out: Dense,
+    audio_proj_out: Dense,
+    /// The last step's rotary tables, and the host's they were copied from.
+    rotary: RefCell<Option<(Arc<model::Positions>, Rc<Rotary>)>>,
+}
+
+impl Ends {
+    /// Free the device memory a run of steps over one grid keeps.
+    pub fn forget(&self) {
+        self.rotary.borrow_mut().take();
+    }
+}
+
+/// A float32 matrix `[n][k]` and its bias, multiplied exactly.
+struct Dense {
+    w: CuBuf,
+    bias: CuBuf,
+    n: usize,
+    k: usize,
 }
 
 impl<'a> LtxGpu<'a> {
@@ -290,33 +324,97 @@ impl<'a> LtxGpu<'a> {
         })
     }
 
-    /// One whole denoising step with every block resident on the device. The input and
-    /// output stages are small and run on the host.
-    pub fn denoise(&self, host: &model::Host, c: &LtxConfig, blocks: &[impl std::borrow::Borrow<LtxBlock>], x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
-        ensure!(blocks.len() == c.layers, "{} blocks loaded, the model has {}", blocks.len(), c.layers);
-        let p = model::prepare(host, c, x)?;
-        let b = p.block_in();
-        let (vt, at) = (p.vx.len() / c.video.width(), p.ax.len() / c.audio.width());
-        let (vx, ax) = (self.f32(&p.vx)?, self.f32(&p.ax)?);
-        let s = self.step(&b, c.video.width())?;
-        for blk in blocks {
-            self.forward(blk.borrow(), &vx, vt, &ax, at, &s, &b)?;
+    /// The four projections between the latents and the block stack.
+    pub fn load_ends(&self, g: &mut Gguf) -> Result<Ends> {
+        let mut load = |prefix: &str| -> Result<Dense> {
+            let name = format!("{prefix}.weight");
+            let dims = g.tensors.get(&name).map(|t| t.dims.clone()).with_context(|| format!("no tensor {name}"))?;
+            ensure!(dims.len() == 2 && dims.iter().all(|d| d % 4 == 0), "{name} is {dims:?}");
+            let (k, n) = (dims[0] as usize, dims[1] as usize);
+            let w = self.f32(&g.read_f32(&name)?)?;
+            let bname = format!("{prefix}.bias");
+            let bias = if g.tensors.contains_key(&bname) { g.read_f32(&bname)? } else { vec![0.0; n] };
+            Ok(Dense { w, bias: self.f32(&bias)?, n, k })
+        };
+        Ok(Ends { patchify: load("patchify_proj")?, audio_patchify: load("audio_patchify_proj")?, proj_out: load("proj_out")?, audio_proj_out: load("audio_proj_out")?, rotary: RefCell::new(None) })
+    }
+
+    fn dense(&self, x: &CuBuf, l: &Dense, rows: usize) -> Result<CuBuf> {
+        let y = self.alloc(rows * l.n)?;
+        let tiles = rows.div_ceil(4) * (l.n / 4);
+        self.k("dit_dense_f32", &[(x, 0), (&l.w, 0), (&l.bias, 0), (&y, 0)], &[rows as u32, l.k as u32, l.n as u32], [tiles.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
+        Ok(y)
+    }
+
+    /// The latents as the two streams entering block 0, with what the blocks read.
+    fn enter(&self, host: &model::Host, ends: &Ends, c: &LtxConfig, x: &StepIn) -> Result<(model::Prepared, CuBuf, CuBuf)> {
+        let p = model::condition(host, c, x)?;
+        let [frames, h, w] = x.video_shape;
+        let (vt, at) = (frames * h * w, x.audio_shape[1]);
+        let (vin, ain) = model::tokens(c, x)?;
+        let vx = self.dense(&self.f32(&vin)?, &ends.patchify, vt)?;
+        let ax = self.dense(&self.f32(&ain)?, &ends.audio_patchify, at)?;
+        if let Some(mark) = host.keyframe_mark() {
+            // the tokens that hold a single pixel frame (the first latent frame) are marked
+            let vd = c.video.width();
+            let total = h * w * vd;
+            self.k("add_rowbias_m", &[(&vx, 0), (&self.f32(mark)?, 0)], &[vd as u32, total as u32], [total.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
         }
-        let (vx, ax) = (self.download(&vx, p.vx.len())?, self.download(&ax, p.ax.len())?);
-        model::finish(host, c, x, &p, &vx, &ax)
+        Ok((p, vx, ax))
+    }
+
+    /// The streams leaving the last block as the velocity of both latents.
+    fn leave(&self, host: &model::Host, ends: &Ends, c: &LtxConfig, x: &StepIn, p: &model::Prepared, vx: &CuBuf, ax: &CuBuf) -> Result<(Vec<f32>, Vec<f32>)> {
+        let [frames, h, w] = x.video_shape;
+        let [video, audio] = host.head_modulations(p);
+        let head = |x: &CuBuf, (scale, shift): &(Vec<f32>, Vec<f32>), l: &Dense, rows: usize| -> Result<Vec<f32>> {
+            let d = l.k;
+            let normed = self.alloc(rows * d)?;
+            let tpf = rows / (scale.len() / d);
+            self.k("dit_norm_adaln", &[(x, 0), (&self.f32(scale)?, 0), (&self.f32(shift)?, 0), (&normed, 0)], &[d as u32, tpf as u32, 1e-6f32.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+            self.download(&self.dense(&normed, l, rows)?, rows * l.n)
+        };
+        let v = head(vx, &video, &ends.proj_out, frames * h * w)?;
+        let a = head(ax, &audio, &ends.audio_proj_out, x.audio_shape[1])?;
+        Ok(model::latents(c, x, &v, &a))
+    }
+
+    /// One denoising step through `blocks`: the velocity of both latents. The streams stay on
+    /// the device from the latents' projection in to the velocity's projection out.
+    pub fn denoise(&self, host: &model::Host, ends: &Ends, c: &LtxConfig, blocks: &[impl std::borrow::Borrow<LtxBlock>], x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
+        ensure!(blocks.len() == c.layers, "{} blocks loaded, the model has {}", blocks.len(), c.layers);
+        let (p, vx, ax) = self.enter(host, ends, c, x)?;
+        let b = p.block_in();
+        let [frames, h, w] = x.video_shape;
+        let grid = p.positions();
+        let held = ends.rotary.borrow().as_ref().filter(|(of, _)| Arc::ptr_eq(of, grid)).map(|(_, pe)| pe.clone());
+        let pe = match held {
+            Some(pe) => pe,
+            None => {
+                ends.forget();
+                let pe = Rc::new(self.rotary(&b)?);
+                *ends.rotary.borrow_mut() = Some((grid.clone(), pe.clone()));
+                pe
+            }
+        };
+        let s = self.step_over(&b, c.video.width(), pe)?;
+        for blk in blocks {
+            self.forward(blk.borrow(), &vx, frames * h * w, &ax, x.audio_shape[1], &s, &b)?;
+        }
+        self.leave(host, ends, c, x, &p, &vx, &ax)
     }
 
     pub fn step(&self, b: &BlockIn, vd: usize) -> Result<LtxStep> {
+        self.step_over(b, vd, Rc::new(self.rotary(b)?))
+    }
+
+    fn rotary(&self, b: &BlockIn) -> Result<Rotary> {
         let pe = |t: &RopeTable| -> Result<(CuBuf, CuBuf)> { Ok((self.f32(&t.cos)?, self.f32(&t.sin)?)) };
-        Ok(LtxStep {
-            v_context: self.f32(b.v_context)?,
-            a_context: self.f32(b.a_context)?,
-            ctx_rows: b.v_context.len() / vd,
-            v_pe: pe(b.v_pe)?,
-            a_pe: pe(b.a_pe)?,
-            v_cross_pe: pe(b.v_cross_pe)?,
-            a_cross_pe: pe(b.a_cross_pe)?,
-        })
+        Ok(Rotary { v_pe: pe(b.v_pe)?, a_pe: pe(b.a_pe)?, v_cross_pe: pe(b.v_cross_pe)?, a_cross_pe: pe(b.a_cross_pe)? })
+    }
+
+    fn step_over(&self, b: &BlockIn, vd: usize, pe: Rc<Rotary>) -> Result<LtxStep> {
+        Ok(LtxStep { v_context: self.f32(b.v_context)?, a_context: self.f32(b.a_context)?, ctx_rows: b.v_context.len() / vd, pe })
     }
 
     /// Wait for the queued kernels.
@@ -438,12 +536,12 @@ impl<'a> LtxGpu<'a> {
         let a = |i| ada(&blk.audio_scale_shift, b.a_timestep, af, 9, ad, i);
 
         let n = self.rms_adaln(vx, &v(1), &v(0), vd, v_rows, vt, e)?;
-        let o = self.attention(&blk.attn1, &n, v_rows, &n, v_rows, Some(&s.v_pe), Some(&s.v_pe), qe)?;
+        let o = self.attention(&blk.attn1, &n, v_rows, &n, v_rows, Some(&s.pe.v_pe), Some(&s.pe.v_pe), qe)?;
         self.addcmul(vx, &o, &v(2), vd, v_rows, vt)?;
         self.text_ca(blk, &blk.attn2, vx, v_rows, &s.v_context, s.ctx_rows, &blk.scale_shift, &blk.prompt_scale_shift, b.v_timestep, b.v_prompt_timestep, vd, vf)?;
 
         let n = self.rms_adaln(ax, &a(1), &a(0), ad, a_rows, at, e)?;
-        let o = self.attention(&blk.audio_attn1, &n, a_rows, &n, a_rows, Some(&s.a_pe), Some(&s.a_pe), qe)?;
+        let o = self.attention(&blk.audio_attn1, &n, a_rows, &n, a_rows, Some(&s.pe.a_pe), Some(&s.pe.a_pe), qe)?;
         self.addcmul(ax, &o, &a(2), ad, a_rows, at)?;
         self.text_ca(blk, &blk.audio_attn2, ax, a_rows, &s.a_context, s.ctx_rows, &blk.audio_scale_shift, &blk.audio_prompt_scale_shift, b.a_timestep, b.a_prompt_timestep, ad, af)?;
 
@@ -454,11 +552,11 @@ impl<'a> LtxGpu<'a> {
         let ca_v = |i| ada(&blk.ca_video, b.v_cross_scale_shift, vf, 4, vd, i);
         let vs = self.rms_adaln(vx, &ca_v(0), &ca_v(1), vd, v_rows, vt, e)?;
         let as_ = self.modulate(&ax_norm, &ca_a(0), &ca_a(1), ad, a_rows, at)?;
-        let o = self.attention(&blk.a2v, &vs, v_rows, &as_, a_rows, Some(&s.v_cross_pe), Some(&s.a_cross_pe), qe)?;
+        let o = self.attention(&blk.a2v, &vs, v_rows, &as_, a_rows, Some(&s.pe.v_cross_pe), Some(&s.pe.a_cross_pe), qe)?;
         self.addcmul(vx, &o, &ada(&blk.ca_video[4 * vd..], b.v_cross_gate, vf, 1, vd, 0), vd, v_rows, vt)?;
         let as_ = self.modulate(&ax_norm, &ca_a(2), &ca_a(3), ad, a_rows, at)?;
         let vs = self.rms_adaln(vx, &ca_v(2), &ca_v(3), vd, v_rows, vt, e)?;
-        let o = self.attention(&blk.v2a, &as_, a_rows, &vs, v_rows, Some(&s.a_cross_pe), Some(&s.v_cross_pe), qe)?;
+        let o = self.attention(&blk.v2a, &as_, a_rows, &vs, v_rows, Some(&s.pe.a_cross_pe), Some(&s.pe.v_cross_pe), qe)?;
         self.addcmul(ax, &o, &ada(&blk.ca_audio[4 * ad..], b.a_cross_gate, af, 1, ad, 0), ad, a_rows, at)?;
 
         let n = self.rms_adaln(vx, &v(4), &v(3), vd, v_rows, vt, e)?;
@@ -546,6 +644,7 @@ mod tests {
         let blocks: Vec<LtxBlock> = (0..c.layers).map(|i| ltx.load_block(&mut g, i, &c).unwrap()).collect();
         eprintln!("loaded {} blocks in {:.0?}", blocks.len(), t.elapsed());
         let host = model::Host::load(&mut g, &c).unwrap();
+        let ends = ltx.load_ends(&mut g).unwrap();
         for tag in ["dit0", "dit1"].into_iter().filter(|t| std::path::Path::new(&format!("{dir}/{t}.in.safetensors")).exists()) {
             let i = SafeTensors::open(&format!("{dir}/{tag}.in.safetensors")).unwrap();
             let o = SafeTensors::open(&format!("{dir}/{tag}.out.safetensors")).unwrap();
@@ -565,7 +664,7 @@ mod tests {
             let mut secs = vec![];
             for _ in 0..2 {
                 let t = std::time::Instant::now();
-                out = Some(ltx.denoise(&host, &c, &blocks, &x).unwrap());
+                out = Some(ltx.denoise(&host, &ends, &c, &blocks, &x).unwrap());
                 secs.push(t.elapsed().as_secs_f64());
             }
             let (v, a) = out.unwrap();

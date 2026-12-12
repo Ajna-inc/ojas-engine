@@ -23,6 +23,68 @@ extern "C" __global__ void dit_rms_adaln(const float* x, const float* scale,
     for (int i = lid; i < d; i += ts) outr[i] = xr[i] * inv * (1.0f + sc[i]) + sh[i];
 }
 
+// out = layernorm(x) * (1 + scale[f]) + shift[f], no weights; one block per row.
+extern "C" __global__ void dit_norm_adaln(const float* x, const float* scale,
+    const float* shift, float* out, int d, int tpf, float eps) {
+    int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
+    __shared__ float part[32];
+    const float* xr = x + (long long)m * d;
+    float* outr = out + (long long)m * d;
+    auto over_row = [&](float s) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+        if (lane == 0) part[sg] = s;
+        __syncthreads();
+        float tot = 0.0f;
+        for (int j = 0; j < (ts >> 5); j++) tot += part[j];
+        __syncthreads();
+        return tot / (float)d;
+    };
+    float s = 0.0f;
+    for (int i = lid; i < d; i += ts) s += xr[i];
+    const float mean = over_row(s);
+    s = 0.0f;
+    for (int i = lid; i < d; i += ts) { float v = xr[i] - mean; s += v * v; }
+    const float inv = rsqrtf(over_row(s) + eps);
+    const float* sc = scale + (long long)(m / tpf) * d;
+    const float* sh = shift + (long long)(m / tpf) * d;
+    for (int i = lid; i < d; i += ts) outr[i] = (xr[i] - mean) * inv * (1.0f + sc[i]) + sh[i];
+}
+
+// y[m, n] = x[m, k] . w[n, k]^T + bias, all in float32, for the small projections into and out
+// of the block stack. k and n are multiples of 4; a thread makes a 4x4 tile of y.
+extern "C" __global__ void dit_dense_f32(const float* x, const float* w, const float* bias,
+    float* y, unsigned m, unsigned k, unsigned n) {
+    unsigned t = blockIdx.x * blockDim.x + threadIdx.x, cols = n / 4;
+    unsigned row = t / cols * 4, col = t % cols * 4;
+    if (row >= m) return;
+    float acc[4][4] = {};
+    const float4* xr[4];
+    const float4* wr[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        xr[i] = reinterpret_cast<const float4*>(x + (size_t)min(row + i, m - 1) * k);
+        wr[i] = reinterpret_cast<const float4*>(w + (size_t)(col + i) * k);
+    }
+    for (unsigned p = 0; p < k / 4; p++) {
+        float4 a[4], b[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) { a[i] = xr[i][p]; b[i] = wr[i][p]; }
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++)
+                acc[i][j] += a[i].x * b[j].x + a[i].y * b[j].y + a[i].z * b[j].z + a[i].w * b[j].w;
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if (row + i >= m) break;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) y[(size_t)(row + i) * n + col + j] = acc[i][j] + bias[col + j];
+    }
+}
+
 // out = x * (1 + scale[f]) + shift[f]
 extern "C" __global__ void dit_modulate(const float* x, const float* scale,
     const float* shift, float* out, unsigned d, unsigned tpf, unsigned total) {
@@ -299,4 +361,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_dense_f32", "dit_norm_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];

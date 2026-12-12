@@ -2,6 +2,8 @@
 //! and the output heads. Blocks are loaded one at a time, so memory stays at one block's
 //! dequantised weights; a reference, not a way to generate video.
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::{ensure, Result};
 use ojas_formats::gguf::Gguf;
 
@@ -134,11 +136,16 @@ pub struct Prepared {
     a_cross_ss: Vec<f32>,
     v_gate: Vec<f32>,
     a_gate: Vec<f32>,
-    pe: Positions,
+    pe: Arc<Positions>,
     v_frames: usize,
 }
 
 impl Prepared {
+    /// The rotary tables, shared by every step over the same grid.
+    pub fn positions(&self) -> &Arc<Positions> {
+        &self.pe
+    }
+
     pub fn block_in(&self) -> BlockIn<'_> {
         BlockIn {
             v_context: &self.v_context,
@@ -187,9 +194,24 @@ pub struct Host {
     audio_table: Vec<f32>,
     proj_out: Lin,
     audio_proj_out: Lin,
+    /// The rotary tables of the last grid: every step of a stage has the same.
+    positions: Mutex<Option<(Grid, Arc<Positions>)>>,
 }
 
+/// Frames, height, width, audio tokens and the frame rate's bits.
+type Grid = (usize, usize, usize, usize, u32);
+
 impl Host {
+    /// The first-frame mark the video stream gets after patchify, if the model has one.
+    pub fn keyframe_mark(&self) -> Option<&[f32]> {
+        self.keyframe_mark.as_deref()
+    }
+
+    /// The output heads' modulation, video then audio, as `(scale, shift)`.
+    pub fn head_modulations(&self, p: &Prepared) -> [(Vec<f32>, Vec<f32>); 2] {
+        [head_modulation(&self.table, &p.v_emb, p.v_emb.len() / p.v_frames), head_modulation(&self.audio_table, &p.a_emb, p.a_emb.len())]
+    }
+
     pub fn load(g: &mut Gguf, c: &LtxConfig) -> Result<Self> {
         let mut ada = |g: &mut Gguf, n: &str| AdaSingle::load(g, n);
         Ok(Host {
@@ -210,12 +232,14 @@ impl Host {
             audio_table: g.read_f32("audio_scale_shift_table")?,
             proj_out: Lin::load(g, "proj_out")?,
             audio_proj_out: Lin::load(g, "audio_proj_out")?,
+            positions: Mutex::new(None),
         })
     }
 }
 
-pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
-    let (vd, ad) = (c.video.width(), c.audio.width());
+/// The latents as the patchify projections read them: `[tokens][channels]` video and
+/// `[tokens][channels * bins]` audio.
+pub fn tokens(c: &LtxConfig, x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
     let [frames, h, w] = x.video_shape;
     let [ach, atok, bins] = x.audio_shape;
     let ch = c.in_channels;
@@ -239,58 +263,14 @@ pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
             }
         }
     }
-    let mut vx = host.patchify.apply(&vin);
-    let mut ax = host.audio_patchify.apply(&ain);
-    if let Some(mark) = &host.keyframe_mark {
-        // the tokens that hold a single pixel frame (the first latent frame) are marked
-        for row in vx.chunks_exact_mut(vd).take(h * w) {
-            row.iter_mut().zip(mark).for_each(|(a, b)| *a += b);
-        }
-    }
-
-    ensure!((0.0..=1.0).contains(&x.first_frame), "first_frame is not in 0..=1");
-    let ts = x.sigma * c.timestep_scale;
-    let av = c.av_ca_timestep_scale / c.timestep_scale;
-    // One video timestep for the whole grid, or one per latent frame when the first differs.
-    let v_ts: Vec<f32> = if x.first_frame == 1.0 { vec![ts] } else { (0..frames).map(|f| if f == 0 { ts * x.first_frame } else { ts }).collect() };
-    let v_frames = v_ts.len();
-    let ts_max = v_ts.iter().copied().fold(0.0f32, f32::max);
-    let per_frame = |a: &AdaSingle| -> (Vec<f32>, Vec<f32>) {
-        let (mut m, mut e) = (Vec::new(), Vec::new());
-        for &t in &v_ts {
-            let (mm, ee) = a.forward(t);
-            m.extend(mm);
-            e.extend(ee);
-        }
-        (m, e)
-    };
-    let (v_mod, v_emb) = per_frame(&host.ada[0]);
-    let (a_mod, a_emb) = host.ada[1].forward(ts);
-    let (v_prompt, _) = host.ada[2].forward(ts_max);
-    let (a_prompt, _) = host.ada[3].forward(ts);
-    let (a_cross_ss, _) = host.ada[4].forward(ts);
-    let (v_cross_ss, _) = per_frame(&host.ada[5]);
-    let v_gate = host.ada[6].forward(ts * av).0.repeat(v_frames);
-    let (a_gate, _) = host.ada[7].forward(ts_max * av);
-
-    let pe = positions(c, frames, h, w, atok, x.fps)?;
-    let width = vd + ad;
-    ensure!(x.context.len() % width == 0, "context is not {width} wide");
-    let v_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[..vd].iter().copied()).collect();
-    let a_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[vd..].iter().copied()).collect();
-
-    Ok(Prepared { vx, ax, v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe, v_frames })
+    Ok((vin, ain))
 }
 
-/// The output heads: the streams leaving the last block to channel-major velocity latents.
-pub fn finish(host: &Host, c: &LtxConfig, x: &StepIn, p: &Prepared, vx: &[f32], ax: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
-    let (vd, ad) = (c.video.width(), c.audio.width());
+/// The inverse of [`tokens`], from the output projections' rows to channel-major latents.
+pub fn latents(c: &LtxConfig, x: &StepIn, vout: &[f32], aout: &[f32]) -> (Vec<f32>, Vec<f32>) {
     let [frames, h, w] = x.video_shape;
     let [ach, atok, bins] = x.audio_shape;
     let (ch, vtok, afeat) = (c.in_channels, frames * h * w, ach * bins);
-    let vout = head(vx, vd, &host.table, &p.v_emb, &host.proj_out);
-    let aout = head(ax, ad, &host.audio_table, &p.a_emb, &host.audio_proj_out);
-    // back to channel-major
     let mut v = vec![0.0; vtok * ch];
     for t in 0..vtok {
         for k in 0..ch {
@@ -305,7 +285,102 @@ pub fn finish(host: &Host, c: &LtxConfig, x: &StepIn, p: &Prepared, vx: &[f32], 
             }
         }
     }
-    Ok((v, a))
+    (v, a)
+}
+
+/// What the blocks read for a step, and both streams as they enter block 0.
+pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
+    let mut p = condition(host, c, x)?;
+    let (vin, ain) = tokens(c, x)?;
+    p.vx = host.patchify.apply(&vin);
+    p.ax = host.audio_patchify.apply(&ain);
+    if let Some(mark) = &host.keyframe_mark {
+        // the tokens that hold a single pixel frame (the first latent frame) are marked
+        let [_, h, w] = x.video_shape;
+        for row in p.vx.chunks_exact_mut(c.video.width()).take(h * w) {
+            row.iter_mut().zip(mark).for_each(|(a, b)| *a += b);
+        }
+    }
+    Ok(p)
+}
+
+/// [`prepare`] without the streams, for a caller that projects the latents itself.
+pub fn condition(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
+    let (vd, ad) = (c.video.width(), c.audio.width());
+    let [frames, h, w] = x.video_shape;
+    let atok = x.audio_shape[1];
+
+    ensure!((0.0..=1.0).contains(&x.first_frame), "first_frame is not in 0..=1");
+    let ts = x.sigma * c.timestep_scale;
+    let av = c.av_ca_timestep_scale / c.timestep_scale;
+    // One video timestep for the whole grid, or one per latent frame when the first differs.
+    let v_ts: Vec<f32> = if x.first_frame == 1.0 { vec![ts] } else { (0..frames).map(|f| if f == 0 { ts * x.first_frame } else { ts }).collect() };
+    let v_frames = v_ts.len();
+    let ts_max = v_ts.iter().copied().fold(0.0f32, f32::max);
+    // the frames after the first share a timestep: each distinct one goes through once
+    let per_frame = |a: &AdaSingle| -> (Vec<f32>, Vec<f32>) {
+        let (mut m, mut e) = (Vec::new(), Vec::new());
+        let mut last: Option<(f32, (Vec<f32>, Vec<f32>))> = None;
+        for &t in &v_ts {
+            if last.as_ref().is_none_or(|(at, _)| *at != t) {
+                last = Some((t, a.forward(t)));
+            }
+            let (_, (mm, ee)) = last.as_ref().expect("just made");
+            m.extend_from_slice(mm);
+            e.extend_from_slice(ee);
+        }
+        (m, e)
+    };
+    // eight small networks that share nothing, one product at a time each: a thread apiece
+    let [video, audio, prompt, audio_prompt, audio_cross, video_cross, to_video, to_audio] = &host.ada;
+    let ((v_mod, v_emb), (a_mod, a_emb), v_prompt, a_prompt, a_cross_ss, v_cross_ss, v_gate, a_gate) = std::thread::scope(|s| {
+        let video = s.spawn(|| per_frame(video));
+        let audio = s.spawn(|| audio.forward(ts));
+        let prompt = s.spawn(|| prompt.forward(ts_max).0);
+        let audio_prompt = s.spawn(|| audio_prompt.forward(ts).0);
+        let audio_cross = s.spawn(|| audio_cross.forward(ts).0);
+        let video_cross = s.spawn(|| per_frame(video_cross).0);
+        let to_video = s.spawn(|| to_video.forward(ts * av).0.repeat(v_frames));
+        let to_audio = s.spawn(|| to_audio.forward(ts_max * av).0);
+        fn of<T>(t: std::thread::ScopedJoinHandle<'_, T>) -> T {
+            t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        }
+        (of(video), of(audio), of(prompt), of(audio_prompt), of(audio_cross), of(video_cross), of(to_video), of(to_audio))
+    });
+
+    let grid = (frames, h, w, atok, x.fps.to_bits());
+    let pe = {
+        let mut held = host.positions.lock().map_err(|_| anyhow::anyhow!("the positions cache is poisoned"))?;
+        match &*held {
+            Some((of, pe)) if *of == grid => pe.clone(),
+            _ => {
+                let pe = Arc::new(positions(c, frames, h, w, atok, x.fps)?);
+                *held = Some((grid, pe.clone()));
+                pe
+            }
+        }
+    };
+    let width = vd + ad;
+    ensure!(x.context.len() % width == 0, "context is not {width} wide");
+    let v_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[..vd].iter().copied()).collect();
+    let a_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[vd..].iter().copied()).collect();
+
+    Ok(Prepared { vx: Vec::new(), ax: Vec::new(), v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe, v_frames })
+}
+
+/// The output heads: the streams leaving the last block to channel-major velocity latents.
+pub fn finish(host: &Host, c: &LtxConfig, x: &StepIn, p: &Prepared, vx: &[f32], ax: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+    let (vd, ad) = (c.video.width(), c.audio.width());
+    let vout = head(vx, vd, &host.table, &p.v_emb, &host.proj_out);
+    let aout = head(ax, ad, &host.audio_table, &p.a_emb, &host.audio_proj_out);
+    Ok(latents(c, x, &vout, &aout))
+}
+
+/// The output heads' modulation, `[rows][d]` scales and shifts with one row per row of
+/// `embedded`: the video's holds one per latent frame when the first frame differs.
+pub fn head_modulation(table: &[f32], embedded: &[f32], d: usize) -> (Vec<f32>, Vec<f32>) {
+    let row = |at: usize| embedded.chunks_exact(d).flat_map(move |e| e.iter().zip(&table[at..at + d]).map(|(e, t)| t + e)).collect();
+    (row(d), row(0))
 }
 
 #[cfg(test)]

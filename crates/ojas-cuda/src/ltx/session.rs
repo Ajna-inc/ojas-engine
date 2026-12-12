@@ -5,7 +5,6 @@
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::ltx::model;
 use ojas_diffusion::ltx::LtxConfig;
-use ojas_formats::gguf::Gguf;
 
 use super::connector::Connectors;
 use super::text::TextEncoder;
@@ -93,6 +92,7 @@ impl<T: Weights> Movable<T> {
 pub struct Session {
     pub(crate) config: LtxConfig,
     pub(crate) host: model::Host,
+    pub(crate) ends: super::Ends,
     pub(crate) blocks: Vec<Movable<LtxBlock>>,
     connectors: Movable<Connectors>,
     pub(crate) upscaler: Upscaler,
@@ -155,9 +155,8 @@ impl LtxGpu<'_> {
         Ok(moved)
     }
 
-    /// Load every model. `keep_text` holds the text encoder's weights in host memory (about
-    /// 15 GB) instead of reading them from disk for every new prompt.
-    pub fn load_session(&self, files: &LtxFiles, keep_text: bool, log: &mut dyn FnMut(String)) -> Result<Session> {
+    /// Load every model; the text encoder is only opened, and read as a prompt needs it.
+    pub fn load_session(&self, files: &LtxFiles, log: &mut dyn FnMut(String)) -> Result<Session> {
         let clock = std::time::Instant::now();
         let mut lap = |log: &mut dyn FnMut(String), what: &str| log(format!("{what}: {:.1} s", clock.elapsed().as_secs_f64()));
         let mut g = LtxConfig::open_weights(files.transformer).with_context(|| format!("opening {}", files.transformer))?;
@@ -165,6 +164,7 @@ impl LtxGpu<'_> {
         let mut connectors = Movable::new(self.load_connectors(&mut g, &config)?);
         self.park(&mut connectors)?;
         let host = model::Host::load(&mut g, &config)?;
+        let ends = self.load_ends(&mut g)?;
         let blocks = (0..config.layers).map(|i| Ok(Movable::new(self.load_block(&mut g, i, &config)?))).collect::<Result<_>>()?;
         lap(log, "transformer loaded");
         let upscaler = self.load_upscaler(files.upscaler)?;
@@ -172,9 +172,13 @@ impl LtxGpu<'_> {
         let video = self.load_video_decoder(files.video_vae)?;
         let encoder = self.load_video_encoder(files.video_vae)?;
         lap(log, "autoencoders and upscaler loaded");
-        let text = TextEncoder::open(files.text_encoder, keep_text)?;
-        lap(log, if keep_text { "text encoder loaded" } else { "text encoder opened" });
-        Ok(Session { config, host, blocks, connectors, upscaler, audio, video, encoder, text, enhancer: files.enhancer.map(str::to_string), contexts: Vec::new() })
+        let text = TextEncoder::open(files.text_encoder)?;
+        Ok(Session { config, host, ends, blocks, connectors, upscaler, audio, video, encoder, text, enhancer: files.enhancer.map(str::to_string), contexts: Vec::new() })
+    }
+
+    /// Read the text encoder's file once, so the first prompt finds it in the file cache.
+    pub fn warm_text(&self, s: &Session) -> Result<()> {
+        s.text.warm()
     }
 
     /// The transformer's context for the text encoder's `[tokens][6144]`.

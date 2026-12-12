@@ -43,8 +43,16 @@ pub const BODY: &str = r#"
 #define GF_SROW 40
 #define GF_GROUP 8
 
-extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, const __half* w,
-    float* y, int K, int N, int accum, int M) {
+// what a column becomes on the way out: as it is, plus its bias, or `silu(it) * up` written
+// as f16 (`up`, f32 and shaped like the output, comes in `bias`'s place)
+#define GF_PLAIN 0
+#define GF_BIAS 1
+#define GF_GATE 2
+// HALF_X: `x` is f16 already, K a multiple of 8; the tile is then the same bytes as when an
+// f32 x is rounded on its way in
+template <int MODE, bool HALF_X = false>
+__device__ __forceinline__ void gf_mm(const float* x, const __half* w, float* y, const float* bias,
+    int K, int N, int accum, int M) {
     __shared__ __align__(16) __half sA[2][GF_BM * GF_SROW];
     __shared__ __align__(16) __half sB[2][GF_BN * GF_SROW];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, R = lane >> 2, Q = lane & 3;
@@ -71,11 +79,17 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
 
     // x tile: 128 rows x 32 k = 1024 float4, 4 per thread; thread -> (row idx>>3, k4 idx&7)
     float4 xa[4];
+    uint2 xh[4];
     auto load_x = [&](int k0) {
         #pragma unroll
         for (int i = 0; i < 4; i++) {
             int idx = tid + i * 256, r = idx >> 3, k = k0 + (idx & 7) * 4, m = m0 + r;
             float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (HALF_X) {
+                xh[i] = make_uint2(0u, 0u);
+                if (m < M && k < K) xh[i] = *(const uint2*)((const __half*)x + (long long)m * K + k);
+                continue;
+            }
             if (m < M) {
                 const float* p = x + (long long)m * K + k;
                 if (vec) {
@@ -94,6 +108,10 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
         #pragma unroll
         for (int i = 0; i < 4; i++) {
             int idx = tid + i * 256, r = idx >> 3, c = (idx & 7) * 4;
+            if (HALF_X) {
+                *(uint2*)(&sA[st][r * GF_SROW + c]) = xh[i];
+                continue;
+            }
             __half2 lo = __floats2half2_rn(xa[i].x, xa[i].y);
             __half2 hi = __floats2half2_rn(xa[i].z, xa[i].w);
             uint2 u;
@@ -174,10 +192,26 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
             int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
             if (m >= M) continue;
             float* yr = y + (long long)m * N;
+            if (MODE == GF_GATE) {
+                const float* up = bias + (long long)m * N;
+                __half* to = (__half*)y + (long long)m * N;
+                #pragma unroll
+                for (int ni = 0; ni < 8; ni++) {
+                    int n = n0 + wn * 64 + ni * 8 + 2 * Q;
+                    float v0 = acc[mi][ni][hh * 2], v1 = acc[mi][ni][hh * 2 + 1];
+                    if (n < N)     to[n] = __float2half(v0 / (1.0f + expf(-v0)) * up[n]);
+                    if (n + 1 < N) to[n + 1] = __float2half(v1 / (1.0f + expf(-v1)) * up[n + 1]);
+                }
+                continue;
+            }
             #pragma unroll
             for (int ni = 0; ni < 8; ni++) {
                 int n = n0 + wn * 64 + ni * 8 + 2 * Q;
                 float v0 = acc[mi][ni][hh * 2], v1 = acc[mi][ni][hh * 2 + 1];
+                if (MODE == GF_BIAS) {
+                    if (n < N) v0 += bias[n];
+                    if (n + 1 < N) v1 += bias[n + 1];
+                }
                 if (pair && n + 1 < N) {
                     float2* p = (float2*)(yr + n);
                     if (accum) { float2 o = *p; v0 += o.x; v1 += o.y; }
@@ -188,6 +222,25 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
                 }
             }
         }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, const __half* w,
+    float* y, int K, int N, int accum, int M) {
+    gf_mm<GF_PLAIN>(x, w, y, nullptr, K, N, accum, M);
+}
+// the three of them over an f16 x
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16_h(const __half* x, const __half* w,
+    float* y, int K, int N, int accum, int M) {
+    gf_mm<GF_PLAIN, true>((const float*)x, w, y, nullptr, K, N, accum, M);
+}
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16_h_bias(const __half* x, const __half* w,
+    float* y, const float* bias, int K, int N, int accum, int M) {
+    gf_mm<GF_BIAS, true>((const float*)x, w, y, bias, K, N, accum, M);
+}
+// out = silu(x · Wᵀ) * up in f16, the second half of a gated feed-forward; accum is unused
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16_h_gate(const __half* x, const __half* w,
+    __half* out, const float* up, int K, int N, int accum, int M) {
+    gf_mm<GF_GATE, true>((const float*)x, w, (float*)out, up, K, N, accum, M);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -374,4 +427,4 @@ extern "C" __global__ void __launch_bounds__(256) gemv_m_f16(const float* x, con
 }
 "#;
 
-pub const NAMES: &[&str] = &["gemm_mm_f16", "gemv_f16", "gemv_m_f16"];
+pub const NAMES: &[&str] = &["gemm_mm_f16", "gemm_mm_f16_h", "gemm_mm_f16_h_bias", "gemm_mm_f16_h_gate", "gemv_f16", "gemv_m_f16"];

@@ -108,3 +108,65 @@ fn int8_matmul_is_the_host_product() {
         assert!(most > 0.0 && most.is_finite() && worst <= most * 2e-3, "{m}x{k}x{n}");
     }
 }
+
+/// A second-stage step's shapes (1280x704, 121 frames), filled with a sawtooth.
+fn full_size(c: &ojas_diffusion::ltx::LtxConfig) -> [Vec<f32>; 3] {
+    let wave = |n: usize| -> Vec<f32> { (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect() };
+    [wave(128 * 16 * 22 * 40), wave(8 * 126 * 16), wave(1024 * (c.video.width() + c.audio.width()))]
+}
+
+/// The stages around the blocks on the device against the host's, then what one block costs,
+/// at a clip's second-stage size. `OJAS_LTX_GGUF` is the transformer; `OJAS_CUDA_PROFILE=1`
+/// names the block's kernels.
+#[test]
+#[ignore]
+fn ends_match_the_host_and_a_block_is_timed() {
+    use ojas_diffusion::ltx::model::{self, StepIn};
+    use ojas_diffusion::ltx::LtxConfig;
+    let Ok(path) = std::env::var("OJAS_LTX_GGUF") else { return };
+    let mut gpu = CudaGpu::new(0).unwrap();
+    let ltx = LtxGpu::new(&mut gpu).unwrap();
+    let mut g = LtxConfig::open_weights(&path).unwrap();
+    let c = LtxConfig::from_gguf(&g).unwrap();
+    let host = model::Host::load(&mut g, &c).unwrap();
+    let ends = ltx.load_ends(&mut g).unwrap();
+    let block = ltx.load_block(&mut g, 0, &c).unwrap();
+    let [video, audio, context] = full_size(&c);
+    let x = StepIn { video: &video, video_shape: [16, 22, 40], audio: &audio, audio_shape: [8, 126, 16], sigma: 0.9, context: &context, fps: 24.0, first_frame: 0.0 };
+    let apart = |a: &[f32], b: &[f32]| {
+        let (n, d) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(n, d), (a, b)| (n + f64::from(a - b).powi(2), d + f64::from(*b).powi(2)));
+        (n / d).sqrt()
+    };
+
+    let want = model::prepare(&host, &c, &x).unwrap();
+    // once first, so the timed calls do not compile kernels
+    let (p, vx, ax) = ltx.enter(&host, &ends, &c, &x).unwrap();
+    ltx.leave(&host, &ends, &c, &x, &p, &vx, &ax).unwrap();
+    let clock = std::time::Instant::now();
+    let (p, vx, ax) = ltx.enter(&host, &ends, &c, &x).unwrap();
+    ltx.sync().unwrap();
+    let entered = clock.elapsed();
+    let (v, a) = (ltx.download(&vx, want.vx.len()).unwrap(), ltx.download(&ax, want.ax.len()).unwrap());
+    let into = [apart(&v, &want.vx), apart(&a, &want.ax)];
+
+    let wanted = model::finish(&host, &c, &x, &want, &v, &a).unwrap();
+    let clock = std::time::Instant::now();
+    let got = ltx.leave(&host, &ends, &c, &x, &p, &vx, &ax).unwrap();
+    let left = clock.elapsed();
+    let out = [apart(&got.0, &wanted.0), apart(&got.1, &wanted.1)];
+    eprintln!("in: {entered:.1?}, rel-L2 {into:?}; out: {left:.1?}, rel-L2 {out:?}");
+    assert!(into.iter().chain(&out).all(|e| *e < 1e-5));
+
+    let b = p.block_in();
+    let step = ltx.step(&b, c.video.width()).unwrap();
+    ltx.forward(&block, &vx, 14080, &ax, 126, &step, &b).unwrap();
+    ltx.sync().unwrap();
+    ltx.profile.report(ltx.gpu, "first block");
+    let clock = std::time::Instant::now();
+    for _ in 0..8 {
+        ltx.forward(&block, &vx, 14080, &ax, 126, &step, &b).unwrap();
+    }
+    ltx.sync().unwrap();
+    eprintln!("{:.1?} a block", clock.elapsed() / 8);
+    ltx.profile.report(ltx.gpu, "eight blocks");
+}
