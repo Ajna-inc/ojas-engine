@@ -160,6 +160,39 @@ fn acc16_asked() -> bool {
     std::env::var("OJAS_GEMM_ACC16").is_ok_and(|v| v == "1")
 }
 
+/// `OJAS_GEMM_EXACT=1`: [`matmul_half`] keeps f32 sums, at about three quarters of the speed.
+fn exact_sums() -> bool {
+    std::env::var("OJAS_GEMM_EXACT").is_ok_and(|v| v == "1")
+}
+
+/// `y[m, n] = x[m, k] · w[n, k]ᵀ + bias`, `x` and `w` half, `y` and `bias` f32, on the 256 x 128 tile with half sums: a 1x1
+/// convolution over `m` pixels in a row is exactly this product, and that tile runs it at
+/// the tensor cores' half-sum rate. `k` is a multiple of 32.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_half(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
+    ensure!(k % 32 == 0, "a width of {k} is not a multiple of 32");
+    type Made = std::collections::HashMap<(usize, usize, bool), crate::CuPipeline>;
+    static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+    let variant = ConvVariant::Tn { fused: false };
+    let f = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let made = made.get_or_insert_with(Default::default);
+        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry((n, k, bias.is_some())) {
+            // everything but the row count compiled in (a row is a pixel of an image of one)
+            let v = [n, k, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
+            let names = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"];
+            let fixed: Vec<(&str, u32)> = names.into_iter().zip(v).collect();
+            let (source, entry) = tile_source(variant, 128, !exact_sums(), &fixed);
+            slot.insert(g.kept_pipeline(intern(format!("#define OJAS_TN_MATMUL 1\n{source}")), &entry)?);
+        }
+        made[&(n, k, bias.is_some())].clone()
+    };
+    let consts = [m, n, k, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
+    let bufs = [(x, 0), (w, 0), (y, 0), (w, 0), (w, 0), (w, 0), (bias.unwrap_or(w), 0)];
+    // no `submit`: that waits for the stream, and the caller has more to queue behind this
+    g.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(m, n, 256, 128), [256, 1, 1], gemm_shared(256, 128, 32, 3))
+}
+
 /// One copy of each distinct source, kept for the process: modules are cached by source.
 fn intern(source: String) -> &'static str {
     static SEEN: std::sync::Mutex<Option<std::collections::HashSet<&'static str>>> = std::sync::Mutex::new(None);

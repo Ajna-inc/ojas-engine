@@ -12,9 +12,11 @@ use ojas_diffusion::ltx::LtxConfig;
 use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
-use crate::qwen35::{blocks, bytes_f32, f32_bytes, gemm_rows, Lin, Repr};
+use crate::qwen35::{blocks, f32_bytes, gemm_rows, Lin, Repr};
 use crate::{CuBuf, CudaGpu};
 
+#[cfg(test)]
+mod bench;
 mod enhance;
 mod ops;
 mod upscaler;
@@ -103,6 +105,9 @@ fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize)
     out
 }
 
+/// Row counts from here on are multiplied through half (see [`LtxGpu::mm_half`]).
+const LARGE_M: usize = 1024;
+
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na"] {
@@ -138,6 +143,25 @@ impl<'a> LtxGpu<'a> {
         self.mm_at((x, 0), l, y, m)
     }
 
+    /// The product through half: the weights unpacked once, the rows converted once, then
+    /// the large tile. A block-quantised kernel unpacks its weights again for every 128
+    /// rows and tops out at under half the rate.
+    fn mm_half(&self, (x, at): (&CuBuf, u64), l: &Lin, bias: Option<&CuBuf>, y: &CuBuf, m: usize) -> Result<()> {
+        let (k, n) = (l.k, l.n);
+        let weights = self.gpu.alloc_uninit(k * n / 2)?;
+        let grid = [blocks(k * n / 32, 256), 1, 1];
+        let consts = [k as u32, n as u32];
+        match &l.w {
+            Repr::Q4L { w4, qa, qb } => self.k("unpack_q4l", &[(w4, 0), (&weights, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1])?,
+            Repr::Q5K(w) => self.k("unpack_q5k", &[(w, 0), (&weights, 0)], &consts, grid, [256, 1, 1])?,
+            Repr::Q6K(w) => self.k("unpack_q6k", &[(w, 0), (&weights, 0)], &consts, grid, [256, 1, 1])?,
+            _ => anyhow::bail!("these weights are not block-quantised"),
+        }
+        let rows = self.gpu.alloc_uninit(m * k / 2)?;
+        self.k("copy_f32_half", &[(x, at), (&rows, 0)], &[(m * k) as u32], [blocks(m * k, 256), 1, 1], [256, 1, 1])?;
+        self.profile.span(self.gpu, &format!("gemm_half {m}x{k}x{n}"), || crate::conv::matmul_half(self.gpu, &rows, &weights, y, bias, m, n, k))
+    }
+
     /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
     fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
@@ -145,7 +169,9 @@ impl<'a> LtxGpu<'a> {
         let (k, n) = (l.w.k as u32, l.w.n as u32);
         let grid = [blocks(l.w.n, 128), blocks(m, 128), 1];
         let consts = [k, n, 0, m as u32];
-        match &l.w.w {
+        if m >= LARGE_M && l.w.k % 32 == 0 && matches!(l.w.w, Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_)) {
+            return self.mm_half((x, at), &l.w, l.bias.as_ref(), y, m);
+        } else { match &l.w.w {
             Repr::Q4L { w4, qa, qb } => self.k("gemm_mm_q4l_wide", &[(x, at), (w4, 0), (y, 0), (qa, 0), (qb, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q6K(w) => self.k("gemm_mm_q6k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
@@ -155,7 +181,7 @@ impl<'a> LtxGpu<'a> {
                 bufs[0].1 += at;
                 self.k(name, &bufs, consts, grid, block)
             })?,
-        }
+        } }
         if let Some(b) = &l.bias {
             let t = m * l.w.n;
             self.k("add_rowbias_m", &[(y, 0), (b, 0)], &[l.w.n as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
@@ -245,9 +271,11 @@ impl<'a> LtxGpu<'a> {
     }
 
     pub fn download(&self, b: &CuBuf, len: usize) -> Result<Vec<f32>> {
-        let mut out = vec![0u8; len * 4];
-        self.gpu.read_bytes(b, 0, &mut out)?;
-        Ok(bytes_f32(&out))
+        let mut out = vec![0.0f32; len];
+        // SAFETY: any four bytes are an f32, and the view covers `out` exactly
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), len * 4) };
+        self.gpu.read_bytes(b, 0, bytes)?;
+        Ok(out)
     }
 
     fn rms_adaln(&self, x: &CuBuf, scale: &[f32], shift: &[f32], d: usize, rows: usize, tpf: usize, eps: f32) -> Result<CuBuf> {

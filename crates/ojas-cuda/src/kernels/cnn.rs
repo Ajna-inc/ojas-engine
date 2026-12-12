@@ -1070,6 +1070,15 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
             hac[a][b][0] = 0u; hac[a][b][1] = 0u;
         }
     const int nk = (K + BK - 1) / BK;
+#ifdef OJAS_TN_MATMUL
+    // a matrix's K is long, and one running half sum over it loses too much: sums of 128
+    // inputs are added into a second one
+    unsigned big[MI][NI][2];
+    #pragma unroll
+    for (int a = 0; a < MI; a++)
+        #pragma unroll
+        for (int b = 0; b < NI; b++) { big[a][b][0] = 0u; big[a][b][1] = 0u; }
+#endif
     #pragma unroll
     for (int s = 0; s < ST - 1; s++) { if (s < nk) { TN_LOAD(s, s * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
     const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
@@ -1123,6 +1132,19 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
                 }
         }
         cur = cur + 1 == ST ? 0 : cur + 1;
+#ifdef OJAS_TN_MATMUL
+        if (H && (kt & 3) == 3) {
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++)
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        asm("add.rn.f16x2 %0, %1, %2;" : "=r"(big[mi][ni][hh]) : "r"(big[mi][ni][hh]), "r"(hac[mi][ni][hh]));
+                        hac[mi][ni][hh] = 0u;
+                    }
+        }
+#endif
     }
     #undef TN_LOAD
     #undef TN_FRAGS
@@ -1144,7 +1166,11 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
             for (int ni = 0; ni < NI; ni++) {
                 unsigned u;
                 if (H) {
+#ifdef OJAS_TN_MATMUL
+                    asm("add.rn.f16x2 %0, %1, %2;" : "=r"(u) : "r"(big[mi][ni][hh]), "r"(hac[mi][ni][hh]));
+#else
                     u = hac[mi][ni][hh];
+#endif
                 } else {
                     __half2 p = __halves2half2(__float2half(acc[mi][ni][hh * 2]), __float2half(acc[mi][ni][hh * 2 + 1]));
                     u = *reinterpret_cast<unsigned*>(&p);
@@ -1157,7 +1183,11 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
     float eb[8], ef[8];
     #pragma unroll
     for (int j = 0; j < 8; j++) {
+#ifdef OJAS_TN_MATMUL
+        eb[j] = has_bias && nc + j < N ? ((const float*)bias)[nc + j] : 0.f;  // a matrix's bias is f32
+#else
         eb[j] = has_bias && nc + j < N ? __half2float(bias[nc + j]) : 0.f;
+#endif
         ef[j] = act == CNN_ACT_FLOOR && nc + j < N ? __half2float(bias[N + nc + j]) : 0.f;
     }
     #pragma nounroll
@@ -1167,6 +1197,14 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
         long long yo = (dense_out ? (long long)m * N : (long long)(m / opix) * oimg + yoff[m % opix]) + nc;
         union { uint4 u; __half h[8]; } in, out;
         in.u = *(const uint4*)(et + r * EP + ec * 8);
+#ifdef OJAS_TN_MATMUL
+        // a matrix multiply writes f32, its bias added here
+        float* to = (float*)y + yo;
+        #pragma unroll
+        for (int j = 0; j < 8; j++)
+            if (nc + j < N) to[j] = __half2float(in.h[j]) + eb[j];
+        continue;
+#endif
         #pragma unroll
         for (int j = 0; j < 8; j++) {
             float v = __half2float(in.h[j]);

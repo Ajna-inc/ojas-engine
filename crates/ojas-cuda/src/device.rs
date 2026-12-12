@@ -1017,6 +1017,21 @@ impl KernelProfile {
         }
     }
 
+    /// Count what `f` launches under `name`, for launches that do not go through
+    /// `dispatch_profiled`.
+    pub(crate) fn span<T>(&self, gpu: &CudaGpu, name: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        if self.launches.borrow().is_none() {
+            return f();
+        }
+        let start = gpu.record_event()?;
+        let out = f()?;
+        let end = gpu.record_event()?;
+        if let Some(launches) = self.launches.borrow_mut().as_mut() {
+            launches.push((name.to_string(), start, end));
+        }
+        Ok(out)
+    }
+
     /// Wait for the held launches, add their times to the totals and release their events.
     fn fold(&self, gpu: &CudaGpu) {
         let mut guard = self.launches.borrow_mut();

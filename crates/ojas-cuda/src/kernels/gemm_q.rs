@@ -865,6 +865,32 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_q4l_wide(const float* 
     gq_core<GqQ4L, 128, false, false, true, 8>(x, wf, y, K, N, M, accum, 0, K);
 }
 
+// Block-quantised rows unpacked to half, `out[N][K]`: a thread takes 32-runs of weights.
+// grid = ceil(N * K / 32 / 256).
+template <class WF>
+__device__ __forceinline__ void gq_unpack(const WF& wf0, __half* out, int K, int N) {
+    const long long total = (long long)N * (K >> 5), step = (long long)gridDim.x * blockDim.x;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+        const int n = (int)(i / (K >> 5)), k = (int)(i % (K >> 5)) * 32;
+        WF wf = wf0;
+        wf.fetch(n, k);
+        wf.put(out + (long long)n * K + k);
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) unpack_q4l(const unsigned char* w4, __half* out,
+    const __half* qa, const __half* qb, int K, int N) {
+    GqQ4L wf; wf.w = w4; wf.qa = qa; wf.qb = qb; wf.K = K;
+    gq_unpack(wf, out, K, N);
+}
+extern "C" __global__ void __launch_bounds__(256) unpack_q5k(const unsigned char* w, __half* out, int K, int N) {
+    GqQ5K wf; wf.w = w; wf.K = K;
+    gq_unpack(wf, out, K, N);
+}
+extern "C" __global__ void __launch_bounds__(256) unpack_q6k(const unsigned char* w, __half* out, int K, int N) {
+    GqQ6K wf; wf.w = w; wf.K = K;
+    gq_unpack(wf, out, K, N);
+}
+
 extern "C" __global__ void __launch_bounds__(256) gemm_mm_q5k_wide(const float* x,
     const unsigned char* w, float* y, int K, int N, int accum, int M) {
     GqQ5K wf; wf.w = w; wf.K = K;
@@ -997,7 +1023,7 @@ pub const NAMES: &[&str] = &[
     "gemm_mm_q8_0_sk_h",
     "gemv_q4l", "gemv_q6k", "gemv_q8_0", "gemv_q5k", "gemv_iq4xs", "gemv_iq4nl",
     "gemm_mm_q5k",
-    "gemm_mm_q5k_sk", "gemm_mm_q4l_wide", "gemm_mm_q5k_wide", "gemm_mm_q6k_wide",
+    "gemm_mm_q5k_sk", "unpack_q4l", "unpack_q5k", "unpack_q6k", "gemm_mm_q4l_wide", "gemm_mm_q5k_wide", "gemm_mm_q6k_wide",
     "gemm_mm_iq4xs",
     "gemm_mm_iq4xs_sk",
     "gemm_mm_iq4nl",

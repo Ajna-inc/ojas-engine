@@ -401,8 +401,11 @@ pub struct Timing {
     pub vit_s: f64,
 }
 
-pub(crate) fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+/// The values' own memory as bytes (every target here is little-endian). Building a copy
+/// byte by byte cost more than the transfer it fed: 0.3 s for 230 MB.
+pub(crate) fn f32_bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: any f32 is four initialised bytes, and u8 has no alignment to keep
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
 pub(crate) fn bytes_f32(b: &[u8]) -> Vec<f32> {
