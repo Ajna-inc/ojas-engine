@@ -494,6 +494,12 @@ impl Gguf {
         Ok((info.dims, info.ggml_type, buf))
     }
 
+    /// A tensor's size as stored, or `None` for a missing one or a type of unknown width.
+    pub fn tensor_bytes(&self, name: &str) -> Option<u64> {
+        let t = self.tensors.get(name)?;
+        stored_bytes(t.ggml_type, t.dims.iter().product())
+    }
+
     /// A whole tensor as f32, in stored order: for the small tensors a host-side head
     /// reads, whatever type the file keeps them in.
     pub fn read_f32(&mut self, name: &str) -> Result<Vec<f32>> {

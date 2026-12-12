@@ -631,6 +631,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "ojas-cuda",
+ "ojas-diffusion",
+]
+
+[[package]]
 name = "ojas-formats"
 version = "0.1.0"
 dependencies = [

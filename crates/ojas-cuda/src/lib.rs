@@ -25,6 +25,7 @@ pub use nvrtc_cubin::cubin as compile_cubin;
 pub mod own;
 pub mod qwen35;
 pub mod speech;
+pub mod zimage;
 
 pub use bert::CudaBert;
 pub use decision::CudaDecision;

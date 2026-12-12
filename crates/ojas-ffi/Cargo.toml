@@ -1,0 +1,15 @@
+[package]
+name = "ojas-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ojas_ffi"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1"
+ojas-cuda = { path = "../ojas-cuda" }
+ojas-diffusion = { path = "../ojas-diffusion" }

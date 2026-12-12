@@ -35,14 +35,16 @@ pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
 pub use pipeline::{Picture, Clip, Generated};
 mod session;
+mod transformer;
+pub use transformer::Transformer;
 pub use enhance::Look;
 pub use session::{LtxFiles, Session};
 
 const ACT_GELU_TANH: u32 = 1;
 
-struct GpuLin {
-    w: Lin,
-    bias: Option<CuBuf>,
+pub(crate) struct GpuLin {
+    pub(crate) w: Lin,
+    pub(crate) bias: Option<CuBuf>,
 }
 
 struct Attn {
@@ -101,7 +103,7 @@ struct Rotary {
 
 /// The CUDA side of the block: the device and the launch helpers.
 pub struct LtxGpu<'a> {
-    gpu: &'a CudaGpu,
+    pub(crate) gpu: &'a CudaGpu,
     profile: crate::KernelProfile,
 }
 
@@ -139,11 +141,11 @@ impl Ends {
 }
 
 /// A float32 matrix `[n][k]` and its bias, multiplied exactly.
-struct Dense {
-    w: CuBuf,
-    bias: CuBuf,
-    n: usize,
-    k: usize,
+pub(crate) struct Dense {
+    pub(crate) w: CuBuf,
+    pub(crate) bias: CuBuf,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
 }
 
 impl<'a> LtxGpu<'a> {
@@ -154,19 +156,19 @@ impl<'a> LtxGpu<'a> {
         Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })
     }
 
-    fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
+    pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
         self.gpu.dispatch_profiled(&self.profile, name, bufs, consts, grid, block).with_context(|| format!("launching {name}"))
     }
 
-    fn f32(&self, v: &[f32]) -> Result<CuBuf> {
+    pub(crate) fn f32(&self, v: &[f32]) -> Result<CuBuf> {
         self.gpu.upload_bytes(&f32_bytes(v))
     }
 
-    fn alloc(&self, len: usize) -> Result<CuBuf> {
+    pub(crate) fn alloc(&self, len: usize) -> Result<CuBuf> {
         self.gpu.alloc_uninit(len)
     }
 
-    fn lin(&self, g: &mut Gguf, prefix: &str) -> Result<GpuLin> {
+    pub(crate) fn lin(&self, g: &mut Gguf, prefix: &str) -> Result<GpuLin> {
         let name = format!("{prefix}.weight");
         let dims = g.tensors.get(&name).map(|t| t.dims.clone()).with_context(|| format!("no tensor {name}"))?;
         let w = Lin::load(self.gpu, g, std::slice::from_ref(&name))?;
@@ -177,7 +179,7 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// `y[m, n] = x[m, k] · Wᵀ + bias`
-    fn mm(&self, x: &CuBuf, l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+    pub(crate) fn mm(&self, x: &CuBuf, l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         self.mm_at((x, 0), l, y, m)
     }
 
@@ -203,7 +205,7 @@ impl<'a> LtxGpu<'a> {
 
     /// Several products of the same `m` rows: what each path does to the rows before it
     /// multiplies them is done once.
-    fn mm_shared(&self, x: &CuBuf, products: &[(&GpuLin, &CuBuf)], m: usize) -> Result<()> {
+    pub(crate) fn mm_shared(&self, x: &CuBuf, products: &[(&GpuLin, &CuBuf)], m: usize) -> Result<()> {
         let (mut int8, mut half) = (None, None);
         for &(l, y) in products {
             let k = l.w.k;
@@ -339,7 +341,7 @@ impl<'a> LtxGpu<'a> {
         Ok(Ends { patchify: load("patchify_proj")?, audio_patchify: load("audio_patchify_proj")?, proj_out: load("proj_out")?, audio_proj_out: load("audio_proj_out")?, rotary: RefCell::new(None) })
     }
 
-    fn dense(&self, x: &CuBuf, l: &Dense, rows: usize) -> Result<CuBuf> {
+    pub(crate) fn dense(&self, x: &CuBuf, l: &Dense, rows: usize) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
         let tiles = rows.div_ceil(4) * (l.n / 4);
         self.k("dit_dense_f32", &[(x, 0), (&l.w, 0), (&l.bias, 0), (&y, 0)], &[rows as u32, l.k as u32, l.n as u32], [tiles.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
@@ -441,7 +443,7 @@ impl<'a> LtxGpu<'a> {
         Ok(out)
     }
 
-    fn modulate(&self, x: &CuBuf, scale: &[f32], shift: &[f32], d: usize, rows: usize, tpf: usize) -> Result<CuBuf> {
+    pub(crate) fn modulate(&self, x: &CuBuf, scale: &[f32], shift: &[f32], d: usize, rows: usize, tpf: usize) -> Result<CuBuf> {
         let out = self.alloc(rows * d)?;
         let (sc, sh) = (self.f32(scale)?, self.f32(shift)?);
         let t = rows * d;
@@ -449,7 +451,7 @@ impl<'a> LtxGpu<'a> {
         Ok(out)
     }
 
-    fn addcmul(&self, x: &CuBuf, y: &CuBuf, gate: &[f32], d: usize, rows: usize, tpf: usize) -> Result<()> {
+    pub(crate) fn addcmul(&self, x: &CuBuf, y: &CuBuf, gate: &[f32], d: usize, rows: usize, tpf: usize) -> Result<()> {
         let g = self.f32(gate)?;
         let t = rows * d;
         self.k("dit_addcmul", &[(x, 0), (y, 0), (&g, 0)], &[d as u32, tpf as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])

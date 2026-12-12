@@ -115,6 +115,33 @@ extern "C" __global__ void dit_rope_split(float* x, const float* cs, const float
     p[i + hh] = s * a + c * b;
 }
 
+// Rotary in place over adjacent pairs: inside a head, element 2i pairs with 2i+1. cos and sin
+// are [rows, hd/2], the same for every head.
+extern "C" __global__ void dit_rope_pairs(float* x, const float* cs, const float* sn,
+    unsigned heads, unsigned hd, unsigned rows) {
+    unsigned hh = hd / 2, per = heads * hh;
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= rows * per) return;
+    unsigned row = g / per, rem = g % per, i = rem % hh;
+    float* p = x + (unsigned long long)row * heads * hd + (rem / hh) * hd + 2 * i;
+    float a = p[0], b = p[1], c = cs[row * hh + i], s = sn[row * hh + i];
+    p[0] = c * a - s * b;
+    p[1] = s * a + c * b;
+}
+
+// out[row, :count] = x[row, from : from + count], rows being `width` long
+extern "C" __global__ void dit_columns(const float* x, float* out, unsigned width,
+    unsigned from, unsigned count, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < total) out[g] = x[(unsigned long long)(g / count) * width + from + g % count];
+}
+
+// out = silu(a) * b
+extern "C" __global__ void dit_silu_mul(const float* a, const float* b, float* out, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < total) out[g] = a[g] / (1.0f + expf(-a[g])) * b[g];
+}
+
 // out[row, head, :] *= 2 * sigmoid(logits[row, head])
 extern "C" __global__ void dit_head_gate(float* out, const float* logits,
     unsigned heads, unsigned hd, unsigned total) {
@@ -361,4 +388,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_dense_f32", "dit_norm_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_dense_f32", "dit_norm_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];

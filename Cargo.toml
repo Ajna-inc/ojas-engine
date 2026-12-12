@@ -22,6 +22,7 @@ members = [
     "crates/ojas-vulkan",
     "crates/ojas-vision",
     "crates/ojas-learn",
+    "crates/ojas-ffi",
 ]
 
 [workspace.package]
