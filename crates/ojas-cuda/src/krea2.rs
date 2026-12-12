@@ -1,0 +1,246 @@
+//! The Krea-2 transformer on CUDA: a small adapter over the text encoder's layers, then one
+//! stream of blocks over the caption and the picture, attention with fewer key heads than
+//! query heads and an output gate. The blocks' int8 matrices stay int8; the BF16 ones are
+//! held in f16. `ojas_diffusion::krea2` is the CPU reference, operation for operation.
+
+use anyhow::{ensure, Context, Result};
+use ojas_diffusion::krea2::{self as host, norm_weight, Config, EPS, PATCH, TIME};
+use ojas_diffusion::ltx::embed::timestep_embedding;
+use ojas_formats::gguf::Gguf;
+
+use crate::ltx::{Dense, GpuLin, LtxGpu};
+use crate::mmdit::Groups;
+use crate::qwen35::blocks;
+use crate::CuBuf;
+
+/// `act_m`'s code for the tanh approximation of GELU.
+const ACT_GELU_TANH: u32 = 1;
+
+/// The attention and feed-forward every block has, with the norms in front of them.
+struct Core {
+    q_norm: CuBuf,
+    k_norm: CuBuf,
+    wq: GpuLin,
+    wk: GpuLin,
+    wv: GpuLin,
+    gate: GpuLin,
+    wo: GpuLin,
+    ff_gate: GpuLin,
+    ff_up: GpuLin,
+    ff_down: GpuLin,
+    /// The norms' weights, on the host: a main block folds its scale into them.
+    pre_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+}
+
+struct Block {
+    core: Core,
+    /// What the block adds to the shared modulation, `[6][hidden]`.
+    modulation: Vec<f32>,
+}
+
+pub struct Krea2 {
+    pub config: Config,
+    first: Dense,
+    time: [GpuLin; 2],
+    time_proj: GpuLin,
+    layerwise: Vec<Core>,
+    projector: CuBuf,
+    refiner: Vec<Core>,
+    text_norm: CuBuf,
+    text_in: [GpuLin; 2],
+    blocks: Vec<Block>,
+    last_norm: Vec<f32>,
+    last_linear: Dense,
+    last_modulation: Vec<f32>,
+}
+
+/// A caption ready for the blocks: it does not depend on the noise level.
+pub struct Krea2Text {
+    rows: CuBuf,
+    words: usize,
+}
+
+/// `w * (1 + scale) - 1`: with it and a shift, `rms(x) * w * (1 + scale) + shift` is the one
+/// pass `rms(x) * (1 + folded) + shift`.
+fn folded(w: &[f32], scale: &[f32]) -> Vec<f32> {
+    w.iter().zip(scale).map(|(w, s)| w * (1.0 + s) - 1.0).collect()
+}
+
+/// How a block's attention sees the rows.
+#[derive(Clone, Copy)]
+struct Over<'a> {
+    heads: usize,
+    kv_heads: usize,
+    head: usize,
+    pe: Option<&'a (CuBuf, CuBuf)>,
+    groups: Option<&'a Groups>,
+}
+
+impl LtxGpu<'_> {
+    fn krea_core(&self, g: &mut Gguf, p: &str) -> Result<Core> {
+        Ok(Core {
+            q_norm: self.f32(&norm_weight(g, &format!("{p}.attn.qknorm.qnorm"))?)?,
+            k_norm: self.f32(&norm_weight(g, &format!("{p}.attn.qknorm.knorm"))?)?,
+            wq: self.lin(g, &format!("{p}.attn.wq"))?,
+            wk: self.lin(g, &format!("{p}.attn.wk"))?,
+            wv: self.lin(g, &format!("{p}.attn.wv"))?,
+            gate: self.lin(g, &format!("{p}.attn.gate"))?,
+            wo: self.lin(g, &format!("{p}.attn.wo"))?,
+            ff_gate: self.lin(g, &format!("{p}.mlp.gate"))?,
+            ff_up: self.lin(g, &format!("{p}.mlp.up"))?,
+            ff_down: self.lin(g, &format!("{p}.mlp.down"))?,
+            pre_norm: norm_weight(g, &format!("{p}.prenorm"))?,
+            post_norm: norm_weight(g, &format!("{p}.postnorm"))?,
+        })
+    }
+
+    /// Everything the model needs, from its safetensors file opened with
+    /// `model.diffusion_model.` stripped.
+    pub fn load_krea2(&self, g: &mut Gguf) -> Result<Krea2> {
+        let c = Config::from_weights(g)?;
+        ensure!(c.head == 64 || c.head == 128, "no attention kernel for heads of {}", c.head);
+        let cores = |g: &mut Gguf, name: &str| -> Result<Vec<Core>> { (0..2).map(|i| self.krea_core(g, &format!("txtfusion.{name}.{i}"))).collect() };
+        let layers = (0..c.layers)
+            .map(|i| {
+                let core = self.krea_core(g, &format!("blocks.{i}")).with_context(|| format!("loading blocks.{i}"))?;
+                Ok(Block { core, modulation: g.read_f32(&format!("blocks.{i}.mod.lin"))? })
+            })
+            .collect::<Result<_>>()?;
+        let model = Krea2 {
+            config: c,
+            first: self.mmdit_dense(g, "first")?,
+            time: [self.lin(g, "tmlp.0")?, self.lin(g, "tmlp.2")?],
+            time_proj: self.lin(g, "tproj.1")?,
+            layerwise: cores(g, "layerwise_blocks")?,
+            projector: self.f32(&g.read_f32("txtfusion.projector.weight")?)?,
+            refiner: cores(g, "refiner_blocks")?,
+            text_norm: self.f32(&norm_weight(g, "txtmlp.0")?)?,
+            text_in: [self.lin(g, "txtmlp.1")?, self.lin(g, "txtmlp.3")?],
+            blocks: layers,
+            last_norm: norm_weight(g, "last.norm")?,
+            last_linear: self.mmdit_dense(g, "last.linear")?,
+            last_modulation: g.read_f32("last.modulation.lin")?,
+        };
+        self.sync()?;
+        Ok(model)
+    }
+
+    fn gelu(&self, x: &CuBuf, n: usize) -> Result<()> {
+        self.k("act_m", &[(x, 0), (x, 0)], &[n as u32, ACT_GELU_TANH], [blocks(n, 256), 1, 1], [256, 1, 1])
+    }
+
+    /// `rms(x) * (1 + scale) + shift` over rows of `scale`'s width, `x` starting `at` values
+    /// into its buffer.
+    fn krea_norm(&self, x: &CuBuf, at: usize, scale: &[f32], shift: &[f32], rows: usize) -> Result<CuBuf> {
+        let d = scale.len();
+        let out = self.alloc(rows * d)?;
+        let (scale, shift) = (self.f32(scale)?, self.f32(shift)?);
+        self.k("dit_rms_adaln", &[(x, at as u64 * 4), (&scale, 0), (&shift, 0), (&out, 0)], &[d as u32, rows as u32, EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+        Ok(out)
+    }
+
+    fn krea_attention(&self, b: &Core, x: &CuBuf, rows: usize, over: Over) -> Result<CuBuf> {
+        let Over { heads, kv_heads, head, pe, groups } = over;
+        let [q, k, v, gate] = self.mmdit_products(x, [&b.wq, &b.wk, &b.wv, &b.gate], rows)?;
+        self.mmdit_rms(&q, 0, &b.q_norm, &q, rows * heads, head, EPS)?;
+        self.mmdit_rms(&k, 0, &b.k_norm, &k, rows * kv_heads, head, EPS)?;
+        if let Some(pe) = pe {
+            self.mmdit_rope(&q, pe, heads, head, rows)?;
+            self.mmdit_rope(&k, pe, kv_heads, head, rows)?;
+        }
+        let out = self.mmdit_attention(&q, &k, &v, rows, heads, kv_heads, head, groups)?;
+        let total = rows * heads * head;
+        self.k("mmdit_sigmoid_mul", &[(&out, 0), (&gate, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        self.mmdit_mm((&out, 0), &b.wo, rows)
+    }
+
+    fn krea_feed_forward(&self, b: &Core, x: &CuBuf, rows: usize) -> Result<CuBuf> {
+        let [a, up] = self.mmdit_products(x, [&b.ff_gate, &b.ff_up], rows)?;
+        let t = rows * b.ff_gate.w.n;
+        self.k("dit_silu_mul", &[(&a, 0), (&up, 0), (&a, 0)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        self.mmdit_mm((&a, 0), &b.ff_down, rows)
+    }
+
+    /// One block on `x` in place. `modulation` is `[pre scale, shift, gate, post scale,
+    /// shift, gate]`, each a row; the text adapter has none.
+    fn krea_block(&self, b: &Core, x: &CuBuf, rows: usize, modulation: Option<&[f32]>, over: Over) -> Result<()> {
+        let d = b.pre_norm.len();
+        let (zero, one) = (vec![0.0; d], vec![1.0; d]);
+        let part = |i: usize| modulation.map(|m| &m[i * d..(i + 1) * d]);
+        let normed = |w: &[f32], scale: Option<&[f32]>, shift: Option<&[f32]>| {
+            let scale = folded(w, scale.unwrap_or(&zero));
+            self.krea_norm(x, 0, &scale, shift.unwrap_or(&zero), rows)
+        };
+        let h = normed(&b.pre_norm, part(0), part(1))?;
+        let o = self.krea_attention(b, &h, rows, over)?;
+        self.addcmul(x, &o, part(2).unwrap_or(&one), d, rows, rows)?;
+        let h = normed(&b.post_norm, part(3), part(4))?;
+        let o = self.krea_feed_forward(b, &h, rows)?;
+        self.addcmul(x, &o, part(5).unwrap_or(&one), d, rows, rows)
+    }
+
+    /// The caption's rows from the text encoder's states `[tokens][text_layers * text]`, to
+    /// be kept for every step of a picture.
+    pub fn krea2_text(&self, m: &Krea2, context: &[f32]) -> Result<Krea2Text> {
+        let c = &m.config;
+        ensure!(!context.is_empty() && context.len() % (c.text_layers * c.text) == 0, "the caption is not {}x{} wide", c.text_layers, c.text);
+        let words = context.len() / (c.text_layers * c.text);
+        // one token's layers attend among themselves
+        let taken = words * c.text_layers;
+        let x = self.f32(context)?;
+        let groups = self.mmdit_groups(taken, c.text_layers)?;
+        let own = Over { heads: c.text_heads, kv_heads: c.text_kv_heads, head: c.head, pe: None, groups: Some(&groups) };
+        for b in &m.layerwise {
+            self.krea_block(b, &x, taken, None, own)?;
+        }
+        let mixed = self.alloc(words * c.text)?;
+        let total = words * c.text;
+        self.k("mmdit_layer_mix", &[(&x, 0), (&m.projector, 0), (&mixed, 0)], &[c.text as u32, c.text_layers as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        let all = Over { groups: None, ..own };
+        for b in &m.refiner {
+            self.krea_block(b, &mixed, words, None, all)?;
+        }
+        self.mmdit_rms(&mixed, 0, &m.text_norm, &mixed, words, c.text, EPS)?;
+        let h = self.mmdit_mm((&mixed, 0), &m.text_in[0], words)?;
+        self.gelu(&h, words * c.hidden)?;
+        let rows = self.mmdit_mm((&h, 0), &m.text_in[1], words)?;
+        Ok(Krea2Text { rows, words })
+    }
+
+    /// The velocity of `latent` (`[channels][height][width]`, sizes even) at noise level
+    /// `sigma`, for a caption from [`LtxGpu::krea2_text`].
+    pub fn krea2_step(&self, m: &Krea2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Krea2Text) -> Result<Vec<f32>> {
+        let c = &m.config;
+        ensure!(height % PATCH == 0 && width % PATCH == 0 && !latent.is_empty() && latent.len() == c.channels * height * width, "a latent of {} values is not {}x{height}x{width}", latent.len(), c.channels);
+        let (d, words, images) = (c.hidden, text.words, height / PATCH * (width / PATCH));
+        let rows = words + images;
+
+        let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
+        let h = self.mmdit_mm((&embedded, 0), &m.time[0], 1)?;
+        self.gelu(&h, d)?;
+        let t = self.mmdit_mm((&h, 0), &m.time[1], 1)?;
+        let time = self.download(&t, d)?;
+        self.gelu(&t, d)?;
+        let shared = self.download(&self.mmdit_mm((&t, 0), &m.time_proj, 1)?, 6 * d)?;
+
+        let picture = self.dense(&self.f32(&host::patchify(latent, c.channels, height, width))?, &m.first, images)?;
+        let x = self.alloc(rows * d)?;
+        self.mmdit_copy((&text.rows, 0, d), (&x, 0, d), d, words)?;
+        self.mmdit_copy((&picture, 0, d), (&x, words * d, d), d, images)?;
+        let (cos, sin) = c.rope(&host::positions(words, height, width));
+        let pe = (self.f32(&cos)?, self.f32(&sin)?);
+        let over = Over { heads: c.heads, kv_heads: c.kv_heads, head: c.head, pe: Some(&pe), groups: None };
+        for b in &m.blocks {
+            let modulation: Vec<f32> = shared.iter().zip(&b.modulation).map(|(a, b)| a + b).collect();
+            self.krea_block(&b.core, &x, rows, Some(&modulation), over)?;
+        }
+
+        let (own_scale, own_shift) = m.last_modulation.split_at(d);
+        let scale: Vec<f32> = time.iter().zip(own_scale).map(|(a, b)| a + b).collect();
+        let shift: Vec<f32> = time.iter().zip(own_shift).map(|(a, b)| a + b).collect();
+        let normed = self.krea_norm(&x, words * d, &folded(&m.last_norm, &scale), &shift, images)?;
+        let out = self.download(&self.dense(&normed, &m.last_linear, images)?, images * m.last_linear.n)?;
+        Ok(host::unpatchify(&out, c.channels, height, width))
+    }
+}

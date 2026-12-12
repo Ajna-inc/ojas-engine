@@ -5,7 +5,10 @@
 #![forbid(unsafe_code)]
 
 pub mod avi;
+pub mod flux2;
+pub mod krea2;
 pub mod ltx;
 pub mod textenc;
+pub mod mmdit;
 pub mod zimage;
 pub mod vae;

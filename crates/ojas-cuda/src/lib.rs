@@ -12,11 +12,14 @@ pub mod conv;
 pub mod decision;
 pub mod device;
 pub mod expert_cache;
+pub mod flux2;
 pub mod inkling2;
 pub mod ltx;
 mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;
+pub mod krea2;
+mod mmdit;
 pub mod nvdec;
 mod nvrtc_cubin;
 /// NVRTC alone, to a binary for one architecture: for inspecting kernels without a GPU.

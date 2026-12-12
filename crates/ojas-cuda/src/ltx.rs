@@ -151,6 +151,7 @@ pub(crate) struct Dense {
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na", "textenc"] {
+        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
         Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })
