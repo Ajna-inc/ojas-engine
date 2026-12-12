@@ -21,6 +21,7 @@ pub mod gemv_q8;
 pub mod inkling2;
 pub mod learn;
 pub mod mmdit;
+pub mod minimax;
 pub mod moe;
 pub mod moe_iq;
 pub mod nat;
@@ -64,6 +65,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("inkling2", inkling2::BODY, inkling2::NAMES),
     ("vae", vae::BODY, vae::NAMES),
     ("textenc", textenc::BODY, textenc::NAMES),
+    ("minimax", minimax::BODY, minimax::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded

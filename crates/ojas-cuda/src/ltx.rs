@@ -40,7 +40,7 @@ pub use transformer::Transformer;
 pub use enhance::Look;
 pub use session::{LtxFiles, Session};
 
-const ACT_GELU_TANH: u32 = 1;
+pub(crate) const ACT_GELU_TANH: u32 = 1;
 
 pub(crate) struct GpuLin {
     pub(crate) w: Lin,
@@ -152,6 +152,7 @@ impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na", "textenc"] {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na"] {
+        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na", "minimax"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
         Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })
@@ -186,7 +187,7 @@ impl<'a> LtxGpu<'a> {
 
     /// The rows of an int8 product: rotated into the weights' basis and scaled, one by
     /// one. Returns them with their scales.
-    fn rows_int8(&self, (x, at): (&CuBuf, u64), m: usize, k: usize) -> Result<(CuBuf, CuBuf)> {
+    pub(crate) fn rows_int8(&self, (x, at): (&CuBuf, u64), m: usize, k: usize) -> Result<(CuBuf, CuBuf)> {
         ensure!(k % 256 == 0, "a width of {k} cannot be rotated in runs of 256");
         let top = self.gpu.alloc_bytes(m * 4)?;
         let scale = self.alloc(m)?;
@@ -198,7 +199,7 @@ impl<'a> LtxGpu<'a> {
         Ok((rows, scale))
     }
 
-    fn mm_int8(&self, (rows, scale): &(CuBuf, CuBuf), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+    pub(crate) fn mm_int8(&self, (rows, scale): &(CuBuf, CuBuf), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         let Repr::S8 { w, scale: wscale } = &l.w.w else { anyhow::bail!("these weights are not int8") };
         let (k, n) = (l.w.k, l.w.n);
         self.profile.span(self.gpu, &format!("gemm_int8 {m}x{k}x{n}"), || crate::conv::matmul_int8(self.gpu, rows, scale, w, wscale, y, l.bias.as_ref(), m, n, k))
@@ -253,7 +254,7 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
-    fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+    pub(crate) fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
         // the block-quantised formats take the wide-tile entries; the rest the shared ones
         if let Repr::S8 { .. } = l.w.w {
