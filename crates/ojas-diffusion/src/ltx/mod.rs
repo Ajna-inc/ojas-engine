@@ -1,5 +1,6 @@
 //! LTX-2.x audio-video transformer: configuration, positions and reference operators.
 
+pub mod block;
 pub mod config;
 pub mod ops;
 pub mod rope;

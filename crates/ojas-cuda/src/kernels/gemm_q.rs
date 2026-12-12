@@ -371,6 +371,11 @@ struct GqIQ4XS {
         }
         unsigned o[16];
         gq_pack_f(v, o);
+        gq_put32(d, o);
+    }
+    __device__ __forceinline__ float cs(int) const { return 1.f; }
+};
+
 // GGML Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
 // of 32 is one sub-block: one 6-bit scale and min, and one nibble of each of 32 consecutive
 // bytes (low nibbles for even sub-blocks, high for odd). v = (d * sc) * q - dmin * m.
@@ -429,6 +434,10 @@ struct GqIQ4NL {
         unsigned o[16];
         gq_pack_f(v, o);
         gq_put32(d, o);
+    }
+    __device__ __forceinline__ float cs(int) const { return 1.f; }
+};
+
 // GGML Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
 // Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of qs[j - 16]; bit j of
 // qh is its fifth bit. v = d * (q - 16).

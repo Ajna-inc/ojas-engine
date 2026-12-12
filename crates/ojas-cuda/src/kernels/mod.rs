@@ -148,3 +148,24 @@ pub fn all_names() -> impl Iterator<Item = &'static str> {
         .flat_map(|(_, _, names)| names.iter().copied())
         .chain(nat_names_static().iter().copied())
 }
+
+#[cfg(test)]
+mod compile_tests {
+    use ojas_core::KernelRuntime;
+
+    /// Every family's source goes through NVRTC, which `cargo check` never does: a broken
+    /// kernel body otherwise shows only when a model that needs it is loaded.
+    #[test]
+    #[ignore = "needs a CUDA device and libnvrtc (CUDA_PATH)"]
+    fn every_family_compiles() {
+        let mut gpu = crate::CudaGpu::new(0).expect("a CUDA device");
+        let mut names: Vec<&str> = super::table().keys().copied().collect();
+        names.sort_unstable();
+        let failed: Vec<String> = names
+            .iter()
+            .filter_map(|f| gpu.ensure_family(f).err().map(|e| format!("{f}: {}", format!("{e:?}").replace("\\n", "\n").lines().filter(|l| l.contains("error")).take(3).collect::<Vec<_>>().join(" | "))))
+            .collect();
+        eprintln!("{} families", names.len());
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+}

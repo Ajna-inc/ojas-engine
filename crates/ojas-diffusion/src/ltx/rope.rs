@@ -59,6 +59,18 @@ pub fn table(positions: &[Pos], max_pos: &[f64], theta: f64, width: usize, middl
     Ok(RopeTable { half, cos, sin })
 }
 
+impl RopeTable {
+    /// From the reference's rotation matrices, `[tokens][heads][half][2][2]` with
+    /// `[[cos, -sin], [sin, cos]]`; the result is laid out `[tokens][heads * half]`.
+    pub fn from_matrices(m: &[f32], tokens: usize, heads: usize, half_per_head: usize) -> RopeTable {
+        let half = heads * half_per_head;
+        assert_eq!(m.len(), tokens * half * 4, "matrix length");
+        let cos = m.chunks_exact(4).map(|c| c[0]).collect();
+        let sin = m.chunks_exact(4).map(|c| c[2]).collect();
+        RopeTable { half, cos, sin }
+    }
+}
+
 /// Rotate `x` (`[tokens][heads * head_dim]`) in place with the split-half layout: inside each
 /// head, element `i` pairs with element `i + head_dim / 2`.
 pub fn apply_split(x: &mut [f32], t: &RopeTable, heads: usize, head_dim: usize) {
