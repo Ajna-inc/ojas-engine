@@ -33,6 +33,7 @@ pub mod qwen_image;
 pub mod speech;
 pub mod vae;
 pub mod textenc;
+pub mod wan;
 pub mod zimage;
 
 pub use bert::CudaBert;

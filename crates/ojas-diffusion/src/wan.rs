@@ -1,0 +1,384 @@
+//! Wan 2.x video transformers: the file's shape, the latent as tokens and back, the rotary
+//! tables, the noise level's modulations, and a CPU reference of the whole forward pass. The
+//! blocks run on the device (`ojas_cuda::wan`); the reference implementation's `wan/model.py` is the reference.
+//!
+//! Weights are F16, or `F8_E4M3` with one scale a tensor (`<layer>.scale_weight`): the weight
+//! is the fp8 value times the scale. The `scale_input` such files also carry is for hardware
+//! that multiplies in fp8; a product with float activations does not use it.
+
+use anyhow::{ensure, Context, Result};
+use ojas_formats::safetensors::SafeIndex;
+
+use crate::ltx::block::Lin;
+use crate::ltx::embed::timestep_embedding;
+use crate::ltx::ops::{gelu_tanh, rms_norm};
+
+/// The side of the square of latent pixels in one token; a token is one latent frame deep.
+pub const PATCH: usize = 2;
+/// Values in one attention head.
+pub const HEAD: usize = 128;
+/// Epsilon of every norm in the model.
+pub const EPS: f32 = 1e-6;
+const THETA: f64 = 10000.0;
+
+/// The 14B text-to-video pair: the high-noise expert runs while the noise level is at least
+/// this, the low-noise expert from there down.
+pub const T2V_BOUNDARY: f32 = 0.875;
+
+/// The model's shape, read from its file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WanConfig {
+    pub dim: usize,
+    pub heads: usize,
+    pub layers: usize,
+    pub ffn: usize,
+    /// Latent channels in (a model that takes a picture has it concatenated here) and out.
+    pub in_dim: usize,
+    pub out_dim: usize,
+    pub text_dim: usize,
+    pub freq_dim: usize,
+}
+
+impl WanConfig {
+    pub fn read(ix: &SafeIndex) -> Result<Self> {
+        let dims = |name: &str, n: usize| -> Result<Vec<usize>> {
+            let s = ix.shape(name)?.to_vec();
+            ensure!(s.len() == n, "{name} is {s:?}");
+            Ok(s)
+        };
+        let patch = dims("patch_embedding.weight", 5)?;
+        ensure!(patch[2..] == [1, PATCH, PATCH], "patches of {:?}", &patch[2..]);
+        let dim = patch[0];
+        ensure!(dim % HEAD == 0, "a width of {dim} is not heads of {HEAD}");
+        let layers = (0..).take_while(|i| ix.contains(&format!("blocks.{i}.modulation"))).count();
+        ensure!(layers > 0, "no blocks: not a Wan transformer");
+        ensure!(!ix.contains("img_emb.proj.0.bias"), "a model with a picture encoder is not supported");
+        Ok(WanConfig {
+            dim,
+            heads: dim / HEAD,
+            layers,
+            ffn: dims("blocks.0.ffn.0.weight", 2)?[0],
+            in_dim: patch[1],
+            out_dim: dims("head.head.weight", 2)?[0] / (PATCH * PATCH),
+            text_dim: dims("text_embedding.0.weight", 2)?[1],
+            freq_dim: dims("time_embedding.0.weight", 2)?[1],
+        })
+    }
+}
+
+/// An `F8_E4M3` byte: a sign, 4 exponent bits biased by 7, 3 of mantissa; only `S.1111.111`
+/// is not a number, and there is no infinity.
+pub fn e4m3(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = (i32::from(b >> 3 & 15), f32::from(b & 7));
+    sign * match e {
+        0 => m / 512.0,
+        15 if m == 7.0 => f32::NAN,
+        _ => (1.0 + m / 8.0) * 2.0f32.powi(e - 7),
+    }
+}
+
+/// The scale of an fp8 weight `<prefix>.weight`; 1 for a file that has none.
+pub fn weight_scale(ix: &SafeIndex, prefix: &str) -> Result<f32> {
+    for name in [format!("{prefix}.scale_weight"), format!("{prefix}.weight_scale")] {
+        if ix.contains(&name) {
+            let s = ix.read_f32(&name)?;
+            ensure!(s.len() == 1, "{name} holds {} values: one scale a tensor is supported", s.len());
+            return Ok(s[0]);
+        }
+    }
+    Ok(1.0)
+}
+
+/// A tensor as f32, an fp8 weight times its scale.
+pub fn read(ix: &SafeIndex, name: &str) -> Result<Vec<f32>> {
+    if ix.dtype(name)? != "F8_E4M3" {
+        return ix.read_f32(name);
+    }
+    let prefix = name.strip_suffix(".weight").with_context(|| format!("{name}: an fp8 tensor that is not a weight"))?;
+    let scale = weight_scale(ix, prefix)?;
+    Ok(ix.read_raw(name)?.into_iter().map(|b| e4m3(b) * scale).collect())
+}
+
+/// A latent `[channels][frames][height][width]` as `[tokens][row]`, a token's numbers ordered
+/// channel, patch row, patch column, each token's row padded with zeros to `row`.
+pub fn patchify(x: &[f32], channels: usize, frames: usize, height: usize, width: usize, row: usize) -> Vec<f32> {
+    let (gh, gw) = (height / PATCH, width / PATCH);
+    let mut out = vec![0.0; frames * gh * gw * row];
+    for c in 0..channels {
+        for f in 0..frames {
+            for y in 0..height {
+                for i in 0..width {
+                    let token = (f * gh + y / PATCH) * gw + i / PATCH;
+                    out[token * row + (c * PATCH + y % PATCH) * PATCH + i % PATCH] = x[((c * frames + f) * height + y) * width + i];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The model's output `[tokens][4 * channels]` as a latent. Unlike its input, a token is
+/// ordered patch row, patch column, channel.
+pub fn unpatchify(tokens: &[f32], channels: usize, frames: usize, height: usize, width: usize) -> Vec<f32> {
+    let (gh, gw) = (height / PATCH, width / PATCH);
+    let row = PATCH * PATCH * channels;
+    let mut out = vec![0.0; channels * frames * height * width];
+    for c in 0..channels {
+        for f in 0..frames {
+            for y in 0..height {
+                for i in 0..width {
+                    let token = (f * gh + y / PATCH) * gw + i / PATCH;
+                    out[((c * frames + f) * height + y) * width + i] = tokens[token * row + ((y % PATCH) * PATCH + i % PATCH) * channels + c];
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Per-token `(cos, sin)`, each `[tokens][64]`, over a grid of tokens in frame, row, column
+/// order. A head's values turn in adjacent pairs, the three axes taking consecutive runs.
+pub fn rope(frames: usize, rows: usize, columns: usize) -> (Vec<f32>, Vec<f32>) {
+    let side = 2 * (HEAD / 6);
+    let axes = [HEAD - 2 * side, side, side];
+    let tokens = frames * rows * columns;
+    let (mut cos, mut sin) = (Vec::with_capacity(tokens * HEAD / 2), Vec::with_capacity(tokens * HEAD / 2));
+    for t in 0..tokens {
+        let position = [t / (rows * columns), t / columns % rows, t % columns];
+        for (&dim, &p) in axes.iter().zip(&position) {
+            for i in 0..dim / 2 {
+                let angle = p as f64 / THETA.powf((2 * i) as f64 / dim as f64);
+                cos.push(angle.cos() as f32);
+                sin.push(angle.sin() as f32);
+            }
+        }
+    }
+    (cos, sin)
+}
+
+/// What the time embedding is given for noise levels in `[0, 1]`, one row each.
+pub fn time_inputs(sigmas: &[f32], freq_dim: usize) -> Vec<f32> {
+    sigmas.iter().flat_map(|&s| timestep_embedding(s * 1000.0, freq_dim)).collect()
+}
+
+/// `N` modulation tables, each `[levels][dim]`: the block's own `[N][dim]` table added to what
+/// each noise level gives, `[levels][N][dim]` or, for the head, one `[levels][dim]` for both.
+pub fn tables<const N: usize>(own: &[f32], given: &[f32], dim: usize, shared: bool) -> [Vec<f32>; N] {
+    let stride = if shared { dim } else { N * dim };
+    std::array::from_fn(|n| {
+        let at = if shared { 0 } else { n * dim };
+        given.chunks_exact(stride).flat_map(|level| own[n * dim..(n + 1) * dim].iter().zip(&level[at..at + dim]).map(|(a, b)| a + b)).collect()
+    })
+}
+
+fn silu(x: &mut [f32]) {
+    for v in x {
+        *v /= 1.0 + (-*v).exp();
+    }
+}
+
+/// Layer norm over rows of `dim`, then `* scale + shift` of the row's level.
+fn norm_modulate(x: &[f32], scale: impl Fn(usize, usize) -> f32, shift: impl Fn(usize, usize) -> f32, dim: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(x.len());
+    for (r, row) in x.chunks_exact(dim).enumerate() {
+        let mean = row.iter().sum::<f32>() / dim as f32;
+        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
+        let inv = 1.0 / (var + EPS).sqrt();
+        out.extend(row.iter().enumerate().map(|(i, v)| (v - mean) * inv * scale(r, i) + shift(r, i)));
+    }
+    out
+}
+
+fn rotate(x: &mut [f32], (cos, sin): &(Vec<f32>, Vec<f32>), heads: usize) {
+    let half = HEAD / 2;
+    for (row, (c, s)) in x.chunks_exact_mut(heads * HEAD).zip(cos.chunks_exact(half).zip(sin.chunks_exact(half))) {
+        for head in row.chunks_exact_mut(HEAD) {
+            for (i, pair) in head.chunks_exact_mut(2).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                (pair[0], pair[1]) = (c[i] * a - s[i] * b, s[i] * a + c[i] * b);
+            }
+        }
+    }
+}
+
+fn attention(q: &[f32], k: &[f32], v: &[f32], heads: usize) -> Vec<f32> {
+    let width = heads * HEAD;
+    let (rows, keys) = (q.len() / width, k.len() / width);
+    let mut out = vec![0.0; rows * width];
+    let mut score = vec![0.0f32; keys];
+    for r in 0..rows {
+        for h in 0..heads {
+            let query = &q[r * width + h * HEAD..][..HEAD];
+            for (t, s) in score.iter_mut().enumerate() {
+                *s = query.iter().zip(&k[t * width + h * HEAD..][..HEAD]).map(|(a, b)| a * b).sum::<f32>() / (HEAD as f32).sqrt();
+            }
+            let most = score.iter().fold(f32::MIN, |a, &b| a.max(b));
+            let sum: f32 = score.iter().map(|s| (s - most).exp()).sum();
+            for (t, s) in score.iter().enumerate() {
+                let p = (s - most).exp() / sum;
+                for (o, x) in out[r * width + h * HEAD..][..HEAD].iter_mut().zip(&v[t * width + h * HEAD..][..HEAD]) {
+                    *o += p * x;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The CPU reference: the whole model in f32, its weights read as they are needed. For small
+/// configurations; it is what the device's forward pass is checked against.
+pub struct Reference {
+    pub config: WanConfig,
+    ix: SafeIndex,
+}
+
+impl Reference {
+    pub fn open(path: &str) -> Result<Self> {
+        let ix = SafeIndex::open_file(path)?;
+        Ok(Reference { config: WanConfig::read(&ix)?, ix })
+    }
+
+    fn lin(&self, prefix: &str) -> Result<Lin> {
+        let name = format!("{prefix}.weight");
+        let s = self.ix.shape(&name)?.to_vec();
+        ensure!(s.len() >= 2, "{name} is {s:?}");
+        let (n, k) = (s[0], s[1..].iter().product());
+        Ok(Lin { w: read(&self.ix, &name)?, bias: Some(read(&self.ix, &format!("{prefix}.bias"))?), n, k })
+    }
+
+    fn apply(&self, prefix: &str, x: &[f32]) -> Result<Vec<f32>> {
+        Ok(self.lin(prefix)?.apply(x))
+    }
+
+    fn attend(&self, p: &str, x: &[f32], context: Option<&[f32]>, pe: Option<&(Vec<f32>, Vec<f32>)>) -> Result<Vec<f32>> {
+        let heads = self.config.heads;
+        let mut q = self.apply(&format!("{p}.q"), x)?;
+        let mut k = self.apply(&format!("{p}.k"), context.unwrap_or(x))?;
+        let v = self.apply(&format!("{p}.v"), context.unwrap_or(x))?;
+        rms_norm(&mut q, &read(&self.ix, &format!("{p}.norm_q.weight"))?, EPS);
+        rms_norm(&mut k, &read(&self.ix, &format!("{p}.norm_k.weight"))?, EPS);
+        if let Some(pe) = pe {
+            rotate(&mut q, pe, heads);
+            rotate(&mut k, pe, heads);
+        }
+        self.apply(&format!("{p}.o"), &attention(&q, &k, &v, heads))
+    }
+
+    /// The velocity of `latent` (`[in_dim][frames][height][width]`) at noise level `sigmas`
+    /// (one for all, or one a latent frame), for a caption's hidden states `[tokens][text_dim]`.
+    pub fn forward(&self, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32]) -> Result<Vec<f32>> {
+        let c = &self.config;
+        check(c, latent, frames, height, width, sigmas, caption)?;
+        let dim = c.dim;
+        let (gh, gw) = (height / PATCH, width / PATCH);
+        let tokens = frames * gh * gw;
+        let per_level = tokens / sigmas.len();
+
+        let mut x = self.apply("patch_embedding", &patchify(latent, c.in_dim, frames, height, width, c.in_dim * PATCH * PATCH))?;
+        let mut hidden = self.apply("text_embedding.0", caption)?;
+        hidden.iter_mut().for_each(|v| *v = gelu_tanh(*v));
+        let context = self.apply("text_embedding.2", &hidden)?;
+
+        let mut h = self.apply("time_embedding.0", &time_inputs(sigmas, c.freq_dim))?;
+        silu(&mut h);
+        let e = self.apply("time_embedding.2", &h)?;
+        let mut h = e.clone();
+        silu(&mut h);
+        let e0 = self.apply("time_projection.1", &h)?;
+        let pe = rope(frames, gh, gw);
+
+        for i in 0..c.layers {
+            let p = format!("blocks.{i}");
+            let own = read(&self.ix, &format!("{p}.modulation"))?;
+            let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = tables::<6>(&own, &e0, dim, false);
+            let at = |t: &[f32], r: usize, i: usize| t[r / per_level * dim + i];
+            let add = |x: &mut [f32], y: &[f32], gate: &[f32]| {
+                for (g, (a, b)) in x.iter_mut().zip(y).enumerate() {
+                    *a += b * at(gate, g / dim, g % dim);
+                }
+            };
+
+            let h = norm_modulate(&x, |r, i| 1.0 + at(&scale, r, i), |r, i| at(&shift, r, i), dim);
+            add(&mut x, &self.attend(&format!("{p}.self_attn"), &h, None, Some(&pe))?, &gate);
+
+            let (w, b) = (read(&self.ix, &format!("{p}.norm3.weight"))?, read(&self.ix, &format!("{p}.norm3.bias"))?);
+            let h = norm_modulate(&x, |_, i| w[i], |_, i| b[i], dim);
+            let y = self.attend(&format!("{p}.cross_attn"), &h, Some(&context), None)?;
+            x.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
+
+            let h = norm_modulate(&x, |r, i| 1.0 + at(&ff_scale, r, i), |r, i| at(&ff_shift, r, i), dim);
+            let mut up = self.apply(&format!("{p}.ffn.0"), &h)?;
+            up.iter_mut().for_each(|v| *v = gelu_tanh(*v));
+            add(&mut x, &self.apply(&format!("{p}.ffn.2"), &up)?, &ff_gate);
+        }
+
+        let [shift, scale] = tables::<2>(&read(&self.ix, "head.modulation")?, &e, dim, true);
+        let h = norm_modulate(&x, |r, i| 1.0 + scale[r / per_level * dim + i], |r, i| shift[r / per_level * dim + i], dim);
+        let out = self.apply("head.head", &h)?;
+        Ok(unpatchify(&out, c.out_dim, frames, height, width))
+    }
+}
+
+/// That a step's inputs have the sizes the model takes.
+pub fn check(c: &WanConfig, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32]) -> Result<()> {
+    ensure!(
+        frames > 0 && height > 0 && width > 0 && height % PATCH == 0 && width % PATCH == 0 && latent.len() == c.in_dim * frames * height * width,
+        "a latent of {} values is not {}x{frames}x{height}x{width} with even sides",
+        latent.len(),
+        c.in_dim
+    );
+    ensure!(sigmas.len() == 1 || sigmas.len() == frames, "{} noise levels for {frames} latent frames", sigmas.len());
+    ensure!(!caption.is_empty() && caption.len() % c.text_dim == 0, "the caption is not {} wide", c.text_dim);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp8_values() {
+        assert_eq!((e4m3(0), e4m3(0x38), e4m3(0xb8), e4m3(0x7e), e4m3(1)), (0.0, 1.0, -1.0, 448.0, 1.0 / 512.0));
+        assert_eq!((e4m3(0x07), e4m3(0x08)), (7.0 / 512.0, 1.0 / 64.0));
+        assert!(e4m3(0x7f).is_nan() && e4m3(0xff).is_nan());
+    }
+
+    #[test]
+    fn tokens_and_positions() {
+        let x: Vec<f32> = (0..2 * 2 * 4 * 2).map(|i| i as f32).collect();
+        let t = patchify(&x, 2, 2, 4, 2, 10);
+        // the first token: channel 0's four pixels, then channel 1's, then the padding
+        assert_eq!(&t[..10], [0.0, 1.0, 2.0, 3.0, 16.0, 17.0, 18.0, 19.0, 0.0, 0.0]);
+        // the output is ordered pixel first
+        let out: Vec<f32> = (0..4).flat_map(|k| (0..8).map(move |i| (k * 8 + i) as f32)).collect();
+        assert_eq!(unpatchify(&out, 2, 2, 4, 2)[..4], [0.0, 2.0, 4.0, 6.0]);
+        let (cos, sin) = rope(2, 1, 1);
+        assert_eq!(cos.len(), 2 * 64);
+        assert!(cos[..64].iter().all(|&c| c == 1.0) && sin[..64].iter().all(|&s| s == 0.0));
+        // the second frame turns the first 22 pairs only
+        assert!((cos[64] - 1.0f32.cos()).abs() < 1e-7 && cos[64 + 22..].iter().all(|&c| c == 1.0));
+    }
+
+    /// The CPU reference against the reference implementation's own outputs on tiny models: make them with
+    /// `scripts/wan_reference.py <the reference implementation> <dir>`, then
+    /// `OJAS_WAN_TINY=<dir> cargo test -p ojas-diffusion --release -- wan --nocapture`
+    #[test]
+    fn reference_matches_reference() {
+        use ojas_formats::safetensors::SafeTensors;
+        let Ok(dir) = std::env::var("OJAS_WAN_TINY") else { return };
+        for tag in ["f16", "fp8"] {
+            let model = Reference::open(&format!("{dir}/wan_{tag}.safetensors")).unwrap();
+            let r = SafeTensors::open(&format!("{dir}/wan_{tag}.ref.safetensors")).unwrap();
+            let f = |n: &str| r.f32(n).unwrap();
+            let shape = r.shape("latent").unwrap().to_vec();
+            let out = model.forward(&f("latent"), shape[1], shape[2], shape[3], &f("sigmas"), &f("caption")).unwrap();
+            let want = f("out");
+            assert_eq!(out.len(), want.len());
+            let num: f32 = out.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
+            let error = (num / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
+            eprintln!("{tag}: rel-L2 {error:.6} against the reference implementation");
+            assert!(error < 1e-3, "{tag}: {error}");
+        }
+    }
+}

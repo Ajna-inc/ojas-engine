@@ -34,6 +34,7 @@ pub mod ssm;
 pub mod vae;
 pub mod textenc;
 pub mod vision;
+pub mod wan;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -66,6 +67,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("vae", vae::BODY, vae::NAMES),
     ("textenc", textenc::BODY, textenc::NAMES),
     ("minimax", minimax::BODY, minimax::NAMES),
+    ("wan", wan::BODY, wan::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded

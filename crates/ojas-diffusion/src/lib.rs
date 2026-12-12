@@ -14,5 +14,6 @@ pub mod convrot;
 pub mod qwen_image;
 pub mod ltx;
 pub mod minimax;
+pub mod wan;
 pub mod zimage;
 pub mod vae;
