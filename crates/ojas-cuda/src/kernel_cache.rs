@@ -97,6 +97,26 @@ impl KernelCache {
         Ok(payload)
     }
 
+    /// What the compiler calls itself: `asked`, noted beside the entries, or what was last
+    /// noted if it cannot be asked, so that a machine without the toolkit can still run what
+    /// is here. Entries are still found only by the same options, include paths among them.
+    fn compiler(&self, asked: Result<String>) -> Result<String> {
+        let path = self.dir.join("cubin.compiler");
+        let kept = std::fs::read(&path).ok();
+        let key = [0; 32];
+        match asked {
+            Ok(now) => {
+                if kept.and_then(|b| open_entry(&key, &b)).is_none_or(|k| k != now.as_bytes()) {
+                    if let Err(e) = self.store(&path, &key, now.as_bytes()) {
+                        tracing::warn!("kernel cache: {} not written: {e}", path.display());
+                    }
+                }
+                Ok(now)
+            }
+            Err(e) => kept.and_then(|b| open_entry(&key, &b)).and_then(|k| String::from_utf8(k).ok()).ok_or(e),
+        }
+    }
+
     fn store(&self, path: &Path, name: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let mut dir = std::fs::DirBuilder::new();
@@ -135,7 +155,12 @@ pub(crate) fn cubin(keep: bool, source: &str, arch: &str, include_paths: &[Strin
 
 fn cubin_in(cache: Option<KernelCache>, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
     let compile = || crate::nvrtc_cubin::cubin(source, arch, include_paths);
-    let Some((cache, compiler)) = named(cache, crate::nvrtc_cubin::identity) else { return compile() };
+    let identity = || match &cache {
+        Some(c) => c.compiler(crate::nvrtc_cubin::identity()),
+        None => crate::nvrtc_cubin::identity(),
+    };
+    let named = named(cache.as_ref(), identity);
+    let Some((cache, compiler)) = named else { return compile() };
     let options = crate::nvrtc_cubin::options(arch, include_paths);
     cache.get_or_compile(&Key { kind: "cubin", compiler: &compiler, options: &options, source }, compile)
 }
@@ -147,7 +172,7 @@ pub(crate) fn ptx(keep: bool, source: &str, options: CompileOptions) -> Result<P
 
 fn ptx_in(cache: Option<KernelCache>, source: &str, options: CompileOptions) -> Result<Ptx> {
     let failed = |e| anyhow!("NVRTC compile failed: {e:?}");
-    let Some((cache, compiler)) = named(cache, ptx_identity) else { return compile_ptx_with_opts(source, options).map_err(failed) };
+    let Some((cache, compiler)) = named(cache.as_ref(), ptx_identity) else { return compile_ptx_with_opts(source, options).map_err(failed) };
     let spelled = [format!("{options:?}")];
     let bytes = cache.get_or_compile(&Key { kind: "ptx", compiler: &compiler, options: &spelled, source }, || {
         Ok(compile_ptx_with_opts(source, options).map_err(failed)?.to_src().into_bytes())
@@ -169,7 +194,7 @@ fn ptx_identity() -> Result<String> {
 
 /// The cache with the compiler's name, if there is a cache and the compiler can say which it
 /// is.
-fn named(cache: Option<KernelCache>, identity: impl FnOnce() -> Result<String>) -> Option<(KernelCache, String)> {
+fn named<'a>(cache: Option<&'a KernelCache>, identity: impl FnOnce() -> Result<String>) -> Option<(&'a KernelCache, String)> {
     let cache = cache?;
     match identity() {
         Ok(compiler) => Some((cache, compiler)),
@@ -280,6 +305,17 @@ mod tests {
             }
         });
         assert_eq!(scratch.files().len(), 1, "no temporary files left");
+    }
+
+    #[test]
+    fn the_compilers_name_outlives_the_compiler() {
+        let scratch = Scratch::new("compiler");
+        let cache = KernelCache::at(scratch.0.clone());
+        assert!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).is_err());
+        assert_eq!(cache.compiler(Ok("V1".into())).unwrap(), "V1");
+        assert_eq!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).unwrap(), "V1");
+        assert_eq!(cache.compiler(Ok("V2".into())).unwrap(), "V2");
+        assert_eq!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).unwrap(), "V2");
     }
 
     #[test]

@@ -193,6 +193,12 @@ impl Lin {
                 return Ok(Lin { w: Repr::Multi(parts), n, k });
             }
         }
+        // one tensor kept as the file holds it goes from the file to the device
+        if let [name] = names {
+            if let Some(lin) = Self::load_stored(gpu, g, name, native)? {
+                return Ok(lin);
+            }
+        }
         let (mut raw, mut n, mut k0, mut ty0, mut mixed) = (Vec::new(), 0usize, None, None, false);
         for name in names {
             let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
@@ -226,7 +232,8 @@ impl Lin {
             _ => false,
         };
         let w = if in_place {
-            let bytes: Vec<u8> = raw.concat();
+            // one tensor is moved, not copied
+            let bytes: Vec<u8> = if raw.len() == 1 { raw.swap_remove(0) } else { raw.concat() };
             match ty0 {
                 Some(12) => {
                     let (nib, qa, qb) = ojas_formats::quant::relayout_q4k_q4l(&bytes, k, n);
@@ -252,6 +259,50 @@ impl Lin {
             Repr::F16(gpu.upload_bytes(&f16)?)
         };
         Ok(Lin { w, n, k })
+    }
+
+    /// The tensor `name` read straight to the device, if what the device holds is what the
+    /// file does: int8, the block formats the GEMMs read in place (Q4_K is relaid, so not
+    /// that one) and f16.
+    fn load_stored(gpu: &CudaGpu, g: &mut Gguf, name: &str, native: bool) -> Result<Option<Lin>> {
+        let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+        let (k, n) = (info.dims.first().copied().unwrap_or(1) as usize, info.dims.get(1).copied().unwrap_or(1) as usize);
+        let Some((part, offset, len, ty)) = g.tensor_meta(name) else { return Ok(None) };
+        let stored = match ty {
+            24 => native,
+            14 | 13 | 23 => native && k % 256 == 0,
+            8 | 20 => native && k % 32 == 0,
+            1 => true,
+            _ => false,
+        };
+        if !stored {
+            return Ok(None);
+        }
+        let scales = match ty {
+            24 => {
+                ensure!(k % 256 == 0, "{name}: int8 weights {k} wide, not in runs of 256");
+                let stem = name.strip_suffix(".weight").with_context(|| format!("{name}: no scale to go with it"))?;
+                let scales = g.read_f32(&format!("{stem}.weight_scale"))?;
+                ensure!(scales.len() == n, "{name}: {} scales for {n} rows", scales.len());
+                Some(gpu.upload_bytes(&f32_bytes(&scales))?)
+            }
+            1 => {
+                ensure!(len as usize == n * k * 2, "{name}: {len} f16 bytes for [{n}, {k}]");
+                None
+            }
+            _ => None,
+        };
+        let w = gpu.upload_with(len as usize, &|at, out| Ok(g.read_at(part, offset + at as u64, out)?))?;
+        let w = match ty {
+            24 => Repr::S8 { w, scale: scales.context("int8 rows have scales")? },
+            14 => Repr::Q6K(w),
+            13 => Repr::Q5K(w),
+            23 => Repr::Iq4Xs(w),
+            20 => Repr::Iq4Nl(w),
+            8 => Repr::Q80(w),
+            _ => Repr::F16(w),
+        };
+        Ok(Some(Lin { w, n, k }))
     }
 
     pub(crate) fn f16(gpu: &CudaGpu, bytes: &[u8], n: usize, k: usize) -> Result<Lin> {

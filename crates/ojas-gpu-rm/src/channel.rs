@@ -15,7 +15,7 @@ const RING_ENTRIES: usize = 512;
 /// USERD follows the ring in the same contiguous allocation.
 const USERD_OFFSET: usize = 8192;
 const RING_BYTES: usize = 64 << 10;
-const PUSH_BYTES: usize = 64 << 10;
+pub(crate) const PUSH_BYTES: usize = 64 << 10;
 /// The most one copy command moves.
 const COPY_CHUNK: usize = 1 << 30;
 const SUBCHANNEL_HOST: u32 = 0;
@@ -252,6 +252,10 @@ impl<'g> Channel<'g> {
     /// As `submit`, with a pushbuffer prepared earlier, `(GPU address, words)`, run first. It
     /// is only named by a ring entry, so replaying it costs the same whatever its length.
     pub(crate) fn submit_after(&mut self, prepared: Option<(u64, usize)>, commands: Commands) -> Result<()> {
+        // the pushbuffer is free only when what was handed over without waiting has finished
+        if !self.done(self.sequence) {
+            self.wait(self.sequence)?;
+        }
         let sequence = self.start(prepared, commands, 0, PUSH_BYTES)?;
         self.wait(sequence)
     }
@@ -259,7 +263,7 @@ impl<'g> Channel<'g> {
     /// Hand the commands to the GPU without waiting: they are written into the `room` bytes of
     /// the pushbuffer at `at`, which must not be in use by unfinished work. Returns the
     /// sequence number to [`wait`](Self::wait) for.
-    fn start(&mut self, prepared: Option<(u64, usize)>, mut commands: Commands, at: usize, room: usize) -> Result<u32> {
+    pub(crate) fn start(&mut self, prepared: Option<(u64, usize)>, mut commands: Commands, at: usize, room: usize) -> Result<u32> {
         ensure!(!self.broken, "the channel failed earlier and takes no more work");
         self.sequence = self.sequence.checked_add(1).context("out of sequence numbers")?;
         commands.release(self.semaphore.gpu_address(), self.sequence);
@@ -291,8 +295,11 @@ impl<'g> Channel<'g> {
         Ok(self.sequence)
     }
 
+    /// Whether the submission numbered `sequence` has finished. A failure shows in `wait`.
+    pub(crate) fn done(&self, sequence: u32) -> bool { self.semaphore.read_volatile(0) >= sequence }
+
     /// Wait until the submission numbered `sequence`, and so all before it, has finished.
-    fn wait(&mut self, sequence: u32) -> Result<()> {
+    pub(crate) fn wait(&mut self, sequence: u32) -> Result<()> {
         ensure!(!self.broken, "the channel failed earlier and takes no more work");
         let start = Instant::now();
         let mut spins = 0u32;

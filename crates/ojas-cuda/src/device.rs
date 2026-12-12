@@ -856,6 +856,19 @@ impl CudaGpu {
         }
     }
 
+    /// A new buffer of `len` bytes that `fill(offset, out)` writes, as from a file. Ojas's own
+    /// driver calls it for pieces, from several threads, straight into the memory it copies
+    /// from; under libcuda it is called once, for all of it.
+    pub(crate) fn upload_with(&self, len: usize, fill: &(dyn Fn(usize, &mut [u8]) -> Result<()> + Sync)) -> Result<CuBuf> {
+        #[cfg(target_os = "linux")]
+        if let Imp::Own(g) = &self.imp {
+            return Ok(CuBuf::own_driver(g.upload_with(len, fill)?, false));
+        }
+        let mut data = vec![0u8; len];
+        fill(0, &mut data)?;
+        self.upload_bytes(&data)
+    }
+
     /// Page-locked host staging buffer, to be filled before it is copied from. Write-combined
     /// under libcuda; the own driver's is cached.
     ///
@@ -1096,7 +1109,6 @@ impl CudaGpu {
     /// Keep freed device memory cached in the stream-ordered pool instead of
     /// returning it to the driver at every synchronisation (the default release
     /// threshold is 0): training allocates and frees the same sizes every step.
-    /// The own driver keeps freed buffers for allocations of the same length.
     pub fn keep_pool_memory(&self) -> Result<()> {
         use cudarc::driver::sys;
         let c = match &self.imp {
@@ -1123,7 +1135,7 @@ impl CudaGpu {
         let c = match &self.imp {
             Imp::Cuda(c) => c,
             #[cfg(target_os = "linux")]
-            Imp::Own(_) => return Ok(()),
+            Imp::Own(g) => return g.release_pool_memory(),
         };
         unsafe {
             let mut pool: sys::CUmemoryPool = std::ptr::null_mut();

@@ -6,7 +6,7 @@
 //! prepared once, records and commands, and replayed with one ring entry and one doorbell.
 
 use crate::arch::Generation;
-use crate::channel::{store_fence, Channel, Commands, Engine, Mapped};
+use crate::channel::{store_fence, Channel, Commands, Engine, Mapped, PUSH_BYTES};
 use crate::cubin::{Cubin, Kernel};
 use crate::mem::{Gpu, HostBuffer, VramBuffer};
 use crate::qmd::{self, Qmd};
@@ -326,7 +326,11 @@ pub struct ComputeChannel<'g> {
     // The channel goes first: it must not outlive the memory its work uses.
     channel: Channel<'g>,
     launch: Mapped<'g>,
-    batch: Mapped<'g>,
+    /// Records of batches: two, so that one can be written while the other runs.
+    batch: [Mapped<'g>; 2],
+    /// What to wait for before writing each again.
+    batch_busy: [u32; 2],
+    batch_next: usize,
     _local: VramBuffer<'g>,
     local_per_thread: u32,
     abi: &'static Abi,
@@ -346,11 +350,11 @@ impl<'g> ComputeChannel<'g> {
         let (local_per_thread, per_tpc) = local_memory(stack, sm_per_tpc, warps);
         let local = gpu.alloc_vram((per_tpc * tpcs as u64) as usize).context("local memory")?;
         let launch = Mapped::new(gpu, LAUNCH_BYTES)?;
-        let batch = Mapped::new(gpu, MAX_BATCH * abi.slot)?;
+        let batch = [Mapped::new(gpu, MAX_BATCH * abi.slot)?, Mapped::new(gpu, MAX_BATCH * abi.slot)?];
         let mut channel = Channel::new(gpu, Engine::Compute)?;
         let setup = setup_commands(local.gpu_address(), per_tpc);
         channel.submit(setup).context("setting up the compute engine")?;
-        Ok(ComputeChannel { channel, launch, batch, _local: local, local_per_thread, abi, linked_l1_membar: false })
+        Ok(ComputeChannel { channel, launch, batch, batch_busy: [0; 2], batch_next: 0, _local: local, local_per_thread, abi, linked_l1_membar: false })
     }
 
     pub fn load(&mut self, gpu: &'g Gpu, cubin: Cubin) -> Result<Module<'g>> {
@@ -446,12 +450,29 @@ impl<'g> ComputeChannel<'g> {
     /// As `launch`, for every launch; every stamp's 16 bytes must lie in a live mapping of this
     /// channel's `Gpu` that nothing else touches until the call returns without error.
     pub unsafe fn batch_stamped(&mut self, launches: &[(&Module<'g>, &Launch)], stamps: &[Stamp]) -> Result<()> {
+        // SAFETY: the caller's, passed on; nothing is handed back before the wait.
+        let sequence = unsafe { self.batch_start(launches, stamps) }?;
+        self.wait(sequence)
+    }
+
+    /// As `batch_stamped` without waiting: returns what to [`wait`](Self::wait) for. Batches
+    /// run one after another, in the order they are started; with two unfinished, a third
+    /// waits for the first.
+    ///
+    /// # Safety
+    /// As `batch_stamped`, but until the wait for the returned number returns without error
+    /// rather than until this call does.
+    pub unsafe fn batch_start(&mut self, launches: &[(&Module<'g>, &Launch)], stamps: &[Stamp]) -> Result<u32> {
         ensure!(launches.len() <= MAX_BATCH, "1 to {MAX_BATCH} launches");
         ensure!(!launches.is_empty() || !stamps.is_empty(), "an empty batch");
         ensure!(stamps.len() <= MAX_STAMPS, "at most {MAX_STAMPS} time stamps");
         ensure!(stamps.windows(2).all(|w| w[0].after <= w[1].after) && stamps.iter().all(|s| s.after <= launches.len() && s.address % 16 == 0),
                 "time stamps out of order, past the batch or misaligned");
-        let base = self.batch.memory.gpu_address();
+        let k = self.batch_next;
+        if !self.channel.done(self.batch_busy[k]) {
+            self.channel.wait(self.batch_busy[k])?;
+        }
+        let base = self.batch[k].memory.gpu_address();
         let abi = self.abi;
         for (i, &(module, launch)) in launches.iter().enumerate() {
             let at = base + (i * abi.slot) as u64;
@@ -460,14 +481,27 @@ impl<'g> ComputeChannel<'g> {
             if i + 1 < launches.len() && !stamps.iter().any(|s| s.after == i + 1) {
                 schedule_next(abi, &mut qmd, at + abi.slot as u64);
             }
-            write_slot(abi, &mut self.batch, i, &qmd, &bank0);
+            write_slot(abi, &mut self.batch[k], i, &qmd, &bank0);
         }
-        let commands = batch_commands(base, abi.slot, launches.len(), stamps);
-        self.channel.submit(commands).with_context(|| match launches.first() {
+        // the first record must not start beside what a batch before this one still runs
+        let mut commands = Commands::new(Engine::Compute);
+        commands.method(C_WAIT_FOR_IDLE, &[0]);
+        commands.words.extend(batch_commands(base, abi.slot, launches.len(), stamps).words);
+        let room = PUSH_BYTES / 2;
+        let sequence = self.channel.start(None, commands, k * room, room).with_context(|| match launches.first() {
             Some((_, first)) => format!("a batch of {} launches from {}", launches.len(), first.name),
             None => "writing time stamps".into(),
-        })
+        })?;
+        self.batch_busy[k] = sequence;
+        self.batch_next = k ^ 1;
+        Ok(sequence)
     }
+
+    /// Whether the batch that gave `sequence` has finished; a failure shows only in `wait`.
+    pub fn done(&self, sequence: u32) -> bool { self.channel.done(sequence) }
+
+    /// Wait for the batch that gave `sequence`, and so for those started before it.
+    pub fn wait(&mut self, sequence: u32) -> Result<()> { self.channel.wait(sequence) }
 
     /// Prepare `launches`, ordered among themselves as `order` says, for replay.
     pub fn chain<'m>(&mut self, gpu: &'g Gpu, module: &'m Module<'g>, launches: &[Launch], order: Order) -> Result<Chain<'g, 'm>> {

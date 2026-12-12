@@ -605,6 +605,27 @@ impl Gguf {
         Ok(added)
     }
 
+    /// Fill `out` from byte `offset` of part `part`, as [`Self::tensor_meta`] names them.
+    /// Nothing is moved, so several threads may read at once.
+    pub fn read_at(&self, part: usize, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+        let file = &self.files[part];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_exact_at(file, out, offset)
+        }
+        #[cfg(windows)]
+        {
+            let mut done = 0;
+            while done < out.len() {
+                match std::os::windows::fs::FileExt::seek_read(file, &mut out[done..], offset + done as u64)? {
+                    0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                    n => done += n,
+                }
+            }
+            Ok(())
+        }
+    }
+
     /// (part, absolute file offset, raw byte length, ggml_type) — for zero-copy mmap streaming
     /// (no read). None if the type has no fixed raw size this reader supports.
     pub fn tensor_meta(&self, name: &str) -> Option<(usize, u64, u64, u32)> {

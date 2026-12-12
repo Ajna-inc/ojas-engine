@@ -22,9 +22,15 @@
 //! stage; `OJAS_OWN_OVERLAP_LOG=1` prints each chain's stages. `OJAS_OWN_L1_MEMBAR=1` is a
 //! separate experiment that changes a hardware field (`ComputeChannel::linked_l1_membar`).
 //!
-//! Memory dropped while launches are gathered is handed back only after they have run. A
-//! recording keeps alive the buffers its launches take as arguments; addresses written into
-//! memory (frame descriptors, region tables) are the caller's to keep alive, as with CUDA.
+//! Video memory is cut from regions, and what is dropped is joined back and given to later
+//! allocations, as CUDA's stream-ordered pool does; regions nothing is cut from are handed back
+//! at the next synchronisation unless `keep_pool_memory` was asked. Launches run in the order
+//! they were gathered, so a launch may be given memory that an earlier gathered one still
+//! uses; a copy does not wait its turn among them, so what is filled by a copy gets memory no
+//! gathered launch names. Zeroing is a kernel among the launches. Memory of its own dropped
+//! while launches are gathered is handed back after they have run. A recording keeps alive the
+//! buffers its launches take as arguments; addresses written into memory (frame descriptors,
+//! region tables) are the caller's to keep alive, as with CUDA.
 //! Time is taken by events: the GPU writes its clock among the gathered launches, where the
 //! event was recorded. Between two events of one batch that is the time of the launches between
 //! them; events of different batches also span what the host did in between.
@@ -40,7 +46,7 @@ use ojas_gpu_rm::channel::CopyChannel;
 use ojas_gpu_rm::compute::{self, Arg, Chain, ComputeChannel, Launch, Module, Order, Stamp, MAX_BATCH, MAX_STAMPS};
 use ojas_gpu_rm::cubin::Cubin;
 use ojas_gpu_rm::mem::{Gpu, HostBuffer, VramBuffer};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -56,6 +62,15 @@ const SLOT: usize = 16;
 const SLOTS: usize = 4096;
 /// The widest stage of overlapping launches: the widest run on hardware.
 const MAX_WIDTH: usize = 8;
+/// The most threads that fill the staging memory at once.
+const FILLERS: usize = 8;
+
+const FILL: &str = r#"
+extern "C" __global__ void ojas_zero(uint4* dst, unsigned int n) {
+    for (unsigned int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x)
+        dst[i] = make_uint4(0, 0, 0, 0);
+}
+"#;
 
 /// How recorded launches that are independent of one another are run, from the environment.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -104,13 +119,13 @@ fn check_arch(asked: Option<&str>, arch: &str) -> Result<()> {
 // ------------------------------------------------------------------ memory
 
 enum Memory {
-    Vram(VramBuffer<'static>),
+    Vram(Block),
     /// Held only to be freed.
     Host(#[allow(dead_code)] HostBuffer<'static>),
 }
 
-impl From<VramBuffer<'static>> for Memory {
-    fn from(m: VramBuffer<'static>) -> Memory { Memory::Vram(m) }
+impl From<Block> for Memory {
+    fn from(m: Block) -> Memory { Memory::Vram(m) }
 }
 
 impl From<HostBuffer<'static>> for Memory {
@@ -141,7 +156,7 @@ impl<M: Into<Memory>> Drop for Allocation<M> {
         let Some(memory) = self.memory.take() else { return };
         let memory = memory.into();
         match self.core.state.lock() {
-            Ok(mut state) => state.retire(self.len, memory),
+            Ok(mut state) => state.retire(memory),
             // nothing is known about what the GPU still uses
             Err(_) => std::mem::forget(memory),
         }
@@ -150,7 +165,7 @@ impl<M: Into<Memory>> Drop for Allocation<M> {
 
 /// Video memory.
 pub struct OwnBuf {
-    alloc: Arc<Allocation<VramBuffer<'static>>>,
+    alloc: Arc<Allocation<Block>>,
 }
 
 impl OwnBuf {
@@ -269,12 +284,177 @@ impl Kernels {
     }
 }
 
+// ------------------------------------------------------------------ video memory
+
+/// Blocks are cut in multiples of this.
+const GRAIN: usize = 4 << 10;
+/// What is taken from the Resource Manager at a time, to be cut into blocks; a larger block
+/// gets a region of its own size.
+const REGION: usize = 32 << 20;
+/// A host's bytes of at least this many, a model's weights, get a buffer of exactly their
+/// own: it is wholly returned when they are dropped, whatever else is alive.
+const OWN_BUFFER: usize = 1 << 20;
+/// Launches gathered before a part of a batch is sent to an idle GPU.
+const EARLY: usize = 8;
+/// Batches sent and not waited for, at most.
+const IN_FLIGHT: usize = 2;
+
+/// What of a region is free: its length, and the number of batches that must have run before
+/// no launch names it.
+type Holes = BTreeMap<usize, (usize, u64)>;
+
+struct Slab<T> {
+    memory: T,
+    size: usize,
+    /// by offset
+    holes: Holes,
+}
+
+impl<T> Slab<T> {
+    /// All of it free, in however many holes.
+    fn empty(&self) -> bool { self.holes.values().map(|h| h.0).sum::<usize>() == self.size }
+}
+
+/// Regions cut into blocks, as CUDA's pool cuts its own: a freed block is joined to its free
+/// neighbours and serves any size that fits.
+struct Arena<T> {
+    regions: BTreeMap<usize, Slab<T>>,
+    next: usize,
+}
+
+impl<T> Default for Arena<T> {
+    fn default() -> Self { Arena { regions: BTreeMap::new(), next: 0 } }
+}
+
+impl<T> Arena<T> {
+    /// A new region, all of it free.
+    fn add(&mut self, memory: T, size: usize) {
+        self.regions.insert(self.next, Slab { memory, size, holes: Holes::from([(0, (size, 0))]) });
+        self.next += 1;
+    }
+
+    /// A block of `len` bytes, as (region, offset), from the smallest hole that holds it and
+    /// waits for no more than `usable` batches (`u64::MAX`: any, as for a launch).
+    fn take(&mut self, len: usize, usable: u64) -> Option<(usize, usize)> {
+        let (_, id, at) = self
+            .regions
+            .iter()
+            .flat_map(|(&id, r)| r.holes.iter().map(move |(&at, &hole)| (id, at, hole)))
+            .filter(|&(_, _, (size, after))| size >= len && after <= usable)
+            .map(|(id, at, (size, _))| (size, id, at))
+            .min()?;
+        let holes = &mut self.regions.get_mut(&id)?.holes;
+        let (size, after) = holes.remove(&at)?;
+        if size > len {
+            holes.insert(at + len, (size - len, after));
+        }
+        Some((id, at))
+    }
+
+    /// Give a block back, to be used by what does not mind, until `after` batches have run.
+    fn put(&mut self, id: usize, at: usize, len: usize, after: u64) {
+        if let Some(r) = self.regions.get_mut(&id) {
+            r.holes.insert(at, (len, after));
+            join(&mut r.holes);
+        }
+    }
+
+    /// `ran` batches have run: what waited for them waits no longer.
+    fn settle(&mut self, ran: u64) {
+        for r in self.regions.values_mut() {
+            let mut changed = false;
+            for (_, after) in r.holes.values_mut() {
+                if *after != 0 && *after <= ran {
+                    *after = 0;
+                    changed = true;
+                }
+            }
+            if changed {
+                join(&mut r.holes);
+            }
+        }
+    }
+
+    /// Make one hole of all neighbours, to wait for the latest of what they waited for.
+    fn merge(&mut self) {
+        for r in self.regions.values_mut() {
+            let mut merged = Holes::new();
+            let mut last: Option<(usize, usize, u64)> = None;
+            for (&at, &(size, after)) in &r.holes {
+                match &mut last {
+                    Some((start, len, waits)) if *start + *len == at => (*len, *waits) = (*len + size, after.max(*waits)),
+                    _ => {
+                        merged.extend(last.map(|(start, len, waits)| (start, (len, waits))));
+                        last = Some((at, size, after));
+                    }
+                }
+            }
+            merged.extend(last.map(|(start, len, waits)| (start, (len, waits))));
+            r.holes = merged;
+        }
+    }
+
+    /// Whether some region has no block cut from it, once everything gathered has run.
+    fn has_empty(&self) -> bool { self.regions.values().any(Slab::empty) }
+
+    /// Let go of the regions no block is cut from. Only with nothing gathered.
+    fn trim(&mut self) {
+        self.regions.retain(|_, r| !r.empty());
+    }
+}
+
+/// Make one hole of neighbours that wait for the same.
+fn join(holes: &mut Holes) {
+    let mut joined = Holes::new();
+    let mut last: Option<(usize, usize, u64)> = None;
+    for (&at, &(size, after)) in holes.iter() {
+        match &mut last {
+            Some((start, len, waits)) if *start + *len == at && *waits == after => *len += size,
+            _ => {
+                if let Some((start, len, waits)) = last {
+                    joined.insert(start, (len, waits));
+                }
+                last = Some((at, size, after));
+            }
+        }
+    }
+    if let Some((start, len, waits)) = last {
+        joined.insert(start, (len, waits));
+    }
+    *holes = joined;
+}
+
+/// A block of video memory: cut from a region, or a buffer of its own.
+enum Block {
+    Cut { region: usize, at: usize, len: usize, address: u64 },
+    Whole(VramBuffer<'static>),
+}
+
+impl Block {
+    fn gpu_address(&self) -> u64 {
+        match self {
+            Block::Cut { address, .. } => *address,
+            Block::Whole(m) => m.gpu_address(),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ the shared device
 
 struct Copies {
     channel: CopyChannel<'static>,
     stage: HostBuffer<'static>,
     zeros: HostBuffer<'static>,
+}
+
+/// A batch the GPU may still be running.
+struct Flight {
+    /// What to wait for.
+    sequence: u32,
+    /// Its place among the batches sent.
+    number: u64,
+    /// Memory dropped before it was sent, which it may use; dropped with this.
+    _dead: Vec<Memory>,
 }
 
 struct State {
@@ -286,10 +466,19 @@ struct State {
     /// Events recorded among them, in order.
     stamps: Vec<Stamp>,
     slots: Slots,
-    /// Memory dropped while launches were gathered.
-    dead: Vec<(usize, Memory)>,
-    /// With `keep_pool_memory`: freed video memory by the length asked for, to be used again.
-    pool: Option<HashMap<usize, Vec<VramBuffer<'static>>>>,
+    /// Host memory dropped while launches were gathered.
+    dead: Vec<Memory>,
+    /// Video memory in regions that blocks are cut from and go back to.
+    arena: Arena<VramBuffer<'static>>,
+    /// Batches of gathered launches sent, and how many of them are known to have run.
+    sent: u64,
+    ran: u64,
+    /// Those sent and not yet waited for, oldest first.
+    flying: VecDeque<Flight>,
+    /// `keep_pool_memory`: freed memory stays over synchronisations.
+    keep: bool,
+    /// `CudaGpu`s of this device now alive; with none, nothing freed is kept.
+    users: usize,
     /// Why the device takes no more work.
     broken: Option<String>,
 }
@@ -308,27 +497,46 @@ impl State {
     }
 
     /// Take back memory its owner has dropped.
-    fn retire(&mut self, len: usize, memory: Memory) {
+    fn retire(&mut self, memory: Memory) {
         if self.broken.is_some() {
             // the GPU may still be using it
             std::mem::forget(memory);
-        } else if self.gathered.is_empty() {
-            self.recycle(len, memory);
-        } else {
-            self.dead.push((len, memory));
+            return;
+        }
+        match memory {
+            Memory::Vram(Block::Cut { region, at, len, .. }) => {
+                let after = match (self.gathered.is_empty(), self.ran == self.sent) {
+                    (false, _) => self.sent + 1,
+                    (true, false) => self.sent,
+                    (true, true) => 0,
+                };
+                self.arena.put(region, at, len, after);
+                if self.users == 0 && after == 0 {
+                    self.arena.trim();
+                }
+            }
+            whole if self.gathered.is_empty() && self.ran == self.sent => drop(whole),
+            whole => self.dead.push(whole),
         }
     }
 
-    /// Free, or keep for reuse, memory nothing on the GPU names.
-    fn recycle(&mut self, len: usize, memory: Memory) {
-        match (&mut self.pool, memory) {
-            (Some(pool), Memory::Vram(m)) => pool.entry(len).or_default().push(m),
-            (_, memory) => drop(memory),
+    /// Send what is gathered, and hand freed memory back unless it is to be kept.
+    fn synchronise(&mut self) -> Result<()> {
+        self.flush()?;
+        if !self.keep {
+            self.arena.trim();
         }
+        Ok(())
     }
 
     fn start(&mut self) -> Result<()> {
         self.healthy()?;
+        // a channel made again takes its local memory with it
+        if self.kernels.channel.is_some() && self.kernels.built_for < self.kernels.stack {
+            while !self.flying.is_empty() {
+                self.land()?;
+            }
+        }
         let started = self.kernels.start(self.gpu);
         if let Err(e) = &started {
             self.broken = Some(format!("{e:#}"));
@@ -347,10 +555,42 @@ impl State {
     /// Whether anything is waiting to be sent.
     fn waiting(&self) -> bool { !self.gathered.is_empty() || !self.stamps.is_empty() }
 
-    /// Send the gathered launches and wait for them.
+    /// Send the gathered launches, and wait for them and all sent before.
     fn flush(&mut self) -> Result<()> {
         self.healthy()?;
+        self.send()?;
+        while !self.flying.is_empty() {
+            self.land()?;
+        }
+        self.dead.clear();
+        self.slots.free.append(&mut self.slots.dead);
+        Ok(())
+    }
+
+    /// Wait for the oldest batch sent.
+    fn land(&mut self) -> Result<()> {
+        let Some(flight) = self.flying.front() else { return Ok(()) };
+        let (sequence, number) = (flight.sequence, flight.number);
+        let channel = self.kernels.channel.as_mut().expect("started");
+        let t = std::time::Instant::now();
+        let waited = channel.wait(sequence);
+        times::add(4, 0, t);
+        // on failure the flight, and the memory it holds, stays
+        self.check(waited)?;
+        self.ran = number;
+        self.flying.pop_front();
+        self.arena.settle(number);
+        Ok(())
+    }
+
+    /// Send the gathered launches without waiting for them: the host prepares the next while
+    /// the GPU runs these.
+    fn send(&mut self) -> Result<()> {
+        self.healthy()?;
         if self.waiting() {
+            if self.flying.len() == IN_FLIGHT {
+                self.land()?;
+            }
             self.start()?;
             let held = std::mem::take(&mut self.gathered);
             let stamps = std::mem::take(&mut self.stamps);
@@ -358,18 +598,20 @@ impl State {
             let across: Vec<_> = held.iter().zip(&described).map(|(h, l)| (self.kernels.modules[h.module], l)).collect();
             let channel = self.kernels.channel.as_mut().expect("started");
             // SAFETY: the arguments are what the caller of `dispatch` hands CUDA: every pointer is
-            // into memory that is not freed until this returns, and nothing else runs until the
-            // batch has finished. The stamps point into the event slots, which the host reads
-            // only after this returns.
+            // into memory that is not freed until the batch has landed (`retire` holds it), and
+            // the host touches what the batch writes only after `flush`. The stamps point into
+            // the event slots, which the host reads only after that too.
             let t = std::time::Instant::now();
-            let sent = unsafe { channel.batch_stamped(&across, &stamps) };
+            let sent = unsafe { channel.batch_start(&across, &stamps) };
             times::add(4, across.len(), t);
-            self.check(sent)?;
+            match sent {
+                Ok(sequence) => {
+                    self.sent += 1;
+                    self.flying.push_back(Flight { sequence, number: self.sent, _dead: std::mem::take(&mut self.dead) });
+                }
+                Err(e) => return self.check(Err(e)),
+            }
         }
-        for (len, memory) in std::mem::take(&mut self.dead) {
-            self.recycle(len, memory);
-        }
-        self.slots.free.append(&mut self.slots.dead);
         Ok(())
     }
 
@@ -423,24 +665,76 @@ impl State {
             .collect()
     }
 
-    /// Video memory with unspecified contents.
-    fn vram(&mut self, len: usize) -> Result<VramBuffer<'static>> {
+    /// Video memory with unspecified contents. With `now`, the host is about to fill it, so no
+    /// gathered launch may name it; without, only launches gathered from here on use it.
+    fn vram(&mut self, len: usize, now: bool) -> Result<Block> {
         self.healthy()?;
-        if let Some(m) = self.pool.as_mut().and_then(|p| p.get_mut(&len)).and_then(Vec::pop) {
-            return Ok(m);
+        if now && len >= OWN_BUFFER {
+            return Ok(Block::Whole(self.region(len)?));
         }
+        let len = len.next_multiple_of(GRAIN);
+        let usable = if now { self.ran } else { u64::MAX };
+        let mut found = self.arena.take(len, usable);
+        if found.is_none() && !now {
+            // Neighbours freed at different times are kept apart for the host's sake; a
+            // launch may use them as one.
+            self.arena.merge();
+            found = self.arena.take(len, usable);
+        }
+        if found.is_none() && len >= REGION / 4 && (self.ran != self.sent || self.arena.has_empty()) {
+            // Regions cannot be joined: before a large block adds one, see what is free once
+            // everything has run, and hand back the regions that hold nothing, or they stay
+            // beside it unused.
+            self.flush()?;
+            self.arena.trim();
+            found = self.arena.take(len, usable);
+        }
+        let (region, at) = match found {
+            Some(found) => found,
+            None => {
+                let size = len.max(REGION);
+                // on a card nearly full, a region of just this block
+                let (memory, size) = match self.region(size) {
+                    Ok(memory) => (memory, size),
+                    Err(_) => (self.region(len)?, len),
+                };
+                self.arena.add(memory, size);
+                self.arena.take(len, usable).context("a new region holds what it was made for")?
+            }
+        };
+        let address = self.arena.regions[&region].memory.gpu_address() + at as u64;
+        Ok(Block::Cut { region, at, len, address })
+    }
+
+    /// Video memory from the Resource Manager.
+    fn region(&mut self, len: usize) -> Result<VramBuffer<'static>> {
         let gpu = self.gpu;
         match gpu.alloc_vram(len) {
             Ok(m) => Ok(m),
             Err(_) => {
-                // give back what is held for later, and try once more
+                // give back what nothing is cut from, and try once more
                 self.flush()?;
-                if let Some(pool) = self.pool.as_mut() {
-                    pool.clear();
-                }
+                self.arena.trim();
                 gpu.alloc_vram(len)
             }
         }
+    }
+
+    /// Gather one launch.
+    fn gather(&mut self, held: Held, each: bool) -> Result<()> {
+        self.healthy()?;
+        if each {
+            self.flush()?;
+            return self.run(&held).with_context(|| format!("launching {}", held.name));
+        }
+        self.gathered.push(held);
+        // A full batch is sent. A part of one is sent to a GPU that has nothing left to do.
+        let early = self.gathered.len() % EARLY == 0
+            && self.flying.back().is_some_and(|f| self.kernels.channel.as_ref().is_some_and(|c| c.done(f.sequence)));
+        if early || self.gathered.len() >= MAX_BATCH || (self.flying.is_empty() && self.gathered.len() >= EARLY) {
+            self.send()?;
+        }
+        Ok(())
     }
 
     /// Copy between GPU addresses. Both ranges were checked against their buffers by the caller.
@@ -483,6 +777,33 @@ impl State {
             let from = self.copies.stage.gpu_address();
             self.copy(address + (i * STAGE) as u64, from, piece.len())?;
             times::add(1, piece.len(), t);
+        }
+        Ok(())
+    }
+
+    /// As `write`, with `fill(offset, out)` writing the staging memory itself, on several
+    /// threads.
+    fn write_with(&mut self, address: u64, len: usize, fill: &(dyn Fn(usize, &mut [u8]) -> Result<()> + Sync)) -> Result<()> {
+        self.healthy()?;
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(FILLERS);
+        for at in (0..len).step_by(STAGE) {
+            let n = (len - at).min(STAGE);
+            let t = std::time::Instant::now();
+            let share = n.div_ceil(threads).next_multiple_of(PIECE);
+            let stage = &mut self.copies.stage.as_mut_slice()[..n];
+            if share >= n {
+                fill(at, stage)?;
+            } else {
+                std::thread::scope(|scope| {
+                    let filling: Vec<_> = stage.chunks_mut(share).enumerate().map(|(i, out)| scope.spawn(move || fill(at + i * share, out))).collect();
+                    filling.into_iter().try_for_each(|f| f.join().map_err(|_| anyhow!("a filling thread panicked"))?)
+                })?;
+            }
+            times::add(0, n, t);
+            let t = std::time::Instant::now();
+            let from = self.copies.stage.gpu_address();
+            self.copy(address + at as u64, from, n)?;
+            times::add(1, n, t);
         }
         Ok(())
     }
@@ -664,7 +985,7 @@ impl Core {
         let mut zeros = gpu.alloc_host(ZEROS)?;
         zeros.as_mut_slice().fill(0);
         let copies = Copies { channel: CopyChannel::new(gpu)?, stage: gpu.alloc_host(STAGE)?, zeros };
-        let state = State { gpu, copies, kernels: Kernels::default(), gathered: Vec::new(), stamps: Vec::new(), slots: Slots::default(), dead: Vec::new(), pool: None, broken: None };
+        let state = State { gpu, copies, kernels: Kernels::default(), gathered: Vec::new(), stamps: Vec::new(), slots: Slots::default(), dead: Vec::new(), arena: Arena::default(), sent: 0, ran: 0, flying: VecDeque::new(), keep: false, users: 0, broken: None };
         let arch = gpu.classes().generation.cuda_arch();
         let core = Arc::new(Core { ordinal, arch, state: Mutex::new(state), props: OnceLock::new() });
         cores.push(core.clone());
@@ -706,7 +1027,7 @@ pub struct OwnRecorded {
     /// The channel generation the chains were prepared on, and the chains.
     chains: Mutex<(u64, Vec<Chain<'static, 'static>>)>,
     /// The buffers the steps name.
-    _keep: Vec<Arc<Allocation<VramBuffer<'static>>>>,
+    _keep: Vec<Arc<Allocation<Block>>>,
 }
 
 // SAFETY: the chains are memory and handles of the shared device, not tied to a thread; they
@@ -741,7 +1062,7 @@ struct Capture {
     launches: Vec<Held>,
     /// (launches before it, address, length) of each zeroing.
     zeros: Vec<(usize, u64, usize)>,
-    keep: Vec<Arc<Allocation<VramBuffer<'static>>>>,
+    keep: Vec<Arc<Allocation<Block>>>,
     /// What the launches recorded from now on read and write, if that has been said.
     declared: Option<Arc<[Region]>>,
 }
@@ -763,6 +1084,19 @@ pub struct OwnGpu {
     instance: Mutex<Instance>,
 }
 
+/// The device outlives its `CudaGpu`s, as a primary context does not: the last one to go
+/// hands back what was kept for reuse.
+impl Drop for OwnGpu {
+    fn drop(&mut self) {
+        let Ok(mut state) = self.core.state.lock() else { return };
+        state.users -= 1;
+        if state.users == 0 && state.broken.is_none() && state.flush().is_ok() {
+            state.keep = false;
+            state.arena.trim();
+        }
+    }
+}
+
 /// Ends a capture that its closure left by panicking.
 struct Capturing<'a>(&'a OwnGpu);
 
@@ -780,6 +1114,7 @@ impl OwnGpu {
         let overlap = Overlap::from_env()?;
         let core = Core::get(ordinal)?;
         check_arch(std::env::var("OJAS_CUDA_ARCH").ok().as_deref(), core.arch)?;
+        lock(&core.state)?.users += 1;
         Ok(OwnGpu { core, include_paths, each, overlap, instance: Mutex::default() })
     }
 
@@ -833,7 +1168,8 @@ impl OwnGpu {
 
     pub(crate) fn ensure_family(&self, family: &str) -> Result<()> {
         let source = kernels::family_source(family).ok_or_else(|| anyhow!("family '{family}' has no CUDA dialect"))?;
-        let compiled = self.compile(source, false).with_context(|| format!("compiling family {family}"))?;
+        // kept on disk: the next process then has no compiling to do
+        let compiled = self.compile(source, true).with_context(|| format!("compiling family {family}"))?;
         let mut instance = lock(&self.instance)?;
         for name in kernels::all_names().filter(|n| kernels::family_of(n) == Some(family)) {
             let kernel = compiled.kernel(name).with_context(|| format!("family '{family}' compiled but entry '{name}' missing"))?;
@@ -908,17 +1244,7 @@ impl OwnGpu {
             capture.launches.push(held);
             return Ok(());
         }
-        let mut state = lock(&self.core.state)?;
-        state.healthy()?;
-        if self.each {
-            state.flush()?;
-            return state.run(&held).with_context(|| format!("launching {}", held.name));
-        }
-        state.gathered.push(held);
-        if state.gathered.len() >= MAX_BATCH {
-            state.flush()?;
-        }
-        Ok(())
+        lock(&self.core.state)?.gather(held, self.each)
     }
 
     /// Whether recordings make use of declarations.
@@ -1002,48 +1328,87 @@ impl OwnGpu {
     }
 
     /// Send the gathered launches and wait for them.
-    pub(crate) fn flush(&self) -> Result<()> { self.idle("a synchronisation").map(drop) }
+    pub(crate) fn flush(&self) -> Result<()> { self.idle("a synchronisation")?.synchronise() }
 
-    /// A new buffer, filled by `init`. No gathered launch can name it, so nothing is flushed.
-    fn buffer(&self, len: usize, init: Option<&dyn Fn(&mut State, u64) -> Result<()>>) -> Result<OwnBuf> {
-        let len = len.max(1);
-        if init.is_some() {
-            ensure!(lock(&self.instance)?.capture.is_none(), "a copy inside a captured pass");
-        }
-        let (memory, filled) = {
-            let mut state = lock(&self.core.state)?;
-            let memory = state.vram(len)?;
-            let filled = match init {
-                Some(init) => init(&mut state, memory.gpu_address()),
-                None => Ok(()),
-            };
-            (memory, filled)
-        };
-        // dropping an allocation takes the lock, so it is made outside it
-        let buf = OwnBuf { alloc: Arc::new(Allocation { core: self.core.clone(), memory: Some(memory), len }) };
-        filled?;
-        Ok(buf)
+    /// The launch that zeroes `len` bytes at `address`, both multiples of 16.
+    fn zeroing(&self, address: u64, len: usize) -> Result<Held> {
+        let kernel = self.compile(FILL, true)?.kernel("ojas_zero").context("the zeroing kernel")?;
+        let n = u32::try_from(len / 16).context("too much to zero at once")?;
+        Ok(Held { module: kernel.module, name: kernel.name, args: vec![Arg::Ptr(address), Arg::U32(n)],
+                  grid: [n.div_ceil(256), 1, 1], block: [256, 1, 1], dynamic_shared: 0, access: None })
+    }
+
+    fn wrap(&self, memory: Block, len: usize) -> OwnBuf {
+        OwnBuf { alloc: Arc::new(Allocation { core: self.core.clone(), memory: Some(memory), len }) }
     }
 
     /// Zeroed video memory.
     pub(crate) fn alloc_bytes(&self, len: usize) -> Result<OwnBuf> {
-        self.buffer(len, Some(&|state, at| state.zero(at, len.max(1))))
+        ensure!(lock(&self.instance)?.capture.is_none(), "a zeroed allocation inside a captured pass");
+        let len = len.max(1);
+        // compiled before the device's lock is taken
+        let mut fill = self.zeroing(0, len.next_multiple_of(16))?;
+        let memory = lock(&self.core.state)?.vram(len, false)?;
+        fill.args[0] = Arg::Ptr(memory.gpu_address());
+        // dropping an allocation takes the lock, so it is made outside it
+        let buf = self.wrap(memory, len);
+        lock(&self.core.state)?.gather(fill, self.each)?;
+        Ok(buf)
     }
 
     /// Video memory with unspecified contents.
-    pub(crate) fn alloc_uninit(&self, len: usize) -> Result<OwnBuf> { self.buffer(len, None) }
+    pub(crate) fn alloc_uninit(&self, len: usize) -> Result<OwnBuf> {
+        let len = len.max(1);
+        // inside a captured pass the launches that use it are not the gathered ones
+        let capturing = self.capturing();
+        let memory = lock(&self.core.state)?.vram(len, capturing)?;
+        Ok(self.wrap(memory, len))
+    }
 
     pub(crate) fn upload_bytes(&self, data: &[u8]) -> Result<OwnBuf> {
         if data.is_empty() {
             return self.alloc_bytes(0);
         }
-        self.buffer(data.len(), Some(&|state, at| state.write(at, data)))
+        ensure!(lock(&self.instance)?.capture.is_none(), "a copy inside a captured pass");
+        let (memory, filled) = {
+            let mut state = lock(&self.core.state)?;
+            let memory = state.vram(data.len(), true)?;
+            let filled = state.write(memory.gpu_address(), data);
+            (memory, filled)
+        };
+        let buf = self.wrap(memory, data.len());
+        filled?;
+        Ok(buf)
     }
 
-    /// Keep freed video memory for allocations of the same length.
+    /// A new buffer of `len` bytes that `fill(offset, out)` writes into the staging memory.
+    pub(crate) fn upload_with(&self, len: usize, fill: &(dyn Fn(usize, &mut [u8]) -> Result<()> + Sync)) -> Result<OwnBuf> {
+        if len == 0 {
+            return self.alloc_bytes(0);
+        }
+        ensure!(lock(&self.instance)?.capture.is_none(), "a copy inside a captured pass");
+        let (memory, filled) = {
+            let mut state = lock(&self.core.state)?;
+            let memory = state.vram(len, true)?;
+            let filled = state.write_with(memory.gpu_address(), len, fill);
+            (memory, filled)
+        };
+        let buf = self.wrap(memory, len);
+        filled?;
+        Ok(buf)
+    }
+
+    /// Keep freed video memory over synchronisations.
     pub(crate) fn keep_pool_memory(&self) -> Result<()> {
-        lock(&self.core.state)?.pool.get_or_insert_with(HashMap::new);
+        lock(&self.core.state)?.keep = true;
         Ok(())
+    }
+
+    /// Undo [`Self::keep_pool_memory`] and hand freed video memory back.
+    pub(crate) fn release_pool_memory(&self) -> Result<()> {
+        let mut state = self.idle("releasing memory")?;
+        state.keep = false;
+        state.synchronise()
     }
 
     pub(crate) fn alloc_host(&self, len: usize) -> Result<OwnHost> {
@@ -1086,6 +1451,10 @@ impl OwnGpu {
             capture.keep.push(buf.alloc.clone());
             capture.zeros.push((capture.launches.len(), address, len));
             return Ok(());
+        }
+        if len > 0 && address % 16 == 0 && len % 16 == 0 {
+            let fill = self.zeroing(address, len)?;
+            return lock(&self.core.state)?.gather(fill, self.each);
         }
         self.idle("a copy")?.zero(address, len)
     }
@@ -1217,6 +1586,32 @@ mod tests {
         for (mode, width) in [("yes", None), ("1", Some("0")), ("1", Some("9")), ("1", Some("x"))] {
             assert!(Overlap::parse(Some(mode), width, false).is_err());
         }
+    }
+
+    #[test]
+    fn blocks_are_cut_joined_and_kept_from_the_host_until_due() {
+        let mut a = Arena::<()>::default();
+        assert_eq!(a.take(1, u64::MAX), None);
+        a.add((), 100);
+        let x = a.take(40, 0).unwrap();
+        let y = a.take(40, 0).unwrap();
+        assert_eq!((x, y), ((0, 0), (0, 40)));
+        // x is freed while launches that may name it are gathered, to run as batch 1
+        a.put(0, 0, 40, 1);
+        assert_eq!(a.take(40, 0), None, "the host may not fill it yet, and 20 are left");
+        assert_eq!(a.take(30, u64::MAX), Some((0, 0)), "a launch may");
+        a.put(0, 0, 30, 1);
+        a.put(0, 40, 40, 1);
+        assert_eq!(a.take(90, u64::MAX), None, "the clean end stays apart");
+        a.merge();
+        assert_eq!(a.take(90, 0), None, "merged with what waits, it waits too");
+        a.settle(1);
+        assert_eq!(a.take(100, 1), Some((0, 0)), "all one hole again");
+        a.put(0, 0, 100, 0);
+        a.add((), 50);
+        assert_eq!(a.take(10, 1), Some((1, 0)), "the smallest hole that holds it");
+        a.trim();
+        assert_eq!(a.regions.keys().copied().collect::<Vec<_>>(), [1]);
     }
 
     #[test]
