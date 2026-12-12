@@ -5,6 +5,7 @@
 //! any of its own threads. Arrays are copied across the boundary.
 
 mod vae;
+mod zimage;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};

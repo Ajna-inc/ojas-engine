@@ -5,15 +5,14 @@
 #![forbid(unsafe_code)]
 
 pub mod avi;
+pub mod convrot;
 pub mod flux2;
 pub mod krea2;
 pub mod ltx;
-pub mod textenc;
-pub mod mmdit;
-pub mod convrot;
-pub mod qwen_image;
-pub mod ltx;
 pub mod minimax;
+pub mod mmdit;
+pub mod qwen_image;
+pub mod textenc;
+pub mod vae;
 pub mod wan;
 pub mod zimage;
-pub mod vae;

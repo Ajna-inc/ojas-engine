@@ -55,7 +55,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("cnn", cnn::BODY, cnn::NAMES),
     ("dit", dit::BODY, dit::NAMES),
     ("mmdit", mmdit::BODY, mmdit::NAMES),
-        ("na", na::BODY, na::NAMES),
+    ("na", na::BODY, na::NAMES),
     ("learn", learn::BODY, learn::NAMES),
     ("moe", moe::BODY, moe::NAMES),
     ("moe_iq", moe_iq::BODY, moe_iq::NAMES),

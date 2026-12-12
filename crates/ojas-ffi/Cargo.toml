@@ -14,3 +14,4 @@ anyhow = "1"
 ojas-cuda = { path = "../ojas-cuda" }
 ojas-diffusion = { path = "../ojas-diffusion" }
 ojas-tokenize = { path = "../ojas-tokenize" }
+ojas-formats = { path = "../ojas-formats" }

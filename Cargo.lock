@@ -639,6 +639,7 @@ dependencies = [
  "anyhow",
  "ojas-cuda",
  "ojas-diffusion",
+ "ojas-formats",
  "ojas-tokenize",
 ]
 

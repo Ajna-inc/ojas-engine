@@ -66,4 +66,14 @@ int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, si
                          size_t *attended);
 int ojas_text_take(OjasText *encoder, float *out, size_t len);
 
+/* The Z-Image transformer. It holds its weights on the device until closed. A step writes the
+ * velocity of latent [16, height, width] (even sizes) at noise level sigma in [0, 1], for the
+ * text encoder's [tokens, 2560]. */
+typedef struct OjasZImage OjasZImage;
+
+OjasZImage *ojas_zimage_open(const char *transformer_path, int cuda_device); /* NULL on failure */
+void ojas_zimage_close(OjasZImage *model);
+int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size_t width,
+                     float sigma, const float *context, size_t context_len, float *velocity);
+
 #endif
