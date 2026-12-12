@@ -20,6 +20,10 @@ mod upscaler;
 pub use upscaler::Upscaler;
 mod video_vae;
 pub use video_vae::VideoDecoder;
+mod audio_vae;
+pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
+mod pipeline;
+pub use pipeline::{Clip, Generated, LtxFiles};
 
 const ACT_GELU_TANH: u32 = 1;
 

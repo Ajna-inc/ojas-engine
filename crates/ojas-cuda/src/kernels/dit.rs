@@ -107,6 +107,53 @@ extern "C" __global__ void dit_add_silu(const float* a, const float* b, float* o
     float v = a[g] + (add ? b[g] : 0.0f);
     out[g] = v / (1.0f + expf(-v));
 }
+
+// x += sin(x * a[ch])^2 * ib[ch], channel-last
+extern "C" __global__ void dit_snake(float* x, const float* a, const float* ib,
+    unsigned c, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    unsigned ch = g % c;
+    float v = x[g];
+    float s = sinf(v * a[ch]);
+    x[g] = v + ib[ch] * s * s;
+}
+
+// x = clamp(x * s, lo, hi)
+extern "C" __global__ void dit_scale_clamp(float* x, float s, float lo, float hi, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < total) x[g] = fminf(fmaxf(x[g] * s, lo), hi);
+}
+
+// Depthwise upsampling by r of [len, c]: r * conv_transpose(replicate_pad(x, pad), f), from
+// sample `left` of the full output on.
+extern "C" __global__ void dit_fir_up(const float* x, const float* f, float* out, int c,
+    int len, int k, int r, int pad, int left, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    int ch = g % c, n = (int)(g / c) + left;
+    int hi = n / r, lo = n - k + 1 > 0 ? (n - k + 1 + r - 1) / r : 0;
+    float y = 0.0f;
+    for (int i = lo; i <= hi && i < len + 2 * pad; i++) {
+        int src = min(max(i - pad, 0), len - 1);
+        y += x[(long long)src * c + ch] * f[n - i * r];
+    }
+    out[g] = (float)r * y;
+}
+
+// Depthwise low-pass of [len, c] with stride s over replicate padding of `left` samples.
+extern "C" __global__ void dit_fir_down(const float* x, const float* f, float* out, int c,
+    int len, int k, int s, int left, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    int ch = g % c, m = g / c;
+    float y = 0.0f;
+    for (int j = 0; j < k; j++) {
+        int src = min(max(m * s + j - left, 0), len - 1);
+        y += x[(long long)src * c + ch] * f[j];
+    }
+    out[g] = y;
+}
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down"];

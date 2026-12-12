@@ -4,4 +4,5 @@
 //! the published reference formulas, that a device kernel is checked against node by node.
 #![forbid(unsafe_code)]
 
+pub mod avi;
 pub mod ltx;

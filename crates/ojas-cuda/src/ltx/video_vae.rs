@@ -216,12 +216,13 @@ impl LtxGpu<'_> {
 
     /// The deterministic stages: an unnormalised latent `[128, f, h, w]` to the context volume.
     /// `trace` sees each block's output in the first stage and every upsampler's.
-    fn context(&self, d: &VideoDecoder, z: &[f32], shape: [usize; 3], trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>) -> Result<Tensor> {
+    fn context(&self, d: &VideoDecoder, z: &[f32], shape: [usize; 3], (origin, last): (bool, bool), trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>) -> Result<Tensor> {
         let [f, h, w] = shape;
         let n = f * h * w;
         ensure!(n > 0 && z.len().is_multiple_of(n), "latent does not match {shape:?}");
         let c = z.len() / n;
-        let padded = [f + TRAILING, h, w];
+        let trailing = if last { TRAILING } else { 0 };
+        let padded = [f + trailing, h, w];
         let mut input = Vec::with_capacity(padded.iter().product::<usize>() * c);
         for t in 0..padded[0] {
             for s in 0..h * w {
@@ -244,21 +245,105 @@ impl LtxGpu<'_> {
             }
             let (by, _) = UPSAMPLES[s];
             let wide = self.matmul(&x.buf, up, x.tokens())?;
-            x = self.pixel_shuffle(&wide, x.shape, up.w.n, by, true)?;
+            x = self.pixel_shuffle(&wide, x.shape, up.w.n, by, origin)?;
             if s + 1 < d.stages.len() {
                 trace(&format!("stage{s}"), &x)?;
             }
         }
         // the padding frames leave again, at the upsampled frame rate
         let time: usize = UPSAMPLES.iter().map(|u| u.0[0]).product();
-        x.shape[0] -= TRAILING * time;
+        x.shape[0] -= trailing * time;
         trace("context", &x)?;
         Ok(x)
     }
 
     /// Latent to pixels `[3, frames, height, width]` in -1..1. `noise` has the pixels' size.
     pub fn decode_video(&self, d: &VideoDecoder, z: &[f32], shape: [usize; 3], noise: &[f32], trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>) -> Result<Vec<f32>> {
-        let context = self.context(d, z, shape, trace)?;
+        self.decode_chunk(d, z, shape, noise, (true, true), trace)
+    }
+
+    /// As [`Self::decode_video`] over overlapping tiles of the latent, blended linearly, so
+    /// the device holds one tile at a time. A tile that does not start the clip yields
+    /// 8 frames per latent frame, ending where that latent frame's pixels end.
+    pub fn decode_video_tiled(&self, d: &VideoDecoder, z: &[f32], shape: [usize; 3], noise: &[f32], tile: [usize; 3], overlap: [usize; 3]) -> Result<Vec<f32>> {
+        ensure!((0..3).all(|i| tile[i] > overlap[i]), "tile {tile:?} must exceed overlap {overlap:?}");
+        let [f, h, w] = shape;
+        let c = z.len() / (f * h * w);
+        let (frames, hp, wp) = (8 * f - 7, h * 32, w * 32);
+        ensure!(noise.len() == 3 * frames * hp * wp, "noise does not match the video");
+        let starts = |len: usize, size: usize, over: usize| -> Vec<usize> {
+            if len <= size {
+                return vec![0];
+            }
+            let mut v: Vec<usize> = (0..len - size).step_by(size - over).collect();
+            v.push(len - size);
+            v
+        };
+        let mut sum = vec![0.0f32; noise.len()];
+        let mut weight = vec![0.0f32; frames * hp * wp];
+        for &t0 in &starts(f, tile[0], overlap[0]) {
+            for &y0 in &starts(h, tile[1], overlap[1]) {
+                for &x0 in &starts(w, tile[2], overlap[2]) {
+                    let [n, th, tw] = [tile[0].min(f), tile[1].min(h), tile[2].min(w)];
+                    let mut part = Vec::with_capacity(c * n * th * tw);
+                    for k in 0..c {
+                        for t in t0..t0 + n {
+                            for y in y0..y0 + th {
+                                let at = ((k * f + t) * h + y) * w + x0;
+                                part.extend_from_slice(&z[at..at + tw]);
+                            }
+                        }
+                    }
+                    let origin = t0 == 0;
+                    let first = if origin { 0 } else { 8 * t0 - 7 };
+                    let count = if origin { 8 * n - 7 } else { 8 * n };
+                    let (ph, pw) = (th * 32, tw * 32);
+                    let mut cropped = Vec::with_capacity(3 * count * ph * pw);
+                    for k in 0..3 {
+                        for t in first..first + count {
+                            for y in y0 * 32..y0 * 32 + ph {
+                                let at = ((k * frames + t) * hp + y) * wp + x0 * 32;
+                                cropped.extend_from_slice(&noise[at..at + pw]);
+                            }
+                        }
+                    }
+                    let px = self.decode_chunk(d, &part, [n, th, tw], &cropped, (origin, t0 + n == f), &mut |_, _| Ok(()))?;
+                    // weights fall off towards every face that has a neighbouring tile
+                    let ramp = |i: usize, len: usize, over: usize, low: bool, high: bool| -> f32 {
+                        let mut v = 1.0f32;
+                        if low && i < over {
+                            v = v.min((i + 1) as f32 / (over + 1) as f32);
+                        }
+                        if high && len - 1 - i < over {
+                            v = v.min((len - i) as f32 / (over + 1) as f32);
+                        }
+                        v
+                    };
+                    for t in 0..count {
+                        let wt = ramp(t, count, 8 * overlap[0], !origin, t0 + n < f);
+                        for y in 0..ph {
+                            let wy = wt * ramp(y, ph, 32 * overlap[1], y0 > 0, y0 + th < h);
+                            for x in 0..pw {
+                                let wx = wy * ramp(x, pw, 32 * overlap[2], x0 > 0, x0 + tw < w);
+                                let to = ((first + t) * hp + y0 * 32 + y) * wp + x0 * 32 + x;
+                                weight[to] += wx;
+                                for k in 0..3 {
+                                    sum[k * frames * hp * wp + to] += wx * px[((k * count + t) * ph + y) * pw + x];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for plane in sum.chunks_exact_mut(weight.len()) {
+            plane.iter_mut().zip(&weight).for_each(|(v, w)| *v /= w);
+        }
+        Ok(sum)
+    }
+
+    fn decode_chunk(&self, d: &VideoDecoder, z: &[f32], shape: [usize; 3], noise: &[f32], ends: (bool, bool), trace: &mut dyn FnMut(&str, &Tensor) -> Result<()>) -> Result<Vec<f32>> {
+        let context = self.context(d, z, shape, ends, trace)?;
         let [f, h, w] = context.shape;
         let (n, c) = (context.tokens(), context.c);
         let (hp, wp) = (h * PATCH, w * PATCH);

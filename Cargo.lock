@@ -605,6 +605,7 @@ name = "ojas-diffusion"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "image",
  "ojas-cpu",
  "ojas-formats",
  "serde_json",

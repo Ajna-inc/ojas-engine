@@ -5,6 +5,7 @@
 use anyhow::{ensure, Result};
 use ojas_formats::gguf::Gguf;
 
+use super::connector::Connector;
 use super::block::{AvBlock, BlockIn, Lin};
 use super::config::LtxConfig;
 use super::embed::AdaSingle;
@@ -151,6 +152,21 @@ impl Prepared {
             a_frames: 1,
         }
     }
+}
+
+/// The text encoder's features `[tokens][video width + audio width]` through the two
+/// connectors: the context every step reads.
+pub fn connect(g: &mut Gguf, c: &LtxConfig, features: &[f32]) -> Result<Vec<f32>> {
+    let (vd, ad) = (c.video.width(), c.audio.width());
+    ensure!(!features.is_empty() && features.len().is_multiple_of(vd + ad), "text features are not {}-wide", vd + ad);
+    let mut run = |prefix: &str, heads: usize, head_dim: usize, from: usize, width: usize| -> Result<Vec<f32>> {
+        let con = Connector::load(g, prefix, c.connector_layers, heads, head_dim, c.rope_theta, c.norm_eps, c.qk_norm_eps)?;
+        let part: Vec<f32> = features.chunks_exact(vd + ad).flat_map(|r| r[from..from + width].iter().copied()).collect();
+        con.forward(&part)
+    };
+    let v = run("video_embeddings_connector", 32, 128, 0, vd)?;
+    let a = run("audio_embeddings_connector", 32, 64, vd, ad)?;
+    Ok(v.chunks_exact(vd).zip(a.chunks_exact(ad)).flat_map(|(x, y)| x.iter().chain(y).copied()).collect())
 }
 
 /// The weights outside the blocks, loaded once and reused by every step.
