@@ -13,6 +13,7 @@ pub mod attn_core;
 pub mod bert;
 pub mod cnn;
 pub mod dit;
+pub mod na;
 pub mod gemm_f16;
 pub mod gemm_q;
 pub mod gemv;
@@ -48,6 +49,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("ssm", ssm::BODY, ssm::NAMES),
     ("cnn", cnn::BODY, cnn::NAMES),
     ("dit", dit::BODY, dit::NAMES),
+        ("na", na::BODY, na::NAMES),
     ("learn", learn::BODY, learn::NAMES),
     ("moe", moe::BODY, moe::NAMES),
     ("moe_iq", moe_iq::BODY, moe_iq::NAMES),

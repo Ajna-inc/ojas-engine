@@ -61,6 +61,52 @@ extern "C" __global__ void dit_head_gate(float* out, const float* logits,
     float l = logits[g / hd];
     out[g] *= 2.0f / (1.0f + expf(-l));
 }
+
+// out[i * chunk + j] = in[off[i] + j * stride], or 0 where off[i] < 0. Convolutions gather
+// their taps with it, pixel shuffles their sub-positions.
+extern "C" __global__ void dit_gather(const float* in, const int* off, float* out,
+    unsigned chunk, unsigned stride, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    int o = off[g / chunk];
+    out[g] = o < 0 ? 0.0f : in[(long long)o + (long long)(g % chunk) * stride];
+}
+
+// Group normalisation of [tokens, groups * gc] in place; one block per group, statistics over
+// every token and the group's channels.
+extern "C" __global__ void dit_group_norm(float* x, const float* w, const float* b,
+    int tokens, int c, int gc, float eps) {
+    int group = blockIdx.x, tid = threadIdx.x, ts = blockDim.x;
+    __shared__ double sum[256];
+    __shared__ double sq[256];
+    float* base = x + group * gc;
+    int n = tokens * gc;
+    double s = 0.0, q = 0.0;
+    for (int i = tid; i < n; i += ts) { double v = base[(long long)(i / gc) * c + i % gc]; s += v; q += v * v; }
+    sum[tid] = s; sq[tid] = q;
+    __syncthreads();
+    for (int o = ts >> 1; o > 0; o >>= 1) {
+        if (tid < o) { sum[tid] += sum[tid + o]; sq[tid] += sq[tid + o]; }
+        __syncthreads();
+    }
+    double mean = sum[0] / n;
+    double var = sq[0] / n - mean * mean;
+    float m = (float)mean, inv = rsqrtf((float)(var > 0.0 ? var : 0.0) + eps);
+    for (int i = tid; i < n; i += ts) {
+        long long at = (long long)(i / gc) * c + i % gc;
+        int ch = group * gc + i % gc;
+        base[at] = (base[at] - m) * inv * w[ch] + b[ch];
+    }
+}
+
+// out = silu(a + b); b may be null
+extern "C" __global__ void dit_add_silu(const float* a, const float* b, float* out,
+    int add, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= total) return;
+    float v = a[g] + (add ? b[g] : 0.0f);
+    out[g] = v / (1.0f + expf(-v));
+}
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu"];

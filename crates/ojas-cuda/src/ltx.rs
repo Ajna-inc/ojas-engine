@@ -15,6 +15,12 @@ use crate::kernels::attn_bidir::mma_bidir_launch;
 use crate::qwen35::{blocks, bytes_f32, f32_bytes, gemm_rows, Lin, Repr};
 use crate::{CuBuf, CudaGpu};
 
+mod ops;
+mod upscaler;
+pub use upscaler::Upscaler;
+mod video_vae;
+pub use video_vae::VideoDecoder;
+
 const ACT_GELU_TANH: u32 = 1;
 
 struct GpuLin {
@@ -88,7 +94,7 @@ fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize)
 
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
-        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit"] {
+        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "na"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
         Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })

@@ -7,5 +7,6 @@ pub mod embed;
 pub mod model;
 pub mod ops;
 pub mod rope;
+pub mod sampler;
 
 pub use config::LtxConfig;
