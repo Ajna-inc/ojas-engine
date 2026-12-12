@@ -22,6 +22,8 @@ pub struct LtxFiles<'a> {
     pub video_vae: &'a str,
     pub audio_vae: &'a str,
     pub text_encoder: &'a str,
+    /// the small instruction-tuned model that writes prompts out
+    pub enhancer: Option<&'a str>,
 }
 
 /// Prompts whose context is kept.
@@ -97,6 +99,8 @@ pub struct Session {
     pub(crate) video: VideoDecoder,
     pub(crate) encoder: VideoEncoder,
     text: TextEncoder,
+    /// the small model that writes prompts out, when its file is there
+    pub(super) enhancer: Option<String>,
     /// `(prompt, context)`, newest last
     contexts: Vec<(String, Vec<f32>)>,
 }
@@ -169,7 +173,7 @@ impl LtxGpu<'_> {
         lap(log, "autoencoders and upscaler loaded");
         let text = TextEncoder::open(files.text_encoder, keep_text)?;
         lap(log, if keep_text { "text encoder loaded" } else { "text encoder opened" });
-        Ok(Session { config, host, blocks, connectors, upscaler, audio, video, encoder, text, contexts: Vec::new() })
+        Ok(Session { config, host, blocks, connectors, upscaler, audio, video, encoder, text, enhancer: files.enhancer.map(str::to_string), contexts: Vec::new() })
     }
 
     /// The transformer's context for the text encoder's `[tokens][6144]`.

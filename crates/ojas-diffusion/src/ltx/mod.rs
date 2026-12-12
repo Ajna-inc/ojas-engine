@@ -4,6 +4,7 @@ pub mod block;
 pub mod config;
 pub mod connector;
 pub mod embed;
+pub mod enhance;
 pub mod model;
 pub mod ops;
 pub mod rope;

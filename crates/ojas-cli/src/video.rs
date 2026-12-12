@@ -2,8 +2,9 @@
 //! LTX-2.5 distilled model. `ojas video-serve` is the same over HTTP with the models kept
 //! loaded between clips.
 
+#[cfg(not(feature = "cuda"))]
 use anyhow::Result;
-
+#[cfg(not(feature = "cuda"))]
 use crate::flags::RunOpts;
 
 #[cfg(not(feature = "cuda"))]
@@ -26,7 +27,8 @@ mod imp {
 
     use anyhow::{ensure, Context, Result};
     use base64::Engine;
-    use ojas_cuda::ltx::{Clip, Generated, LtxFiles, LtxGpu, Picture, Session, SAMPLE_RATE};
+    use ojas_cuda::ltx::{Clip, Generated, LtxFiles, LtxGpu, Look, Picture, Session, SAMPLE_RATE};
+    use ojas_diffusion::ltx::enhance::{picture_size, Sampling};
     use serde_json::{json, Value};
 
     use crate::access::Auth;
@@ -44,6 +46,7 @@ mod imp {
         video_vae: String,
         audio_vae: String,
         text_encoder: String,
+        enhancer: Option<String>,
     }
 
     impl Files {
@@ -63,11 +66,11 @@ mod imp {
                 Some(p) => p.clone(),
                 None => find(&["ltx", "q4_k"], ".gguf").or_else(|| find(&["ltx", "transformer"], ".gguf")).context("no transformer .gguf found; name one with --dit")?.clone(),
             };
-            Ok(Files { transformer, upscaler: need(&["upscaler"])?, video_vae: need(&["video-vae"])?, audio_vae: need(&["audio-vae"])?, text_encoder: need(&["gemma", "ltx"])? })
+            Ok(Files { transformer, upscaler: need(&["upscaler"])?, video_vae: need(&["video-vae"])?, audio_vae: need(&["audio-vae"])?, text_encoder: need(&["gemma", "ltx"])?, enhancer: find(&["gemma", "e2b"], ".safetensors").cloned() })
         }
 
         fn refs(&self) -> LtxFiles<'_> {
-            LtxFiles { transformer: &self.transformer, upscaler: &self.upscaler, video_vae: &self.video_vae, audio_vae: &self.audio_vae, text_encoder: &self.text_encoder }
+            LtxFiles { transformer: &self.transformer, upscaler: &self.upscaler, video_vae: &self.video_vae, audio_vae: &self.audio_vae, text_encoder: &self.text_encoder, enhancer: self.enhancer.as_deref() }
         }
     }
 
@@ -85,6 +88,25 @@ mod imp {
         Ok(Picture { half: planes(&img, clip.width / 2, clip.height / 2)?, full: planes(&img, clip.width, clip.height)? })
     }
 
+    /// The picture as the enhancer is shown it: cropped like the first frame, at the size its
+    /// token budget allows, `[h][w][3]` in 0..1.
+    fn glance(bytes: &[u8], clip: &Clip) -> Result<(Vec<f32>, usize, usize)> {
+        let img = image::load_from_memory(bytes).context("decoding the picture")?.to_rgb8();
+        let cut = crop(&img, clip.width, clip.height);
+        let (h, w) = picture_size(cut.height() as usize, cut.width() as usize);
+        let sized = image::imageops::resize(&cut, w as u32, h as u32, image::imageops::FilterType::CatmullRom);
+        Ok((sized.into_raw().into_iter().map(|v| f32::from(v) / 255.0).collect(), h, w))
+    }
+
+    /// `prompt` written out by the language model, which sees the picture if there is one.
+    fn write_out(ltx: &LtxGpu, session: &mut Session, prompt: &str, image: Option<&[u8]>, clip: &Clip, log: &mut dyn FnMut(String)) -> Result<String> {
+        let seen = image.map(|b| glance(b, clip)).transpose()?;
+        let look = seen.as_ref().map(|(rgb, height, width)| Look { rgb, height: *height, width: *width });
+        let written = ltx.enhance(session, prompt, look.as_ref(), &Sampling::default(), clip.seed)?;
+        log(format!("prompt written: {written}"));
+        Ok(written)
+    }
+
     fn avi(g: &Generated, clip: &Clip) -> Result<Vec<u8>> {
         ojas_diffusion::avi::encode(&g.rgb, clip.width, clip.height, clip.fps, &g.audio, SAMPLE_RATE as u32, 92)
     }
@@ -97,7 +119,8 @@ mod imp {
         let clip = Clip { width: w, height: h, frames: o.frames.unwrap_or(121), fps: o.fps.unwrap_or(24), seed: u64::from(o.sample.seed) };
         check(&clip)?;
         ensure!(o.images.len() <= 1, "video starts from one --image");
-        let start_from = o.images.first().map(|p| picture(&std::fs::read(p).with_context(|| format!("reading {p}"))?, &clip)).transpose()?;
+        let image = o.images.first().map(|p| std::fs::read(p).with_context(|| format!("reading {p}"))).transpose()?;
+        let start_from = image.as_deref().map(|b| picture(b, &clip)).transpose()?;
         let out = o.out.as_deref().unwrap_or("video.avi");
 
         let start = std::time::Instant::now();
@@ -105,6 +128,7 @@ mod imp {
         let ltx = LtxGpu::new(&mut gpu)?;
         let mut log = |l: String| eprintln!("{l}");
         let mut session = ltx.load_session(&files.refs(), false, &mut log)?;
+        let prompt = if o.enhance { write_out(&ltx, &mut session, &prompt, image.as_deref(), &clip, &mut log)? } else { prompt };
         let context = ltx.prompt_context(&mut session, &prompt)?;
         log(format!("prompt encoded at {:.1} s", start.elapsed().as_secs_f64()));
         let g = ltx.generate(&mut session, &context, start_from.as_ref(), &clip, &mut log)?;
@@ -124,6 +148,7 @@ mod imp {
         prompt: String,
         image: Option<Vec<u8>>,
         clip: Clip,
+        enhance: bool,
     }
 
     fn parse(body: &[u8]) -> Result<Request> {
@@ -148,7 +173,7 @@ mod imp {
             Some(s) => Some(base64::engine::general_purpose::STANDARD.decode(s.rsplit(',').next().unwrap_or(s).trim()).context("`image` is not base64")?),
             None => None,
         };
-        Ok(Request { prompt, image, clip })
+        Ok(Request { prompt, image, clip, enhance: v["enhance"].as_bool().unwrap_or(false) })
     }
 
     /// `ojas video-serve <model folder> [--host H] [--port P] [--token T | --token-file F] [--trust CIDR,…] [--out DIR]`
@@ -202,7 +227,8 @@ mod imp {
                 // the page and the health check say nothing about any clip
                 ("GET", "/") => send(&mut stream, "200 OK", "text/html; charset=utf-8", include_bytes!("video.html")),
                 ("GET", "/v1/health") => send_json(&mut stream, "200 OK", &json!({"ok": true, "served": served, "text_encoder_held": keep_text})),
-                ("POST", "/v1/videos") => {
+                ("POST", route @ ("/v1/videos" | "/v1/prompts")) => {
+                    let prompt_only = route == "/v1/prompts";
                     if let Err(why) = auth.check(peer, req.bearer.as_deref()) {
                         eprintln!("refused {peer:?}: {why}");
                         send_err(&mut stream, "401 Unauthorized", why);
@@ -224,7 +250,21 @@ mod imp {
                     };
                     let start = std::time::Instant::now();
                     eprintln!("clip {}x{} {} frames seed {}{}", r.clip.width, r.clip.height, r.clip.frames, r.clip.seed, if start_from.is_some() { " from a picture" } else { "" });
-                    let made = ltx.prompt_context(&mut session, &r.prompt).and_then(|context| {
+                    if prompt_only {
+                        match write_out(&ltx, &mut session, &r.prompt, r.image.as_deref(), &r.clip, &mut log) {
+                            Ok(written) => send_json(&mut stream, "200 OK", &json!({"prompt": written})),
+                            Err(e) => {
+                                eprintln!("failed: {e:#}");
+                                send_err(&mut stream, "500 Internal Server Error", &format!("{e:#}"));
+                            }
+                        }
+                        continue;
+                    }
+                    let prompt = match r.enhance {
+                        true => write_out(&ltx, &mut session, &r.prompt, r.image.as_deref(), &r.clip, &mut log),
+                        false => Ok(r.prompt.clone()),
+                    };
+                    let made = prompt.and_then(|prompt| ltx.prompt_context(&mut session, &prompt)).and_then(|context| {
                         log(format!("prompt ready at {:.1} s", start.elapsed().as_secs_f64()));
                         let g = ltx.generate(&mut session, &context, start_from.as_ref(), &r.clip, &mut log)?;
                         avi(&g, &r.clip)
@@ -248,19 +288,23 @@ mod imp {
                         }
                     }
                 }
-                _ => send_err(&mut stream, "404 Not Found", "GET /, GET /v1/health, POST /v1/videos"),
+                _ => send_err(&mut stream, "404 Not Found", "GET /, GET /v1/health, POST /v1/prompts, POST /v1/videos"),
             }
         }
         Ok(())
     }
 
+    /// The centre of the picture with the aspect ratio of `w` by `h`.
+    fn crop(img: &image::RgbImage, w: usize, h: usize) -> image::RgbImage {
+        let (iw, ih) = (u64::from(img.width()), u64::from(img.height()));
+        let (cw, ch) = if iw * h as u64 > ih * w as u64 { (ih * w as u64 / h as u64, ih) } else { (iw, iw * h as u64 / w as u64) };
+        image::imageops::crop_imm(img, ((iw - cw) / 2) as u32, ((ih - ch) / 2) as u32, cw.max(1) as u32, ch.max(1) as u32).to_image()
+    }
+
     /// The picture cropped to the clip's shape and scaled, `[3, h, w]` in -1..1. The model was
     /// trained on frames out of compressed video, so it goes through one JPEG round trip.
     fn planes(img: &image::RgbImage, w: usize, h: usize) -> Result<Vec<f32>> {
-        let (iw, ih) = (u64::from(img.width()), u64::from(img.height()));
-        // centre crop to the target's aspect ratio
-        let (cw, ch) = if iw * h as u64 > ih * w as u64 { (ih * w as u64 / h as u64, ih) } else { (iw, iw * h as u64 / w as u64) };
-        let cut = image::imageops::crop_imm(img, ((iw - cw) / 2) as u32, ((ih - ch) / 2) as u32, cw.max(1) as u32, ch.max(1) as u32).to_image();
+        let cut = crop(img, w, h);
         let sized = image::imageops::resize(&cut, w as u32, h as u32, image::imageops::FilterType::Lanczos3);
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&sized)?;

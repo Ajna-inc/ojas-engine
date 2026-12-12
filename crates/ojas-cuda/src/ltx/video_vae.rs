@@ -144,7 +144,7 @@ impl LtxGpu<'_> {
         })
     }
 
-    fn map(&self, name: &str, bufs: &[(&CuBuf, u64)], total: usize) -> Result<()> {
+    pub(super) fn map(&self, name: &str, bufs: &[(&CuBuf, u64)], total: usize) -> Result<()> {
         ensure!(total <= u32::MAX as usize, "{name}: {total} elements");
         self.k(name, bufs, &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])
     }

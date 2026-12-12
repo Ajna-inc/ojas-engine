@@ -15,6 +15,7 @@ use crate::kernels::attn_bidir::mma_bidir_launch;
 use crate::qwen35::{blocks, bytes_f32, f32_bytes, gemm_rows, Lin, Repr};
 use crate::{CuBuf, CudaGpu};
 
+mod enhance;
 mod ops;
 mod upscaler;
 pub use upscaler::Upscaler;
@@ -28,6 +29,7 @@ pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
 pub use pipeline::{Picture, Clip, Generated};
 mod session;
+pub use enhance::Look;
 pub use session::{LtxFiles, Session};
 
 const ACT_GELU_TANH: u32 = 1;

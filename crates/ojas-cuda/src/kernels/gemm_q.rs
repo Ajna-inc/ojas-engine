@@ -715,7 +715,10 @@ __device__ __forceinline__ void gv_core(const __half* x, const WF& wf0, float* y
     __half* my = &slot[warp][lane][0];
     auto consume = [&](const WF& f, int k) {
         f.put(my);
-        __syncwarp();
+        // a lane reads back only what it wrote, so the compiler alone has to keep the order. No
+        // __syncwarp here: near the end of a row only some lanes still have a block, and a
+        // warp barrier reached by a part of the warp never returns
+        asm volatile("" ::: "memory");
         const uint4* wv = (const uint4*)my;
         const uint4* xv = (const uint4*)(x + k);
         #pragma unroll
@@ -730,7 +733,7 @@ __device__ __forceinline__ void gv_core(const __half* x, const WF& wf0, float* y
                 acc = fmaf(fa.y, fb.y, acc);
             }
         }
-        __syncwarp();
+        asm volatile("" ::: "memory");
     };
     if (n < N) {
         // two blocks in flight: the next block's bytes are requested before this one is used

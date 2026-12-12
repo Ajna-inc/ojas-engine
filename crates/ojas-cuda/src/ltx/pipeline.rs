@@ -199,7 +199,7 @@ mod tests {
         let mut clip = Clip { width: num("OJAS_LTX_WIDTH", 512), height: num("OJAS_LTX_HEIGHT", 320), frames: num("OJAS_LTX_FRAMES", 25), fps: 24, seed: num("OJAS_LTX_SEED", 1234) as u64 };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
-        let files = LtxFiles { transformer: &transformer, upscaler: &upscaler, video_vae: &video_vae, audio_vae: &audio_vae, text_encoder: &text_encoder };
+        let files = LtxFiles { transformer: &transformer, upscaler: &upscaler, video_vae: &video_vae, audio_vae: &audio_vae, text_encoder: &text_encoder, enhancer: None };
         let mut log = |l: String| eprintln!("{l}");
         let mut session = ltx.load_session(&files, false, &mut log).unwrap();
         let context = ltx.context_from_features(&mut session, &features).unwrap();

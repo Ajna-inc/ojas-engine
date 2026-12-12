@@ -68,6 +68,8 @@ pub struct RunOpts {
     pub questions_file: Option<String>,
     /// `decide`: image files the request carries (`--image`, repeatable).
     pub images: Vec<String>,
+    /// `ojas video`: have the language model write the prompt out before generating
+    pub enhance: bool,
     /// `decide`: a file of request bodies, one JSON object per line, answered in
     /// batches instead of the one request `--state`/`--questions` describe.
     pub requests_file: Option<String>,
@@ -145,6 +147,7 @@ impl Default for RunOpts {
             questions: None,
             questions_file: None,
             images: Vec::new(),
+            enhance: false,
             requests_file: None,
             ocr_norm: None,
             ctc_topk: 0,
@@ -418,6 +421,7 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "--questions" => o.questions = Some(take(&mut i)?),
             "--questions-file" => o.questions_file = Some(take(&mut i)?),
             "--image" => o.images.push(take(&mut i)?),
+            "--enhance" => o.enhance = true,
             "--requests-file" => o.requests_file = Some(take(&mut i)?),
             "--ocr-norm" => o.ocr_norm = Some(take(&mut i)?),
             "--ctc-topk" => o.ctc_topk = num!(&mut i),

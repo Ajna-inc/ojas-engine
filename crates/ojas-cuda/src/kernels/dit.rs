@@ -182,14 +182,19 @@ extern "C" __global__ void dit_hadamard256(const float* x, float* y) {
     y[base + i] = from[i];
 }
 
-// Self-attention of each row over itself and the `window - 1` rows before it, unscaled. One
-// block per (row, head): scores first, then each thread sums its own dimensions.
+// Attention of query `row`, at position `pos + row`, over the keys of the `window - 1`
+// positions before it and its own, unscaled; `k` and `v` are indexed by position. Positions in
+// [lo, hi) also see the rest of that range. One block per (row, head): scores first, then each
+// thread sums its own dimensions.
 extern "C" __global__ void dit_causal_attention(const float* q, const float* k, const float* v,
-    float* out, unsigned hd, unsigned heads, unsigned kv_heads, unsigned window) {
+    float* out, unsigned hd, unsigned heads, unsigned kv_heads, unsigned window, unsigned pos,
+    unsigned lo, unsigned hi) {
     __shared__ float prob[4096];
     __shared__ float part[8];
     const unsigned row = blockIdx.x, head = blockIdx.y, kvh = head / (heads / kv_heads);
-    const unsigned first = row + 1 > window ? row + 1 - window : 0, n = row + 1 - first;
+    const unsigned at = pos + row;
+    const unsigned first = at + 1 > window ? at + 1 - window : 0;
+    const unsigned n = (at >= lo && at < hi ? hi : at + 1) - first;
     const float* qr = q + ((unsigned long long)row * heads + head) * hd;
     const unsigned tid = threadIdx.x, ts = blockDim.x;
     for (unsigned j = tid; j < n; j += ts) {

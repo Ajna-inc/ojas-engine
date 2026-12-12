@@ -18,6 +18,7 @@
   <textarea id="prompt" required></textarea>
   <label for="image">Start from a picture (optional)</label>
   <input id="image" type="file" accept="image/*">
+  <button type="button" id="write">Write it out from my words and picture</button>
   <div class="row">
     <span><label for="size">Size</label>
       <select id="size"><option>1280x704</option><option>704x1280</option><option>960x576</option><option>640x384</option><option>1920x1088</option></select></span>
@@ -27,7 +28,7 @@
   </div>
   <label for="token">Access token (only if the server asks for one)</label>
   <input id="token" type="password" autocomplete="off">
-  <div><button>Generate</button></div>
+  <div><button id="make">Generate</button></div>
 </form>
 <div id="status"></div>
 <script>
@@ -38,32 +39,47 @@ const read = file => new Promise((ok, fail) => {
   r.onerror = () => fail(r.error);
   r.readAsDataURL(file);
 });
-$("form").onsubmit = async event => {
-  event.preventDefault();
-  const button = event.target.querySelector("button");
+// one request at a time: the server does one thing at a time anyway
+async function ask(path, what, done) {
   const [width, height] = $("size").value.split("x").map(Number);
   const body = { prompt: $("prompt").value, width, height, frames: Number($("frames").value) };
   if ($("seed").value !== "") body.seed = Number($("seed").value);
-  button.disabled = true;
+  const buttons = [$("write"), $("make")];
+  buttons.forEach(b => b.disabled = true);
   const start = Date.now();
-  const tick = setInterval(() => $("status").textContent = `Generating… ${Math.round((Date.now() - start) / 1000)} s`, 500);
+  const took = () => Math.round((Date.now() - start) / 1000);
+  const tick = setInterval(() => $("status").textContent = `${what}… ${took()} s`, 500);
   try {
     if ($("image").files[0]) body.image = await read($("image").files[0]);
     const headers = { "Content-Type": "application/json" };
     if ($("token").value) headers.Authorization = `Bearer ${$("token").value}`;
-    const res = await fetch("/v1/videos", { method: "POST", headers, body: JSON.stringify(body) });
+    const res = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
     if (!res.ok) throw new Error((await res.json()).error);
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(await res.blob());
-    link.download = `clip-${Date.now()}.avi`;
-    link.textContent = "Download the clip (AVI, plays in VLC)";
+    const shown = await done(res);
     clearInterval(tick);
-    $("status").replaceChildren(`Done in ${Math.round((Date.now() - start) / 1000)} s. `, link);
+    $("status").replaceChildren(`Done in ${took()} s. `, ...shown);
   } catch (e) {
     clearInterval(tick);
     $("status").textContent = `Failed: ${e.message}`;
   } finally {
-    button.disabled = false;
+    buttons.forEach(b => b.disabled = false);
   }
+}
+$("form").onsubmit = event => {
+  event.preventDefault();
+  ask("/v1/videos", "Generating", async res => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await res.blob());
+    link.download = `clip-${Date.now()}.avi`;
+    link.textContent = "Download the clip (AVI, plays in VLC)";
+    return [link];
+  });
+};
+$("write").onclick = () => {
+  if (!$("form").reportValidity()) return;
+  ask("/v1/prompts", "Writing", async res => {
+    $("prompt").value = (await res.json()).prompt;
+    return ["The prompt is above: change what you like, then Generate."];
+  });
 };
 </script>

@@ -18,7 +18,8 @@ impl Noise {
         Noise { state: seed, spare: None }
     }
 
-    fn uniform(&mut self) -> f64 {
+    /// A value in (0, 1).
+    pub fn uniform(&mut self) -> f64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
