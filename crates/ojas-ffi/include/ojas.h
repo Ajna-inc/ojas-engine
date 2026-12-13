@@ -76,4 +76,18 @@ void ojas_zimage_close(OjasZImage *model);
 int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size_t width,
                      float sigma, const float *context, size_t context_len, float *velocity);
 
+/* The stages of LTX-2.5 around the transformer. kind is "text", "upscaler", "video" or
+ * "audio"; stats is the video autoencoder's file for the upscaler, else NULL. A run returns
+ * the result's length in values, or -1; ojas_ltx_stage_take reads it.
+ * text: features [tokens][6144]. upscaler: latent [128, f, h, w] to [128, f, 2h, 2w].
+ * video: latent [128, f, h, w] to pixels [3, 8f-7, 32h, 32w] in -1..1; seed is the noise.
+ * audio: latent [8, f, 16] to interleaved stereo at 48000 Hz (height and width ignored). */
+typedef struct OjasLtxStage OjasLtxStage;
+OjasLtxStage *ojas_ltx_stage_open(const char *kind, const char *path, const char *stats, int device);
+void ojas_ltx_stage_close(OjasLtxStage *stage);
+int64_t ojas_ltx_stage_text(OjasLtxStage *stage, const char *prompt);
+int64_t ojas_ltx_stage_run(OjasLtxStage *stage, const float *latent, size_t len, size_t frames,
+                           size_t height, size_t width, uint64_t seed);
+int ojas_ltx_stage_take(OjasLtxStage *stage, float *out, size_t len);
+
 #endif

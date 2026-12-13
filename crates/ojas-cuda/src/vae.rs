@@ -148,7 +148,9 @@ impl<'a> CudaVae<'a> {
         }
         // chunks of a clip allocate the same sizes again and again
         gpu.keep_pool_memory()?;
-        let use_wide = std::env::var("OJAS_VAE_TN").map_or(true, |v| v != "0");
+        // off unless asked for: with the published 2-D weights the 256-wide tile left a channel of
+        // a 256 -> 256 convolution NaN from finite inputs (cause not found)
+        let use_wide = std::env::var("OJAS_VAE_TN").map_or(false, |v| v != "0");
         Ok(CudaVae { gpu, wide: Default::default(), use_wide })
     }
 
@@ -457,8 +459,10 @@ impl Backend for CudaVae<'_> {
             }
             for q0 in (0..n).step_by(QUERY_ROWS) {
                 let m = QUERY_ROWS.min(n - q0);
-                let scores = self.scratch(m * np)?;
-                self.matmul((&q.buf, ((t * n + q0) * c * 2) as u64), &keys, &scores, m, np, c)?;
+                // f32: q . k of the real autoencoders does not fit an f16
+                let scores = self.gpu.alloc_uninit(m * np)?;
+                let rows = (&q.buf, ((t * n + q0) * c * 2) as u64);
+                self.k("vae_scores", &[rows, (&keys, 0), (&scores, 0)], &[m as u32, np as u32, c as u32], (m.div_ceil(16) * (np / 16)) as u32)?;
                 let weights = self.scratch(m * np)?;
                 self.k("vae_softmax", &[(&scores, 0), (&weights, 0)], &[n as u32, np as u32, scale.to_bits()], m as u32)?;
                 let attended = self.scratch(m * c)?;

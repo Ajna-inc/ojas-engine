@@ -6,6 +6,7 @@
 
 mod vae;
 mod zimage;
+mod ltxstage;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};

@@ -440,7 +440,8 @@ impl Libcuda {
     fn ensure_family(&self, family: &str) -> Result<()> {
         let src = crate::kernels::family_source(family)
             .ok_or_else(|| anyhow!("family '{family}' has no CUDA dialect"))?;
-        let module = self.compile(src, false)?;
+        // kept on disk: a process that opens a model would otherwise compile for seconds
+        let module = self.compile(src, true)?;
         let mut funcs = self.funcs.lock().unwrap();
         for name in crate::kernels::all_names() {
             if crate::kernels::family_of(name) != Some(family) {

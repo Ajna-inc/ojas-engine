@@ -158,16 +158,42 @@ extern "C" __global__ void __launch_bounds__(256) vae_rms(const __half* x, const
     }
 }
 
+// s[m][np] = q[m][c] . k[np][c] in f32: q . k of the real autoencoders does not fit an f16.
+// `np` and `c` are multiples of 32. A 16 x 16 tile per block, 32 of c at a time.
+extern "C" __global__ void __launch_bounds__(256) vae_scores(const __half* q, const __half* k, float* s,
+    int m, int np, int c) {
+    __shared__ uint4 a[64], b[64];
+    const int tid = threadIdx.x, i = tid >> 4, j = tid & 15;
+    const int cols = np / 16, col = blockIdx.x % cols * 16, row = blockIdx.x / cols * 16;
+    float sum = 0.f;
+    for (int d = 0; d < c; d += 32) {
+        if (tid < 64) {
+            const int r = row + tid / 4;
+            a[tid] = r < m ? *(const uint4*)(q + (long long)r * c + d + tid % 4 * 8) : make_uint4(0, 0, 0, 0);
+        } else if (tid < 128) {
+            const int t = tid - 64;
+            b[t] = *(const uint4*)(k + (long long)(col + t / 4) * c + d + t % 4 * 8);
+        }
+        __syncthreads();
+        const __half* qr = (const __half*)a + i * 32;
+        const __half* kr = (const __half*)b + j * 32;
+        #pragma unroll
+        for (int x = 0; x < 32; x++) sum += __half2float(qr[x]) * __half2float(kr[x]);
+        __syncthreads();
+    }
+    if (row + i < m) s[(long long)(row + i) * np + col + j] = sum;
+}
+
 // Softmax of scale * s over the first n of each row of np; the rest of the row zero.
 // A block per row.
-extern "C" __global__ void __launch_bounds__(256) vae_softmax(const __half* s, __half* out, int n,
+extern "C" __global__ void __launch_bounds__(256) vae_softmax(const float* s, __half* out, int n,
     int np, float scale) {
     __shared__ float red[256];
     const int tid = threadIdx.x;
-    const __half* row = s + (long long)blockIdx.x * np;
+    const float* row = s + (long long)blockIdx.x * np;
     __half* to = out + (long long)blockIdx.x * np;
     float top = -3.4e38f;
-    for (int i = tid; i < n; i += 256) top = fmaxf(top, __half2float(row[i]) * scale);
+    for (int i = tid; i < n; i += 256) top = fmaxf(top, row[i] * scale);
     red[tid] = top;
     __syncthreads();
     for (int o = 128; o > 0; o >>= 1) {
@@ -177,7 +203,7 @@ extern "C" __global__ void __launch_bounds__(256) vae_softmax(const __half* s, _
     top = red[0];
     __syncthreads();
     float total = 0.f;
-    for (int i = tid; i < n; i += 256) total += __expf(__half2float(row[i]) * scale - top);
+    for (int i = tid; i < n; i += 256) total += __expf(row[i] * scale - top);
     red[tid] = total;
     __syncthreads();
     for (int o = 128; o > 0; o >>= 1) {
@@ -186,7 +212,7 @@ extern "C" __global__ void __launch_bounds__(256) vae_softmax(const __half* s, _
     }
     float inv = 1.f / red[0];
     for (int i = tid; i < np; i += 256)
-        to[i] = __float2half(i < n ? __expf(__half2float(row[i]) * scale - top) * inv : 0.f);
+        to[i] = __float2half(i < n ? __expf(row[i] * scale - top) * inv : 0.f);
 }
 
 // [rows][c] to [c][np], zero past the rows.
@@ -237,6 +263,7 @@ pub const NAMES: &[&str] = &[
     "vae_gn_stats",
     "vae_gn_apply",
     "vae_rms",
+    "vae_scores",
     "vae_softmax",
     "vae_transpose",
     "vae_dup_up",
