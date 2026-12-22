@@ -598,8 +598,8 @@ mod cuda {
         } else {
             anyhow::ensure!(pooling == 3,
                 "{arch}: {} pooling over a causal decoder is not implemented; only last-token pooling is", pooling_name(pooling));
-            anyhow::ensure!(crate::backend::CUDA_ARCHS.contains(&arch.as_str()),
-                "no CUDA decoder for architecture {arch:?} (CUDA supports: {})", crate::backend::CUDA_ARCHS.join(", "));
+            anyhow::ensure!(arch == "qwen35",
+                "no CUDA embedding decoder for architecture {arch:?} (only qwen35)");
             Net::Causal(CudaSsm::load(&mut g, causal_context).with_context(|| format!("loading {path} as an embedding model"))?)
         };
         let packed = matches!(net, Net::Packed(_));

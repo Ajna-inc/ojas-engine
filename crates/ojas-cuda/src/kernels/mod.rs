@@ -34,6 +34,7 @@ pub mod prelude;
 pub mod q8;
 pub mod qwen35;
 pub mod rope_m;
+pub mod spec;
 pub mod ssm;
 pub mod vae;
 pub mod textenc;
@@ -76,6 +77,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("minimax", minimax::BODY, minimax::NAMES),
     ("wan", wan::BODY, wan::NAMES),
     ("lora", lora::BODY, lora::NAMES),
+    ("spec", spec::BODY, spec::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded

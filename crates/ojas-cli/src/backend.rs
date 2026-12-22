@@ -62,9 +62,10 @@ pub struct ModelInfo {
 /// the dispatch cannot drift apart.
 pub const CPU_ARCHS: &[&str] = &["qwen2", "qwen3", "llama", "glm-dsa", "deepseek2", "qwen35"];
 
-/// Architectures the CUDA decoders accept (`ojas_cuda::CudaSsm`: qwen35 / surya-2, F16).
+/// Architectures the CUDA decoders accept: `ojas_cuda::CudaSsm` (qwen35 / surya-2) and
+/// `ojas_cuda::CudaDense` (qwen2, qwen3; Q8_0 weights only, refused otherwise).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub const CUDA_ARCHS: &[&str] = &["qwen35"];
+pub const CUDA_ARCHS: &[&str] = &["qwen35", "qwen2", "qwen3"];
 
 /// Load the CUDA decoder for `arch`, with the vision tower attached when an mmproj sits beside
 /// the model (or `--mmproj` / `OJAS_MMPROJ` names one). A projector that cannot be used is a
@@ -178,6 +179,20 @@ pub fn with_model<R>(
     // explicit `--device cuda` never falls back to the CPU.
     #[cfg(feature = "cuda")]
     if device == Device::Cuda || (device == Device::Auto && CUDA_ARCHS.contains(&arch.as_str())) {
+        if matches!(arch.as_str(), "qwen2" | "qwen3") {
+            match ojas_cuda::CudaDense::load(&mut g, context) {
+                Ok(m) => {
+                    info.backend = "cuda";
+                    info.n_layers = m.n_layers();
+                    info.hidden_dim = m.hidden_dim();
+                    info.context = m.context_capacity();
+                    info.load_secs = started.elapsed().as_secs_f64();
+                    return f(&m, &bpe, &info);
+                }
+                Err(e) if device == Device::Cuda => return Err(e).context("--device cuda"),
+                Err(e) => tracing::warn!("CUDA load failed ({e:#}); falling back to CPU"),
+            }
+        } else {
         match load_cuda(path, &mut g, &arch, context) {
             Ok(m) => {
                 info.backend = "cuda";
@@ -189,6 +204,7 @@ pub fn with_model<R>(
             }
             Err(e) if device == Device::Cuda => return Err(e).context("--device cuda"),
             Err(e) => tracing::warn!("CUDA load failed ({e:#}); falling back to CPU"),
+        }
         }
     }
     // Precision selects a Metal decoder tier; the CPU decoders have one path.

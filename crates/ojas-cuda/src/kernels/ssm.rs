@@ -39,10 +39,15 @@ extern "C" __global__ void conv1d_decode(float* qkv, float* cstate, const float*
 // Several sequences at once: segment z of `segs` ([base, base+rows, slot, r0] u32 each)
 // takes rows r0.. of the chunk and slot `slot` of the state (`slot_floats` apart).
 // grid = (S/16, H_v, segments); block = 128 threads (4 warps).
-extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
+// `snap` (null for the plain kernel) receives the state after every row but the last, so a
+// verify step can resume from the state after any accepted prefix: row t's copy goes to
+// snap + t * snap_stride (floats), laid out like one state slot. Writes use the same indexing
+// as the final state write, so the plain kernel's result is unchanged.
+__device__ __forceinline__ void deltanet_fused_body(float* state, const float* qkv,
                                           const float* gate, const float* beta,
                                           float* out, const unsigned* segs, int S, int H_k, int H_v,
-                                          int conv_ch, int slot_floats, float eps) {
+                                          int conv_ch, int slot_floats, float eps,
+                                          float* snap, long long snap_stride) {
     const unsigned* seg = segs + 4 * blockIdx.z;
     const int M = (int)(seg[1] - seg[0]), r0 = (int)seg[3];
     state += (long long)seg[2] * slot_floats;
@@ -111,6 +116,13 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
         for (int c = 0; c < 4; c++) y[c] = warp_all_sum(y[c]) * qn;
         if (lane == 0) *(float4*)(out + (long long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
         if (t + 1 < M) {
+            if (snap) {
+                float* sn = snap + (long long)t * snap_stride + (long long)(h * S + col0) * S;
+                #pragma unroll
+                for (int c = 0; c < 4; c++)
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) sn[c * S + j * 32 + lane] = ls[c][j];
+            }
             #pragma unroll
             for (int j = 0; j < 4; j++) { qv[j] = nq[j]; kv[j] = nk[j]; }
             v4 = nv; g = ng; b = nb;
@@ -122,12 +134,31 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
         for (int j = 0; j < 4; j++) sb[c * S + j * 32 + lane] = ls[c][j];
 }
 
+extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
+                                          const float* gate, const float* beta,
+                                          float* out, const unsigned* segs, int S, int H_k, int H_v,
+                                          int conv_ch, int slot_floats, float eps) {
+    deltanet_fused_body(state, qkv, gate, beta, out, segs, S, H_k, H_v, conv_ch, slot_floats, eps, nullptr, 0);
+}
+
+// Same recurrence with per-row state snapshots (single segment use: the verify rows of one
+// sequence). snap_stride is the distance in floats between consecutive rows' copies.
+extern "C" __global__ void deltanet_fused_snap(float* state, const float* qkv,
+                                          const float* gate, const float* beta,
+                                          float* out, const unsigned* segs, float* snap,
+                                          int S, int H_k, int H_v,
+                                          int conv_ch, int slot_floats, float eps, int snap_stride) {
+    deltanet_fused_body(state, qkv, gate, beta, out, segs, S, H_k, H_v, conv_ch, slot_floats, eps, snap, (long long)snap_stride);
+}
+
 // Causal depthwise conv1d over a segment's prompt tokens + SILU + rolling state update.
 // qkv[*, n_ch] token-major; cstate holds the last K-1 inputs per slot (`slot_floats`
 // apart). One thread per channel, sequential over tokens (mirrors conv1d_decode called M
 // times); segment y of `segs` ([base, base+rows, slot, r0]) as in deltanet_fused.
-extern "C" __global__ void conv1d_prefill(float* qkv, float* cstate, const float* cw,
-    const unsigned* segs, int n_ch, int K, int slot_floats) {
+// `snap` (null for the plain kernel) receives the rolling state after every row but the last,
+// row t's copy at snap + t * snap_stride, laid out like one slot of cstate.
+__device__ __forceinline__ void conv1d_prefill_body(float* qkv, float* cstate, const float* cw,
+    const unsigned* segs, int n_ch, int K, int slot_floats, float* snap, int snap_stride) {
     const unsigned* seg = segs + 4 * blockIdx.y;
     const int M = (int)(seg[1] - seg[0]);
     qkv += (long long)seg[3] * n_ch;
@@ -144,8 +175,20 @@ extern "C" __global__ void conv1d_prefill(float* qkv, float* cstate, const float
         for (int j = 0; j + 2 < K; j++) ring[j] = ring[j + 1];
         ring[K - 2] = xin;
         qkv[(long long)t * n_ch + c] = acc / (1.0f + expf(-acc));
+        if (snap && t + 1 < M)
+            for (int j = 0; j < K - 1; j++) snap[(long long)t * snap_stride + j * n_ch + c] = ring[j];
     }
     for (int j = 0; j < K - 1; j++) cstate[j * n_ch + c] = ring[j];
+}
+
+extern "C" __global__ void conv1d_prefill(float* qkv, float* cstate, const float* cw,
+    const unsigned* segs, int n_ch, int K, int slot_floats) {
+    conv1d_prefill_body(qkv, cstate, cw, segs, n_ch, K, slot_floats, nullptr, 0);
+}
+
+extern "C" __global__ void conv1d_prefill_snap(float* qkv, float* cstate, const float* cw,
+    const unsigned* segs, float* snap, int n_ch, int K, int slot_floats, int snap_stride) {
+    conv1d_prefill_body(qkv, cstate, cw, segs, n_ch, K, slot_floats, snap, snap_stride);
 }
 
 // SSM prelude: L2-normalize q,k in-place in the conv output (per token, per
@@ -250,6 +293,8 @@ pub const NAMES: &[&str] = &[
     "conv1d_decode",
     "deltanet_fused",
     "conv1d_prefill",
+    "deltanet_fused_snap",
+    "conv1d_prefill_snap",
     "deltanet_prenorm",
     "deltanet_scan",
 ];
