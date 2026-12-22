@@ -10,3 +10,6 @@ description = "Backend-neutral model architecture description, read from GGUF me
 anyhow = "1"
 tracing = { workspace = true }
 ojas-formats = { path = "../ojas-formats" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

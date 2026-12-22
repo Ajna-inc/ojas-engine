@@ -92,4 +92,23 @@ int64_t ojas_ltx_stage_run(OjasLtxStage *stage, const float *latent, size_t len,
                            size_t height, size_t width, uint64_t seed);
 int ojas_ltx_stage_take(OjasLtxStage *stage, float *out, size_t len);
 
+/* What a file is, from its header only (no device): "role:architecture", for example
+ * "diffusion:ltx", "diffusion:zimage", "text_encoder:gemma", "vae:image", "upscaler:ltx"; or
+ * "unsupported:<family>" for a recognised family that is not implemented (flux1, umt5, lora,
+ * unet); or "unknown" / "unknown:<gguf architecture>". The engine also recognises "diffusion:flux2",
+ * "diffusion:krea2", "diffusion:qwen_image" and "diffusion:wan", which this interface cannot open
+ * yet. Both calls write a NUL-terminated string into out (cap bytes) and return its length, or
+ * -1 with the reason in ojas_last_error(). ojas_architectures lists what can be opened,
+ * comma separated. */
+int ojas_probe_file(const char *path, char *out, size_t cap);
+int ojas_architectures(char *out, size_t cap);
+
+/* The library version (static string). */
+const char *ojas_version(void);
+
+/* Number of CUDA devices (0 without a driver), or -1. Free and total memory of a device in
+ * bytes: 0, or -1. mem_info opens the device for the call. */
+int ojas_device_count(void);
+int ojas_mem_info(int cuda_device, uint64_t *free_bytes, uint64_t *total_bytes);
+
 #endif

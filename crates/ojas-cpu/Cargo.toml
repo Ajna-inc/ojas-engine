@@ -14,6 +14,8 @@ half = "2"
 image = { workspace = true }
 ojas-core = { path = "../ojas-core" }
 ojas-formats = { path = "../ojas-formats" }
+# The deepseek41 oracle shares the layer-mode table with the runners.
+ojas-arch = { path = "../ojas-arch" }
 serde_json = "1"
 
 [dev-dependencies]

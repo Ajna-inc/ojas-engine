@@ -527,6 +527,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ojas-formats",
+ "serde_json",
  "tracing",
 ]
 
@@ -575,6 +576,7 @@ dependencies = [
  "anyhow",
  "half",
  "image",
+ "ojas-arch",
  "ojas-core",
  "ojas-formats",
  "ojas-tokenize",

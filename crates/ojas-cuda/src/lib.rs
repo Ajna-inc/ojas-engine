@@ -9,6 +9,7 @@
 
 pub mod bert;
 pub mod conv;
+pub mod deepseek41;
 pub mod decision;
 pub mod device;
 mod dit_weights;

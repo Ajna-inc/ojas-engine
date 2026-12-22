@@ -15,6 +15,8 @@
 //! The semantics mirror `ojas-models/src/decoder/load.rs` key for key: two readers of the
 //! same file that disagree are worse than one reader in the wrong crate.
 
+pub mod deepseek41;
+pub mod deepseek41_ref;
 pub mod text_encoder;
 
 use anyhow::{anyhow, bail, Result};
@@ -172,6 +174,7 @@ impl ArchSpec {
             "qwen35" | "qwen35moe" => Some("Gated-DeltaNet recurrent layers"),
             "qwen4exp" => Some("hyper-connections, sparse indexer and recurrent MoE"),
             "deepseek2" | "glm-dsa" => Some("multi-head latent attention"),
+            deepseek41::ARCH => Some(deepseek41::NON_DENSE_REASON),
             "gpt-oss" => Some("per-head attention sinks and biased SwiGLU-OAI MoE"),
             _ => None,
         };

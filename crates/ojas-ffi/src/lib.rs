@@ -7,6 +7,7 @@
 mod vae;
 mod zimage;
 mod ltxstage;
+mod probe;
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -20,6 +21,7 @@ use ojas_cuda::CudaGpu;
 use ojas_diffusion::ltx::model::StepIn;
 
 mod textenc;
+pub use probe::*;
 pub use textenc::*;
 
 type Job = Box<dyn FnOnce(&LtxGpu, &mut Transformer) + Send>;

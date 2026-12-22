@@ -12,6 +12,7 @@ pub mod attn_bidir;
 pub mod attn_core;
 pub mod bert;
 pub mod cnn;
+pub mod deepseek41;
 pub mod dit;
 pub mod na;
 pub mod gemm_f16;
@@ -67,6 +68,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("bert", bert::BODY, bert::NAMES),
     ("qwen35", qwen35::BODY, qwen35::NAMES),
     ("inkling2", inkling2::BODY, inkling2::NAMES),
+    ("deepseek41", deepseek41::BODY, deepseek41::NAMES),
     ("vae", vae::BODY, vae::NAMES),
     ("textenc", textenc::BODY, textenc::NAMES),
     ("minimax", minimax::BODY, minimax::NAMES),

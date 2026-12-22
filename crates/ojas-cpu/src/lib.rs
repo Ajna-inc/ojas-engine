@@ -4,6 +4,7 @@
 //! the encoders and encoder-decoders ([`CpuWhisper`], [`CpuSeq2Seq`], [`CpuVit`]) are plain structs with inherent methods.
 
 pub mod cpu_cnn;
+pub mod cpu_ds41_attn;
 pub mod cpu_deepseek;
 pub mod cpu_glm;
 pub mod cpu_inkling;

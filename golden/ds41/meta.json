@@ -1,0 +1,406 @@
+{
+"deepseek41.attention.compress_ratios": {
+"i": [
+0,
+0,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+2,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+1,
+0,
+0,
+0
+]
+},
+"deepseek41.attention.compress_rope_freq_base": {
+"x": 160000.0
+},
+"deepseek41.attention.head_count": {
+"u": 64
+},
+"deepseek41.attention.head_count_kv": {
+"u": 1
+},
+"deepseek41.attention.indexer.candidate_block_size": {
+"u": 8
+},
+"deepseek41.attention.indexer.candidate_source_layer": {
+"u": 20
+},
+"deepseek41.attention.indexer.candidate_top_k_blocks": {
+"u": 2048
+},
+"deepseek41.attention.indexer.head_count": {
+"u": 32
+},
+"deepseek41.attention.indexer.key_length": {
+"u": 128
+},
+"deepseek41.attention.indexer.source_layers": {
+"i": [
+2,
+8,
+14,
+20,
+24,
+28,
+32,
+36
+]
+},
+"deepseek41.attention.indexer.top_k": {
+"u": 512
+},
+"deepseek41.attention.key_length": {
+"u": 512
+},
+"deepseek41.attention.kv_source_layers": {
+"i": [
+2,
+8,
+14,
+20
+]
+},
+"deepseek41.attention.layer_norm_rms_epsilon": {
+"x": 9.999999682655225e-21
+},
+"deepseek41.attention.output_group_count": {
+"u": 8
+},
+"deepseek41.attention.output_lora_rank": {
+"u": 1024
+},
+"deepseek41.attention.q_lora_rank": {
+"u": 1280
+},
+"deepseek41.attention.sliding_window": {
+"u": 128
+},
+"deepseek41.attention.value_length": {
+"u": 512
+},
+"deepseek41.block_count": {
+"u": 40
+},
+"deepseek41.context_length": {
+"u": 1048576
+},
+"deepseek41.embedding_length": {
+"u": 5120
+},
+"deepseek41.embedding_length_per_layer_input": {
+"u": 256
+},
+"deepseek41.engram.pad_token_id": {
+"u": 2
+},
+"deepseek41.engram.token_map": {
+"len": 129280,
+"max": 99091
+},
+"deepseek41.expert_count": {
+"u": 192
+},
+"deepseek41.expert_feed_forward_length": {
+"u": 2304
+},
+"deepseek41.expert_gating_func": {
+"u": 4
+},
+"deepseek41.expert_shared_count": {
+"u": 1
+},
+"deepseek41.expert_used_count": {
+"u": 6
+},
+"deepseek41.expert_weights_norm": {
+"b": true
+},
+"deepseek41.expert_weights_scale": {
+"x": 1.5
+},
+"deepseek41.hash_layer_count": {
+"u": 0
+},
+"deepseek41.hyper_connection.count": {
+"u": 4
+},
+"deepseek41.hyper_connection.epsilon": {
+"x": 9.999999974752427e-07
+},
+"deepseek41.hyper_connection.sinkhorn_iterations": {
+"u": 20
+},
+"deepseek41.ple.head_offsets": {
+"i": [
+0,
+16000057,
+32000136,
+48000217,
+64000314,
+80000435,
+96000564,
+112000697,
+128000880,
+144001069,
+160001276,
+176001487,
+192001740,
+208002017,
+224002306,
+240002613,
+256002934,
+272003273,
+288003654,
+304004047,
+320004446,
+336004849,
+352005258,
+368005705,
+384006168,
+400006645,
+416007132,
+432007631,
+448008138,
+464008649,
+480009222,
+496009831,
+512010458,
+528011125,
+544011794,
+560012487,
+576013184,
+592013895,
+608014624,
+624015383,
+640016152,
+656016933,
+672017732,
+688018545,
+704019364,
+720020205,
+736021082,
+752021961
+]
+},
+"deepseek41.ple.head_vocab_sizes": {
+"i": [
+16000057,
+16000079,
+16000081,
+16000097,
+16000121,
+16000129,
+16000133,
+16000183,
+16000189,
+16000207,
+16000211,
+16000253,
+16000277,
+16000289,
+16000307,
+16000321,
+16000339,
+16000381,
+16000393,
+16000399,
+16000403,
+16000409,
+16000447,
+16000463,
+16000477,
+16000487,
+16000499,
+16000507,
+16000511,
+16000573,
+16000609,
+16000627,
+16000667,
+16000669,
+16000693,
+16000697,
+16000711,
+16000729,
+16000759,
+16000769,
+16000781,
+16000799,
+16000813,
+16000819,
+16000841,
+16000877,
+16000879,
+16000889
+]
+},
+"deepseek41.ple.heads_per_ngram": {
+"u": 8
+},
+"deepseek41.ple.layer_multipliers": {
+"i": [
+76632096046245,
+4839876093313,
+35959672319349,
+73987337458391,
+67716810739261,
+51510806800915,
+30921347202721,
+82619226485591
+]
+},
+"deepseek41.ple.layers": {
+"i": [
+1,
+14
+]
+},
+"deepseek41.ple.ngram_size": {
+"u": 4
+},
+"deepseek41.rope.dimension_count": {
+"u": 64
+},
+"deepseek41.rope.freq_base": {
+"x": 10000.0
+},
+"deepseek41.rope.scaling.factor": {
+"x": 16.0
+},
+"deepseek41.rope.scaling.original_context_length": {
+"u": 65536
+},
+"deepseek41.rope.scaling.type": {
+"s": "yarn"
+},
+"deepseek41.rope.scaling.yarn_beta_fast": {
+"x": 32.0
+},
+"deepseek41.rope.scaling.yarn_beta_slow": {
+"x": 1.0
+},
+"deepseek41.swiglu_clamp_exp": {
+"f": [
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0
+]
+},
+"deepseek41.swiglu_clamp_shexp": {
+"f": [
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0,
+10.0
+]
+}
+}
