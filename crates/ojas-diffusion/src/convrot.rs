@@ -95,6 +95,36 @@ impl Matrix {
     }
 }
 
+impl Matrix {
+    /// Add `strength * delta` (`[n][k]`, in the weight's own layout) into the weight. An int8
+    /// weight takes the same turn as its rows, is dequantised, summed and quantised again with
+    /// a new scale per row, so the base weight's own rounding is paid a second time and an
+    /// update smaller than a step of `scale / 127` is mostly lost: this is the lossy merge that
+    /// the run-time side path avoids.
+    pub fn merge_delta(&mut self, delta: &[f32], strength: f32) -> Result<()> {
+        let (n, k) = (self.n, self.k);
+        ensure!(delta.len() == n * k, "delta has {} values for a {n}x{k} weight", delta.len());
+        match &mut self.weights {
+            Weights::Float(w) => w.iter_mut().zip(delta).for_each(|(w, d)| *w += strength * d),
+            Weights::Int8 { codes, scale } => {
+                for j in 0..n {
+                    let mut d = delta[j * k..(j + 1) * k].to_vec();
+                    d.chunks_exact_mut(RUN).for_each(turn);
+                    let mut row: Vec<f32> =
+                        codes[j * k..(j + 1) * k].iter().zip(&d).map(|(&c, d)| f32::from(c as i8) * scale[j] + strength * d).collect();
+                    let most = row.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+                    let to = if most > 0.0 { 127.0 / most } else { 0.0 };
+                    for (c, v) in codes[j * k..(j + 1) * k].iter_mut().zip(row.iter_mut()) {
+                        *c = (*v * to).round_ties_even().clamp(-127.0, 127.0) as i8 as u8;
+                    }
+                    scale[j] = most / 127.0;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn threads() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
 }
@@ -135,5 +165,79 @@ mod tests {
         // symmetric, so turning twice gives the run back
         turn(&mut y);
         assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-5));
+    }
+
+    fn rnd(n: usize, seed: u32) -> Vec<f32> {
+        let mut s = seed.wrapping_mul(2654435761).wrapping_add(1);
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((s >> 8) as f32 / 16777216.0) - 0.5
+            })
+            .collect()
+    }
+
+    /// An int8 matrix made the way the checkpoints are: rows turned, one scale per row.
+    fn int8_from(w: &[f32], n: usize, k: usize) -> Matrix {
+        let (mut codes, mut scale) = (Vec::with_capacity(n * k), Vec::with_capacity(n));
+        for row in w.chunks_exact(k) {
+            let (q, s) = quantise(row);
+            codes.extend(q.iter().map(|&c| c as i8 as u8));
+            scale.push(s);
+        }
+        Matrix { weights: Weights::Int8 { codes, scale }, bias: None, n, k }
+    }
+
+    #[test]
+    fn float_merge_is_exact_addition() {
+        let (n, k) = (3, 4);
+        let mut m = Matrix { weights: Weights::Float(vec![1.0; n * k]), bias: None, n, k };
+        m.merge_delta(&vec![2.0; n * k], 0.5).unwrap();
+        assert!(matches!(&m.weights, Weights::Float(w) if w.iter().all(|&v| v == 2.0)));
+        assert!(m.merge_delta(&[0.0], 1.0).is_err());
+    }
+
+    /// What merging an update into an int8 weight keeps of its effect. Random uniform weights,
+    /// not a released model's: the numbers are printed (`--nocapture`) and only checked to be
+    /// finite, because the merge error is a property of the format, not something to tune away.
+    /// A side path leaves the int8 product alone and adds the update on top (its device error is
+    /// measured in the ojas-cuda `lora_gpu` test).
+    #[test]
+    fn merging_into_int8_loses_small_updates() {
+        let (n, k, rows) = (96, 512, 16);
+        let w = rnd(n * k, 1);
+        let wrms = (w.iter().map(|v| v * v).sum::<f32>() / w.len() as f32).sqrt();
+        let x = rnd(rows * k, 2);
+        let base = int8_from(&w, n, k);
+        let y_base = base.apply(&x);
+        for rel in [1e-3f32, 3e-3, 1e-2, 3e-2] {
+            // a rank-8 update whose entries are about `rel` of the weight's rms
+            let r = 8;
+            let (u, d) = (rnd(n * r, 3), rnd(r * k, 4));
+            let mut delta = vec![0f32; n * k];
+            for i in 0..n {
+                for p in 0..r {
+                    for j in 0..k {
+                        delta[i * k + j] += u[i * r + p] * d[p * k + j];
+                    }
+                }
+            }
+            let drms = (delta.iter().map(|v| v * v).sum::<f32>() / delta.len() as f32).sqrt();
+            delta.iter_mut().for_each(|v| *v *= rel * wrms / drms);
+            // true effect: x . delta^T
+            let mut effect = vec![0f32; rows * n];
+            for r_ in 0..rows {
+                for i in 0..n {
+                    effect[r_ * n + i] = (0..k).map(|j| x[r_ * k + j] * delta[i * k + j]).sum();
+                }
+            }
+            let mut merged = int8_from(&w, n, k);
+            merged.merge_delta(&delta, 1.0).unwrap();
+            let y_merged = merged.apply(&x);
+            let want: Vec<f32> = y_base.iter().zip(&effect).map(|(a, e)| a + e).collect();
+            let em = crate::lora::effect_error(&y_merged, &y_base, &want, &y_base);
+            println!("update {rel:.0e} of weight rms: effect-error merged into int8 {em:.3}");
+            assert!(em.is_finite());
+        }
     }
 }

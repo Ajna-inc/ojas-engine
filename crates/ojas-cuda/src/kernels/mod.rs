@@ -20,10 +20,12 @@ pub mod gemv;
 pub mod gemv_q8;
 pub mod inkling2;
 pub mod learn;
+pub mod lora;
 pub mod mmdit;
 pub mod minimax;
 pub mod moe;
 pub mod moe_iq;
+pub mod moe_iq2;
 pub mod nat;
 pub mod ops;
 pub mod prelude;
@@ -59,6 +61,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("learn", learn::BODY, learn::NAMES),
     ("moe", moe::BODY, moe::NAMES),
     ("moe_iq", moe_iq::BODY, moe_iq::NAMES),
+    ("moe_iqg", moe_iq2::BODY, moe_iq2::NAMES),
     ("rope_m", rope_m::BODY, rope_m::NAMES),
     ("vision", vision::BODY, vision::NAMES),
     ("bert", bert::BODY, bert::NAMES),
@@ -68,6 +71,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("textenc", textenc::BODY, textenc::NAMES),
     ("minimax", minimax::BODY, minimax::NAMES),
     ("wan", wan::BODY, wan::NAMES),
+    ("lora", lora::BODY, lora::NAMES),
 ];
 
 /// Reference-repo kernels deliberately not ported (ablation series, diagnostics, superseded
@@ -110,6 +114,8 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
                         ojas_core::iq_grids::grids(ojas_core::iq_grids::Dialect::Cuda,
                                                    &["iq3s_grid", "kmask_iq2xs"]))
             } else { body };
+            // the all-format expert gather kernels index every codebook
+            let body = if *f == "moe_iqg" { format!("{}\n{body}", nat::cuda_grids()) } else { body };
             // the expert matvecs are generated from the shared native-quant table
             let body = if *f == "inkling2" { format!("{body}\n{}", inkling2::moe_entries()) } else { body };
             let src: &'static str =

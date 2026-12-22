@@ -8,6 +8,7 @@ pub mod avi;
 pub mod convrot;
 pub mod flux2;
 pub mod krea2;
+pub mod lora;
 pub mod ltx;
 pub mod minimax;
 pub mod mmdit;

@@ -21,6 +21,7 @@ mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;
 pub mod krea2;
+pub mod lora;
 mod mmdit;
 pub mod nvdec;
 mod nvrtc_cubin;
