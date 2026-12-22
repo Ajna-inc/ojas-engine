@@ -60,7 +60,7 @@ fn silu(v: &mut [f32]) {
 }
 
 /// Run `each` over `jobs` on as many threads as there are cores, a contiguous share each.
-fn in_parallel<T: Send>(mut jobs: Vec<T>, each: impl Fn(T) + Sync) {
+pub(super) fn in_parallel<T: Send>(mut jobs: Vec<T>, each: impl Fn(T) + Sync) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let share = jobs.len().div_ceil(threads).max(1);
     std::thread::scope(|s| {

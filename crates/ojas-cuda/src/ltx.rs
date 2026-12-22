@@ -30,6 +30,7 @@ pub use video_vae::VideoDecoder;
 mod connector;
 mod text;
 mod video_enc;
+pub use video_enc::VideoEncoder;
 mod audio_vae;
 pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;

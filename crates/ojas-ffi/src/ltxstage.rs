@@ -8,7 +8,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ojas_cuda::ltx::{AudioDecoder, LtxGpu, TextEncoder, Upscaler, VideoDecoder};
+use ojas_cuda::ltx::{AudioDecoder, LtxGpu, TextEncoder, Upscaler, VideoDecoder, VideoEncoder};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::ltx::sampler::{self, Noise};
 use ojas_formats::safetensors::SafeTensors;
@@ -22,6 +22,7 @@ enum Stage {
     Upscaler(Upscaler, Vec<f32>, Vec<f32>),
     Video(VideoDecoder),
     Audio(AudioDecoder),
+    Encoder(VideoEncoder),
 }
 
 enum Input {
@@ -42,6 +43,7 @@ fn open_stage(g: &LtxGpu, kind: &str, path: &str, stats: Option<&str>) -> Result
         }
         "video" => Stage::Video(g.load_video_decoder(path)?),
         "audio" => Stage::Audio(g.load_audio_decoder(path)?),
+        "encoder" => Stage::Encoder(g.load_video_encoder(path)?),
         _ => bail!("no LTX stage called {kind}"),
     })
 }
@@ -65,6 +67,8 @@ fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Vec<f32>> {
             g.decode_video_tiled(d, &values, shape, &noise, [6, 22, 22], [2, 4, 4])
         }
         (Stage::Audio(d), Input::Latent { values, shape, .. }) => g.decode_audio(d, &values, shape[0]),
+        // the input is a picture, `[3, height, width]` in -1..1
+        (Stage::Encoder(e), Input::Latent { values, shape, .. }) => g.encode_picture(e, &values, shape[2], shape[1]),
         _ => bail!("this stage does not take that input"),
     }
 }

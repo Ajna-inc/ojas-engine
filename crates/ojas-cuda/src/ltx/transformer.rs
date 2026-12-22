@@ -1,21 +1,48 @@
 //! The LTX transformer alone, for a host program that has its own text encoder, sampler and
-//! decoders. Blocks leave the device by being dropped and come back from the file, so room
-//! made for someone else costs no host memory.
+//! decoders. A block that leaves the device to make room is copied to host memory, up to a
+//! budget (`OJAS_LTX_HOST_GB`, 10) and while the machine can spare it, and comes back from the
+//! copy; past that it is dropped and read from the file again. Weights do not change, so a
+//! copy is made once.
 
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::ltx::model::{self, StepIn};
 use ojas_diffusion::ltx::LtxConfig;
 use ojas_formats::gguf::Gguf;
 
+use super::session::Weights;
 use super::{Ends, LtxBlock, LtxGpu};
+use crate::CuBuf;
+
+/// Host memory left to the rest of the machine.
+const HOST_SPARE: u64 = 8 << 30;
+
+fn host_budget() -> u64 {
+    let gb = std::env::var("OJAS_LTX_HOST_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(10.0);
+    (gb.max(0.0) * (1u64 << 30) as f64) as u64
+}
+
+/// `MemAvailable` in bytes; unknown counts as none.
+fn host_available() -> u64 {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"));
+    line.and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok()).map_or(0, |kb| kb * 1024)
+}
+
+struct Slot {
+    /// its buffers hold nothing while it is off the device
+    block: LtxBlock,
+    /// the buffers' bytes, in the order `Weights` lists them
+    copy: Option<Vec<Vec<u8>>>,
+}
 
 pub struct Transformer {
     weights: Gguf,
     config: LtxConfig,
     host: model::Host,
     ends: Ends,
-    /// in order; empty from the first block that is not on the device
-    blocks: Vec<LtxBlock>,
+    /// every block that was loaded, in order; the first `on` are on the device
+    blocks: Vec<Slot>,
+    on: usize,
     /// device bytes of each block, from the file
     sizes: Vec<u64>,
 }
@@ -33,7 +60,12 @@ impl Transformer {
 
     /// Device bytes of the blocks now on the device.
     pub fn resident(&self) -> u64 {
-        self.sizes[..self.blocks.len()].iter().sum()
+        self.sizes[..self.on].iter().sum()
+    }
+
+    /// Host bytes held in copies of blocks.
+    fn held(&self) -> u64 {
+        self.blocks.iter().zip(&self.sizes).filter(|(s, _)| s.copy.is_some()).map(|(_, n)| n).sum()
     }
 }
 
@@ -52,25 +84,62 @@ impl LtxGpu<'_> {
         ensure!(sizes.iter().all(|s| *s > 0), "{path}: not every block has tensors");
         let host = model::Host::load(&mut weights, &config)?;
         let ends = self.load_ends(&mut weights)?;
-        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), sizes })
+        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), on: 0, sizes })
     }
 
     /// Put every block on the device.
     pub fn transformer_load(&self, t: &mut Transformer) -> Result<()> {
-        for i in t.blocks.len()..t.config.layers {
-            let block = self.load_block(&mut t.weights, i, &t.config).with_context(|| format!("loading block {i}"))?;
-            t.blocks.push(block);
+        for i in t.on..t.config.layers {
+            match t.blocks.get_mut(i) {
+                Some(Slot { block, copy: Some(copy) }) => {
+                    for (b, bytes) in block.buffers().into_iter().zip(copy.iter()) {
+                        let f16 = b.f16;
+                        *b = self.gpu.upload_bytes(bytes)?;
+                        b.f16 = f16;
+                    }
+                }
+                _ => {
+                    let block = self.load_block(&mut t.weights, i, &t.config).with_context(|| format!("loading block {i}"))?;
+                    let slot = Slot { block, copy: None };
+                    match t.blocks.get_mut(i) {
+                        Some(old) => *old = slot,
+                        None => t.blocks.push(slot),
+                    }
+                }
+            }
+            t.on = i + 1;
         }
         self.sync()
     }
 
-    /// Drop blocks, last first, until `bytes` of the device are free of them. Returns what
-    /// was freed.
+    /// Take blocks off the device, last first, until `bytes` of the device are free of them.
+    /// Returns what was freed.
     pub fn transformer_unload(&self, t: &mut Transformer, bytes: u64) -> Result<u64> {
         self.sync()?;
+        let budget = host_budget();
+        let mut held = t.held();
         let mut freed = 0;
-        while freed < bytes && t.blocks.pop().is_some() {
-            freed += t.sizes[t.blocks.len()];
+        while freed < bytes && t.on > 0 {
+            let i = t.on - 1;
+            let size = t.sizes[i];
+            let slot = &mut t.blocks[i];
+            if slot.copy.is_none() && held + size <= budget && host_available() > size + HOST_SPARE {
+                let mut copy = Vec::new();
+                for b in slot.block.buffers() {
+                    let mut data = vec![0u8; b.len()];
+                    self.gpu.read_bytes(b, 0, &mut data)?;
+                    copy.push(data);
+                }
+                slot.copy = Some(copy);
+                held += size;
+            }
+            for b in slot.block.buffers() {
+                let f16 = b.f16;
+                *b = CuBuf::gone();
+                b.f16 = f16;
+            }
+            t.on = i;
+            freed += size;
         }
         t.ends.forget();
         self.gpu.release_pool_memory()?;
@@ -92,7 +161,7 @@ impl LtxGpu<'_> {
     /// One denoising step: the velocity of the video and audio latents.
     pub fn transformer_step(&self, t: &mut Transformer, x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
         self.transformer_load(t)?;
-        let blocks: Vec<&LtxBlock> = t.blocks.iter().collect();
+        let blocks: Vec<&LtxBlock> = t.blocks[..t.on].iter().map(|s| &s.block).collect();
         let out = self.denoise(&t.host, &t.ends, &t.config, &blocks, x);
         // the host program counts what the pool holds as taken
         self.sync()?;

@@ -2,6 +2,7 @@
 //! autoencoders. A tensor is channel-last f32, `[tokens, channels]`; a convolution is a
 //! gather of its taps followed by the shared f16 GEMM.
 
+use super::video_vae::in_parallel;
 use anyhow::{ensure, Context, Result};
 use ojas_formats::safetensors::SafeTensors;
 
@@ -57,7 +58,14 @@ impl LtxGpu<'_> {
     /// An f16 weight `[n, k]` with its bias.
     pub(crate) fn lin_f16(&self, weight: &[f32], n: usize, k: usize, bias: Option<&[f32]>) -> Result<GpuLin> {
         ensure!(weight.len() == n * k, "weight holds {} values, not {n}x{k}", weight.len());
-        let bytes: Vec<u8> = weight.iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect();
+        // on every core: the autoencoders' and upscaler's weights are hundreds of millions of values
+        const RUN: usize = 1 << 16;
+        let mut bytes = vec![0u8; weight.len() * 2];
+        in_parallel(bytes.chunks_mut(2 * RUN).zip(weight.chunks(RUN)).collect(), |(out, values): (&mut [u8], &[f32])| {
+            for (b, v) in out.chunks_exact_mut(2).zip(values) {
+                b.copy_from_slice(&half::f16::from_f32(*v).to_bits().to_le_bytes());
+            }
+        });
         let w = Lin { w: Repr::F16(self.gpu.upload_bytes(&bytes)?), n, k };
         Ok(GpuLin { w, bias: bias.map(|b| self.f32(b)).transpose()? })
     }
@@ -72,13 +80,14 @@ impl LtxGpu<'_> {
         let (cout, cin, taps) = (s[0], s[1], kernel.iter().product::<usize>());
         let src = st.f32(&name)?;
         let mut w = vec![0.0f32; src.len()];
-        for o in 0..cout {
+        ensure!(src.len() == cout * cin * taps && cin * taps > 0, "{name}: {} values", src.len());
+        in_parallel(w.chunks_mut(cin * taps).zip(src.chunks(cin * taps)).collect(), |(to, from): (&mut [f32], &[f32])| {
             for i in 0..cin {
                 for t in 0..taps {
-                    w[o * taps * cin + t * cin + i] = src[o * cin * taps + i * taps + t];
+                    to[t * cin + i] = from[i * taps + t];
                 }
             }
-        }
+        });
         let bname = format!("{prefix}.bias");
         let bias = if st.shape(&bname).is_ok() { Some(st.f32(&bname).with_context(|| bname.clone())?) } else { None };
         Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, bias.as_deref())?, kernel, cin })
