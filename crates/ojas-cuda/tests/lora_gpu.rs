@@ -203,3 +203,63 @@ fn merged_weight_equals_side_path_and_reverses() {
     assert_eq!(m.cycles(), MAX_MERGE_CYCLES);
     assert!(m.needs_reload());
 }
+
+/// A scale so large that the scaled intermediate passes the f16 range must give a finite
+/// output (the intermediate is held at the f16 maximum), not infinity or NaN, and a scale that
+/// is not finite is refused outright. The result is also checked against a bound: the output
+/// stays below what the saturated intermediate can produce.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn a_huge_scale_saturates_instead_of_overflowing() {
+    let g = gpu();
+    let (rows, k, n, r) = (8, 64, 32, 4);
+    let f = factors(n, k, r, 3);
+    let x = rnd(rows * k, 5);
+    let y0 = vec![0f32; rows * n];
+    let mut slot = LoraSlot::new(&g, &f).unwrap();
+    slot.set_scale(&g, &vec![1.0e9; r]).unwrap();
+    let y = run(&g, &slot, &x, &y0, rows);
+    assert!(y.iter().all(|v| v.is_finite()), "overflowed to a non-finite value");
+    assert!(y.iter().any(|v| *v != 0.0), "all zero");
+    // up entries are at most 0.3 in magnitude; r terms each of at most F16_MAX
+    let ceiling = 0.3 * r as f32 * ojas_cuda::lora::F16_MAX * 1.01;
+    assert!(y.iter().all(|v| v.abs() <= ceiling), "{:?}", y.iter().fold(0f32, |m, v| m.max(v.abs())));
+    // a moderate scale is untouched by the clamp
+    slot.set_scale(&g, &f.scale).unwrap();
+    let ok = run(&g, &slot, &x, &y0, rows);
+    let mut want = y0.clone();
+    f.side_path(&x, rows, &mut want);
+    let upd = |a: &[f32]| -> Vec<f32> { a.iter().zip(&y0).map(|(a, b)| a - b).collect() };
+    assert!(rel(&upd(&ok), &upd(&want)) <= 1e-3);
+    assert!(slot.set_scale(&g, &vec![f32::INFINITY; r]).is_err());
+    assert!(slot.set_scale(&g, &vec![f32::NAN; r]).is_err());
+}
+
+/// Merging a weight whose sum leaves the f16 range holds it at the maximum; a scale that makes
+/// the f16 `diag(scale) down` operand infinite is refused before anything is uploaded.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn merge_saturates_and_refuses_an_unrepresentable_scale() {
+    use ojas_cuda::lora::Merge;
+    let g = gpu();
+    let (n, k, r) = (16, 32, 2);
+    let mut f = factors(n, k, r, 11);
+    f.scale = vec![1.0e9; r];
+    assert!(Merge::new(&g, &f).is_err(), "an infinite f16 operand was accepted");
+
+    // a weight near the top of the range, an update that pushes some entries past it
+    f.scale = vec![1.0e5; r];
+    let w0 = vec![65000f32; n * k];
+    let wd = g.upload_f16(&w0);
+    let tmp = g.alloc(n * k);
+    let mut m = Merge::new(&g, &f).unwrap();
+    let enc = g.begin();
+    m.set_strength(&g, &enc, &wd, &tmp, 3.0).unwrap();
+    g.submit(enc).unwrap();
+    let mut raw = vec![0u8; n * k * 2];
+    g.read_bytes(&wd, 0, &mut raw).unwrap();
+    let w: Vec<f32> = raw.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect();
+    assert!(w.iter().all(|v| v.is_finite() && v.abs() <= ojas_cuda::lora::F16_MAX), "left the f16 range");
+    assert!(w.iter().any(|v| *v == ojas_cuda::lora::F16_MAX || *v == -ojas_cuda::lora::F16_MAX), "nothing saturated; the case does not reach the limit");
+    assert!(m.set_strength(&g, &g.begin(), &wd, &tmp, f32::NAN).is_err());
+}

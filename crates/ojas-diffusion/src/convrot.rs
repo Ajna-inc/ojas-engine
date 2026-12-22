@@ -198,8 +198,11 @@ mod tests {
     }
 
     /// What merging an update into an int8 weight keeps of its effect. Random uniform weights,
-    /// not a released model's: the numbers are printed (`--nocapture`) and only checked to be
-    /// finite, because the merge error is a property of the format, not something to tune away.
+    /// not a released model's, fixed seeds. The effect error (0 = the update's effect is kept,
+    /// 1 = lost entirely) is checked against bounds taken from a measured run (1.053, 1.052,
+    /// 0.725, 0.255 for the four sizes) with a little room: an update at the int8 step is lost,
+    /// a larger one is kept better, never worse. The merge error is a property of the format,
+    /// not something to tune away, so the bounds describe it and do not hide it.
     /// A side path leaves the int8 product alone and adds the update on top (its device error is
     /// measured in the ojas-cuda `lora_gpu` test).
     #[test]
@@ -210,7 +213,9 @@ mod tests {
         let x = rnd(rows * k, 2);
         let base = int8_from(&w, n, k);
         let y_base = base.apply(&x);
-        for rel in [1e-3f32, 3e-3, 1e-2, 3e-2] {
+        // (update size, ceiling of the effect error), and the error of the previous size
+        let mut previous = f32::INFINITY;
+        for (rel, ceiling) in [(1e-3f32, 1.10f32), (3e-3, 1.10), (1e-2, 0.80), (3e-2, 0.30)] {
             // a rank-8 update whose entries are about `rel` of the weight's rms
             let r = 8;
             let (u, d) = (rnd(n * r, 3), rnd(r * k, 4));
@@ -237,7 +242,24 @@ mod tests {
             let want: Vec<f32> = y_base.iter().zip(&effect).map(|(a, e)| a + e).collect();
             let em = crate::lora::effect_error(&y_merged, &y_base, &want, &y_base);
             println!("update {rel:.0e} of weight rms: effect-error merged into int8 {em:.3}");
-            assert!(em.is_finite());
+            assert!(em.is_finite() && em <= ceiling, "update {rel:e}: effect error {em} over {ceiling}");
+            assert!(em <= previous + 0.01, "a larger update was kept worse: {em} after {previous}");
+            previous = em;
         }
+        // an update far above the step is kept to within a few percent (measured 0.021)
+        let mut big = int8_from(&w, n, k);
+        let delta: Vec<f32> = (0..n * k).map(|i| if i % 3 == 0 { 0.5 * wrms } else { -0.5 * wrms }).collect();
+        big.merge_delta(&delta, 1.0).unwrap();
+        let y_big = big.apply(&x);
+        let mut effect = vec![0f32; rows * n];
+        for r_ in 0..rows {
+            for i in 0..n {
+                effect[r_ * n + i] = (0..k).map(|j| x[r_ * k + j] * delta[i * k + j]).sum();
+            }
+        }
+        let want: Vec<f32> = y_base.iter().zip(&effect).map(|(a, e)| a + e).collect();
+        let em = crate::lora::effect_error(&y_big, &y_base, &want, &y_base);
+        println!("update of half the weight rms in every entry: effect-error {em:.3}");
+        assert!(em <= 0.10, "{em}");
     }
 }

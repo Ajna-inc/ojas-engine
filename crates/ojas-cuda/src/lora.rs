@@ -17,6 +17,9 @@ use ojas_diffusion::lora::Factors;
 type Buf = <CudaGpu as Device>::Buf;
 type Enc = <CudaGpu as Device>::Enc;
 
+/// The largest finite f16 value; what an f16 operand or result is held at.
+pub const F16_MAX: f32 = 65504.0;
+
 /// The adapter's largest rank. The intermediate is `[rows][R]` and the second product has
 /// K = R; nothing in the kernels depends on it, it bounds the scratch buffer a caller sizes.
 pub const MAX_RANK: usize = 128;
@@ -41,6 +44,8 @@ impl LoraSlot {
     pub fn new(gpu: &CudaGpu, f: &Factors) -> Result<LoraSlot> {
         ensure!(f.rank > 0 && f.rank <= MAX_RANK, "adapter rank {} is outside 1..={MAX_RANK}", f.rank);
         ensure!(f.up.len() == f.n * f.rank && f.down.len() == f.rank * f.k && f.scale.len() == f.rank, "adapter factors have inconsistent sizes");
+        ensure!(f.scale.iter().all(|s| s.is_finite()), "an adapter scale is not finite");
+        ensure!(f.down.iter().chain(&f.up).all(|v| v.abs() <= F16_MAX), "an adapter factor exceeds the f16 range ({F16_MAX})");
         Ok(LoraSlot {
             down: gpu.upload_f16(&f.down),
             up: gpu.upload_f16(&f.up),
@@ -55,6 +60,7 @@ impl LoraSlot {
     /// Replace the per-rank scales (strength folded in).
     pub fn set_scale(&mut self, gpu: &CudaGpu, scale: &[f32]) -> Result<()> {
         ensure!(scale.len() == self.rank, "{} scales for rank {}", scale.len(), self.rank);
+        ensure!(scale.iter().all(|s| s.is_finite()), "an adapter scale is not finite");
         self.scale = gpu.upload(scale);
         self.host_scale = scale.to_vec();
         Ok(())
@@ -107,6 +113,10 @@ impl Merge {
                 down_t[c * f.rank + j] = f.down[j * f.k + c] * f.scale[j];
             }
         }
+        // `diag(scale) down` is held as f16: an entry past its range would be infinity, and the
+        // delta of the whole row with it. The check is on the host, before anything is uploaded.
+        ensure!(down_t.iter().all(|v| v.abs() <= F16_MAX),
+                "an adapter's scaled down factor exceeds the f16 range ({F16_MAX}): the scale is too large to merge, use the side path");
         Ok(Merge { n: f.n, k: f.k, rank: f.rank, up: gpu.upload(&f.up), down_t: gpu.upload_f16(&down_t), applied: 0.0, merged_once: false, cycles: 0 })
     }
 
@@ -129,6 +139,7 @@ impl Merge {
     /// formed in f32 by one tensor-core product into `tmp` (`n * k` floats), and added to the
     /// f16 weight `w [n][k]` with one rounding. Going back to 0 is the reverse merge.
     pub fn set_strength(&mut self, gpu: &CudaGpu, enc: &Enc, w: &Buf, tmp: &Buf, strength: f32) -> Result<()> {
+        ensure!(strength.is_finite(), "the strength is not finite");
         let step = strength - self.applied;
         if step == 0.0 {
             return Ok(());

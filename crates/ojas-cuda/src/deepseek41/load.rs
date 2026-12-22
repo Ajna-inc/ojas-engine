@@ -128,24 +128,77 @@ impl Ds41Layout {
 pub enum Bf16Weights {
     /// Every weight is representable in f16 range: stored as f16.
     F16(Vec<f16>),
-    /// At least one weight is outside f16's finite range (or not finite): kept as f32 so no
-    /// value saturates.
+    /// At least one weight is outside f16's finite range: kept as f32 so no value saturates.
+    /// Only produced under [`RangePolicy::KeepF32`].
     F32(Vec<f32>),
 }
 
-/// Convert a little-endian BF16 byte slice. f16 is chosen only when every `|w| <= 65504`;
-/// otherwise the whole matrix stays f32. The matrices this applies to (router, indexer,
-/// compressor) are small, so the fallback costs little.
-pub fn convert_bf16(bytes: &[u8]) -> Result<Bf16Weights> {
-    ensure!(bytes.len() % 2 == 0, "BF16 data has an odd byte count {}", bytes.len());
+/// What to do with a BF16 matrix holding a finite weight beyond the f16 range (|w| > 65504).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RangePolicy {
+    /// Refuse the matrix: the load aborts, naming the tensor. The plan's rule and the default.
+    #[default]
+    Abort,
+    /// Keep the whole matrix as f32, and say so in the report (and on stderr).
+    KeepF32,
+}
+
+/// What `convert_bf16` found, returned with the weights so a fallback is never silent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bf16Report {
+    pub elements: usize,
+    /// Largest finite magnitude seen.
+    pub max_abs: f32,
+    /// Finite weights with `|w| > 65504`.
+    pub out_of_range: usize,
+    /// True when the matrix is held as f32 because of them.
+    pub kept_f32: bool,
+}
+
+impl Bf16Report {
+    /// The line to log when the matrix did not become f16; `None` when it did.
+    pub fn log_line(&self, name: &str) -> Option<String> {
+        self.kept_f32.then(|| {
+            format!("deepseek41: {name}: {} of {} BF16 weights exceed the f16 range (max |w| {}); kept as f32",
+                    self.out_of_range, self.elements, self.max_abs)
+        })
+    }
+}
+
+/// A converted BF16 matrix and the report of how.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bf16Conversion {
+    pub weights: Bf16Weights,
+    pub report: Bf16Report,
+}
+
+/// Convert a little-endian BF16 byte slice of tensor `name`. f16 is chosen only when every
+/// `|w| <= 65504`. A weight beyond that aborts under [`RangePolicy::Abort`] (the default); under
+/// [`RangePolicy::KeepF32`] the whole matrix stays f32, the report says so and the line is
+/// written to stderr. A non-finite weight is a corrupt file and aborts under either policy.
+pub fn convert_bf16(name: &str, bytes: &[u8], policy: RangePolicy) -> Result<Bf16Conversion> {
+    ensure!(bytes.len() % 2 == 0, "deepseek41: {name}: BF16 data has an odd byte count {}", bytes.len());
     let f: Vec<f32> = bytes
         .chunks_exact(2)
         .map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16))
         .collect();
-    if f.iter().all(|v| v.is_finite() && v.abs() <= 65504.0) {
-        Ok(Bf16Weights::F16(f.iter().map(|&v| f16::from_f32(v)).collect()))
-    } else {
-        Ok(Bf16Weights::F32(f))
+    ensure!(f.iter().all(|v| v.is_finite()), "deepseek41: {name}: BF16 weights are not all finite");
+    let max_abs = f.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let out_of_range = f.iter().filter(|v| v.abs() > 65504.0).count();
+    let mut report = Bf16Report { elements: f.len(), max_abs, out_of_range, kept_f32: false };
+    if out_of_range == 0 {
+        return Ok(Bf16Conversion { weights: Bf16Weights::F16(f.iter().map(|&v| f16::from_f32(v)).collect()), report });
+    }
+    match policy {
+        RangePolicy::Abort => bail!(
+            "deepseek41: {name}: {out_of_range} of {} BF16 weights exceed the f16 range (max |w| {max_abs}); \
+             set RangePolicy::KeepF32 to keep this matrix as f32",
+            f.len()),
+        RangePolicy::KeepF32 => {
+            report.kept_f32 = true;
+            eprintln!("{}", report.log_line(name).unwrap());
+            Ok(Bf16Conversion { weights: Bf16Weights::F32(f), report })
+        }
     }
 }
 
@@ -160,7 +213,7 @@ mod tests {
     #[test]
     fn bf16_in_range_becomes_f16() {
         let bytes: Vec<u8> = [1.0f32, -2.5, 0.0, 65280.0].iter().flat_map(|&v| bf16(v)).collect();
-        match convert_bf16(&bytes).unwrap() {
+        match convert_bf16("w", &bytes, RangePolicy::Abort).unwrap().weights {
             Bf16Weights::F16(v) => {
                 assert_eq!(v.iter().map(|x| x.to_f32()).collect::<Vec<_>>(), vec![1.0, -2.5, 0.0, 65280.0]);
             }
@@ -169,15 +222,38 @@ mod tests {
     }
 
     #[test]
-    fn bf16_out_of_range_stays_f32() {
-        for bad in [70000.0f32, -1.0e9, f32::INFINITY] {
+    fn bf16_out_of_range_aborts_by_default_and_names_the_tensor() {
+        for bad in [70000.0f32, -1.0e9] {
             let bytes: Vec<u8> = [1.0f32, bad].iter().flat_map(|&v| bf16(v)).collect();
-            match convert_bf16(&bytes).unwrap() {
-                Bf16Weights::F32(v) => assert_eq!(v[0], 1.0),
-                other => panic!("{bad}: {other:?}"),
-            }
+            let err = convert_bf16("blk.3.ffn_gate_inp.weight", &bytes, RangePolicy::default()).unwrap_err().to_string();
+            assert!(err.contains("blk.3.ffn_gate_inp.weight") && err.contains("f16 range"), "{err}");
         }
-        assert!(convert_bf16(&[0u8; 3]).is_err());
+        assert!(convert_bf16("t", &[0u8; 3], RangePolicy::Abort).is_err());
+    }
+
+    #[test]
+    fn bf16_fallback_to_f32_is_explicit_and_reported() {
+        let bytes: Vec<u8> = [1.0f32, 70000.0, -2.0].iter().flat_map(|&v| bf16(v)).collect();
+        let c = convert_bf16("w", &bytes, RangePolicy::KeepF32).unwrap();
+        assert!(matches!(&c.weights, Bf16Weights::F32(v) if v[0] == 1.0));
+        assert_eq!((c.report.elements, c.report.out_of_range, c.report.kept_f32), (3, 1, true));
+        assert!(c.report.max_abs > 65504.0);
+        let line = c.report.log_line("w").unwrap();
+        assert!(line.contains("kept as f32") && line.contains("1 of 3"), "{line}");
+        // an in-range matrix is f16 under either policy, with no log line
+        let ok: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|&v| bf16(v)).collect();
+        for p in [RangePolicy::Abort, RangePolicy::KeepF32] {
+            let c = convert_bf16("w", &ok, p).unwrap();
+            assert!(matches!(c.weights, Bf16Weights::F16(_)) && c.report.log_line("w").is_none());
+        }
+    }
+
+    #[test]
+    fn bf16_non_finite_is_corrupt_under_either_policy() {
+        let bytes: Vec<u8> = [1.0f32, f32::INFINITY].iter().flat_map(|&v| bf16(v)).collect();
+        for p in [RangePolicy::Abort, RangePolicy::KeepF32] {
+            assert!(convert_bf16("w", &bytes, p).is_err());
+        }
     }
 
     #[test]
@@ -230,7 +306,7 @@ mod tests {
         // the router of layer 0 is BF16 and converts
         let raw = l.read_raw("blk.0.ffn_gate_inp.weight").unwrap();
         assert_eq!(raw.len(), 5120 * 192 * 2);
-        let w = convert_bf16(&raw).unwrap();
+        let w = convert_bf16("blk.0.ffn_gate_inp.weight", &raw, RangePolicy::Abort).unwrap().weights;
         eprintln!("layer 0 router converted to {}", match w { Bf16Weights::F16(_) => "f16", Bf16Weights::F32(_) => "f32" });
     }
 }
