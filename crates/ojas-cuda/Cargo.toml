@@ -32,6 +32,7 @@ cudarc = { version = "0.16", default-features = false, features = [
 
 # Ojas's own driver, for `OJAS_CUDA_DRIVER=own`.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
 ojas-gpu-rm = { path = "../ojas-gpu-rm" }
 
 [dev-dependencies]

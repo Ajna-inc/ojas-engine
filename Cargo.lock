@@ -591,6 +591,7 @@ dependencies = [
  "anyhow",
  "cudarc",
  "half",
+ "libc",
  "libloading",
  "memmap2",
  "ojas-arch",
