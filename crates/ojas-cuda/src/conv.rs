@@ -987,13 +987,19 @@ mod tests {
     #[test]
     fn the_declared_tables_are_the_plans_buffers() {
         let source = include_str!("conv.rs");
-        let tables = &source[source.find("pub fn tables(").unwrap()..];
-        let tables = &tables[..tables.find("\n    }\n").unwrap()];
+        let source = &source[..source.find("#[cfg(test)]").unwrap()];
+        // both plans (the float conv and the int8 one) declare their own tables
+        let tables: String = source.split("pub fn tables(").skip(1)
+            .map(|t| &t[..t.find("\n    }\n").unwrap()]).collect();
+        assert_eq!(source.matches("pub fn tables(").count(), 2);
         let dispatch = &source[source.find("pub fn dispatch_at(").unwrap()..source.find("/// NCHW f32").unwrap()];
         let mut named = 0;
         for (prefix, owner) in [("(&self.", "&self."), ("(&gp.", "&gp.")] {
             for use_of in dispatch.split(prefix).skip(1) {
                 let field: String = use_of.chars().take_while(|c| c.is_alphanumeric()).collect();
+                // `dummy` stands in for an output that is absent; a launch may be handed it to
+                // write to, so it is not a buffer the plan only reads and is rightly undeclared.
+                if field == "dummy" { continue }
                 assert!(tables.contains(&format!("{owner}{field}")), "{field} is launched with and not declared");
                 named += 1;
             }

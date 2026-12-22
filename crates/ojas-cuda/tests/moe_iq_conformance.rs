@@ -3,7 +3,12 @@
 //!
 //! GPU-only: run under the card lock, one process at a time:
 //! `flock /tmp/ojas-gpu.lock cargo test -p ojas-cuda --test moe_iq_conformance -- --ignored --nocapture --test-threads=1`
+//!
+//! NVRTC needs the toolkit headers (`cuda_fp16.h`). They are found by themselves under
+//! `/usr/local/cuda` or the newest `/usr/local/cuda-<version>`; on a toolkit installed
+//! elsewhere set `CUDA_HOME` or `CUDA_PATH` (or `OJAS_CUDA_INCLUDE`, ':'-separated).
 use half::f16;
+use ojas_arch::deepseek41_ref::{swiglu, SwigluClamp};
 use ojas_core::{Device, KernelRuntime};
 use ojas_cuda::CudaGpu;
 use ojas_formats::{gguf, synth};
@@ -48,7 +53,14 @@ const CASES: &[Case] = &[
     Case { m: 2, k: 5120, n: 9, experts: 6, ksel: 4 },    // 20 blocks
 ];
 
-fn gate_up(name: &str, ty: u32) {
+/// Clamp setting of a gate-up run: `None` is plain SwiGLU; `Some((variant, shexp))` clamps at a
+/// limit derived from the data (about half the up values exceed it), `shexp` standing for the
+/// shared expert's run (`KSEL = 1`, one slot per token, its own limit).
+type Clamp = Option<(SwigluClamp, bool)>;
+
+fn gate_up(name: &str, ty: u32) { gate_up_with(name, ty, None) }
+
+fn gate_up_with(name: &str, ty: u32, clamp: Clamp) {
     let mut g = CudaGpu::new(0).expect("a CUDA box");
     g.ensure_family("moe_iqg").unwrap();
     for c in CASES {
@@ -63,15 +75,27 @@ fn gate_up(name: &str, ty: u32) {
         let x = tvec(m * k, (k + m) as u32);
         let ids = route(m, ksel, experts);
 
-        let mut want = vec![0f32; m * ksel * n];
+        let ksel = if matches!(clamp, Some((_, true))) { 1 } else { ksel };
+        let ids = route(m, ksel, experts);
+        // gate and up pre-activations of every (slot, row)
+        let mut pre = vec![(0f64, 0f64); m * ksel * n];
         for s in 0..m * ksel {
             let (t, e) = (s / ksel, ids[s] as usize);
             for r in 0..n {
                 let base = (e * n + r) * k;
-                let (gt, up) = (dot(&gw[base..base + k], &x[t * k..(t + 1) * k]),
-                                dot(&uw[base..base + k], &x[t * k..(t + 1) * k]));
-                want[s * n + r] = (gt / (1.0 + (-gt).exp()) * up) as f32;
+                pre[s * n + r] = (dot(&gw[base..base + k], &x[t * k..(t + 1) * k]),
+                                  dot(&uw[base..base + k], &x[t * k..(t + 1) * k]));
             }
+        }
+        let lim = match clamp {
+            Some(_) => pre.iter().map(|p| p.1.abs()).sum::<f64>() / pre.len() as f64,
+            None => 0.0,
+        };
+        let variant = clamp.map_or(SwigluClamp::GateFirst, |c| c.0);
+        let want: Vec<f32> = pre.iter().map(|&(gt, up)| swiglu(gt, up, lim, variant) as f32).collect();
+        if clamp.is_some() {
+            let plain: Vec<f32> = pre.iter().map(|&(gt, up)| swiglu(gt, up, 0.0, variant) as f32).collect();
+            assert!(rel_l2(&plain, &want) > 1e-2, "{name}: the limit {lim} clamps almost nothing");
         }
         assert!(want.iter().map(|v| *v as f64 * *v as f64).sum::<f64>() > 1e-6, "{name}: zero oracle");
 
@@ -84,7 +108,8 @@ fn gate_up(name: &str, ty: u32) {
             let mut all: Vec<(&ojas_cuda::CuBuf, u64)> = bufs.to_vec();
             all.insert(3, (&act, 0));
             let enc = g.begin();
-            g.dispatch(&enc, &entry, &all, &[k as u32, n as u32, ksel as u32], grid, [128, 1, 1]).unwrap();
+            let mode = matches!(clamp, Some((SwigluClamp::ActFirst, _))) as u32;
+            g.dispatch(&enc, &entry, &all, &[k as u32, n as u32, ksel as u32, (lim as f32).to_bits(), mode], grid, [128, 1, 1]).unwrap();
             g.submit(enc).unwrap();
             let mut got = vec![0f32; m * ksel * n];
             g.read(&act, &mut got);
@@ -116,6 +141,15 @@ fn gate_up(name: &str, ty: u32) {
         let ch = rel_l2(&got3, &got);
         println!("{name}: corrupting an expert moves the output by {ch:.2e}");
         assert!(ch > 1e-6, "{name}: corrupted block did not change the output");
+    }
+}
+
+#[test] #[ignore = "requires NVIDIA GPU"]
+fn clamped_swiglu_matches_both_variants_and_the_shared_expert() {
+    for variant in [SwigluClamp::GateFirst, SwigluClamp::ActFirst] {
+        for shexp in [false, true] {
+            gate_up_with("iq2xxs", 16, Some((variant, shexp)));
+        }
     }
 }
 

@@ -5,9 +5,13 @@
 //! file is present (header and two 2 MB tensors are read; no other weight data).
 //!
 //! ```text
-//! CUDA_PATH=/usr/local/cuda-12.8 LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64 \
+//! LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64 \
 //!   flock /tmp/ojas-gpu.lock cargo test -p ojas-cuda --test ds41_hc -- --ignored --nocapture
 //! ```
+//!
+//! NVRTC needs the toolkit headers (`cuda_fp16.h`). They are found by themselves under
+//! `/usr/local/cuda` or the newest `/usr/local/cuda-<version>`; on a toolkit installed
+//! elsewhere set `CUDA_HOME` or `CUDA_PATH` (or `OJAS_CUDA_INCLUDE`, ':'-separated).
 use ojas_arch::deepseek41_ref as r;
 use ojas_core::{Device, KernelRuntime};
 use ojas_cuda::{CuBuf, CudaGpu};

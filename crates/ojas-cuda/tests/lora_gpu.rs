@@ -3,9 +3,13 @@
 //! GPU-only, so every test is `#[ignore]`:
 //!
 //! ```text
-//! CUDA_PATH=/usr/local/cuda-12.8 LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64 \
+//! LD_LIBRARY_PATH=/usr/local/cuda-12.8/lib64 \
 //!   cargo test -p ojas-cuda --test lora_gpu -- --ignored --nocapture
 //! ```
+//!
+//! NVRTC needs the toolkit headers (`cuda_fp16.h`). They are found by themselves under
+//! `/usr/local/cuda` or the newest `/usr/local/cuda-<version>`; on a toolkit installed
+//! elsewhere set `CUDA_HOME` or `CUDA_PATH` (or `OJAS_CUDA_INCLUDE`, ':'-separated).
 use ojas_core::{Device, KernelRuntime};
 use ojas_cuda::lora::LoraSlot;
 use ojas_cuda::CudaGpu;

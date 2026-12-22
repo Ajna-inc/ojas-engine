@@ -16,12 +16,27 @@
 //! * `moe_down_<fmt>`: `x[token][n] += sum_j wgt[slot] * down(expert ids[slot], act[slot])[n]`.
 //!   Grid `(ceil(N / 8), M)`, 128 threads.
 //! * IQ3_S carries the tag `iq3s_g` (`moe_gu_iq3s_g`, ...): `moe_iq` already owns `moe_gu_iq3s`.
+//! * `moe_gu_*` take two trailing scalars after `KSEL`: `float lim` and `uint mode`. `lim <= 1e-6`
+//!   is plain SwiGLU (and `mode` is ignored); otherwise the DeepSeek clamped SwiGLU with the
+//!   limit from the model config (`swiglu_clamp_exp` for routed experts, `swiglu_clamp_shexp` for
+//!   the shared expert, which runs through the same entry with `KSEL = 1`). `mode` 0 clamps the
+//!   gate first (`min(g, lim) * sigmoid(min(g, lim)) * clamp(u, -lim, lim)`), `mode` 1 clamps the
+//!   activation after (`min(silu(g), lim) * clamp(u, -lim, lim)`): the two formulations of
+//!   `ojas_arch::deepseek41_ref::SwigluClamp`.
 //! * `*_slots` variants take a byte offset per slot (64-bit) into an arena instead of an id, for
 //!   experts streamed into a cache; offsets above 4 GiB are addressed correctly.
 //!
 //! Buffers come before scalars in every signature (see `nat.rs`).
 
 pub const BODY: &str = r#"
+// SwiGLU with the optional clamp (see the module notes). `lim <= 1e-6` is the plain form.
+__device__ __forceinline__ float moeg_swiglu(float g, float u, float lim, uint mode) {
+    if (lim <= 1e-6f) { return (g / (1.0f + __expf(-g))) * u; }
+    float uc = fminf(fmaxf(u, -lim), lim);
+    if (mode == 0u) { float gc = fminf(g, lim); return (gc / (1.0f + __expf(-gc))) * uc; }
+    return fminf(g / (1.0f + __expf(-g)), lim) * uc;
+}
+
 // Rows per warp. Two rows share each activation group held in registers.
 #define MOEG_NR 2u
 
@@ -55,7 +70,7 @@ pub const BODY: &str = r#"
     QUNROLL for (uint _r = 0u; _r < MOEG_NR; _r++) { \
         float _g = warp_sum(_gs[_r]), _u = warp_sum(_us[_r]); \
         if (lane == 0u && _row0 + _r < N) \
-            act[(QU64)_slot * (QU64)N + _row0 + _r] = (_g / (1.0f + __expf(-_g))) * _u; \
+            act[(QU64)_slot * (QU64)N + _row0 + _r] = moeg_swiglu(_g, _u, lim, mode); \
     }
 
 // Down projection with the routing weight folded in. DB is the down base pointer for slot
@@ -94,13 +109,13 @@ pub const BODY: &str = r#"
 
 #define MOEG_ENTRIES(TAG, WALKER, BLKB, WPB, SUBS, SUBW) \
 extern "C" __global__ void moe_gu_##TAG(const float* x, const uchar* wg, const uchar* wu, \
-        float* act, const uint* ids, uint K, uint N, uint KSEL) { \
+        float* act, const uint* ids, uint K, uint N, uint KSEL, float lim, uint mode) { \
     MOEG_GU_BODY(WALKER##_SUB, BLKB, WPB, SUBS, SUBW, \
         wg + (QU64)ids[_slot] * _eb, wu + (QU64)ids[_slot] * _eb) \
 } \
 extern "C" __global__ void moe_gu_##TAG##_slots(const float* x, const uchar* arena_g, \
         const uchar* arena_u, float* act, const QU64* off_g, const QU64* off_u, \
-        uint K, uint N, uint KSEL) { \
+        uint K, uint N, uint KSEL, float lim, uint mode) { \
     MOEG_GU_BODY(WALKER##_SUB, BLKB, WPB, SUBS, SUBW, \
         arena_g + off_g[_slot], arena_u + off_u[_slot]) \
 } \
@@ -121,9 +136,6 @@ MOEG_ENTRIES(iq2s,   IQ2S,   82u,  256u, 8u, 32u)
 MOEG_ENTRIES(iq3xxs, IQ3XXS, 98u,  256u, 8u, 32u)
 MOEG_ENTRIES(iq3s_g, IQ3S,   110u, 256u, 8u, 32u)
 "#;
-
-/// The format tags this family instantiates.
-pub const FORMATS: &[&str] = &["iq1s", "iq1m", "iq2xxs", "iq2xs", "iq2s", "iq3xxs", "iq3s"];
 
 /// Canonical entry names registered from this family.
 pub const NAMES: &[&str] = &[

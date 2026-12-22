@@ -237,7 +237,8 @@ impl BranchRec {
 }
 
 /// NVRTC has no default search path. OJAS_CUDA_INCLUDE (':'-separated)
-/// wins; otherwise the toolkit's include dir from CUDA_HOME / CUDA_PATH.
+/// wins; then the toolkit's include dir from CUDA_HOME / CUDA_PATH; then the toolkit found
+/// under `/usr/local` (`cuda`, else the newest `cuda-<version>`) that holds `cuda_fp16.h`.
 fn include_paths() -> Vec<String> {
     match std::env::var("OJAS_CUDA_INCLUDE") {
         Ok(p) => p.split(':').filter(|s| !s.is_empty()).map(String::from).collect(),
@@ -245,8 +246,27 @@ fn include_paths() -> Vec<String> {
             .iter()
             .find_map(|k| std::env::var(k).ok())
             .map(|root| vec![format!("{root}/include")])
+            .or_else(|| discover_toolkit(std::path::Path::new("/usr/local")).map(|d| vec![d]))
             .unwrap_or_default(),
     }
+}
+
+/// The include directory of the toolkit under `parent`: `cuda/include` when it holds
+/// `cuda_fp16.h`, else the highest-versioned `cuda-<major>.<minor>/include` that does.
+fn discover_toolkit(parent: &std::path::Path) -> Option<String> {
+    let has_header = |dir: &std::path::Path| dir.join("include/cuda_fp16.h").is_file();
+    let version = |name: &str| -> Option<Vec<u32>> {
+        name.strip_prefix("cuda-")?.split('.').map(|p| p.parse().ok()).collect()
+    };
+    let mut candidates: Vec<(Vec<u32>, std::path::PathBuf)> = std::fs::read_dir(parent).ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((version(e.file_name().to_str()?)?, e.path())))
+        .collect();
+    candidates.sort();
+    let default = parent.join("cuda");
+    std::iter::once(default).chain(candidates.into_iter().rev().map(|(_, p)| p))
+        .find(|dir| has_header(dir))
+        .map(|dir| format!("{}/include", dir.display()))
 }
 
 /// Static properties of a device (`CudaGpu::properties`).
@@ -1509,5 +1529,34 @@ impl Drop for CudaPinned {
         let _ = self.ctx.bind_to_thread();
         // SAFETY: ptr came from malloc_host and is freed once.
         let _ = unsafe { cudarc::driver::result::free_host(self.ptr as *mut std::ffi::c_void) };
+    }
+}
+
+#[cfg(test)]
+mod include_tests {
+    use super::discover_toolkit;
+    use std::fs;
+
+    fn toolkit(root: &std::path::Path, name: &str) {
+        fs::create_dir_all(root.join(name).join("include")).unwrap();
+        fs::write(root.join(name).join("include/cuda_fp16.h"), "").unwrap();
+    }
+
+    /// With no environment variable set, the toolkit is found under the parent directory: the
+    /// plain `cuda` first, else the highest version, skipping a directory without the header.
+    #[test]
+    fn the_toolkit_is_found_without_environment() {
+        let root = std::env::temp_dir().join(format!("ojas-inc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("cuda-13.0/include")).unwrap(); // no header
+        assert_eq!(discover_toolkit(&root), None);
+        toolkit(&root, "cuda-12.8");
+        toolkit(&root, "cuda-12.10");
+        toolkit(&root, "cuda-9.2");
+        let found = discover_toolkit(&root).unwrap();
+        assert!(found.ends_with("cuda-12.10/include"), "{found}");
+        toolkit(&root, "cuda");
+        assert!(discover_toolkit(&root).unwrap().ends_with("/cuda/include"));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
