@@ -426,10 +426,10 @@ impl<M: Model> EngineCore<M> {
         let mut pos = 0usize;
         if prompt_ids.len() == 1 { self.model.prefill(&[], 0); }
         if prompt_ids.len() > 1 {
-            // Prefill in progress-reporting chunks. PREFILL_STEP == MAXM, the model's
-            // own batch granularity, so chunking adds no GPU passes; it only allows
-            // progress reports and a cancel mid-prefill.
-            const PREFILL_STEP: usize = 256;
+            // Prefill in progress-reporting chunks of the model's own batch granularity, so
+            // chunking adds no GPU passes; it only allows progress reports and a cancel
+            // mid-prefill.
+            let step = self.model.prefill_step().max(1);
             let total = pre.len();
             on_prefill(start, total);
             let mut done = start;
@@ -437,7 +437,7 @@ impl<M: Model> EngineCore<M> {
                 if STREAM_CANCEL.load(Ordering::Relaxed) {
                     return ended(out, FinishReason::Cancelled, cached_tokens, prompt_cache);
                 }
-                let end = (done + PREFILL_STEP).min(total);
+                let end = (done + step).min(total);
                 if !image::prefill_chunk(&self.model, images, &pre[done..end], done) {
                     return ended(out, FinishReason::Refused, cached_tokens, prompt_cache);
                 }
@@ -466,7 +466,10 @@ impl<M: Model> EngineCore<M> {
         // banned token or change what "verified" means, so speculation is disabled
         // rather than given different semantics from the single-token path.
         let constrained = !self.banned.is_empty() || processor.is_some();
-        let mut spec_on = greedy && !spec_disabled() && !constrained;
+        // A request for one token gains nothing from drafts, and the first draft makes the block
+        // catch up on the whole prompt.
+        let drafts = greedy && !spec_disabled() && !constrained && max_tokens > 1;
+        let mut spec_on = drafts;
         // Full token history (prompt + output) is what the drafter searches.
         let mut hist: Vec<u32> = if spec_on { prompt_ids.to_vec() } else { Vec::new() };
 
@@ -498,7 +501,7 @@ impl<M: Model> EngineCore<M> {
         // a block that shares the backbone, so it fires on novel text where lookup
         // finds nothing, but it costs a real forward.
         let (mut mtp_t, mut mtp_n, mut mtp_acc) = (0.0f64, 0u32, 0.0f64);
-        let mtp_on = greedy && !spec_disabled() && !constrained && self.model.has_mtp();
+        let mtp_on = drafts && self.model.has_mtp();
         // Whether the measured accept rate pays for the measured verify cost.
         //
         // Returns false, not true, when there is nothing to compare (`n_single == 0`,
@@ -632,11 +635,12 @@ impl<M: Model> EngineCore<M> {
             // far below break-even is off after three steps, one just below it after about
             // MTP_PRIOR; without them an unlucky start turned a useful one off for 64 tokens.
             const MTP_PRIOR: f64 = 8.0;
-            let mtp_worthwhile = n_single > 0 && {
-                let steps = mtp_n.saturating_sub(1) as f64;
-                let cost = mtp_t / steps.max(1.0) / (t_single / n_single as f64);
-                steps >= 2.0 && mtp_acc + MTP_PRIOR * 1.2 * cost > 1.05 * cost * (steps + MTP_PRIOR)
-            };
+            // A model that knows what its steps cost at most is judged by that until a plain step
+            // has been timed, and none is timed while its drafts bring more.
+            let mtp_steps = mtp_n.saturating_sub(1) as f64;
+            let mtp_pays = |cost: f64| mtp_steps >= 2.0 && mtp_acc + MTP_PRIOR * 1.2 * cost > 1.05 * cost * (mtp_steps + MTP_PRIOR);
+            let mtp_worthwhile = self.model.mtp_step_cost().is_some_and(&mtp_pays)
+                || n_single > 0 && mtp_pays(mtp_t / mtp_steps.max(1.0) / (t_single / n_single as f64));
             if mtp_on && self.model.mtp_verify_width() <= capacity.saturating_sub(pos) && (mtp_probe || mtp_worthwhile) {
                 let tm0 = std::time::Instant::now();
                 if let Some(committed) = self.model.mtp_step_committed(cur, pos) {
@@ -953,6 +957,14 @@ mod context_tests {
     }
 
     #[test]
+    fn a_request_for_one_token_does_not_draft() {
+        let _guard = GENERATION_TEST.lock().unwrap();
+        let core = EngineCore::new(Bounded::default());
+        assert_eq!(core.generate(&[1; 3], 1, true), vec![1]);
+        assert_eq!(*core.model.calls.borrow(), vec![(0, 2), (2, 1)], "the prompt, then one ordinary step");
+    }
+
+    #[test]
     fn mtp_startup_cost_does_not_disable_fast_steady_state() {
         let _guard = GENERATION_TEST.lock().unwrap();
         struct ColdDraft { drafts: std::cell::Cell<usize>, singles: std::cell::Cell<usize> }
@@ -976,6 +988,31 @@ mod context_tests {
         assert_eq!(core.generate(&[1],32,true),vec![1;32]);
         assert!(core.model.drafts.get()>4,"fast MTP must continue beyond startup probes");
         assert_eq!(core.model.singles.get(),1,"scalar calibration must still run");
+    }
+    /// With a known bound on a drafted step's cost, drafts that bring more take every step and the
+    /// ones that bring less are still timed against a plain step.
+    #[test]
+    fn a_known_step_cost_saves_the_calibration_step_only_when_drafts_pay() {
+        let _guard = GENERATION_TEST.lock().unwrap();
+        struct Bound { tokens: usize, singles: std::cell::Cell<usize> }
+        impl Model for Bound {
+            fn n_layers(&self) -> usize { 1 }
+            fn hidden_dim(&self) -> usize { 1 }
+            fn has_mtp(&self) -> bool { true }
+            fn mtp_step_cost(&self) -> Option<f64> { Some(2.0) }
+            fn prefill(&self, _: &[u32], _: usize) {}
+            fn forward_id(&self, _: u32, _: usize) -> u32 { self.singles.set(self.singles.get() + 1); 1 }
+            fn mtp_step_committed(&self, _: u32, _: usize) -> Option<Vec<u32>> {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                Some(vec![1; self.tokens])
+            }
+        }
+        // two tokens for what may be two steps: given the benefit of the doubt, not for ever
+        for (tokens, timed) in [(4, false), (2, true)] {
+            let core = EngineCore::new(Bound { tokens, singles: std::cell::Cell::new(0) });
+            assert_eq!(core.generate(&[1], 96, true), vec![1; 96]);
+            assert_eq!(core.model.singles.get() > 0, timed, "{tokens} tokens a step");
+        }
     }
     #[test]
     #[should_panic(expected="prompt exceeds allocated model context")]

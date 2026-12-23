@@ -6,6 +6,7 @@
 pub mod cpu_cnn;
 pub mod cpu_ds41_attn;
 pub mod cpu_deepseek;
+pub mod cpu_dflash;
 pub mod cpu_glm;
 pub mod cpu_inkling;
 mod cpu_qdot;
@@ -20,6 +21,7 @@ pub mod vit_preprocess;
 pub mod whisper_decode;
 
 pub use cpu_deepseek::CpuDeepseek;
+pub use cpu_dflash::CpuDflash;
 pub use cpu_glm::CpuGlm;
 pub use cpu_inkling::CpuInkling;
 pub use cpu_qwen::CpuQwen;

@@ -291,7 +291,7 @@ pub fn bench(model: &str, opts: &RunOpts, positional: Option<&str>, context: usi
         banner(info, ids.len());
 
         let (primary, secondary) = stop_ids(bpe, info, opts.raw);
-        let mut core = EngineCore::new(m);
+        let mut core = EngineCore::new(&m);
         core.eos = primary;
         core.eog = info.eog.clone();
 
@@ -305,6 +305,8 @@ pub fn bench(model: &str, opts: &RunOpts, positional: Option<&str>, context: usi
         let mut decode_rates = Vec::new();
         let mut ttfts = Vec::new();
         for r in 0..opts.reps.max(1) {
+            // the whole prompt every time, not the last token after a reused prefix
+            m.reset_session();
             let t0 = std::time::Instant::now();
             let mut first: Option<std::time::Instant> = None;
             let mut last = t0;
@@ -325,7 +327,7 @@ pub fn bench(model: &str, opts: &RunOpts, positional: Option<&str>, context: usi
             let tps = rate(n, decode);
             decode_rates.push(tps);
             ttfts.push(ttft);
-            eprintln!("  rep {}: {n} tokens | first token {ttft:.2}s | {tps:.2} tok/s", r + 1);
+            eprintln!("  rep {}: {n} tokens | first token {ttft:.3}s | {tps:.2} tok/s", r + 1);
         }
 
         let median = |mut v: Vec<f64>| -> f64 {
@@ -335,7 +337,7 @@ pub fn bench(model: &str, opts: &RunOpts, positional: Option<&str>, context: usi
         let lo = decode_rates.iter().cloned().fold(f64::INFINITY, f64::min);
         let hi = decode_rates.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         println!(
-            "\n{} | {} | prompt {} tok | {} reps\n  decode  median {:.2} tok/s  range {:.2}-{:.2}\n  first token median {:.2}s",
+            "\n{} | {} | prompt {} tok | {} reps\n  decode  median {:.2} tok/s  range {:.2}-{:.2}\n  first token median {:.3}s",
             info.arch,
             info.backend,
             ids.len(),

@@ -11,6 +11,10 @@
 //! state) need a copy-back, from the snapshot of the last accepted row.
 
 use super::*;
+#[path = "qwen35_dflash.rs"]
+mod dflash;
+pub(super) use dflash::Dflash;
+pub use dflash::BlockDraft;
 
 /// What a verify step leaves per recurrent layer of slot 0, to take its state back to any row.
 pub(super) struct SnapBufs {
@@ -47,11 +51,14 @@ pub(super) fn max_rows() -> usize {
 }
 
 impl CudaSsm {
+    /// Most rows of one verify step: twice as many with a draft model, whose blocks can be long.
+    pub(super) fn most_rows(&self) -> usize { if self.dflash.is_some() { dflash::max_rows() } else { max_rows() } }
+
     fn ensure_snaps(&self) -> Result<()> {
         if self.snap.borrow().is_some() {
             return Ok(());
         }
-        let rows = max_rows();
+        let rows = self.most_rows();
         let (cb, sb, _) = self.slot_bytes();
         let st = self.st.borrow();
         let mut conv = Vec::new();
@@ -131,7 +138,7 @@ impl CudaSsm {
             return Ok(vec![self.decode_id(tokens[0], base)?]);
         }
         self.settle(base)?;
-        ensure!(m <= max_rows() && m <= self.opts.chunk, "verify_ids: {m} rows, at most {}", max_rows());
+        ensure!(m <= self.most_rows() && m <= self.opts.chunk, "verify_ids: {m} rows, at most {}", self.most_rows());
         ensure!(base + m <= self.opts.context, "verify rows {base}..{} exceed the CUDA context of {}", base + m, self.opts.context);
         ensure!(tokens.iter().all(|&t| (t as usize) < self.vocab), "verify_ids: a token id is outside the vocabulary");
         self.ensure_snaps()?;
@@ -533,6 +540,7 @@ impl CudaSsm {
     /// The file's NextN block: `OJAS_MTP=1` insists on it, `0` leaves it out. Otherwise, where it
     /// is on by default, a single-sequence decoder takes it if the card has the room.
     pub(super) fn load_mtp(&self, g: &mut Gguf, n_layers: usize) -> Result<Option<Mtp>> {
+        if !self.opts.draft_block { return Ok(None); }
         let asked = std::env::var("OJAS_MTP").ok().map(|v| v != "0");
         if !asked.unwrap_or(MTP_DEFAULT && self.opts.slots == 1 && self.opts.gemm != GemmMode::Exact) { return Ok(None); }
         let o = &self.opts;
@@ -553,16 +561,18 @@ impl CudaSsm {
         Ok(None)
     }
 
-    pub fn mtp_stats(&self) -> MtpStats { self.mtp.as_ref().map(|m| *m.stats.borrow()).unwrap_or_default() }
+    pub fn mtp_stats(&self) -> MtpStats { if let Some(s) = self.dflash_stats() { return s; } self.mtp.as_ref().map(|m| *m.stats.borrow()).unwrap_or_default() }
 
     /// Record what the trunk just fed: the tokens at `base..` (None = rows without ids) and, from
     /// `st.x`, their hidden rows after the output norm. Call right after the layers ran.
     pub(super) fn mtp_capture(&self, st: &State, base: usize, m: usize, ids: Option<&[u32]>) -> Result<()> {
         self.mtp_note_rows(base, m, ids);
+        self.dflash_catch_up(st, base + m, crate::pq::GEMV_ROWS)?;
         self.mtp_store_hidden(st, base, m)
     }
 
     fn mtp_note_rows(&self, base: usize, m: usize, ids: Option<&[u32]>) {
+        self.dflash_note(base, m, ids);
         let Some(mt) = &self.mtp else { return };
         if base == 0 {
             mt.synced.set(0);
@@ -698,11 +708,7 @@ impl CudaSsm {
         self.gpu.write_bytes(&mut mt.tab.borrow_mut(), 0, &u32s_bytes(&tab))?;
         let p4: Vec<u32> = (pos..=pos + most).flat_map(|p| [p as u32, p as u32, p as u32, 0]).collect();
         self.gpu.write_bytes(&mut st.mpos, 0, &u32s_bytes(&p4))?;
-        // a draft's bits do not matter to the text: its passes take the fastest forms
-        let as_batched = st.act.as_batched.replace(false);
-        let chain = self.draft_chain(mt, st, pos, cur_at, &pass, fixed, most);
-        st.act.as_batched.set(as_batched);
-        let (mut drafts, mut from, passes, first_s) = chain?;
+        let (mut drafts, mut from, passes, first_s) = self.draft_chain(mt, st, pos, cur_at, &pass, fixed, most)?;
         let draft_s = t0.elapsed().as_secs_f64();
         if fixed.is_none() { self.follow_text(mt, pos, most, &mut drafts, &mut from); }
         let m = drafts.len() + 1;
@@ -792,10 +798,11 @@ impl CudaSsm {
         }
     }
 
-    pub fn has_mtp_block(&self) -> bool { self.mtp.as_ref().is_some_and(|m| m.ok.get()) }
+    pub fn has_mtp_block(&self) -> bool { self.has_dflash() || self.mtp.as_ref().is_some_and(|m| m.ok.get()) }
 
     /// Drafts per step from here on, at most the verify width less one; 0 = chosen by measurement.
     pub fn set_mtp_depth(&self, n: usize) {
+        self.set_dflash_depth(n);
         if let Some(mt) = &self.mtp { mt.depth.set((n > 0).then(|| n.min(max_rows() - 1))); }
     }
 
@@ -803,10 +810,16 @@ impl CudaSsm {
     /// `[cur, drafts..]` in one pass, commit the longest right prefix and the target's own token
     /// after it.
     pub fn mtp_step(&self, cur: u32, pos: usize) -> Result<Vec<u32>> {
-        let mt = self.mtp.as_ref().context("no NextN block loaded")?;
         ensure!(pos + 2 <= self.opts.context, "mtp_step: position {pos} leaves no room for two rows");
         ensure!((cur as usize) < self.vocab, "mtp_step: token outside the vocabulary");
         self.settle(pos)?;
+        if let Some(df) = &self.dflash {
+            self.one_pass.set(true);
+            let r = self.dflash_step(df, cur, pos);
+            self.one_pass.set(false);
+            return r;
+        }
+        let mt = self.mtp.as_ref().context("no NextN block loaded")?;
         let most = (max_rows() - 1).min(self.opts.context - pos - 1).min(self.opts.chunk - 1).max(1);
         let caught_up = pos + 1 - mt.synced.get().min(pos) <= CATCH_UP;
         self.one_pass.set(true);
@@ -836,6 +849,7 @@ impl CudaSsm {
 impl CudaSsm {
     /// The token fed at `pos` by a plain decode step (its hidden is stored by the recorded graph).
     pub(super) fn mtp_note_token(&self, pos: usize, token: u32) {
+        self.dflash_note(pos, 1, Some(&[token]));
         if let Some(mt) = &self.mtp {
             if pos == 0 { mt.ok.set(true); }
             mt.synced.set(mt.synced.get().min(pos));

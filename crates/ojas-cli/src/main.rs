@@ -75,7 +75,7 @@ engine flags (llama.cpp names where one exists):
          --prefix-cache-save reused|always  when a prefix is written to PATH (default reused)
          --prefix-cache-disk-int8  store KV in PATH as int8: half the size, restores no longer exact
          --prefix-cache-pin FILE  serve: process and pin the system prompt in FILE at startup
-  -md,   --spec-draft-model FNAME  MTP draft head
+  -md,   --spec-draft-model FNAME  draft model: an MTP head, or a DFlash 2 GGUF (CUDA)
          --mmproj FNAME   vision projector GGUF (ocr, and images on serve; defaults to *mmproj*.gguf beside the model)
          --top-k-experts N  MoE experts per token (NOT sampling top-k)
          --mmap/--no-mmap     zero-copy weight mapping

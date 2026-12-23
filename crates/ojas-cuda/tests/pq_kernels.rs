@@ -2,7 +2,7 @@
 //! quantised values, for every format, row count and launch form.
 //! GPU-only: `cargo test --release -p ojas-cuda --test pq_kernels -- --ignored --nocapture --test-threads=1`
 use ojas_core::{Device, KernelRuntime};
-use ojas_cuda::pq::{matmul, PqAct, PqFmt, PqGroup, PqPrec};
+use ojas_cuda::pq::{matmul, glu_applies, matmul_glu, PqAct, PqFmt, PqGroup, PqPrec};
 use ojas_cuda::CudaGpu;
 use ojas_formats::{gguf, synth};
 
@@ -67,8 +67,9 @@ fn weights(ty: u32, be: usize, n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
 struct Case<'a> { g: &'a CudaGpu, grp: Vec<PqGroup>, w: Vec<f32>, n: usize, k: usize }
 
 /// Runs `m` rows; returns the output, the reference and `sum |x|_block_max |w|` per output, the
-/// quantity activation rounding scales with.
-fn run(c: &Case, m: usize, prec: PqPrec, accum: bool) -> (Vec<f32>, Vec<f64>, Vec<f64>) {
+/// quantity activation rounding scales with. `two_up`: the 128-token tiles in the form that wide
+/// weights take, two blocks an SM.
+fn run(c: &Case, m: usize, prec: PqPrec, accum: bool, form: &str) -> (Vec<f32>, Vec<f64>, Vec<f64>) {
     let (n, k) = (c.n, c.k);
     let (col, ldy) = (c.grp[0].col, c.grp[0].col + n + 3);
     let x = acts(m * k, (m * 31 + k) as u32);
@@ -77,7 +78,16 @@ fn run(c: &Case, m: usize, prec: PqPrec, accum: bool) -> (Vec<f32>, Vec<f64>, Ve
     let (xd, yd) = (c.g.upload(&x), c.g.upload(&y0));
     matmul(&c.grp, (&xd, 0), &act, (&yd, 0), m, ldy, accum, prec, &|name, b, v, gr, bl| {
         let enc = c.g.begin();
-        c.g.dispatch(&enc, name, b, v, gr, bl)?;
+        let tiles = [m.div_ceil(128) as u32, n.div_ceil(128) as u32];
+        match name.strip_prefix("pq_gemm").filter(|_| !form.is_empty()) {
+            Some(rest) => {
+                // the same product by the form asked for: `rest` is e.g. "64w_q4k"
+                let rest = rest.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches('t');
+                let name = format!("pq_gemm{form}{rest}");
+                c.g.dispatch(&enc, &name, b, v, [tiles[0], tiles[1], 1], [if form == "128t" { 128 } else { 256 }, 1, 1])?;
+            }
+            None => c.g.dispatch(&enc, name, b, v, gr, bl)?,
+        }
         c.g.submit(enc)
     }).unwrap();
     let mut got = vec![0f32; m * ldy];
@@ -113,20 +123,64 @@ fn every_format_and_form() {
             let c = Case { g: &g, grp: vec![PqGroup::from_blocks(&g, fmt, &[(ty, raw)], k, 5).unwrap()], w, n, k };
             for m in [1usize, 2, 3, 4, 7, 8, 9, 33, 64, 65, 128, 200] {
                 for prec in [PqPrec::Int8, PqPrec::Int16] {
-                    for accum in [false, true] {
-                        let (got, want, size) = run(&c, m, prec, accum);
+                    for (accum, form) in [(false, ""), (true, ""), (false, "128"), (true, "128"), (false, "128t"), (true, "128t")] {
+                        if !form.is_empty() && m <= 64 { continue; }
+                        let (got, want, size) = run(&c, m, prec, accum, form);
                         // the worst rounding of every activation at once, plus f32 sums
                         let sixteen = m <= 8 || prec == PqPrec::Int16;
                         let bound = if sixteen { 1.0 / 65024.0 + 2e-6 } else { 1.0 / 254.0 + 2e-6 };
                         let e = got.iter().zip(&want).zip(&size).map(|((a, b), z)| (*a as f64 - b).abs() / z.max(1e-9)).fold(0f64, f64::max);
                         let slot = if m <= 8 { 0 } else if sixteen { 1 } else { 2 };
                         worst[slot] = worst[slot].max(e);
-                        assert!(e <= bound, "type {ty} N={n} K={k} M={m} {prec:?} accum={accum}: error {e:.2e} of sum |x|max |w|, bound {bound:.2e}");
+                        assert!(e <= bound, "type {ty} N={n} K={k} M={m} {prec:?} accum={accum} form={form:?}: error {e:.2e} of sum |x|max |w|, bound {bound:.2e}");
                     }
                 }
             }
         }
+        // more rows of W than whole rounds of blocks: two launches side by side
+        let (raw, w) = weights(ty, be, 5500, 256);
+        let c = Case { g: &g, grp: vec![PqGroup::from_blocks(&g, fmt, &[(ty, raw)], 256, 5).unwrap()], w, n: 5500, k: 256 };
+        for (prec, accum) in [(PqPrec::Int8, false), (PqPrec::Int16, true)] {
+            let (got, want, size) = run(&c, 400, prec, accum, "");
+            let bound = if prec == PqPrec::Int16 { 1.0 / 65024.0 + 2e-6 } else { 1.0 / 254.0 + 2e-6 };
+            let e = got.iter().zip(&want).zip(&size).map(|((a, b), z)| (*a as f64 - b).abs() / z.max(1e-9)).fold(0f64, f64::max);
+            assert!(e <= bound, "type {ty} N=5500 {prec:?}: error {e:.2e}, bound {bound:.2e}");
+        }
         println!("type {ty:>2} ({}): worst error / sum |x|max|w|: gemv {:.1e}, gemm 16-bit {:.1e}, gemm 8-bit {:.1e}", fmt.tag(), worst[0], worst[1], worst[2]);
+    }
+}
+
+/// The gated feed-forward input quantised inside its GEMM is the GEMM's and `pq_swiglu_quant`'s,
+/// bit for bit.
+#[test]
+#[ignore]
+fn glu_equals_the_pair() {
+    let g = gpu();
+    let (ffn, k) = (5120usize, 512usize);
+    for (ty, be) in TYPES {
+        let fmt = PqFmt::of(ty).unwrap();
+        let grp = [PqGroup::from_blocks(&g, fmt, &[(ty, weights(ty, be, 2 * ffn, k).0)], k, 0).unwrap()];
+        for (m, prec) in [(130usize, PqPrec::Int8), (512, PqPrec::Int8), (200, PqPrec::Int16)] {
+            let (x, y) = (g.upload(&acts(m * k, m as u32)), g.upload(&vec![0f32; m * 2 * ffn]));
+            let new = |v: usize| { let a = PqAct::alloc(&g, v).unwrap(); for b in [&a.hi, &a.lo, &a.meta] { g.zero_bytes(b, 0, b.len()).unwrap(); } a };
+            let (act, a, b) = (new(m * k), new(m * ffn), new(m * ffn));
+            let launch = |name: &str, b: &[(&ojas_cuda::CuBuf, u64)], v: &[u32], gr: [u32; 3], bl: [u32; 3]| {
+                let enc = g.begin(); g.dispatch(&enc, name, b, v, gr, bl)?; g.submit(enc) };
+            matmul(&grp, (&x, 0), &act, (&y, 0), m, 2 * ffn, false, prec, &launch).unwrap();
+            launch(if prec == PqPrec::Int8 { "pq_swiglu_quant1" } else { "pq_swiglu_quant2" }, &[(&y, 0), (&a.hi, 0), (&a.lo, 0), (&a.meta, 0)],
+                   &[ffn as u32, m as u32], [(m * ffn).div_ceil(8192) as u32, 1, 1], [256, 1, 1]).unwrap();
+            let applies = glu_applies(&grp, m, prec);
+            assert_eq!(applies, !(fmt == PqFmt::Q6K && prec == PqPrec::Int16), "type {ty} {prec:?}");
+            if !applies { continue; }
+            matmul_glu(&grp, &act, &b, m, prec, &launch).unwrap();
+            for (p, q, n) in [(&a.hi, &b.hi, "hi"), (&a.lo, &b.lo, "lo"), (&a.meta, &b.meta, "meta")] {
+                let (mut u, mut v) = (vec![0f32; p.len() / 4], vec![0f32; q.len() / 4]);
+                g.read(p, &mut u); g.read(q, &mut v);
+                let bad = u.iter().zip(&v).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+                assert_eq!(bad, 0, "type {ty} M={m} {prec:?}: {n}: words that differ, of {}", u.len());
+            }
+        }
+        println!("type {ty}: equal");
     }
 }
 
@@ -143,7 +197,6 @@ fn gemv_rows_are_independent() {
         let go = |rows: std::ops::Range<usize>| {
             let m = rows.len();
             let (xd, yd, act) = (g.upload(&x[rows.start * k..rows.end * k]), g.upload(&vec![0f32; m * n]), PqAct::alloc(&g, m * k).unwrap());
-            act.as_batched.set(true);
             matmul(&c.grp, (&xd, 0), &act, (&yd, 0), m, n, false, PqPrec::Int8, &|name, b, v, gr, bl| {
                 let enc = g.begin(); g.dispatch(&enc, name, b, v, gr, bl)?; g.submit(enc) }).unwrap();
             let mut o = vec![0f32; m * n];
@@ -198,8 +251,13 @@ fn fused_producers_equal_the_pair() {
     };
     let read = |b: &ojas_cuda::CuBuf| { let mut o = vec![0u8; b.len()]; g.read_bytes(b, 0, &mut o).unwrap(); o };
     let empty = |n: usize| { let a = PqAct::alloc(&g, n).unwrap(); for b in [&a.hi, &a.lo, &a.meta] { g.zero_bytes(b, 0, b.len()).unwrap(); } a };
+    for planes in [1usize, 2] {
     let quant = |x: &ojas_cuda::CuBuf, n: usize| {
         let a = empty(n);
+        if planes == 1 {
+            run("pq_quant1", &[(x, 0), (&a.hi, 0), (&a.meta, 0)], &[n as u32], [n.div_ceil(8192) as u32, 1, 1], 256);
+            return a;
+        }
         run("pq_quant2", &[(x, 0), (&a.hi, 0), (&a.lo, 0), (&a.meta, 0)], &[n as u32], [n.div_ceil(8192) as u32, 1, 1], 256);
         a
     };
@@ -208,32 +266,80 @@ fn fused_producers_equal_the_pair() {
         for (p, q, n) in [(&a.hi, &b.hi, "hi"), (&a.lo, &b.lo, "lo"), (&a.meta, &b.meta, "meta")] { assert!(read(p) == read(q), "{what}: {n} differs"); }
     };
     let eps = 1e-6f32.to_bits();
-    for m in [1usize, 3] {
+    for m in [1usize, 3, 40] {
         let mu = m as u32;
         let (d, x, w, h) = (5120usize, g.upload(&acts(m * 5120, 1)), g.upload(&acts(5120, 2)), g.upload(&vec![0f32; m * 5120]));
         run("rmsnorm_m", &[(&x, 0), (&w, 0), (&h, 0)], &[d as u32, eps], [mu, 1, 1], 256);
         let b = empty(m * d);
-        run("pq_rmsnorm_quant2", &[(&x, 0), (&w, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[d as u32, eps], [mu, 1, 1], 256);
+        run(&format!("pq_rmsnorm_quant{planes}"), &[(&x, 0), (&w, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[d as u32, eps], [mu, 1, 1], 256);
         same("rmsnorm", &quant(&h, m * d), &b);
 
+        // 32-blocks and threads a block: for many rows, for few
+        const FORMS: [(usize, u32); 2] = [(256, 256), (32, 128)];
         let ffn = 17408usize;
         let (gu, o) = (g.upload(&acts(m * 2 * ffn, 3)), g.upload(&vec![0f32; m * ffn]));
         run("q35_swiglu_rows", &[(&gu, 0), (&o, 0)], &[ffn as u32, mu], [(m * ffn).div_ceil(256) as u32, 1, 1], 256);
-        let b = empty(m * ffn);
-        run("pq_swiglu_quant2", &[(&gu, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[ffn as u32, mu], [(m * ffn).div_ceil(8192) as u32, 1, 1], 256);
-        same("swiglu", &quant(&o, m * ffn), &b);
+        for (per, threads) in FORMS {
+            let b = empty(m * ffn);
+            run(&format!("pq_swiglu_quant{planes}"), &[(&gu, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[ffn as u32, mu], [(m * ffn).div_ceil(32 * per) as u32, 1, 1], threads);
+            same("swiglu", &quant(&o, m * ffn), &b);
+        }
 
         let (hd, q) = (256usize, 6144usize);
         let (at, qf) = (g.upload(&acts(m * q, 4)), g.upload(&acts(m * 2 * q, 5)));
-        let b = empty(m * q);
-        run("pq_gate_quant2", &[(&at, 0), (&qf, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[hd as u32, q as u32, mu], [(m * q).div_ceil(8192) as u32, 1, 1], 256);
+        let forms = FORMS.map(|(per, threads)| {
+            let b = empty(m * q);
+            run(&format!("pq_gate_quant{planes}"), &[(&at, 0), (&qf, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[hd as u32, q as u32, mu], [(m * q).div_ceil(32 * per) as u32, 1, 1], threads);
+            b
+        });
         run("gate_mul_sigmoid", &[(&at, 0), (&qf, 0)], &[hd as u32, q as u32, mu], [(m * q).div_ceil(256) as u32, 1, 1], 256);
-        same("gate", &quant(&at, m * q), &b);
+        for b in &forms { same("gate", &quant(&at, m * q), b); }
 
-        let (x, w, z) = (g.upload(&acts(m * q, 6)), g.upload(&acts(128, 7)), g.upload(&acts(m * q, 8)));
+        // the gate in rows of a wider matrix, as the fused SSM input projection leaves it
+        let (x, w, z) = (g.upload(&acts(m * q, 6)), g.upload(&acts(128, 7)), acts(m * q, 8));
+        let wide: Vec<f32> = z.chunks(q).flat_map(|r| r.iter().copied().chain([9.0; 97])).collect();
+        let (z, wide) = (g.upload(&z), g.upload(&wide));
         let b = empty(m * q);
-        run("pq_gated_rmsnorm_quant2", &[(&x, 0), (&w, 0), (&z, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[128, eps, q as u32], [48, mu, 1], 32);
+        run(&format!("pq_gated_rmsnorm_quant{planes}"), &[(&x, 0), (&w, 0), (&wide, 0), (&b.hi, 0), (&b.lo, 0), (&b.meta, 0)], &[128, eps, q as u32, q as u32 + 97, mu], [(48 * mu).div_ceil(8), 1, 1], 256);
         run("gated_rmsnorm", &[(&x, 0), (&w, 0), (&z, 0)], &[128, eps, q as u32], [48, mu, 1], 32);
         same("gated rmsnorm", &quant(&x, m * q), &b);
     }
+    }
+}
+
+/// The same product 50 times over gives the same bits, at the row counts of a prompt's last chunk:
+/// parts of K that run side by side are added in one order.
+#[test]
+#[ignore]
+fn a_product_has_the_same_bits_every_time() {
+    let mut g = CudaGpu::new(0).unwrap();
+    g.ensure_family("pq").unwrap();
+    let mut changing = Vec::new();
+    for (n, k) in [(14848usize, 5120usize), (5120, 5120), (5120, 17408), (96, 5120)] {
+        for m in [9usize, 33, 64] {
+            let act = PqAct::alloc(&g, m * k).unwrap();
+            let x = g.upload(&acts(m * k, (m + n) as u32));
+            for (ty, be) in TYPES {
+                let grp = [PqGroup::from_blocks(&g, PqFmt::of(ty).unwrap(), &[(ty, synth::blocks(ty, n * k / be))], k, 0).unwrap()];
+                for prec in [PqPrec::Int16, PqPrec::Int8] {
+                    let (mut first, mut other, mut took) = (Vec::new(), 0, Vec::new());
+                    for i in 0..50 {
+                        let y = g.upload(&vec![0f32; m * n]);
+                        let t = std::time::Instant::now();
+                        matmul(&grp, (&x, 0), &act, (&y, 0), m, n, false, prec, &|name, b, v, gr, bl| { let e = g.begin(); g.dispatch(&e, name, b, v, gr, bl) }).unwrap();
+                        g.submit(g.begin()).unwrap();
+                        took.push(t.elapsed().as_secs_f64() * 1e6);
+                        let mut out = vec![0f32; m * n];
+                        g.read(&y, &mut out);
+                        let bits: Vec<u32> = out.iter().map(|v| v.to_bits()).collect();
+                        if i == 0 { assert!(out.iter().any(|v| *v != 0.0)); first = bits; } else { other += (bits != first) as usize; }
+                    }
+                    took.sort_by(f64::total_cmp);
+                    println!("{m:>2} rows, {n:>5} x {k:>5}, type {ty:>2}, {prec:?}: {other} of 49 repeats differ, fastest {:.0} us, median {:.0} us", took[0], took[25]);
+                    if other > 0 { changing.push((m, n, k, ty)); }
+                }
+            }
+        }
+    }
+    assert!(changing.is_empty(), "{} products changed between runs: {changing:?}", changing.len());
 }

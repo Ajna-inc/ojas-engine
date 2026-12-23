@@ -664,8 +664,16 @@ mod tests {
     /// Each block of the released transformer against the reference implementation's in float32, over the blocks file
     /// of `tools/wan/sensitivity.py ... roundings` (`OJAS_WAN_BLOCKS`): the error carried from
     /// block to block, and that of the change one block makes to the true tokens. Rounding
-    /// shows as about the same error in every block, a fault as a jump: the reference implementation's network with
-    /// this one's roundings is off by 6.6e-4 to 2.9e-3 a block, as this is, so 5e-3 is a fault.
+    /// is not the same in every block, so a block's limit is half as much again as what
+    /// The reference implementation's network is off by in the same block of the same file with this one's roundings
+    /// (`rounded`).
+    ///
+    /// The limit was 5e-3 for every block, from the high-noise expert alone. Block 33 of the
+    /// low-noise one failed it with 6.83e-3; the roundings alone give 6.44e-3 there, and still
+    /// 2.2e-3 without the f16 sums, where most blocks have 2e-4 to 7e-4. The new limit is
+    /// the stricter one for most blocks. It says whether something is wrong beside the
+    /// roundings, not whether they are acceptable: that is [`released_wan_matches_reference`]'s
+    /// to decide, whose limit is the reference implementation's own f16.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the blocks file of tools/wan/sensitivity.py"]
     fn released_wan_block_by_block() {
@@ -688,6 +696,8 @@ mod tests {
             given: r.f32("given").unwrap(),
             ones: g.f32(&vec![1.0; dim]).unwrap(),
         };
+        let rounded = r.f32("rounded").unwrap();
+        let mut wrong = Vec::new();
         let less = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(a, b)| a - b).collect() };
         let carried = g.f32(&true_tokens[0]).unwrap();
         for (i, b) in model.blocks.iter().enumerate() {
@@ -697,9 +707,13 @@ mod tests {
             g.wan_forward(&model, b, &alone, &s).unwrap();
             let (carried, alone) = (g.download(&carried, rows * dim).unwrap(), g.download(&alone, rows * dim).unwrap());
             let change = rel_l2(&less(&alone, before), &less(after, before));
-            eprintln!("block {i:>2}: {:.2e} carried, {change:.2e} in its own change", rel_l2(&carried, after));
-            assert!(change < 5e-3, "block {i}: {change}");
+            eprintln!("block {i:>2}: {:.2e} carried, {change:.2e} in its own change, {:.2e} from rounding alone", rel_l2(&carried, after), rounded[i]);
+            // not `>`: NaN has to fail
+            if !(change <= 1.5 * rounded[i]) {
+                wrong.push(format!("block {i}: {change} for {}", rounded[i]));
+            }
         }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     /// Seconds a step of a real model: `OJAS_WAN` is the transformer, `OJAS_WAN_SIZE` the

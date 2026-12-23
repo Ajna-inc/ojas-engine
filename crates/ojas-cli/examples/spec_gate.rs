@@ -4,10 +4,11 @@
 //! tokens per second for both and the verify counters.
 //!
 //! ```text
-//! spec_gate MODEL.gguf -n 128 [-r REPS] [--probe] [--raw] [--show] [--depths 1,3,7] PROMPT.txt...
+//! spec_gate MODEL.gguf [--draft DFLASH.gguf] -n 128 [-c CONTEXT] [-r REPS] [--probe] [--raw] [--show] [--depths 1,3,7] PROMPT.txt...
 //! ```
 //! `--raw` feeds the prompt text as it is, without the chat template (as a completion server does).
-//! `--show` prints the text.
+//! `--once` runs plain decoding once a prompt instead of checking it against itself; `--show` prints the text.
+//! `OJAS_CUDA_PROFILE=1` adds the kernels' times (and slows everything).
 //! Needs `--features cuda` and a card; run under the GPU lock. The reference and the speculative
 //! run share the process, so the speculation switches (`OJAS_NO_SPEC`, ...) are the ones in the
 //! environment; the plain side never calls the batched paths.
@@ -32,6 +33,7 @@ impl Model for Primed<'_> {
     fn forward_batch_ids(&self, tokens: &[u32], base_pos: usize) -> Option<Vec<u32>> { self.0.forward_batch_ids(tokens, base_pos) }
     fn has_mtp(&self) -> bool { self.0.has_mtp() }
     fn mtp_verify_width(&self) -> usize { self.0.mtp_verify_width() }
+    fn mtp_step_cost(&self) -> Option<f64> { self.0.mtp_step_cost() }
     fn mtp_step_committed(&self, cur: u32, pos: usize) -> Option<Vec<u32>> { self.0.mtp_step_committed(cur, pos) }
 }
 
@@ -39,15 +41,20 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let model = args.first().expect("model path").clone();
     let (mut n, mut reps, mut prompts) = (128usize, 1usize, Vec::new());
-    let (mut do_probe, mut raw, mut show) = (false, false, false);
+    let mut context = 4096usize;
+    let (mut do_probe, mut raw, mut show, mut once) = (false, false, false, false);
     let mut depths: Vec<usize> = Vec::new();
+    let mut draft: Option<String> = None;
     let engine_depth = std::env::var("OJAS_MTP_DRAFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
             "-n" => { n = args[i + 1].parse()?; i += 2; }
             "--depths" => { depths = args[i + 1].split(',').map(|v| v.parse().unwrap()).collect(); i += 2; }
+            "-c" => { context = args[i + 1].parse()?; i += 2; }
+            "--draft" => { draft = Some(args[i + 1].clone()); i += 2; }
             "--probe" => { do_probe = true; i += 1; }
+            "--once" => { once = true; i += 1; }
             "--show" => { show = true; i += 1; }
             "--raw" => { raw = true; i += 1; }
             "-r" => { reps = args[i + 1].parse()?; i += 2; }
@@ -57,7 +64,8 @@ fn main() -> anyhow::Result<()> {
     let mut g = Gguf::open(&model)?;
     let arch = g.arch();
     let bpe = Bpe::from_gguf(&g);
-    let m = ojas_cuda::CudaSsm::load(&mut g, 4096)?;
+    let mut m = ojas_cuda::CudaSsm::load_with(&mut g, ojas_cuda::CudaSsmOpts { context, draft_block: draft.is_none(), ..Default::default() })?;
+    if let Some(d) = &draft { m.attach_dflash(&mut Gguf::open(d)?)?; }
     let (free, total) = m.gpu().mem_info()?;
     println!("draft block: {} | {} MiB of {} free after load", m.has_mtp(), free >> 20, total >> 20);
     let marker = bpe.encode(if raw { "<|endoftext|>" } else { ojas_tokenize::chat_eos(&arch) });
@@ -82,7 +90,10 @@ fn main() -> anyhow::Result<()> {
             m.save_state()?;
             Ok(plain(&m, &ids, n, eos))
         };
-        let (first, again) = (own()?, own()?);
+        let t_own = std::time::Instant::now();
+        let first = own()?;
+        let own_rate = first.len() as f64 / t_own.elapsed().as_secs_f64();
+        let again = if once { first.clone() } else { own()? };
         if let Some(at) = first.iter().zip(&again).position(|(a, b)| a != b) {
             println!("  note: plain decoding after a second prefill differs from the first at token {at} (no speculation involved)");
         }
@@ -93,11 +104,12 @@ fn main() -> anyhow::Result<()> {
         let mut reference = Vec::new();
         for _ in 0..reps {
             let t0 = std::time::Instant::now();
-            reference = plain(&m, &ids, n, eos);
-            tp.push(reference.len() as f64 / t0.elapsed().as_secs_f64());
+            reference = if once { first.clone() } else { plain(&m, &ids, n, eos) };
+            tp.push(if once { own_rate } else { reference.len() as f64 / t0.elapsed().as_secs_f64() });
             // forced chain: an MTP step at every position, whatever the engine's own gate would do
             for &depth in depths.iter().filter(|_| m.has_mtp()) {
                 m.set_mtp_depth(depth);
+                if depth > 0 { m.set_dflash_block(depth + 1); }
                 let ms0 = m.mtp_stats();
                 let fv0 = m.verify_stats();
                 let t2 = std::time::Instant::now();
@@ -117,20 +129,27 @@ fn main() -> anyhow::Result<()> {
                 same &= forced == reference;
             }
             m.set_mtp_depth(engine_depth);
-            let (v0, m0) = (m.verify_stats(), m.mtp_stats());
+            m.set_dflash_block(0);
+            m.profile_report("plain decoding and the checks before");
+            let (v0, m0, l0) = (m.verify_stats(), m.mtp_stats(), m.dflash_looked());
             let t1 = std::time::Instant::now();
             // the rate's clock starts when the prompt's state is in place, as llama-server's
             // starts after the prompt; the rate with that restore is printed next to it
             let mut t_in = t1;
             let got = core.generate_with(&ids, n, None, &mut |_, _| t_in = std::time::Instant::now(), &mut |_| true);
-            ts.push(got.len() as f64 / t_in.elapsed().as_secs_f64());
+            let spent = t_in.elapsed().as_secs_f64();
+            ts.push(got.len() as f64 / spent);
+            m.profile_report("the engine's run");
             let with_restore = got.len() as f64 / t1.elapsed().as_secs_f64();
             let (v1, m1) = (m.verify_stats(), m.mtp_stats());
-            println!("  engine: {:.2} tok/s ({:.3}x) | verify steps {} rows {} restores {} | mtp steps {} accepted {} | draft {:.2} ms verify {:.2} ms a step | {with_restore:.2} tok/s with the state's restore",
+            println!("  engine: {:.2} tok/s ({:.3}x) | verify steps {} rows {} restores {} | mtp steps {} accepted {} | {:.2} tokens a drafted step, draft {:.2} ms verify {:.2} ms, the rest {:.2} ms a step | {with_restore:.2} tok/s with the state's restore",
                 ts.last().unwrap(), ts.last().unwrap() / tp.last().unwrap(), v1.steps - v0.steps, v1.rows - v0.rows,
                 v1.restores - v0.restores, m1.steps - m0.steps, m1.accepted - m0.accepted,
-                1e3 * (m1.draft_seconds - m0.draft_seconds) / (m1.steps - m0.steps).max(1) as f64,
-                1e3 * (v1.seconds - v0.seconds) / (v1.steps - v0.steps).max(1) as f64);
+                1.0 + (m1.accepted - m0.accepted) as f64 / (m1.steps - m0.steps).max(1) as f64,
+                1e3 * (m1.draft_seconds - m0.draft_seconds) / (m1.steps - m0.steps).max(1) as f64, 1e3 * (v1.seconds - v0.seconds) / (v1.steps - v0.steps).max(1) as f64,
+                1e3 * (spent - (m1.draft_seconds - m0.draft_seconds) - (v1.seconds - v0.seconds)) / (v1.steps - v0.steps).max(1) as f64);
+            let l = m.dflash_looked();
+            if l[0] > l0[0] { println!("  looked up in the text: {} steps, {} drafts, {} right", l[0] - l0[0], l[1] - l0[1], l[2] - l0[2]); }
             same &= got == reference;
             if got != reference {
                 let at = got.iter().zip(&reference).position(|(a, b)| a != b).unwrap_or(got.len().min(reference.len()));
@@ -194,8 +213,9 @@ fn probe(m: &ojas_cuda::CudaSsm, ids: &[u32]) {
         m.profile_report(&format!("verify {rows} rows x21"));
         println!("probe: verify {rows} rows {tv:.2} ms ({:.2}x a plain step)", tv / t1);
     }
-    for n in [1usize, 3, 7].into_iter().filter(|_| m.has_mtp()) {
+    for n in [1usize, 3, 7, 11, 15].into_iter().filter(|&n| n < 8 || m.has_dflash()).filter(|_| m.has_mtp()) {
         m.set_mtp_depth(n);
+        m.set_dflash_block(n + 1);
         let step = || { m.mtp_step(tok, pos).unwrap(); };
         step();
         m.profile_report("discard");
@@ -205,6 +225,7 @@ fn probe(m: &ojas_cuda::CudaSsm, ids: &[u32]) {
         println!("probe: {n} drafts and their verify {ts:.2} ms, the drafts {:.2}", 1e3 * (m.mtp_stats().draft_seconds - before) / 21.0);
     }
     m.set_mtp_depth(0);
+    m.set_dflash_block(0);
 }
 
 /// Non-speculative greedy decoding, token for token what the engine's single-step path does.

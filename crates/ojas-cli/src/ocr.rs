@@ -806,6 +806,7 @@ struct VisionPrefill<'m> {
 }
 
 impl Model for VisionPrefill<'_> {
+    fn prefill_step(&self) -> usize { self.inner.prefill_step() }
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
         let (head, img, tail) = split_prefill(base_pos, tokens.len(), self.span.clone());
         let at = |r: &Range<usize>| &tokens[r.start - base_pos..r.end - base_pos];
@@ -858,6 +859,7 @@ impl Model for VisionPrefill<'_> {
     // ---- pure forwarding below -------------------------------------------
     fn context_capacity(&self) -> usize { self.inner.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.inner.mtp_verify_width() }
+    fn mtp_step_cost(&self) -> Option<f64> { self.inner.mtp_step_cost() }
     fn n_layers(&self) -> usize { self.inner.n_layers() }
     fn hidden_dim(&self) -> usize { self.inner.hidden_dim() }
     fn prefill_embeds(&self, t: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
@@ -1234,8 +1236,8 @@ fn slots_env() -> Option<usize> {
 ///
 /// Two details keep this byte-identical to the sequential path:
 ///
-/// * the prompt is chunked at 256, which is `EngineCore`'s `PREFILL_STEP` and the
-///   model's own `MAXM`, so the decoder sees the same dispatch shapes; a different
+/// * the prompt is chunked at 256, which is `EngineCore`'s step (`Model::prefill_step`)
+///   and the model's own `MAXM`, so the decoder sees the same dispatch shapes; a different
 ///   chunking is a different reduction order and a different last bit;
 /// * each chunk is split against the image span by [`split_prefill`], the same
 ///   function [`VisionPrefill`] uses, and the three parts are routed the same way

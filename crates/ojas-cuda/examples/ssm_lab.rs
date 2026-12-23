@@ -3,12 +3,16 @@
 //! ```text
 //! ssm_lab MODEL.gguf STEP...
 //!   mode=default|fast|split     prefill matmul mode of the steps after it
+//!   wide=[A-B:]ROLE+ROLE..      roles (of layers A..B) that keep 16-bit activations in the fast mode
 //!   pp=N,R                      R timed prefills of N tokens (after one warm-up)
 //!   tg=N,R                      R timed greedy decodes of N tokens after a 1-token prompt
+//!   tgp=P,N,R                   as tg, after a P-token prompt
 //!   profile=N                   time per kernel of an N-token prefill and of 8 decode steps
 //!   gen=REF.json,N              greedy tokens after each prompt of REF against its recorded ones
 //!   kl=TOKENS.json,OUT          log-probabilities of every row of the token chunks, to OUT, or
 //!                               compared with OUT when it exists
+//!   acc=TOKENS.json,FILE        the fast mode and FILE, a --save-all-logits file of the same chunks,
+//!                               both against the split mode, chunk by chunk (any number of them)
 //!   klbase=FILE                 the `llama-perplexity --save-all-logits` file against the last kl= rows
 //! ```
 //! REF.json: `[{"prompt": [ids], "tokens": [ids], "top": [[[id, logprob], ..], ..]}]`.
@@ -27,6 +31,14 @@ fn log_softmax(v: &[f32]) -> Vec<f32> {
     let mx = v.iter().copied().fold(f32::MIN, f32::max) as f64;
     let z = v.iter().map(|x| (*x as f64 - mx).exp()).sum::<f64>().ln() + mx;
     v.iter().map(|x| (*x as f64 - z) as f32).collect()
+}
+
+/// The log-probabilities of `v` as `llama-perplexity --save-all-logits` keeps them.
+fn stored(v: &[f32]) -> Vec<f32> {
+    let (mx, mn) = v.iter().fold((f32::MIN, f32::MAX), |(a, b), x| (a.max(*x), b.min(*x)));
+    let mn = mn.max(mx - 16.0);
+    let scale = (mx - mn) / 65535.0;
+    v.iter().map(|x| if scale > 0.0 && *x > mn { ((x - mn) / scale).round() * scale + mn } else { mn }).collect()
 }
 
 fn argmax(v: &[f32]) -> usize { (0..v.len()).fold(0, |b, i| if v[i] > v[b] { i } else { b }) }
@@ -50,7 +62,6 @@ fn main() -> Result<()> {
     let mut g = Gguf::open(&args[1])?;
     let mut m = CudaSsm::load_with(&mut g, CudaSsmOpts { context: 4096, chunk: 512, ..Default::default() })?;
     println!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
-    let default = m.opts().gemm;
     let toks = |n: usize| (0..n).map(|i| (1000 + (i * 7919) % 90000) as u32).collect::<Vec<u32>>();
     let mut last: (Vec<Vec<f32>>, Vec<Vec<u32>>) = Default::default();
     for step in &args[2..] {
@@ -59,7 +70,14 @@ fn main() -> Result<()> {
         let num = |i: usize| -> Result<usize> { f.get(i).with_context(|| format!("{step}: argument {i}"))?.parse().with_context(|| step.clone()) };
         match op {
             "mode" => {
-                m.set_gemm(match arg { "fast" => GemmMode::Fast, "split" => GemmMode::Split, "default" => default, _ => bail!("{step}") });
+                m.set_gemm(match arg { "fast" => GemmMode::Fast, "split" => GemmMode::Split, "default" => GemmMode::Auto, _ => bail!("{step}") });
+                println!("-- {step}");
+            }
+            "wide" => {
+                let (range, roles) = arg.split_once(':').unwrap_or(("0-9999", arg));
+                let (a, b) = range.split_once('-').context("A-B:roles")?;
+                let (a, b) = (a.parse::<usize>()?, b.parse::<usize>()?);
+                m.set_wide(&|i, r| (a..b).contains(&i) && roles.split('+').any(|x| x == r || x == "all"));
                 println!("-- {step}");
             }
             "pp" => {
@@ -99,6 +117,19 @@ fn main() -> Result<()> {
                 std::env::remove_var("OJAS_CUDA_GRAPH");
                 m.profile().report(m.gpu(), "8 decode steps");
                 m.profile().enable(false);
+            }
+            // R timed greedy decodes of N tokens after a P-token prompt
+            "tgp" => {
+                let (p, n, reps) = (num(0)?, num(1)?, num(2)?);
+                let v = (0..=reps).map(|_| {
+                    m.reset();
+                    m.prefill(&toks(p), 0);
+                    let mut t = 1000;
+                    let t0 = Instant::now();
+                    for i in 0..n { t = m.forward_id(t, p + i); }
+                    n as f64 / t0.elapsed().as_secs_f64()
+                }).skip(1).collect();
+                stats(&format!("tg{n} after {p}"), v);
             }
             "gen" => {
                 let refs: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(f[0])?)?;
@@ -146,13 +177,76 @@ fn main() -> Result<()> {
                     let base: Vec<Vec<f32>> = all.chunks_exact(m.vocab()).map(|r| r.to_vec()).collect();
                     ensure!(base.len() == rows.len(), "{} holds {} rows, not {}", f[1], base.len(), rows.len());
                     compare(&format!("KL({} || this mode)", f[1]), &base, &rows, &next);
-                    last = (base, chunks);
+                    last = (rows, chunks);
                 } else {
                     let b: Vec<u8> = rows.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
                     std::fs::write(f[1], b)?;
                     println!("wrote {} rows to {}", rows.len(), f[1]);
                     last = (rows, chunks);
                 }
+            }
+            "acc" => {
+                use std::os::unix::fs::FileExt;
+                let chunks: Vec<Vec<u32>> = serde_json::from_str(&std::fs::read_to_string(f[0])?)?;
+                let file = std::fs::File::open(f[1])?;
+                let mut head = [0u8; 20];
+                file.read_exact_at(&mut head, 0)?;
+                let u = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap()) as usize;
+                let (ctx, vocab, nch) = (u(&head[8..12]), u(&head[12..16]), u(&head[16..20]));
+                ensure!(&head[..8] == b"_logits_" && vocab == m.vocab() && chunks.len() <= nch && chunks.iter().all(|c| c.len() == ctx), "{}: ctx {ctx}, vocab {vocab}, {nch} chunks", f[1]);
+                let row = 2 * (2 * vocab.div_ceil(2) + 4);
+                let (first, per) = (ctx / 2, ctx - 1 - ctx / 2);
+                // per row: KL from the split mode, same top-1, -log p of the next token. The file keeps
+                // log-probabilities in 16 bits and nothing below the top one's e^-16, so the two modes
+                // are also measured through that form: the last two lines above compare like with like.
+                const WHAT: [&str; 4] = ["fast", "split as the file stores it", "fast as the file stores it", "the file"];
+                let mut res: Vec<[(f64, bool, f64); 4]> = Vec::new();
+                let mut base_nll = 0f64;
+                for (ci, c) in chunks.iter().enumerate() {
+                    let mut run = |mode: GemmMode| {
+                        m.set_gemm(mode);
+                        m.reset();
+                        m.trace_start(TraceCfg { hidden: false, logits: true, rows: Some(first..ctx - 1) });
+                        m.prefill(c, 0);
+                        m.trace_take()
+                    };
+                    let (base, fast) = (run(GemmMode::Split), run(GemmMode::Fast));
+                    ensure!(base.len() == per && fast.len() == per, "{} rows of {per}", base.len());
+                    let mut b = vec![0u8; row * per];
+                    file.read_exact_at(&mut b, (20 + 4 * ctx * nch + ci * per * row) as u64)?;
+                    let one = |i: usize| {
+                        let (b, next) = (&b[i * row..(i + 1) * row], c[first + i + 1] as usize);
+                        let h = |i: usize| f32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap());
+                        let theirs: Vec<f32> = b[8..8 + 2 * vocab].chunks_exact(2).map(|v| h(0) * u16::from_le_bytes([v[0], v[1]]) as f32 + h(1)).collect();
+                        let (rb, rf) = (base[i].logits.as_ref().unwrap(), fast[i].logits.as_ref().unwrap());
+                        let p = log_softmax(rb);
+                        let r = [log_softmax(rf), log_softmax(&stored(rb)), log_softmax(&stored(rf)), log_softmax(&theirs)].map(|q| {
+                            let kl = p.iter().zip(&q).map(|(x, y)| (*x as f64).exp() * (*x as f64 - *y as f64)).sum::<f64>();
+                            (kl, argmax(&p) == argmax(&q), -q[next] as f64)
+                        });
+                        (r, -p[next] as f64)
+                    };
+                    let threads = 12;
+                    let mut rows: Vec<(usize, _)> = std::thread::scope(|s| {
+                        let hs: Vec<_> = (0..threads).map(|t| { let one = &one; s.spawn(move || (t..per).step_by(threads).map(|i| (i, one(i))).collect::<Vec<_>>()) }).collect();
+                        hs.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                    });
+                    rows.sort_by_key(|r| r.0);
+                    for (_, (r, nll)) in rows { res.push(r); base_nll += nll; }
+                }
+                let n = res.len();
+                let mean = |v: &dyn Fn(usize) -> f64| { let m = (0..n).map(v).sum::<f64>() / n as f64; let s = (0..n).map(|i| (v(i) - m).powi(2)).sum::<f64>(); (m, (s / (n - 1) as f64 / n as f64).sqrt()) };
+                println!("{n} rows of {} chunks of {ctx} tokens; split: perplexity {:.4}", chunks.len(), (base_nll / n as f64).exp());
+                for (k, name) in WHAT.iter().enumerate() {
+                    let (kl, se) = mean(&|i| res[i][k].0);
+                    let mut v: Vec<f64> = res.iter().map(|r| r[k].0).collect();
+                    v.sort_by(f64::total_cmp);
+                    let same = res.iter().filter(|r| r[k].1).count();
+                    println!("  {name}: KL from split {kl:.3e} +- {se:.1e}, p50 {:.2e}, p99 {:.2e}, max {:.2e}; same top-1 {same}/{n} = {:.3}%; perplexity {:.4}",
+                        v[n / 2], v[n * 99 / 100], v[n - 1], 100.0 * same as f64 / n as f64, mean(&|i| res[i][k].2).0.exp());
+                }
+                let (d, se) = mean(&|i| res[i][2].0 - res[i][3].0);
+                println!("  KL of fast less that of the file, both as stored: {d:.2e} +- {se:.1e}");
             }
             "klbase" => {
                 let b = std::fs::read(f[0])?;

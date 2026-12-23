@@ -77,7 +77,13 @@ fn load_cuda(path: &str, g: &mut Gguf, arch: &str, context: usize) -> Result<oja
         "no CUDA decoder for architecture {arch:?} (CUDA supports: {})", CUDA_ARCHS.join(", "));
     // rows per prefill pass: 512, a reference engine's default physical batch, unless `-ub` says otherwise
     let chunk = ojas_core::config::EngineConfig::current().prefill_rows.unwrap_or(512);
-    let mut m = ojas_cuda::CudaSsm::load_with(g, ojas_cuda::CudaSsmOpts { context, chunk, ..Default::default() })?;
+    // `-md` with a DFlash file: that model drafts, in place of the file's own block
+    let draft = match ojas_core::config::EngineConfig::current().mtp.as_deref().filter(|p| p.ends_with(".gguf")) {
+        Some(p) => Some(Gguf::open(p).with_context(|| format!("opening the draft model {p}"))?).filter(|d| d.arch() == "dflash"),
+        None => None,
+    };
+    let mut m = ojas_cuda::CudaSsm::load_with(g, ojas_cuda::CudaSsmOpts { context, chunk, draft_block: draft.is_none(), ..Default::default() })?;
+    if let Some(mut d) = draft { m.attach_dflash(&mut d).context("loading the draft model")?; }
     let explicit = ojas_core::config::EngineConfig::current().mmproj;
     let attach = (|| -> Result<Option<std::path::PathBuf>> {
         let Some(mm) = ojas_formats::mmproj::discover(std::path::Path::new(path), explicit.as_deref())? else {

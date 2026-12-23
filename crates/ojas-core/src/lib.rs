@@ -108,9 +108,15 @@ pub trait Model {
     fn context_capacity(&self) -> usize { usize::MAX }
     /// Number of input positions a committed MTP call may evaluate.
     fn mtp_verify_width(&self) -> usize { 2 }
+    /// The most a drafted step costs, in plain steps, when the model knows; an engine then need not
+    /// time a plain step to see that drafts bringing more tokens than that pay.
+    fn mtp_step_cost(&self) -> Option<f64> { None }
     fn n_layers(&self) -> usize;
     fn hidden_dim(&self) -> usize;
     fn prefill(&self, tokens: &[u32], base_pos: usize);
+    /// Rows the model computes in one pass: a caller that cuts a prompt up to report progress
+    /// or take a cancel loses no speed at multiples of this.
+    fn prefill_step(&self) -> usize { 256 }
     /// Prefill a span whose residual-stream rows are supplied directly rather than
     /// gathered from `token_embd` — how a vision encoder's output reaches the decoder.
     ///
@@ -361,9 +367,11 @@ pub trait Model {
 impl<T: Model + ?Sized> Model for Box<T> {
     fn context_capacity(&self) -> usize { (**self).context_capacity() }
     fn mtp_verify_width(&self) -> usize { (**self).mtp_verify_width() }
+    fn mtp_step_cost(&self) -> Option<f64> { (**self).mtp_step_cost() }
     fn n_layers(&self) -> usize { (**self).n_layers() }
     fn hidden_dim(&self) -> usize { (**self).hidden_dim() }
     fn prefill(&self, tokens: &[u32], base_pos: usize) { (**self).prefill(tokens, base_pos) }
+    fn prefill_step(&self) -> usize { (**self).prefill_step() }
     fn prefill_embeds(&self, tokens: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
         (**self).prefill_embeds(tokens, x, base_pos, pos3)
     }
@@ -426,9 +434,11 @@ impl<T: Model + ?Sized> Model for Box<T> {
 impl<T: Model + ?Sized> Model for &T {
     fn context_capacity(&self) -> usize { (**self).context_capacity() }
     fn mtp_verify_width(&self) -> usize { (**self).mtp_verify_width() }
+    fn mtp_step_cost(&self) -> Option<f64> { (**self).mtp_step_cost() }
     fn n_layers(&self) -> usize { (**self).n_layers() }
     fn hidden_dim(&self) -> usize { (**self).hidden_dim() }
     fn prefill(&self, tokens: &[u32], base_pos: usize) { (**self).prefill(tokens, base_pos) }
+    fn prefill_step(&self) -> usize { (**self).prefill_step() }
     fn prefill_embeds(&self, tokens: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
         (**self).prefill_embeds(tokens, x, base_pos, pos3)
     }
@@ -806,6 +816,7 @@ mod tests {
             // Everything below has a default that would mask a missing forward.
             fn context_capacity(&self) -> usize { 128 }
             fn mtp_verify_width(&self) -> usize { 4 }
+            fn mtp_step_cost(&self) -> Option<f64> { Some(1.5) }
             fn reuse_prefix_len(&self, p: &[u32]) -> usize { p.len() }
             fn has_mtp(&self) -> bool { true }
             fn mtp_step_committed(&self, _c: u32, _p: usize) -> Option<Vec<u32>> { Some(vec![1, 2]) }
@@ -866,6 +877,7 @@ mod tests {
             assert!(m.has_mtp(), "{what}: must report MTP, not the default false");
             assert_eq!(m.mtp_step_committed(0, 0), Some(vec![1, 2]), "{what}");
             assert_eq!(m.mtp_verify_width(), 4, "{what}");
+            assert_eq!(m.mtp_step_cost(), Some(1.5), "{what}");
             assert_eq!(m.context_capacity(), 128, "{what}");
             assert_eq!(m.reuse_prefix_len(&[1, 2, 3]), 3, "{what}");
             assert_eq!(m.forward_logits(0, 0), Some(vec![0.5]), "{what}");

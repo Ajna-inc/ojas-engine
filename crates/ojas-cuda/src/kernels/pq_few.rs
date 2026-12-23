@@ -2,21 +2,23 @@
 //! matmuls of decode steps, draft steps and batched verifies.
 //!
 //! * `pq_line` takes one row with the int8 dot product, a lane to each 32-block: no shared memory
-//!   and no barriers.
+//!   and no barriers. It runs at the memory's rate.
 //! * `pq_few` takes the int8 tensor cores. A product costs the same for one column as for eight
 //!   and the weights are read once, so a launch takes about the same time at any row count.
 //!
-//! Activations are those of `pq_gemv*`: 16 bits, `x = s * (256 * hi + lo)`, an exact integer sum
+//! Activations and block factors (`pq_factors`) are those of `pq_gemv*`: 16 bits, `x = s * (256 * hi + lo)`, an exact integer sum
 //! per 32-block. A row's result has the same bits in every form and at every row count: the
 //! scaled block sums are added in the same `PqChains` order everywhere. So a batched verify
 //! computes exactly what one-row steps compute.
 //!
 //! | entry               | buffers                              | scalars              | launch |
 //! |---------------------|--------------------------------------|----------------------|--------|
-//! | `pq_line_<fmt>`     | hi, lo, meta, nib, ext, hdr, dd, y   | K, N, M, ldy, accum  | `[ceil(N / (256 / chains))]`, 256 |
-//! | `pq_few_<fmt>`      | the same                             | the same             | the same |
-//!
+//! | `pq_line_<fmt>`     | hi, lo, meta, nib, ext, hdr, dd, y   | K, N, M, ldy, accum  | `[ceil(N / warps)]`, 32 or 64 |
+//! | `pq_few_<fmt>`      | the same                             | the same             | `[ceil(N / (256 / chains))]`, 256 |
+//! | `pq_few_wide_<fmt>` | the same                             | the same             | `[ceil(N / 32)]`, 512; 16 chains only |
 //! | `pq_few_groups`     | hi, lo, meta, y, 3 x (nib, ext, hdr, dd) | K, M, ldy, accum, 3 x (format, column, columns) | the groups' blocks together, 256 |
+//! | `pq_few_groups_wide` | the same                            | the same             | the groups' blocks together, 512 |
+//! | `pq_line_groups`    | the same                             | the same             | the groups' blocks together, 32 or 64 |
 //!
 //! `K % 256 == 0`; `M <= 8`, 1 for `pq_line`.
 
@@ -30,20 +32,20 @@ pub const BODY: &str = r#"
 // in halves. Both forms below do exactly that, so they give the same bits.
 template <int F> struct PqChains { static constexpr int N = (F == PQ_4K || F == PQ_XS || F == PQ_NL) ? 8 : 16; };
 
-// The shared memory of a pq_few block: tiles of W and X, then their factors.
-template <int F> struct PqFewMem {
-    static constexpr int NB = PqChains<F>::N, NR = 256 / NB, ST = NB * 8 + 4;
+// The shared memory of a pq_few block of T threads: tiles of W and X, then their factors.
+template <int F, int T = 256> struct PqFewMem {
+    static constexpr int NB = PqChains<F>::N, NR = T / NB, ST = NB * 8 + 4;
     unsigned W[NR * ST], X[2][8 * ST];
     float2 Ws[NB][NR], Xs[NB][8];
 };
 
 // Block `blk` of the launch over the weight `w`.
-template <int F>
-__device__ __forceinline__ void pq_few(PqFewMem<F>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
+template <int F, int T>
+__device__ __forceinline__ void pq_few(PqFewMem<F, T>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
     const PqW& w, float* y, int K, int N, int M, int ldy, int accum) {
     // a step: NR rows of W, NB 32-blocks of each, one block a thread. A warp multiplies 16 rows by
     // two of the blocks; PARTS warps share a row.
-    constexpr int NB = PqChains<F>::N, NR = 256 / NB, KS = NB * 32, RG = NR / 16, PARTS = NB / 2, WST = PqFewMem<F>::ST, XST = WST;
+    constexpr int NB = PqChains<F>::N, NR = T / NB, KS = NB * 32, RG = NR / 16, PARTS = NB / 2, WST = PqFewMem<F, T>::ST, XST = WST;
     auto& sW = sm.W; auto& sX = sm.X; auto& sWs = sm.Ws; auto& sXs = sm.Xs;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j2 = 2 * (lane & 3);
     const int n0 = blk * NR, nb = K >> 5;
@@ -60,7 +62,7 @@ __device__ __forceinline__ void pq_few(PqFewMem<F>& sm, const int blk, const sig
         if (xm < M && (k >> 5) + xb < nb) {
             const long long at = (long long)xm * K + k + 32 * xb + 16 * xp;
             xh = __ldg((const uint4*)(hi + at)); xl = __ldg((const uint4*)(lo + at));
-            if (xp == 0) mf = __ldg(meta + (long long)xm * nb + (k >> 5) + xb);
+            if (xp == 0) { const float* f = pq_factors(meta, (long long)xm * nb + (k >> 5) + xb); mf = make_float2(__ldg(f), __ldg(f + 8)); }
         } else {
             xh = xl = make_uint4(0u, 0u, 0u, 0u); mf = make_float2(0.f, 0.f);
         }
@@ -159,56 +161,79 @@ __device__ __forceinline__ void pq_few(PqFewMem<F>& sm, const int blk, const sig
     }
 }
 
-// One row of activations without shared memory: a warp takes 32 / N rows of W, N lanes to each. The lanes of
-// a group read the same activations, so the first-level cache serves them once.
+// One row of activations: a warp a row of W, a lane a 32-block, no shared memory. A chain's blocks
+// lie in 32 / N lanes, which hand its sum along in block order: the handing costs a few shuffles
+// a step and lets every lane of the warp read the same row, so the launch runs at the memory's
+// rate with few rows on their way when it ends. `b` is the block of the launch over `w`.
 template <int F>
-__device__ __forceinline__ void pq_line(const signed char* hi, const signed char* lo, const float2* meta,
+__device__ __forceinline__ void pq_line(const int b, const signed char* hi, const signed char* lo, const float2* meta,
     const PqW& w, float* y, int K, int N, int accum) {
-    constexpr int L = PqChains<F>::N;
-    const int tid = threadIdx.x, sub = tid % L, n = blockIdx.x * (blockDim.x / L) + tid / L, nb = K >> 5;
-    const long long row = (long long)min(n, N - 1) * nb;
+    constexpr int C = PqChains<F>::N;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, turn = lane / C;
+    const int n = b * (blockDim.x >> 5) + warp, nb = K >> 5;
+    if (n >= N) return;
+    const long long row = (long long)n * nb;
     float acc = 0.f;
     PqB<F> cur, nxt;
-    cur.fetch(w, row + sub);
-    for (int b = sub; b < nb; b += L) {
-        if (b + L < nb) nxt.fetch(w, row + b + L);     // the next block's bytes are on their way
-        unsigned o[8]; float a0, a1, c;
-        cur.words(o);
-        cur.scale(a0, a1, c);
-        const uint4 h0 = __ldg((const uint4*)hi + 2 * b), h1 = __ldg((const uint4*)hi + 2 * b + 1);
-        const uint4 l0 = __ldg((const uint4*)lo + 2 * b), l1 = __ldg((const uint4*)lo + 2 * b + 1);
-        const float2 m = __ldg(meta + b);
-        const unsigned xh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-        const unsigned xl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
-        int sh[2] = {0, 0}, sl[2] = {0, 0};
-        #pragma unroll
-        for (int i = 0; i < 8; i++) {
-            const int p = PqB<F>::HALVES ? i >> 2 : 0;
-            sh[p] = __dp4a((int)o[i], (int)xh[i], sh[p]);
-            sl[p] = __dp4a((int)o[i], (int)xl[i], sl[p]);
+    if (lane < nb) cur.fetch(w, row + lane);
+    for (int at = lane; at - lane < nb; at += 32) {
+        const bool on = at < nb;                       // K may end inside a step
+        if (at + 32 < nb) nxt.fetch(w, row + at + 32); // the next block's bytes are on their way
+        float t = 0.f, c = 0.f;
+        float2 m = make_float2(0.f, 0.f);
+        if (on) {
+            unsigned o[8]; float a0, a1;
+            cur.words(o);
+            cur.scale(a0, a1, c);
+            const uint4 h0 = __ldg((const uint4*)hi + 2 * at), h1 = __ldg((const uint4*)hi + 2 * at + 1);
+            const uint4 l0 = __ldg((const uint4*)lo + 2 * at), l1 = __ldg((const uint4*)lo + 2 * at + 1);
+            const float* f = pq_factors(meta, (long long)at);
+            m = make_float2(__ldg(f), __ldg(f + 8));
+            const unsigned xh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+            const unsigned xl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+            int sh[2] = {0, 0}, sl[2] = {0, 0};
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const int p = PqB<F>::HALVES ? i >> 2 : 0;
+                sh[p] = __dp4a((int)o[i], (int)xh[i], sh[p]);
+                sl[p] = __dp4a((int)o[i], (int)xl[i], sl[p]);
+            }
+            t = a0 * (float)(sh[0] * 256 + sl[0]);
+            if (PqB<F>::HALVES) t = fmaf(a1, (float)(sh[1] * 256 + sl[1]), t);
         }
-        float t = a0 * (float)(sh[0] * 256 + sl[0]);
-        if (PqB<F>::HALVES) t = fmaf(a1, (float)(sh[1] * 256 + sl[1]), t);
-        acc = fmaf(m.x, t, acc);
-        if (PqB<F>::OFFSET) acc = fmaf(c, m.y, acc);
+        // before turn 0 lane l < C holds chain l; after the last turn it holds it again
+        #pragma unroll
+        for (int r = 0; r < 32 / C; r++) {
+            float s = fmaf(m.x, t, acc);
+            if (PqB<F>::OFFSET) s = fmaf(c, m.y, s);
+            if (turn == r && on) acc = s;
+            acc = __shfl_sync(0xffffffffu, acc, lane - C);     // taken modulo 32
+        }
         cur = nxt;
     }
     #pragma unroll
-    for (int h = L / 2; h > 0; h >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, h);
-    if (sub == 0 && n < N) y[n] = accum ? y[n] + acc : acc;
+    for (int h = C / 2; h > 0; h >>= 1) acc += __shfl_sync(0xffffffffu, acc, lane + h);
+    if (lane == 0) y[n] = accum ? y[n] + acc : acc;
 }
 
 #define PQ_FEW_ARGS const signed char* hi, const signed char* lo, const float2* meta, \
     const unsigned char* nib, const unsigned char* ext, const unsigned char* hdr, const unsigned char* dd, \
     float* y, int K, int N, int M, int ldy, int accum
 #define PQ_LINE(NAME, F) \
-extern "C" __global__ void __launch_bounds__(256) NAME(PQ_FEW_ARGS) { \
+extern "C" __global__ void __launch_bounds__(64) NAME(PQ_FEW_ARGS) { \
     const PqW w = {nib, ext, hdr, dd}; \
-    pq_line<F>(hi, lo, meta, w, y, K, N, accum); \
+    pq_line<F>(blockIdx.x, hi, lo, meta, w, y, K, N, accum); \
 }
 #define PQ_FEW(NAME, F) \
 extern "C" __global__ void __launch_bounds__(256, 4) NAME(PQ_FEW_ARGS) { \
     __shared__ __align__(16) PqFewMem<F> sm; \
+    const PqW w = {nib, ext, hdr, dd}; \
+    pq_few<F>(sm, blockIdx.x, hi, lo, meta, w, y, K, N, M, ldy, accum); \
+}
+// twice the rows of W to a tile of X: half the reads of X, which at eight rows are as many as W's
+#define PQ_FEW_WIDE(NAME, F) \
+extern "C" __global__ void __launch_bounds__(512, 2) NAME(PQ_FEW_ARGS) { \
+    __shared__ __align__(16) PqFewMem<F, 512> sm; \
     const PqW w = {nib, ext, hdr, dd}; \
     pq_few<F>(sm, blockIdx.x, hi, lo, meta, w, y, K, N, M, ldy, accum); \
 }
@@ -219,36 +244,55 @@ PQ_FEW_ALL(q6k, PQ_6K)
 PQ_FEW_ALL(iq4xs, PQ_XS)
 PQ_FEW_ALL(iq4nl, PQ_NL)
 PQ_FEW_ALL(q80, PQ_80)
+// with 8 chains the wide tile gains nothing
+PQ_FEW_WIDE(pq_few_wide_q5k, PQ_5K)
+PQ_FEW_WIDE(pq_few_wide_q6k, PQ_6K)
+PQ_FEW_WIDE(pq_few_wide_q80, PQ_80)
 
 // Up to three groups of columns of one weight, each in its own format, in one launch: the blocks
 // of the first group, then the second's, then the third's. A small group so runs beside a large
 // one instead of alone on the card. `f` is PQ_*, `c` the group's first column of y, `n` its columns.
-extern "C" __global__ void __launch_bounds__(256, 4) pq_few_groups(
-    const signed char* hi, const signed char* lo, const float2* meta, float* y,
-    const unsigned char* nib0, const unsigned char* ext0, const unsigned char* hdr0, const unsigned char* dd0,
-    const unsigned char* nib1, const unsigned char* ext1, const unsigned char* hdr1, const unsigned char* dd1,
-    const unsigned char* nib2, const unsigned char* ext2, const unsigned char* hdr2, const unsigned char* dd2,
-    int K, int M, int ldy, int accum, int f0, int c0, int n0, int f1, int c1, int n1, int f2, int c2, int n2) {
-    // the formats' tiles are never live together
-    __shared__ __align__(16) union {
-        char a[sizeof(PqFewMem<PQ_4K>)], b[sizeof(PqFewMem<PQ_80>)];
-    } mem;
-    auto blocks = [](int f, int n) {
-        const int nr = (f == PQ_4K || f == PQ_XS || f == PQ_NL) ? 256 / PqChains<PQ_4K>::N : 256 / PqChains<PQ_80>::N;
-        return (n + nr - 1) / nr;
-    };
-    int b = blockIdx.x, f = f0, c = c0, n = n0;
-    PqW w = {nib0, ext0, hdr0, dd0};
-    const int b0 = blocks(f0, n0), b1 = blocks(f1, n1);
-    if (b >= b0 + b1) { b -= b0 + b1; f = f2; c = c2; n = n2; w = {nib2, ext2, hdr2, dd2}; }
-    else if (b >= b0) { b -= b0; f = f1; c = c1; n = n1; w = {nib1, ext1, hdr1, dd1}; }
+#define PQ_GROUP_ARGS const signed char* hi, const signed char* lo, const float2* meta, float* y, \
+    const unsigned char* nib0, const unsigned char* ext0, const unsigned char* hdr0, const unsigned char* dd0, \
+    const unsigned char* nib1, const unsigned char* ext1, const unsigned char* hdr1, const unsigned char* dd1, \
+    const unsigned char* nib2, const unsigned char* ext2, const unsigned char* hdr2, const unsigned char* dd2, \
+    int K, int M, int ldy, int accum, int f0, int c0, int n0, int f1, int c1, int n1, int f2, int c2, int n2
+// the launch's block as block `b` of its group; ROWS(f) rows of format f a block
+#define PQ_GROUP_FIND(ROWS) \
+    int b = blockIdx.x, f = f0, c = c0, n = n0; \
+    PqW w = {nib0, ext0, hdr0, dd0}; \
+    const int b0 = (n0 + ROWS(f0) - 1) / ROWS(f0), b1 = (n1 + ROWS(f1) - 1) / ROWS(f1); \
+    if (b >= b0 + b1) { b -= b0 + b1; f = f2; c = c2; n = n2; w = {nib2, ext2, hdr2, dd2}; } \
+    else if (b >= b0) { b -= b0; f = f1; c = c1; n = n1; w = {nib1, ext1, hdr1, dd1}; } \
     y += c;
-#define PQ_GROUP(F) case F: pq_few<F>(*(PqFewMem<F>*)&mem, b, hi, lo, meta, w, y, K, n, M, ldy, accum); break;
-    switch (f) { PQ_GROUP(PQ_4K) PQ_GROUP(PQ_5K) PQ_GROUP(PQ_6K) PQ_GROUP(PQ_XS) PQ_GROUP(PQ_NL) PQ_GROUP(PQ_80) }
+#define PQ_EACH(DO) switch (f) { DO(PQ_4K) DO(PQ_5K) DO(PQ_6K) DO(PQ_XS) DO(PQ_NL) DO(PQ_80) }
+
+#define PQ_FEW_ROWS(f) (T / ((f) == PQ_4K || (f) == PQ_XS || (f) == PQ_NL ? PqChains<PQ_4K>::N : PqChains<PQ_80>::N))
+#define PQ_FEW_GROUP(F) case F: pq_few<F>(*(PqFewMem<F, T>*)&mem, b, hi, lo, meta, w, y, K, n, M, ldy, accum); break;
+#define PQ_FEW_GROUPS(NAME, THREADS, PER) \
+extern "C" __global__ void __launch_bounds__(THREADS, PER) NAME(PQ_GROUP_ARGS) { \
+    constexpr int T = THREADS; \
+    /* the formats' tiles are never live together */ \
+    __shared__ __align__(16) union { \
+        char a[sizeof(PqFewMem<PQ_4K, T>)], b[sizeof(PqFewMem<PQ_80, T>)]; \
+    } mem; \
+    PQ_GROUP_FIND(PQ_FEW_ROWS) \
+    PQ_EACH(PQ_FEW_GROUP) \
+}
+PQ_FEW_GROUPS(pq_few_groups, 256, 4)
+PQ_FEW_GROUPS(pq_few_groups_wide, 512, 2)
+
+// M and ldy are unused: one row
+#define PQ_LINE_ROWS(f) ((int)blockDim.x >> 5)
+#define PQ_LINE_GROUP(F) case F: pq_line<F>(b, hi, lo, meta, w, y, K, n, accum); break;
+extern "C" __global__ void __launch_bounds__(64) pq_line_groups(PQ_GROUP_ARGS) {
+    PQ_GROUP_FIND(PQ_LINE_ROWS)
+    PQ_EACH(PQ_LINE_GROUP)
 }
 "#;
 
 macro_rules! names {
-    ($($t:literal),*) => { &[$(concat!("pq_line_", $t), concat!("pq_few_", $t)),*, "pq_few_groups"] };
+    ($($t:literal),*) => { &[$(concat!("pq_line_", $t), concat!("pq_few_", $t)),*, "pq_few_groups", "pq_few_groups_wide", "pq_line_groups",
+        "pq_few_wide_q5k", "pq_few_wide_q6k", "pq_few_wide_q80"] };
 }
 pub const NAMES: &[&str] = names!("q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q80");

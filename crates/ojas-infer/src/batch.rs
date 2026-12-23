@@ -25,7 +25,8 @@ use ojas_core::Model;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// Prompt tokens processed per step for one request, between decode steps.
+/// Most prompt tokens processed for one request between two decode steps of the others. With no
+/// other request decoding, a step is the model's own (`Model::prefill_step`).
 const PREFILL_CHUNK: usize = 256;
 
 /// A generation to run.
@@ -210,10 +211,13 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         else { return };
         self.prompt_turn = (slot + 1) % n;
         let model = self.model;
+        let decoding = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
+        let own = model.prefill_step().max(1);
+        let step = if decoding { own.min(PREFILL_CHUNK) } else { own };
         let r = self.slots[slot].as_mut().unwrap();
         let Phase::Prompt(done) = r.phase else { unreachable!() };
         let total = r.req.prompt.len() - 1;
-        let end = (done + PREFILL_CHUNK).min(total);
+        let end = (done + step).min(total);
         let chunk = &r.req.prompt[done..end];
         let mut taken = true;
         model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, r.req.images.as_ref(), chunk, done));
@@ -304,6 +308,8 @@ mod tests {
     /// or skipped one answers differently.
     struct Mock {
         slots: usize,
+        /// Its own prefill step.
+        step: usize,
         cur: Cell<usize>,
         state: RefCell<Vec<u64>>,
         cached: HashMap<usize, usize>,
@@ -314,7 +320,7 @@ mod tests {
 
     impl Mock {
         fn new(slots: usize) -> Self {
-            Mock { slots, cur: Cell::new(0), state: RefCell::new(vec![0; slots]), cached: HashMap::new(),
+            Mock { slots, step: 256, cur: Cell::new(0), state: RefCell::new(vec![0; slots]), cached: HashMap::new(),
                    calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()) }
         }
         fn next(state: u64) -> u32 { (state * 7 % 61) as u32 }
@@ -324,6 +330,7 @@ mod tests {
         fn n_layers(&self) -> usize { 1 }
         fn hidden_dim(&self) -> usize { 1 }
         fn context_capacity(&self) -> usize { 4096 }
+        fn prefill_step(&self) -> usize { self.step }
         fn prefill(&self, tokens: &[u32], base: usize) {
             let s = self.cur.get();
             if base == 0 { self.state.borrow_mut()[s] = 0; }
@@ -445,6 +452,23 @@ mod tests {
         let last_chunk = calls.iter().rposition(|c| c.starts_with("prefill 1 768+")).unwrap();
         let decodes_between = calls[first_chunk..last_chunk].iter().filter(|c| c.starts_with("decode")).count();
         assert_eq!(decodes_between, 3, "one decode step after each chunk: {calls:?}");
+    }
+
+    #[test]
+    fn a_prompt_takes_the_models_own_step_while_nothing_decodes() {
+        let long = || request((0..1000).map(|i| i % 9 + 1).collect(), 2);
+        let model = Mock { step: 512, ..Mock::new(2) };
+        run(&model, vec![long()]);
+        let prefills = |m: &Mock| m.calls.borrow().iter().filter(|c| c.starts_with("prefill")).cloned().collect::<Vec<_>>();
+        assert_eq!(prefills(&model), ["prefill 0 0+512", "prefill 0 512+487"]);
+        // another request decodes: it waits for no more than PREFILL_CHUNK rows
+        let model = Mock { step: 512, ..Mock::new(2) };
+        run(&model, vec![request(vec![1, 2], 20), long()]);
+        assert!(prefills(&model).iter().any(|c| c == "prefill 1 0+256"), "{:?}", prefills(&model));
+        // a model with a smaller step keeps it
+        let model = Mock { step: 128, ..Mock::new(2) };
+        run(&model, vec![long()]);
+        assert_eq!(prefills(&model)[0], "prefill 0 0+128");
     }
 
     #[test]

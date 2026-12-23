@@ -191,7 +191,7 @@ impl RunOpts {
 ///   -cram/--cache-ram N   cache budget, MiB       (OJAS_EXPERT_CACHE_GB)
 ///   -b/--batch-size N     prefill chunk, tokens    (OJAS_PREFILL_M)
 ///   -ub/--ubatch-size N   physical pass, tokens    (OJAS_UBATCH)
-///   -md/--spec-draft-model FNAME  MTP draft head    (OJAS_MTP)
+///   -md/--spec-draft-model FNAME  draft model: MTP head or DFlash 2 GGUF    (OJAS_MTP)
 ///   --mmproj FNAME        vision projector GGUF    (OJAS_MMPROJ)
 ///   --mixed-q4 MODE       Qwen3.5 mixed-Q4 preset
 ///   --q4-head/--no-q4-head  Q4 output head          (OJAS_Q4_HEAD)
