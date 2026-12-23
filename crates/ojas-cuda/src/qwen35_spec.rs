@@ -55,7 +55,66 @@ pub(super) fn max_rows() -> usize {
     std::env::var("OJAS_SPEC_ROWS").ok().and_then(|v| v.parse().ok()).unwrap_or(crate::pq::GEMV_ROWS).clamp(2, crate::pq::GEMV_ROWS)
 }
 
+/// A step that is recorded once and replayed at every position.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Step {
+    /// `m` rows; `tab`: their ids and answers are in the drafter's table
+    Verify { m: usize, tab: bool },
+    /// pass `j` of a chain, with the head over the common tokens or over all
+    Draft { rows: usize, j: usize, short: bool },
+}
+
+/// Which small kernels run before a matmul, and so how much of its weight can be read meanwhile.
+#[derive(Clone, Copy)]
+pub(super) enum Gap { One, Recurrence, Attention, Head }
+
+impl Gap {
+    /// What fits beside those kernels: more keeps the matmul waiting (measured on a 512-bit GDDR7 card).
+    fn bytes(self) -> usize {
+        match self { Gap::One => 6_000_000, Gap::Recurrence => 8_000_000, Gap::Attention | Gap::Head => 16_000_000 }
+    }
+}
+
+/// The recorded steps, and what their reads ahead need.
+pub(super) struct Steps {
+    made: RefCell<std::collections::HashMap<Step, crate::Recorded>>,
+    sink: CuBuf,
+}
+
+impl Steps {
+    pub fn new(gpu: &mut CudaGpu) -> Result<Steps> {
+        gpu.ensure_family("replay").context("compiling CUDA family replay")?;
+        Ok(Steps { made: RefCell::default(), sink: gpu.alloc_bytes(256)? })
+    }
+}
+
 impl CudaSsm {
+    /// Whether verify and draft steps are recorded.
+    fn recording(&self) -> bool {
+        self.steps.is_some() && self.tracer.borrow().is_none() && std::env::var("OJAS_CUDA_GRAPH").map_or(true, |v| v != "0")
+    }
+
+    /// Run a step: `launch(true)` once under a recording that serves every later call, or
+    /// `launch(false)` where steps are not recorded. What `launch` binds must follow from `key`.
+    fn step(&self, key: Step, launch: &dyn Fn(bool) -> Result<()>) -> Result<()> {
+        let Some(steps) = self.steps.as_ref().filter(|_| self.recording()) else { return launch(false) };
+        let mut made = steps.made.borrow_mut();
+        if !made.contains_key(&key) {
+            let rec = self.gpu.capture(&mut |_| launch(true))?.context("CUDA graph capture produced no graph")?;
+            made.insert(key, rec);
+        }
+        self.gpu.replay(&made[&key])
+    }
+
+    /// In a recording of a one-row step: read the first MBs of the weight that is next into the
+    /// L2 beside the small kernels launched before its matmul. Steps of more rows gain nothing.
+    pub(super) fn read_ahead(&self, w: &Lin, gap: Gap, m: usize) -> Result<()> {
+        let (Some(steps), Repr::Pq(g), 1) = (&self.steps, &w.w, m) else { return Ok(()) };
+        let bytes = gap.bytes();
+        self.gpu.beside(&mut || crate::pq::fetch(g, bytes, &steps.sink, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block)))?;
+        Ok(())
+    }
+
     /// Most rows of one verify step: twice as many with a draft model, whose blocks can be long.
     pub(super) fn most_rows(&self) -> usize { if self.wide.get() { dflash::max_rows() } else { max_rows() } }
 
@@ -194,7 +253,7 @@ impl CudaSsm {
             let ctl = self.feed(st, base, m, true)?;
             self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&ctl))?;
             self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(tokens))?;
-            self.verify_launch(st, (&st.ids, 0), m, base, (&st.ids, 0))?;
+            self.step(Step::Verify { m, tab: false }, &|rec| self.verify_launch(st, (&st.ids, 0), m, base, (&st.ids, 0), rec))?;
             self.mtp_note_rows(base, m, Some(tokens));
             let mut b = vec![0u8; 4 * m];
             self.gpu.read_bytes(&st.ids, 0, &mut b)?;
@@ -215,21 +274,24 @@ impl CudaSsm {
 
     /// The launches of a verify of the `m` tokens at `ids`: the layers with their snapshots, the
     /// head and its argmax per row into `out`. Positions are in `st.mpos` and `st.ctl` already.
-    fn verify_launch(&self, st: &State, ids: (&CuBuf, u64), m: usize, base: usize, out: (&CuBuf, u64)) -> Result<()> {
+    fn verify_launch(&self, st: &State, ids: (&CuBuf, u64), m: usize, base: usize, out: (&CuBuf, u64), recorded: bool) -> Result<()> {
         let d = self.d;
         self.embed_ids(st, ids, m)?;
         let one = [Seg { rows: 0..m, slot: 0, base, ctl: (&st.ctl, 0) }];
         self.snap_on.set(true);
         self.keep_on.set(self.keeps(m));
-        let r = self.run_layers(st, m, 0, false, &one, &mut |_| Ok(()));
+        let r = self.run_layers(st, m, 0, recorded, &one, &mut |_| Ok(()));
         self.snap_on.set(false);
         self.keep_on.set(false);
         r?;
-        self.mtp_store_hidden(st, base, m)?;
+        if !recorded { self.mtp_store_hidden(st, base, m)?; }
         // the head reads its weights once for all rows
         let snap = self.snap.borrow();
         let logits = &snap.as_ref().context("no verify buffers")?.logits;
         self.rmsnorm(&st.x, 0, &self.output_norm, &st.h, 0, m)?;
+        if let (true, Some(mt)) = (recorded, &self.mtp) {
+            self.k("replay_store_rows", &[(&st.h, 0), (&mt.hist, 0), (&st.mpos, 0)], &[d as u32, m as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])?;
+        }
         match (&self.head, &self.embd) {
             (Some(h), _) => self.mm(st, &st.h, h, logits, m, false)?,
             (None, Embd::F16(w)) => {
@@ -522,6 +584,8 @@ struct RowsAt<'a> { ids: (&'a CuBuf, u64), mpos: (&'a CuBuf, u64), ctl: (&'a CuB
 /// positions of every draft pass.
 mod tab {
     use super::CATCH_UP;
+    /// the token the chain starts from: the rows it takes along lie before it, its drafts after
+    pub const CUR: usize = CATCH_UP - 1;
     pub const OUT: usize = CATCH_UP + 16;
     /// the drafter's confidence in each draft, f32
     pub const CONF: usize = OUT + 16;
@@ -641,17 +705,30 @@ impl CudaSsm {
     /// The draft block over `m` rows at positions `base..`, their tokens and positions at `at`,
     /// the previous hiddens in `hist` rows `base..base + m`. Leaves the block's output in `st.x`;
     /// with `out`, the argmax of its head over the last row and its probability land there.
-    fn mtp_block(&self, mt: &Mtp, st: &State, m: usize, base: usize, at: &RowsAt, out: Option<[(&CuBuf, u64); 2]>) -> Result<()> {
+    ///
+    /// `recorded`: the number of the chain's pass, for replay at any position; the passes after the
+    /// first then take the hidden before theirs from `st.h`, where the last pass left it.
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_block(&self, mt: &Mtp, st: &State, m: usize, base: usize, at: &RowsAt, out: Option<[(&CuBuf, u64); 2]>, recorded: Option<usize>) -> Result<()> {
         let (d, mu) = (self.d, m as u32);
+        self.read_ahead(&mt.eh, Gap::Head, m)?;
         self.embed_ids(st, at.ids, m)?;
         self.rmsnorm(&st.x, 0, &mt.enorm, &mt.en, 0, m)?;
-        self.rmsnorm(&mt.hist, (base * d * 4) as u64, &mt.hnorm, &mt.hn, 0, m)?;
+        match recorded {
+            None => self.rmsnorm(&mt.hist, (base * d * 4) as u64, &mt.hnorm, &mt.hn, 0, m)?,
+            Some(0) => {
+                self.k("replay_load_rows", &[(&mt.hist, 0), (&st.x, 0), at.mpos], &[d as u32, mu], [blocks(m * d, 256), 1, 1], [256, 1, 1])?;
+                self.rmsnorm(&st.x, 0, &mt.hnorm, &mt.hn, 0, m)?;
+            }
+            Some(_) => self.rmsnorm(&st.h, 0, &mt.hnorm, &mt.hn, 0, m)?,
+        }
         self.k("spec_cat2", &[(&mt.en, 0), (&mt.hn, 0), (&mt.cat, 0)], &[d as u32, mu], [blocks(m * 2 * d, 256).min(4096), 1, 1], [256, 1, 1])?;
         self.mm(st, &mt.cat, &mt.eh, &st.x, m, false)?;
         // the gated-attention layer
         let qdim = self.n_head * self.hd;
         let kvdim = self.n_kv * self.hd;
         self.norm_mm(st, &mt.attn_norm, &mt.wqkv, &st.comb, m)?;
+        self.read_ahead(&mt.wo, Gap::Attention, m)?;
         let (qf, kin, vin) = if m == 1 {
             ((&st.comb, 0u64), (&st.comb, 4 * (2 * qdim) as u64), (&st.comb, 4 * (2 * qdim + kvdim) as u64))
         } else {
@@ -669,12 +746,13 @@ impl CudaSsm {
                  s0, s1, s2, s3, 0, self.rope_base.to_bits(), self.eps.to_bits()],
                [blocks(warps, 4), 1, 1], [128, 1, 1])?;
         let seg = Seg { rows: 0..m, slot: 0, base, ctl: at.ctl };
-        self.attention(st, &mt.kc, &mt.vc, &seg, false)?;
+        self.attention(st, &mt.kc, &mt.vc, &seg, recorded.is_some())?;
         self.gate_mm(st, qf, &mt.wo, m)?;
         // the dense FFN
         self.norm_mm(st, &mt.post_norm, &mt.gate_up, &st.comb, m)?;
         self.swiglu_mm(st, &mt.down, m)?;
         if let Some([id, conf]) = out {
+            if let Some(h) = &self.head { self.read_ahead(h, Gap::Head, 1)?; }
             self.rmsnorm(&st.x, ((m - 1) * d * 4) as u64, &mt.head_norm, &st.h, 0, 1)?;
             let n = self.draft_logits(mt, st)?;
             self.k("spec_argmax_p", &[(&st.logits, 0), id, conf], &[n as u32], [1, 1, 1], [1024, 1, 1])?;
@@ -711,7 +789,7 @@ impl CudaSsm {
                 self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(&ids))?;
                 self.gpu.write_bytes(&mut st.mpos, 0, &u32s_bytes(&p4))?;
                 self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[s as u32, (s + m) as u32, 0, 0]))?;
-                self.mtp_block(mt, st, m, s, &RowsAt { ids: (&st.ids, 0), mpos: (&st.mpos, 0), ctl: (&st.ctl, 0) }, None)?;
+                self.mtp_block(mt, st, m, s, &RowsAt { ids: (&st.ids, 0), mpos: (&st.mpos, 0), ctl: (&st.ctl, 0) }, None, None)?;
             }
             mt.synced.set(s + m);
             done += m as u64;
@@ -742,7 +820,7 @@ impl CudaSsm {
         let cur_at = pos - first;
         let pass = |j: usize| if j == 0 { (first, cur_at + 1) } else { (pos + j, 1) };
         let mut tab = vec![0u32; tab::WORDS];
-        tab[..=cur_at].copy_from_slice(&mt.toks.borrow()[first..=pos]);
+        tab[tab::CUR - cur_at..=tab::CUR].copy_from_slice(&mt.toks.borrow()[first..=pos]);
         for j in 0..most {
             let (base, rows) = pass(j);
             tab[tab::CTL + 4 * j..][..2].copy_from_slice(&[base as u32, (base + rows) as u32]);
@@ -759,11 +837,11 @@ impl CudaSsm {
         let draft_s = t0.elapsed().as_secs_f64();
         if fixed.is_none() { self.follow_text(mt, pos, most, &mut drafts, &mut from); }
         let m = drafts.len() + 1;
-        self.gpu.write_bytes(&mut mt.tab.borrow_mut(), 4 * (cur_at + 1), &u32s_bytes(&drafts))?;
+        self.gpu.write_bytes(&mut mt.tab.borrow_mut(), 4 * (tab::CUR + 1), &u32s_bytes(&drafts))?;
         let ctl = self.feed(st, pos, m, true)?;
         self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&ctl))?;
         let dev = mt.tab.borrow();
-        self.verify_launch(st, (&dev, 4 * cur_at as u64), m, pos, (&dev, 4 * tab::OUT as u64))?;
+        self.step(Step::Verify { m, tab: true }, &|rec| self.verify_launch(st, (&dev, 4 * tab::CUR as u64), m, pos, (&dev, 4 * tab::OUT as u64), rec))?;
         let mut b = vec![0u8; 4 * m];
         self.gpu.read_bytes(&dev, 4 * tab::OUT, &mut b)?;
         let step_s = t0.elapsed().as_secs_f64();
@@ -787,16 +865,18 @@ impl CudaSsm {
         let (mut drafts, mut from, mut all, mut passes, mut first_s) = (Vec::new(), Vec::new(), 1.0, 0, 0.0);
         for j in 0..most {
             let (base, rows) = pass(j);
-            if j > 0 {
+            if j > 0 && !self.recording() {
                 // the block's hidden, which its head left in `h`, stands in for the target's of
                 // this position; the verify overwrites it with the real one
                 self.k("spec_copy_f32", &[(&mt.hist, ((pos + j) * d * 4) as u64), (&st.h, 0)], &[d as u32], [blocks(d, 256), 1, 1], [256, 1, 1])?;
             }
-            let at = RowsAt { ids: word(if j == 0 { 0 } else { cur_at + j }), mpos: word(tab::pos_of(j)), ctl: word(tab::CTL + 4 * j) };
-            self.mtp_block(mt, st, rows, base, &at, Some([word(cur_at + 1 + j), word(tab::CONF)]))?;
+            let at = RowsAt { ids: word(if j == 0 { tab::CUR - cur_at } else { tab::CUR + j }), mpos: word(tab::pos_of(j)), ctl: word(tab::CTL + 4 * j) };
+            let out = [word(tab::CUR + 1 + j), word(tab::CONF)];
+            let short = mt.wide.get() < WIDE_MOST;
+            self.step(Step::Draft { rows, j, short }, &|rec| self.mtp_block(mt, st, rows, base, &at, Some(out), rec.then_some(j)))?;
             // the token and its confidence, in one read of the words between them
-            let mut b = vec![0u8; 4 * (tab::CONF - cur_at - j)];
-            self.gpu.read_bytes(&dev, 4 * (cur_at + 1 + j), &mut b)?;
+            let mut b = vec![0u8; 4 * (tab::CONF - tab::CUR - j)];
+            self.gpu.read_bytes(&dev, 4 * (tab::CUR + 1 + j), &mut b)?;
             let words = bytes_u32(&b);
             let (token, conf) = (words[0], f32::from_bits(words[words.len() - 1]) as f64);
             if let Some(t) = &mt.trace { t.borrow_mut().push(self.top_drafts(mt, st)?); }

@@ -38,6 +38,7 @@ pub mod pq_wide;
 pub mod prelude;
 pub mod q8;
 pub mod qwen35;
+pub mod replay;
 pub mod rope_m;
 pub mod spec;
 pub mod ssm;
@@ -50,6 +51,24 @@ pub mod wan;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+
+/// Text for kernels that run overlapped with their neighbours ([`crate::CudaGpu::overlap_next`]);
+/// before sm_90 the macros are empty. `LET_NEXT_START`: the next launch may start once every block
+/// has run this or ended. `WAIT_FOR_LAST`: until the launches before are done and their writes can
+/// be read; every path runs it before its first write and before it reads anything but weights,
+/// blocks without work too. A `__ldg` load may move above it: read what an earlier launch wrote
+/// through a pointer that went through `AFTER_WAIT(p)` since.
+pub const OVERLAP: &str = r#"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#define LET_NEXT_START() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define WAIT_FOR_LAST() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define AFTER_WAIT(p) asm volatile("mov.b64 %0, %1;" : "=l"(p) : "l"(p) : "memory")
+#else
+#define LET_NEXT_START() do {} while (0)
+#define WAIT_FOR_LAST() do {} while (0)
+#define AFTER_WAIT(p) do {} while (0)
+#endif
+"#;
 
 /// (family, kernel bodies). Every family compiles against the shared PRELUDE.
 const SPLIT: &[(&str, &str, &[&str])] = &[
@@ -91,6 +110,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("wan", wan::BODY, wan::NAMES),
     ("lora", lora::BODY, lora::NAMES),
     ("spec", spec::BODY, spec::NAMES),
+    ("replay", replay::BODY, replay::NAMES),
     ("dflash", dflash::BODY, dflash::NAMES),
 ];
 
@@ -128,7 +148,7 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
             // the Q8 family carries its own row-dot/activation helpers
             let body = if *f == "gemv_q8" { format!("{}\n{body}", gemv_q8::HELPERS) } else { body };
             // the few-row matmuls decode the planar blocks as `pq` does
-            let body = if *f == "pq_few" || *f == "pq_wide" { format!("{}\n{body}", pq_few::decoders()) } else { body };
+            let body = if *f == "pq_few" || *f == "pq_wide" { format!("{}{}\n{body}", pq_few::PAST_L1, pq_few::decoders()) } else { body };
             let body = if *f == "step" { format!("{}\n{body}", step::shared()) } else { body };
             // moe_iq indexes IQ codebooks directly (IQ3_S experts); only the two it reads, for
             // the same constant-memory reason `gemv_iq` exists
@@ -149,6 +169,9 @@ fn table() -> &'static HashMap<&'static str, &'static str> {
         m
     })
 }
+
+/// Bytes of dynamic shared memory an entry is always launched with.
+pub fn shared_at_launch(entry: &str) -> u32 { if entry.starts_with("pq_tall16_") { pq_wide::TALL_BYTES } else { 0 } }
 
 pub fn family_source(family: &str) -> Option<&'static str> {
     table().get(family).copied()

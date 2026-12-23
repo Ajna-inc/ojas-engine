@@ -27,6 +27,18 @@ pub fn decoders() -> &'static str {
     super::pq::BODY.split("// ---- activation quantisers").next().expect("the decoders come first")
 }
 
+/// On Blackwell weights are read past the L1, which then keeps the activations that the blocks of
+/// an SM share: at sixteen rows those are more bytes than the weights.
+pub const PAST_L1: &str = r#"
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ uint4 past_l1(const uint4* p) { uint4 v; asm volatile("ld.global.cg.v4.b32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p)); return v; }
+__device__ __forceinline__ uint2 past_l1(const uint2* p) { uint2 v; asm volatile("ld.global.cg.v2.b32 {%0,%1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p)); return v; }
+__device__ __forceinline__ unsigned past_l1(const unsigned* p) { unsigned v; asm volatile("ld.global.cg.b32 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
+__device__ __forceinline__ unsigned short past_l1(const unsigned short* p) { unsigned short v; asm volatile("ld.global.cg.b16 %0, [%1];" : "=h"(v) : "l"(p)); return v; }
+#define PQ_LD past_l1
+#endif
+"#;
+
 pub const BODY: &str = r#"
 // A row of W is summed in PQ_CHAINS chains, block b in chain b % PQ_CHAINS, and the chains fold
 // in halves. Both forms below do exactly that, so they give the same bits.
@@ -39,8 +51,9 @@ template <int F, int T = 256> struct PqFewMem {
     float2 Ws[NB][NR], Xs[NB][8];
 };
 
-// Block `blk` of the launch over the weight `w`.
-template <int F, int T>
+// Block `blk` of the launch over the weight `w`. AHEAD > 1: the L2 is asked for weights that many
+// steps before they are read, for long rows of which a block holds few bytes at a time.
+template <int F, int AHEAD = 0, int T>
 __device__ __forceinline__ void pq_few(PqFewMem<F, T>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
     const PqW& w, float* y, int K, int N, int M, int ldy, int accum) {
     // a step: NR rows of W, NB 32-blocks of each, one block a thread. A warp multiplies 16 rows by
@@ -56,7 +69,16 @@ __device__ __forceinline__ void pq_few(PqFewMem<F, T>& sm, const int blk, const 
     PqB<F> wf;
     uint4 xh, xl; float2 mf;
     // KS * 8 * 2 bytes of X are KS uint4: threads below 8 * NB take one block's half of both planes
+    auto ask = [&](int k) {
+        if (k >= K || wb % (F == PQ_80 ? 4 : 8)) return;
+        const long long ib = (long long)min(n0 + wr, N - 1) * nb + (k >> 5) + wb;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w.nib + (F == PQ_80 ? 32 : 16) * ib));
+        if (wb) return;
+        if (F == PQ_5K || F == PQ_6K) asm volatile("prefetch.global.L2 [%0];" :: "l"(w.ext + (F == PQ_6K ? 8 : 4) * ib));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w.hdr + (F == PQ_XS ? 1 : 2) * ib));
+    };
     auto fetch = [&](int k) {
+        if constexpr (AHEAD > 1) ask(k + AHEAD * KS);
         // K may end inside a step: the blocks past it multiply zeros
         wf.fetch(w, (long long)min(n0 + wr, N - 1) * nb + min((k >> 5) + wb, nb - 1));
         if (xm < M && (k >> 5) + xb < nb) {
@@ -124,6 +146,8 @@ __device__ __forceinline__ void pq_few(PqFewMem<F, T>& sm, const int blk, const 
             }
         }
     };
+    #pragma unroll
+    for (int p = 1; p < AHEAD; p++) ask(p * KS);
     fetch(0);
     for (int k = 0; k < K; k += KS) {
         put();
@@ -237,6 +261,15 @@ extern "C" __global__ void __launch_bounds__(512, 2) NAME(PQ_FEW_ARGS) { \
     const PqW w = {nib, ext, hdr, dd}; \
     pq_few<F>(sm, blockIdx.x, hi, lo, meta, w, y, K, N, M, ldy, accum); \
 }
+#define PQ_FEW_AHEAD(NAME, F) \
+extern "C" __global__ void __launch_bounds__(256, 4) NAME(PQ_FEW_ARGS) { \
+    __shared__ __align__(16) PqFewMem<F> sm; \
+    const PqW w = {nib, ext, hdr, dd}; \
+    pq_few<F, 3>(sm, blockIdx.x, hi, lo, meta, w, y, K, N, M, ldy, accum); \
+}
+PQ_FEW_AHEAD(pq_few_ahead_q4k, PQ_4K)
+PQ_FEW_AHEAD(pq_few_ahead_iq4xs, PQ_XS)
+PQ_FEW_AHEAD(pq_few_ahead_iq4nl, PQ_NL)
 #define PQ_FEW_ALL(T, F) PQ_LINE(pq_line_##T, F) PQ_FEW(pq_few_##T, F)
 PQ_FEW_ALL(q4k, PQ_4K)
 PQ_FEW_ALL(q5k, PQ_5K)
@@ -293,6 +326,6 @@ extern "C" __global__ void __launch_bounds__(64) pq_line_groups(PQ_GROUP_ARGS) {
 
 macro_rules! names {
     ($($t:literal),*) => { &[$(concat!("pq_line_", $t), concat!("pq_few_", $t)),*, "pq_few_groups", "pq_few_groups_wide", "pq_line_groups",
-        "pq_few_wide_q5k", "pq_few_wide_q6k", "pq_few_wide_q80"] };
+        "pq_few_wide_q5k", "pq_few_wide_q6k", "pq_few_wide_q80", "pq_few_ahead_q4k", "pq_few_ahead_iq4xs", "pq_few_ahead_iq4nl"] };
 }
 pub const NAMES: &[&str] = names!("q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q80");

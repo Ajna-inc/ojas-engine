@@ -198,7 +198,7 @@ impl RunOpts {
 ///   --q4-ffn-down-last N  Q4 last N FFN-downs       (OJAS_Q4_FFN_DOWN_LAST)
 ///   --q4-ffn-down/--no-q4-ffn-down  all/off          (OJAS_Q4_FFN_DOWN)
 ///
-/// `--mmap`/`--mlock` are deprecated elsewhere in favour of `--load-mode MODE`,
+/// `--mmap`/`--mlock` are deprecated upstream in favour of `--load-mode MODE`,
 /// but they are what is in circulation, and ojas's two booleans do not map onto
 /// that mode enum.
 ///

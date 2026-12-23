@@ -503,6 +503,8 @@ pub struct CudaSsm {
     tracer: RefCell<Option<Tracer>>,
     /// The one-token decode step recorded as a CUDA graph (captured on first use).
     graph: RefCell<Option<crate::Recorded>>,
+    /// The other steps that are recorded, where the device gains from it.
+    steps: Option<spec_wire::Steps>,
     /// Accumulated wall time spent in decoder forwards / vision encodes (seconds).
     pub timing: RefCell<Timing>,
     profile: crate::KernelProfile,
@@ -734,6 +736,7 @@ impl CudaSsm {
         let max_split = opts.context.div_ceil(ksplit).max(1);
         let kv_elem = if opts.gemm == GemmMode::Exact { 4 } else { 2 };
         let st = Self::alloc_state(&gpu, &layers, &opts, d, n_head, n_kv, hd, conv_ch, conv_k, h_v, s_st, h_k, d_inner, ffn, vocab, max_split, kv_elem)?;
+        let steps = if gpu.records_steps() { Some(spec_wire::Steps::new(&mut gpu)?) } else { None };
         gpu.sync()?;
         tracing::info!(target: "cuda:qwen35",
             "loaded {n_layers} layers in {:.1}s | d={d} attn {n_head}/{n_kv} hd={hd} rot={n_rot} sections={mrope_sections:?} \
@@ -745,6 +748,7 @@ impl CudaSsm {
             st: RefCell::new(st),
             tracer: RefCell::new(None),
             graph: RefCell::new(None),
+            steps,
             timing: RefCell::new(Timing::default()),
             profile: crate::KernelProfile::from_env(),
             snap: RefCell::new(None),
@@ -1033,6 +1037,7 @@ impl CudaSsm {
 
     /// `y = rmsnorm(st.x) . w`.
     fn norm_mm(&self, st: &State, norm: &CuBuf, w: &Lin, y: &CuBuf, m: usize) -> Result<()> {
+        self.read_ahead(w, spec_wire::Gap::One, m)?;
         if let Some((g, name)) = self.fused(w, m, "rmsnorm") {
             // the row's threads are whole warps, with every thread's values within the row
             let few = m <= self.few_rows() && self.d % 256 == 0 && self.d <= 8192;
@@ -1061,6 +1066,7 @@ impl CudaSsm {
     /// `st.x += swiglu(st.comb) . down`.
     fn swiglu_mm(&self, st: &State, down: &Lin, m: usize) -> Result<()> {
         let (t, mu) = (m * self.ffn, m as u32);
+        self.read_ahead(down, spec_wire::Gap::One, m)?;
         if let Some((g, name)) = self.fused(down, m, "swiglu") {
             let (per, threads) = producer_blocks(m);
             self.k(&name, &[(&st.comb, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[self.ffn as u32, mu], [blocks(t / 32, per), 1, 1], [threads, 1, 1])?;
@@ -1469,6 +1475,7 @@ impl CudaSsm {
             match &ly.mixer {
                 Mixer::Ssm { win, dt, a, conv_w, norm, wout } => {
                     self.norm_mm(st, &ly.attn_norm, win, &st.comb, m)?;
+                    self.read_ahead(wout, spec_wire::Gap::Recurrence, m)?;
                     if self.gdn_step(st, l, ly, m, segs)? { break 'mixer; }
                     let (nq, nz, hv) = (self.conv_ch, self.d_inner, self.h_v);
                     let out = self.fused(wout, m, "gated_rmsnorm");
@@ -1537,6 +1544,7 @@ impl CudaSsm {
                 }
                 Mixer::Attn { wqkv, q_norm, k_norm, wo } => {
                     self.norm_mm(st, &ly.attn_norm, wqkv, &st.comb, m)?;
+                    self.read_ahead(wo, spec_wire::Gap::Attention, m)?;
                     if self.attn_step(st, (q_norm, k_norm, wo), (st.kc[l].as_ref().unwrap(), st.vc[l].as_ref().unwrap()), fixed_split, m, segs)? { break 'mixer; }
                     let kvdim = self.n_kv * self.hd;
                     let (qf, kin, vin) = if m == 1 {
@@ -1739,6 +1747,7 @@ impl CudaSsm {
         let r = self.run_layers(st, 1, 0, true, &one, &mut |_| Ok(()));
         self.keep_on.set(false);
         r?;
+        if let Some(h) = &self.head { self.read_ahead(h, spec_wire::Gap::Head, 1)?; }
         self.rmsnorm(&st.x, 0, &self.output_norm, &st.h, 0, 1)?;
         if let Some(mt) = &self.mtp {
             self.k("spec_store_row", &[(&st.h, 0), (&mt.hist, 0), (&st.mpos, 0)], &[self.d as u32], [blocks(self.d, 256), 1, 1], [256, 1, 1])?;

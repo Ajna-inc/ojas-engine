@@ -10,7 +10,7 @@
 //! * two planes (`pq_quant2*`): `x = s * (256 * hi + lo)`, 16 bits against the block's largest
 //!   value (error at most `max / 65024`). One pass over the weights multiplies both planes, so
 //!   decode costs no extra weight reads for it.
-//! * one plane (`pq_quant1`): `x = s * q`, 8 bits (error at most `max / 254`), as ggml's
+//! * one plane (`pq_quant1`): `x = s * q`, 8 bits (error at most `max / 254`), as a reference engine's
 //!   `q8_1`. The prefill GEMM's single-pass mode.
 //!
 //! Products and the sum of each 32-block are exact integers; scales are applied in f32.
@@ -55,6 +55,10 @@ __device__ __forceinline__ unsigned pq_prmt(unsigned a, unsigned b, unsigned s) 
 // Where a weight's planes start; see crate::pq for what each holds.
 struct PqW { const unsigned char *nib, *ext, *hdr, *dd; };
 
+// how weights are read; the few-row families say otherwise for some cards
+#ifndef PQ_LD
+#define PQ_LD __ldg
+#endif
 // One 32-block of weights: fetch() reads its bytes into registers, words() gives the 32 signed
 // bytes (word i = elements 4i..4i+3), scale() the factors: value = a0 * q (first 16) or
 // a1 * q (last 16), minus-term c per unit of activation. HALVES: a0 != a1. OFFSET: c != 0.
@@ -65,22 +69,22 @@ template <int F> struct PqB {
     __device__ __forceinline__ void fetch_block(const PqW& w, long long ib) {
         j = (int)(ib & 7);
         if constexpr (F == PQ_80) {
-            q = __ldg((const uint4*)w.nib + 2 * ib); q1 = __ldg((const uint4*)w.nib + 2 * ib + 1);
-            h.x = __ldg((const unsigned short*)w.hdr + ib);
+            q = PQ_LD((const uint4*)w.nib + 2 * ib); q1 = PQ_LD((const uint4*)w.nib + 2 * ib + 1);
+            h.x = PQ_LD((const unsigned short*)w.hdr + ib);
         } else {
-            q = __ldg((const uint4*)w.nib + ib);
+            q = PQ_LD((const uint4*)w.nib + ib);
         }
-        if constexpr (F == PQ_5K) e.x = __ldg((const unsigned*)w.ext + ib);
+        if constexpr (F == PQ_5K) e.x = PQ_LD((const unsigned*)w.ext + ib);
         if constexpr (F == PQ_6K) {
-            e = __ldg((const uint2*)w.ext + ib);
-            h.x = __ldg((const unsigned short*)w.hdr + ib);
+            e = PQ_LD((const uint2*)w.ext + ib);
+            h.x = PQ_LD((const unsigned short*)w.hdr + ib);
         }
-        if constexpr (F == PQ_NL) h.x = __ldg((const unsigned short*)w.hdr + ib);
+        if constexpr (F == PQ_NL) h.x = PQ_LD((const unsigned short*)w.hdr + ib);
     }
     __device__ __forceinline__ void fetch_super(const PqW& w, long long isb) {
-        if constexpr (F == PQ_4K || F == PQ_5K) h = __ldg((const uint4*)w.hdr + isb);
-        if constexpr (F == PQ_6K) h.y = __ldg((const unsigned short*)w.dd + isb);
-        if constexpr (F == PQ_XS) { uint2 t = __ldg((const uint2*)w.hdr + isb); h.x = t.x; h.y = t.y; }
+        if constexpr (F == PQ_4K || F == PQ_5K) h = PQ_LD((const uint4*)w.hdr + isb);
+        if constexpr (F == PQ_6K) h.y = PQ_LD((const unsigned short*)w.dd + isb);
+        if constexpr (F == PQ_XS) { uint2 t = PQ_LD((const uint2*)w.hdr + isb); h.x = t.x; h.y = t.y; }
     }
     __device__ __forceinline__ void fetch(const PqW& w, long long ib) { fetch_block(w, ib); fetch_super(w, ib >> 3); }
     static __device__ __forceinline__ float hf(unsigned bits) {
