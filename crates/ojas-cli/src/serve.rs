@@ -680,7 +680,6 @@ fn serve_batched(front: &Front, model: &dyn Model, ctx: &Ctx, props: &Value) -> 
     std::thread::scope(|scope| {
         scope.spawn(move || accept_each(front, scope, move |arrived| arrive(arrived, ctx), tx));
         let mut batch = Batch::new(model, MAX_WAIT);
-        let counts = std::env::var_os("OJAS_BATCH_COUNTS").is_some();
         let mut replies: HashMap<u64, completion::Reply> = HashMap::new();
         // `/cache/warm` needs a slot of its own outside the batch, and waits here
         // until one is free.
@@ -689,8 +688,6 @@ fn serve_batched(front: &Front, model: &dyn Model, ctx: &Ctx, props: &Value) -> 
         loop {
             let mut arrived: Vec<(Arrival, Ticket)> = Vec::new();
             if batch.is_idle() && warms.is_empty() {
-                // where the time of a burst of requests went
-                if counts && batch.counts().steps > 0 { eprintln!("batch: {}", batch.take_counts()); }
                 match rx.recv() {
                     Ok(a) => arrived.push(a),
                     Err(_) => return Ok(()),

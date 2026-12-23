@@ -36,6 +36,7 @@ pub mod kernel_pack;
 pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
 pub mod own;
+pub mod nv4;
 pub mod pq;
 pub mod qwen35;
 pub mod qwen_image;

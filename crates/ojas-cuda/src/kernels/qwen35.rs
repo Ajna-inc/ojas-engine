@@ -23,6 +23,7 @@
 //! | q35_attn_256_h  | the same, kc / vc f16                                 |                                                                     |                                   |
 //! | q35_attn_256_w6, _w8, q35_attn_128_w8 | the same, kc / vc f16           | (same)                                                              | [`few_rows_launch`]               |
 //! | q35_attn_mma_256 | q, kc(half), vc(half), out, ctl(u32)                 | kvdim, M, group, n_head, scale(f32)                                 | grid [ceil(M/32), n_head], block 64 |
+//! | q35_attn_pack_256 | as q35_attn_mma_256 | the same | grid [ceil(M group/64) n_kv], block 128 |
 //! | q35_attn_64     | (same)                                                | (same)                                                              | (same) |
 //! | q35_attn_merge  | po, pml, out                                          | hd, n_head, M, nsplit                                               | grid M*n_head, block 128 |
 //! | q35_unpack4     | src, d0, d1, d2, d3                                   | n0, n1, n2, n3, M                                                   | 1-D over M*(n0+n1+n2+n3) |
@@ -693,6 +694,120 @@ extern "C" __global__ void __launch_bounds__(64) q35_attn_mma_256(const float* q
     }
 }
 
+// What a chunk runs; `q35_attn_mma_256` is what its test compares it with.
+// The same sums, bit for bit, for all heads of a key head together: a block takes 64 consecutive
+// (row, head) pairs of one key head, so that a tile of keys and values is loaded once for them, and
+// a tile is copied in while the products of the one before it run.
+extern "C" __global__ void __launch_bounds__(128) q35_attn_pack_256(const float* q, const __half* kc, const __half* vc, float* out,
+    const unsigned* ctl, unsigned kvdim, unsigned M, unsigned group, unsigned n_head, float scale) {
+    const unsigned base = ctl[0], nx = (M * group + 63) / 64;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j2 = 2 * (lane & 3);
+    __shared__ __align__(16) unsigned ks[32 * QM_ROW], vs[32 * QM_ROW];
+    const long long qdim = (long long)n_head * 256;
+    const unsigned x = blockIdx.x % nx, y = blockIdx.x / nx, u0 = x * 64 + warp * 16, kv = y * 256;
+    const unsigned keys = base + min((x * 64 + 63) / group + 1, M);
+    const unsigned rows[2] = {(u0 + g) / group, (u0 + g + 8) / group}, heads[2] = {y * group + (u0 + g) % group, y * group + (u0 + g + 8) % group};
+    const long long at[2] = {rows[0] * qdim + heads[0] * 256, rows[1] * qdim + heads[1] * 256};
+    unsigned qa[16][4];
+    #pragma unroll
+    for (int s = 0; s < 16; s++)
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            qa[s][i] = rows[i & 1] < M ? qm_pack(*(const float2*)(q + at[i & 1] + 16 * s + 8 * (i >> 1) + j2)) : 0u;
+    // a tile's copy runs while the other buffer's products do
+    auto tile = [&](unsigned* sm, const __half* src, unsigned t0) {
+        if (t0 < keys)
+            #pragma unroll
+            for (int e = tid; e < 32 * 32; e += 128) {
+                const unsigned t = t0 + (e >> 5);
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+                    "r"((unsigned)__cvta_generic_to_shared(sm + (e >> 5) * QM_ROW + 4 * (e & 31))),
+                    "l"(src + (long long)(t < keys ? t : t0) * kvdim + kv + 8 * (e & 31)), "r"(t < keys ? 16 : 0));
+            }
+        asm volatile("cp.async.commit_group;" ::);
+    };
+    tile(ks, kc, 0);
+    float o[32][4], mrun[2] = {QA_NEG, QA_NEG}, lrun[2] = {0.f, 0.f};
+    #pragma unroll
+    for (int i = 0; i < 128; i++) o[i >> 2][i & 3] = 0.f;
+    for (unsigned t0 = 0; t0 < keys; t0 += 32) {
+        tile(vs, vc, t0);
+        asm volatile("cp.async.wait_group 1;" ::);
+        __syncthreads();
+        float c[4][4];
+        #pragma unroll
+        for (int i = 0; i < 16; i++) c[i >> 2][i & 3] = 0.f;
+        #pragma unroll
+        for (int s = 0; s < 16; s++)
+            #pragma unroll
+            for (int t = 0; t < 4; t += 2) {
+                unsigned b[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+                    : "r"((unsigned)__cvta_generic_to_shared(ks + (t * 8 + (lane >> 4) * 8 + (lane & 7)) * QM_ROW + 8 * s + ((lane >> 3) & 1) * 4)));
+                qm_mma(c[t], qa[s], b[0], b[1]);
+                qm_mma(c[t + 1], qa[s], b[2], b[3]);
+            }
+        __syncthreads();
+        tile(ks, kc, t0 + 32);
+        float corr[2];
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const unsigned lim = base + rows[r] + 1u;    // keys [0, lim) are visible to the row
+            float mx = QA_NEG;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                float& x = c[i >> 1][2 * r + (i & 1)];
+                x = t0 + 8 * (i >> 1) + j2 + (i & 1) < lim ? x * scale : QA_NEG;
+                mx = fmaxf(mx, x);
+            }
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+            mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+            const float mnew = fmaxf(mrun[r], mx);
+            float sum = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                float& x = c[i >> 1][2 * r + (i & 1)];
+                x = expf(x - mnew);          // a hidden key: 0
+                sum += x;
+            }
+            sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            corr[r] = expf(mrun[r] - mnew);
+            lrun[r] = lrun[r] * corr[r] + sum;
+            mrun[r] = mnew;
+        }
+        #pragma unroll
+        for (int i = 0; i < 128; i++) o[i >> 2][i & 3] *= corr[(i >> 1) & 1];
+        asm volatile("cp.async.wait_group 1;" ::);
+        __syncthreads();
+        #pragma unroll
+        for (int u = 0; u < 2; u++) {
+            unsigned p[4];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) p[i] = qm_pack(make_float2(c[2 * u + (i >> 1)][2 * (i & 1)], c[2 * u + (i >> 1)][2 * (i & 1) + 1]));
+            #pragma unroll
+            for (int n = 0; n < 32; n += 2) {
+                unsigned b[4];
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+                    : "r"((unsigned)__cvta_generic_to_shared(vs + (u * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * QM_ROW + 4 * (n + (lane >> 4)))));
+                qm_mma(o[n], p, b[0], b[1]);
+                qm_mma(o[n + 1], p, b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        if (rows[r] >= M) continue;
+        const float inv = 1.f / lrun[r];                 // a row always sees itself
+        #pragma unroll
+        for (int n = 0; n < 32; n++)
+            *(float2*)(out + at[r] + 8 * n + j2) = make_float2(o[n][2 * r] * inv, o[n][2 * r + 1] * inv);
+    }
+}
+
 extern "C" __global__ void __launch_bounds__(128) q35_attn_64(const float* q, const float* kc,
     const float* vc, float* out, float* po, float* pml, const unsigned* ctl, unsigned kvdim,
     unsigned M, unsigned group, unsigned n_head, unsigned chunk,
@@ -940,6 +1055,7 @@ pub const NAMES: &[&str] = &[
     "q35_attn_128_w8",
     "q35_attn_128_h",
     "q35_attn_mma_256",
+    "q35_attn_pack_256",
     "q35_attn_64",
     "q35_attn_merge",
     "q35_split_half",

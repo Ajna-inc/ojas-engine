@@ -19,6 +19,7 @@
 //! |----------------------|--------------------------------------------------------|---------------------------------|--------|
 //! | `pq_quant1`          | x, q8, meta                                            | n (values)                      | 1-D over n/32 |
 //! | `pq_quant2`          | x, hi, lo, meta                                        | n                               | 1-D over n/32 |
+//! | `pq_quant2_ring`     | ring, ctl, hi, lo, meta                                | wide, ring rows, M              | 1-D over M * wide/32 |
 //! | `pq_gemv<R>_<fmt>`   | hi, lo, meta, nib, ext, hdr, dd, y                     | K, N, M, ldy, accum             | `[ceil(N/8)]`, 256 |
 //! | `pq_gemm<BM>_<fmt>`  | q8, meta, nib, ext, hdr, dd, y                         | K, N, M, ldy, accum             | `[ceil(M/BM), ceil(N/128)]`, 256 |
 //! | `pq_gemm*w_<fmt>`    | hi, lo, then as the one-plane form                     | as the one-plane form           | as the one-plane form |
@@ -36,6 +37,13 @@
 //!
 //! `meta` is `s` and `s * sum(q)` per 32-block, eight of each at a time. `K % 256 == 0`. `pq_gemv<R>` takes up to `R` rows
 //! of activations per weight pass and gives each row the same result as a one-row launch.
+/// The parts of the source with which other families quantise what they make.
+pub fn quantisers() -> String {
+    use super::part;
+    [part(BODY, "// The two factors of block b", "// ---- activation quantisers"),
+     part(BODY, "template <int P>\n__device__ __forceinline__ void pq_store_quad", "// rmsnorm_m; grid M")].join("\n")
+}
+
 pub const BODY: &str = r#"
 // PQ-BUILD-39
 #define PQ_4K 0
@@ -55,6 +63,10 @@ __device__ __forceinline__ unsigned pq_prmt(unsigned a, unsigned b, unsigned s) 
 // Where a weight's planes start; see crate::pq for what each holds.
 struct PqW { const unsigned char *nib, *ext, *hdr, *dd; };
 
+// how weights are read; the few-row families say otherwise for some cards
+#ifndef PQ_LD
+#define PQ_LD __ldg
+#endif
 // One 32-block of weights: fetch() reads its bytes into registers, words() gives the 32 signed
 // bytes (word i = elements 4i..4i+3), scale() the factors: value = a0 * q (first 16) or
 // a1 * q (last 16), minus-term c per unit of activation. HALVES: a0 != a1. OFFSET: c != 0.
@@ -65,22 +77,22 @@ template <int F> struct PqB {
     __device__ __forceinline__ void fetch_block(const PqW& w, long long ib) {
         j = (int)(ib & 7);
         if constexpr (F == PQ_80) {
-            q = __ldg((const uint4*)w.nib + 2 * ib); q1 = __ldg((const uint4*)w.nib + 2 * ib + 1);
-            h.x = __ldg((const unsigned short*)w.hdr + ib);
+            q = PQ_LD((const uint4*)w.nib + 2 * ib); q1 = PQ_LD((const uint4*)w.nib + 2 * ib + 1);
+            h.x = PQ_LD((const unsigned short*)w.hdr + ib);
         } else {
-            q = __ldg((const uint4*)w.nib + ib);
+            q = PQ_LD((const uint4*)w.nib + ib);
         }
-        if constexpr (F == PQ_5K) e.x = __ldg((const unsigned*)w.ext + ib);
+        if constexpr (F == PQ_5K) e.x = PQ_LD((const unsigned*)w.ext + ib);
         if constexpr (F == PQ_6K) {
-            e = __ldg((const uint2*)w.ext + ib);
-            h.x = __ldg((const unsigned short*)w.hdr + ib);
+            e = PQ_LD((const uint2*)w.ext + ib);
+            h.x = PQ_LD((const unsigned short*)w.hdr + ib);
         }
-        if constexpr (F == PQ_NL) h.x = __ldg((const unsigned short*)w.hdr + ib);
+        if constexpr (F == PQ_NL) h.x = PQ_LD((const unsigned short*)w.hdr + ib);
     }
     __device__ __forceinline__ void fetch_super(const PqW& w, long long isb) {
-        if constexpr (F == PQ_4K || F == PQ_5K) h = __ldg((const uint4*)w.hdr + isb);
-        if constexpr (F == PQ_6K) h.y = __ldg((const unsigned short*)w.dd + isb);
-        if constexpr (F == PQ_XS) { uint2 t = __ldg((const uint2*)w.hdr + isb); h.x = t.x; h.y = t.y; }
+        if constexpr (F == PQ_4K || F == PQ_5K) h = PQ_LD((const uint4*)w.hdr + isb);
+        if constexpr (F == PQ_6K) h.y = PQ_LD((const unsigned short*)w.dd + isb);
+        if constexpr (F == PQ_XS) { uint2 t = PQ_LD((const uint2*)w.hdr + isb); h.x = t.x; h.y = t.y; }
     }
     __device__ __forceinline__ void fetch(const PqW& w, long long ib) { fetch_block(w, ib); fetch_super(w, ib >> 3); }
     static __device__ __forceinline__ float hf(unsigned bits) {
@@ -239,6 +251,19 @@ extern "C" __global__ void pq_quant2(const float* x, signed char* hi, signed cha
     if (b * 32 >= n) return;
     float v[32]; unsigned oh[8], ol[8]; int sh, sl;
     const float mx = pq_load32(x + b * 32, v), s = pq_split(v, mx, oh, ol, sh, sl);
+    pq_put32(hi + b * 32, oh); pq_put32(lo + b * 32, ol);
+    pq_put_factors(meta, b, s, s * (float)(sh * 256 + sl));
+}
+
+// pq_quant2 of M rows of `wide` values from row ctl[0] of a ring of `rows` rows. The place comes
+// from the device, so a recorded step can hold this launch.
+extern "C" __global__ void pq_quant2_ring(const float* ring, const unsigned* ctl, signed char* hi, signed char* lo, float2* meta,
+    unsigned wide, unsigned rows, unsigned M) {
+    const unsigned b = blockIdx.x * blockDim.x + threadIdx.x, nb = wide / 32u;
+    if (b >= M * nb) return;
+    const float* x = ring + (size_t)((ctl[0] + b / nb) % rows) * wide + (b % nb) * 32u;
+    float v[32]; unsigned oh[8], ol[8]; int sh, sl;
+    const float mx = pq_load32(x, v), s = pq_split(v, mx, oh, ol, sh, sl);
     pq_put32(hi + b * 32, oh); pq_put32(lo + b * 32, ol);
     pq_put_factors(meta, b, s, s * (float)(sh * 256 + sl));
 }
@@ -1042,7 +1067,7 @@ PQ_ALL(q80, PQ_80)
 "#;
 
 macro_rules! names {
-    ($($t:literal),*) => { &["pq_quant1", "pq_quant2", "pq_sum_parts",
+    ($($t:literal),*) => { &["pq_quant1", "pq_quant2", "pq_quant2_ring", "pq_sum_parts",
         "pq_rmsnorm_quant2", "pq_swiglu_quant2", "pq_gate_quant2", "pq_gated_rmsnorm_quant2",
         "pq_rmsnorm_quant1", "pq_swiglu_quant1", "pq_gate_quant1", "pq_gated_rmsnorm_quant1",
         $(concat!("pq_gemv1_", $t), concat!("pq_gemv2_", $t), concat!("pq_gemv4_", $t), concat!("pq_gemv8_", $t),

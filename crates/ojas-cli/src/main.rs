@@ -67,7 +67,7 @@ engine flags (llama.cpp names where one exists):
   -ub,   --ubatch-size N  tokens per physical pass (sizes the streamed expert scratch)
          --prefix-cache-gb N  memory for cached prompt prefixes (0 disables)
          --doc-cache-gb N  memory for documents reused at any position (approximate; 0 disables)
-  -np,   --parallel N     serve: requests run at once, up to 4 on Metal and 8 on CUDA, each with a context of its own
+  -np,   --parallel N     serve: requests run at once, up to 4 (Metal only; CUDA decoders run one request at a time until slots are implemented there)
          --prefix-cache-dir PATH  keep cached prefixes in PATH across runs
          --prefix-cache-readonly  use PATH's prefixes without changing it
          --prefix-cache-disk-gb N  size cap for PATH (default 20, at most a quarter of free space)

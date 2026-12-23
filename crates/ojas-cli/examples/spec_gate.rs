@@ -216,7 +216,7 @@ fn probe(m: &ojas_cuda::CudaSsm, ids: &[u32]) {
     let t1 = time(&|| { m.decode_id(tok, pos).unwrap(); });
     println!("probe: plain step {t1:.2} ms");
     let _ = time(&|| { m.decode_id(tok, pos).unwrap(); });
-    for rows in [2usize, 3, 4, 6, 8, 12, 16] {
+    for rows in [2usize, 3, 4, 6, 8, 9, 12, 16] {
         if m.verify_ids(&vec![tok; rows], pos).is_err() { break; }
         let toks = vec![tok; rows];
         m.profile_report("discard");

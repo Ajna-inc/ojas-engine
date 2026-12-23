@@ -62,6 +62,10 @@ enum Step {
     Verify { m: usize, tab: bool },
     /// pass `j` of a chain, with the head over the common tokens or over all
     Draft { rows: usize, j: usize, short: bool },
+    /// a draft model's keys and values of `rows` rows of the text
+    Context { rows: usize },
+    /// a draft model's block of `rows`, with the head over the common tokens or over all
+    Block { rows: usize, short: bool },
 }
 
 /// Which small kernels run before a matmul, and so how much of its weight can be read meanwhile.
@@ -115,12 +119,20 @@ impl CudaSsm {
         self.step(Step::Verify { m, tab }, launch)
     }
 
-    /// In a recording of a one-row step: read the first MBs of the weight that is next into the
-    /// L2 beside the small kernels launched before its matmul. Steps of more rows gain nothing.
+    /// In a recording: read the first MBs of the weight that is next into the L2 beside the small
+    /// kernels launched before its matmul. Block-quantised weights gain from it in one-row steps
+    /// only, NVFP4 ones in verifies as well.
     pub(super) fn read_ahead(&self, w: &Lin, gap: Gap, m: usize) -> Result<()> {
-        let (Some(steps), Repr::Pq(g), 1) = (&self.steps, &w.w, m) else { return Ok(()) };
-        let bytes = gap.bytes();
-        self.gpu.beside(&mut || crate::pq::fetch(g, bytes, &steps.sink, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block)))?;
+        let Some(steps) = &self.steps else { return Ok(()) };
+        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+        match &w.w {
+            Repr::Pq(g) if m == 1 => self.gpu.beside(&mut || crate::pq::fetch(g, gap.bytes(), &steps.sink, &launch))?,
+            Repr::Nv4(w) => {
+                let bytes = if matches!(gap, Gap::One) { gap.bytes() } else { 24_000_000 };
+                self.gpu.beside(&mut || crate::nv4::fetch(w, bytes, &steps.sink, &launch))?
+            }
+            _ => false,
+        };
         Ok(())
     }
 
@@ -157,17 +169,14 @@ impl CudaSsm {
     /// verify, when every row was accepted, or when `pos` rewinds to the verify's own start
     /// (a new sequence: the state is reset by the caller).
     pub(super) fn settle(&self, pos: usize) -> Result<()> {
-        let st = &mut self.st.borrow_mut();
-        self.settle_slot(st, 0, pos)?;
-        self.settle_in(st, pos)
+        self.settle_in(&mut self.st.borrow_mut(), pos)
     }
 
     /// Whether it is known which of the rows fed so far count.
-    pub(super) fn settled(&self) -> bool { !self.slot_open(0) && self.pending.get().is_none() && !self.kept.get().is_some_and(|k| k.open) }
+    pub(super) fn settled(&self) -> bool { self.pending.get().is_none() && !self.kept.get().is_some_and(|k| k.open) }
 
     /// Every kept row counts: write them into the state.
     pub(super) fn settle_all(&self, st: &mut State) -> Result<()> {
-        self.settle_slot(st, 0, usize::MAX)?;
         let Some(k) = self.kept.get() else { return Ok(()) };
         self.settle_in(st, k.base + k.rows)
     }
@@ -176,7 +185,6 @@ impl CudaSsm {
     /// `gdn_step_keep` how many of the kept rows count, whether they go into the state, and
     /// whether the taps are still in the state's place. `verify`: some of the rows may be taken back.
     pub(super) fn feed(&self, st: &mut State, pos: usize, m: usize, verify: bool) -> Result<[u32; 8]> {
-        self.settle_slot(st, 0, pos)?;
         let mut ctl = [pos as u32, (pos + m) as u32, 0, 0, 0, 0, 1, 0];
         if !self.keeps(m) {
             self.settle_in(st, pos)?;
@@ -192,7 +200,7 @@ impl CudaSsm {
         Ok(ctl)
     }
 
-    pub(super) fn settle_in(&self, st: &mut State, pos: usize) -> Result<()> {
+    fn settle_in(&self, st: &mut State, pos: usize) -> Result<()> {
         if let Some(k) = self.kept.take() {
             let count = pos.saturating_sub(k.base).min(k.rows);
             self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[0, 0, 0, 0, count as u32, 0, 0, 0]))?;
@@ -257,9 +265,6 @@ impl CudaSsm {
         ensure!(m <= self.most_rows() && m <= self.opts.chunk, "verify_ids: {m} rows, at most {}", self.most_rows());
         ensure!(base + m <= self.opts.context, "verify rows {base}..{} exceed the CUDA context of {}", base + m, self.opts.context);
         ensure!(tokens.iter().all(|&t| (t as usize) < self.vocab), "verify_ids: a token id is outside the vocabulary");
-        self.finish_paused()?;
-        self.follow_alone(base)?;
-        self.follow_tip(base);
         self.ensure_snaps()?;
         let t0 = std::time::Instant::now();
         let out = {
@@ -584,8 +589,7 @@ fn mtp_short(vocab: usize) -> usize {
     head_tokens().unwrap_or(65536).min(vocab)
 }
 
-/// `OJAS_MTP_HEAD`, if set. A block's draft takes the whole vocabulary without it: its head runs
-/// once for all rows, and a token it leaves out ends a chain of up to fifteen.
+/// Tokens a draft's head covers by `OJAS_MTP_HEAD` (0: all), if set.
 fn head_tokens() -> Option<usize> {
     std::env::var("OJAS_MTP_HEAD").ok().and_then(|v| v.parse().ok()).map(|n| if n == 0 { usize::MAX } else { n })
 }
@@ -641,11 +645,11 @@ impl Mtp {
             post_norm: f32buf(g, &p("post_attention_norm.weight"))?,
             q_norm: f32buf(g, &p("attn_q_norm.weight"))?,
             k_norm: f32buf(g, &p("attn_k_norm.weight"))?,
-            wqkv: Lin::load_planar(gpu, g, &[p("attn_q.weight"), p("attn_k.weight"), p("attn_v.weight")])?,
-            wo: Lin::load_planar(gpu, g, &[p("attn_output.weight")])?,
-            gate_up: Lin::load_planar(gpu, g, &[p("ffn_gate.weight"), p("ffn_up.weight")])?,
-            down: Lin::load_planar(gpu, g, &[p("ffn_down.weight")])?,
-            eh: Lin::load_planar(gpu, g, &[p("nextn.eh_proj.weight")])?,
+            wqkv: Lin::load_planar(gpu, g, &[p("attn_q.weight"), p("attn_k.weight"), p("attn_v.weight")], None)?,
+            wo: Lin::load_planar(gpu, g, &[p("attn_output.weight")], None)?,
+            gate_up: Lin::load_planar(gpu, g, &[p("ffn_gate.weight"), p("ffn_up.weight")], None)?,
+            down: Lin::load_planar(gpu, g, &[p("ffn_down.weight")], None)?,
+            eh: Lin::load_planar(gpu, g, &[p("nextn.eh_proj.weight")], None)?,
             enorm: f32buf(g, &p("nextn.enorm.weight"))?,
             hnorm: f32buf(g, &p("nextn.hnorm.weight"))?,
             head_norm: f32buf(g, &p("nextn.shared_head_norm.weight"))?,
@@ -697,7 +701,6 @@ impl CudaSsm {
     /// `st.x`, their hidden rows after the output norm. Call right after the layers ran.
     pub(super) fn mtp_capture(&self, st: &State, base: usize, m: usize, ids: Option<&[u32]>) -> Result<()> {
         self.mtp_note_rows(base, m, ids);
-        self.follow_tip(base + m);
         self.dflash_catch_up(st, base + m, crate::pq::GEMV_ROWS)?;
         self.mtp_store_hidden(st, base, m)
     }

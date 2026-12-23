@@ -61,3 +61,10 @@ cuda = ["ojas-vision/cuda", "dep:ojas-cuda"]
 [[example]]
 name = "spec_gate"
 required-features = ["cuda"]
+
+[[example]]
+name = "prompt_gate"
+required-features = ["cuda"]
+
+[dev-dependencies]
+half = "2"

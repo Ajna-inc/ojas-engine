@@ -46,9 +46,6 @@ use anyhow::{bail, ensure, Context, Result};
 use ojas_core::cancel::STREAM_CANCEL;
 #[path = "qwen35_spec.rs"]
 mod spec_wire;
-#[path = "qwen35_slots.rs"]
-mod slots;
-pub use slots::Run;
 pub use spec_wire::{BlockDraft, MtpStats, VerifyStats};
 use ojas_core::{KernelRuntime, Model};
 use ojas_formats::gguf::Gguf;
@@ -185,6 +182,8 @@ pub(crate) enum Repr {
     /// Planar quantised blocks for the integer-activation matmuls (`crate::pq`), in groups of
     /// consecutive same-format tensors.
     Pq(Vec<crate::pq::PqGroup>),
+    /// NVFP4 (`crate::nv4`), on cards of compute capability 12.0.
+    Nv4(crate::nv4::Nv4),
     /// A fused weight whose parts are held in different formats: each part's rows are
     /// computed on their own and scattered into the fused output's columns.
     Multi(Vec<Lin>),
@@ -202,6 +201,11 @@ pub(crate) struct Lin {
 }
 
 impl Lin {
+    /// Its groups in the planar block format, which the fused producers of activations need.
+    fn pq(&self) -> Result<&[crate::pq::PqGroup]> {
+        match &self.w { Repr::Pq(g) => Ok(g), _ => bail!("a weight that has to be block-quantised is not") }
+    }
+
     /// Several `[n_i, k]` GGUF tensors stacked along n into one `[sum n_i, k]` weight, held in
     /// the file's format when every part shares one the GEMMs read in place (Q4_K, Q6_K,
     /// Q8_0, with the block-aligned K they need), else dequantized to f16.
@@ -209,9 +213,13 @@ impl Lin {
 
     /// The decoder trunk's weights: planar quantised blocks (`crate::pq`) when every part is in
     /// a format they hold exactly, else as [`Lin::load`].
-    fn planar(&self) -> bool { matches!(self.w, Repr::Pq(_)) }
+    fn planar(&self) -> bool { matches!(self.w, Repr::Pq(_) | Repr::Nv4(_)) }
 
-    fn load_planar(gpu: &CudaGpu, g: &mut Gguf, names: &[String]) -> Result<Lin> {
+    /// With a checkpoint of NVFP4 projections, those it has come from there.
+    fn load_planar(gpu: &CudaGpu, g: &mut Gguf, names: &[String], nv4: Option<&crate::nv4::Checkpoint>) -> Result<Lin> {
+        if let Some(w) = nv4.map(|c| c.load(gpu, names)).transpose()?.flatten() {
+            return Ok(Lin { n: w.n, k: w.k, w: Repr::Nv4(w) });
+        }
         match crate::pq::PqGroup::load(gpu, g, names)? {
             Some(p) => Ok(Lin { n: p.iter().map(|p| p.n).sum(), k: p[0].k, w: Repr::Pq(p) }),
             None => Self::load(gpu, g, names),
@@ -484,7 +492,7 @@ struct State {
 /// Rows from which the SSM mixer runs sixteen tokens at a time (`kernels::gdn`).
 const GDN_ROWS: usize = 16;
 
-/// Rows from which attention runs on the tensor cores (`q35_attn_mma_256`).
+/// Rows from which attention runs on the tensor cores (`q35_attn_pack_256`).
 const ATTN_MMA_ROWS: usize = 32;
 
 /// The most split-K partitions.
@@ -587,15 +595,6 @@ pub struct CudaSsm {
     dflash: Option<spec_wire::Dflash>,
     /// Verifies may have up to `pq::WIDE_ROWS` rows (`allow_wide_rows`).
     wide: std::cell::Cell<bool>,
-    /// Steps of several sequences together (`load_with` with more than one slot).
-    multi: Option<slots::Multi>,
-    /// The slot that prompts go to (`Model::with_slot`).
-    cur_slot: std::cell::Cell<usize>,
-    /// The layers the next `run_layers` goes through, if not all.
-    span: std::cell::Cell<Option<(usize, usize)>>,
-    /// Prompt chunks may stop between two layers (`Model::pause_prefill`), and the one that has.
-    pause: std::cell::Cell<bool>,
-    paused: RefCell<Option<slots::Paused>>,
 }
 
 /// Coarse timing counters.
@@ -650,7 +649,7 @@ pub(crate) fn gemm_rows(w: &Lin, x: (&CuBuf, u64), y: &CuBuf, m: usize, accum: u
         Repr::Q5K(wb) => launch("gemm_mm_q5k", &[x, (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
         Repr::Iq4Xs(wb) => launch("gemm_mm_iq4xs", &[x, (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
         Repr::Iq4Nl(wb) => launch("gemm_mm_iq4nl", &[x, (wb, 0), (y, 0)], &[k, n, accum, mu], [blocks(w.n, 128), blocks(m, 64), 1], [256, 1, 1]),
-        Repr::Multi(_) | Repr::Pq(_) => unreachable!("handled above"),
+        Repr::Multi(_) | Repr::Pq(_) | Repr::Nv4(_) => unreachable!("handled above"),
         // its rows have to be rotated and quantised first; only the video transformer does
         Repr::S8 { .. } => bail!("int8 by int8 weights have no kernel on this path"),
     }
@@ -767,12 +766,20 @@ impl CudaSsm {
         ensure!(conv_k >= 2 && conv_k <= 9, "conv1d_prefill keeps <= 8 taps of state (K = {conv_k})");
         ensure!(d % 4 == 0 && (n_kv * hd) % 4 == 0, "f32x4 loads need 4-aligned rows");
 
+        let nv4 = match std::env::var("OJAS_NVFP4") {
+            Ok(dir) => {
+                ensure!(gpu.properties()?.compute_capability == (12, 0), "NVFP4 weights need a card of compute capability 12.0");
+                for f in ["nv4", "nv4_step"] { gpu.ensure_family(f).with_context(|| format!("compiling CUDA family {f}"))?; }
+                Some(crate::nv4::Checkpoint::open(&dir, h_k, h_v, head_v)?)
+            }
+            Err(_) => None,
+        };
         let t0 = std::time::Instant::now();
-        let up_lin = |gpu: &CudaGpu, g: &mut Gguf, name: &str| -> Result<Lin> { Lin::load_planar(gpu, g, &[name.to_string()]) };
+        let up_lin = |gpu: &CudaGpu, g: &mut Gguf, name: &str| -> Result<Lin> { Lin::load_planar(gpu, g, &[name.to_string()], nv4.as_ref()) };
         let up_f32 = |gpu: &CudaGpu, g: &mut Gguf, name: &str| -> Result<CuBuf> {
             gpu.upload_bytes(&f32_bytes(&read_f32_tensor(g, name)?))
         };
-        let up_fused = |gpu: &CudaGpu, g: &mut Gguf, names: &[String]| -> Result<Lin> { Lin::load_planar(gpu, g, names) };
+        let up_fused = |gpu: &CudaGpu, g: &mut Gguf, names: &[String]| -> Result<Lin> { Lin::load_planar(gpu, g, names, nv4.as_ref()) };
         let mut layers = Vec::with_capacity(n_layers);
         for i in 0..n_layers {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -802,22 +809,28 @@ impl CudaSsm {
             });
         }
         let output_norm = up_f32(&gpu, g, "output_norm.weight")?;
+        // the checkpoint's own embedding and head instead of the GGUF's, to see what those change
+        let own_ends = nv4.as_ref().filter(|_| std::env::var("OJAS_NVFP4_ENDS").is_ok_and(|v| v == "1"));
         let embd = {
             let info = g.tensors.get("token_embd.weight").context("missing token_embd.weight")?;
             ensure!(info.dims.first().copied() == Some(d as u64) && info.dims.get(1).copied() == Some(vocab as u64),
                 "token_embd is {:?}, expected [{d}, {vocab}]", info.dims);
-            if info.ggml_type == 12 && d % 256 == 0 {
+            if let Some(c) = own_ends {
+                Embd::F16(c.half_rows(&gpu, "model.language_model.embed_tokens.weight", vocab, d)?)
+            } else if info.ggml_type == 12 && d % 256 == 0 {
                 Embd::Q4K(Tokens::load(&gpu, &g.read_tensor_raw("token_embd.weight")?.2)?)
             } else {
                 Embd::F16(Lin::load_f16(&gpu, g, "token_embd.weight")?.w.f16_buf().expect("load_f16 holds f16"))
             }
         };
-        let head = if g.tensors.contains_key("output.weight") { Some(up_lin(&gpu, g, "output.weight")?) } else { None };
+        let head = if let Some(c) = own_ends {
+            Some(Lin { w: Repr::F16(c.half_rows(&gpu, "lm_head.weight", vocab, d)?), n: vocab, k: d })
+        } else if g.tensors.contains_key("output.weight") { Some(up_lin(&gpu, g, "output.weight")?) } else { None };
 
         let fast = Self::fast(opts.gemm);
         let gemm = if opts.gemm == GemmMode::Auto { GemmMode::Split } else { opts.gemm };
         let mut opts = CudaSsmOpts { gemm, context: opts.context.max(16), slots: opts.slots.max(1), ..opts };
-        let planar = layers.iter().any(|l| matches!(&l.mixer, Mixer::Ssm { wout: w, .. } | Mixer::Attn { wo: w, .. } if matches!(w.w, Repr::Pq(_))));
+        let planar = layers.iter().any(|l| matches!(&l.mixer, Mixer::Ssm { wout: w, .. } | Mixer::Attn { wo: w, .. } if matches!(w.w, Repr::Pq(_) | Repr::Nv4(_))));
         let (max_split, ksplit) = split_plan(planar, opts.context);
         let kv_elem = if opts.gemm == GemmMode::Exact { 4 } else { 2 };
         // what a drafter, loaded next, takes and has to leave free
@@ -860,18 +873,12 @@ impl CudaSsm {
             mtp: None,
             dflash: None,
             wide: Default::default(),
-            multi: None,
-            cur_slot: Default::default(),
-            span: Default::default(),
-            pause: Default::default(),
-            paused: Default::default(),
         };
         m.mtp = m.load_mtp(g, n_layers)?;
         if let Some(b) = m.mtp.take() {
             m.make_room_for(&b.weights())?;
             m.mtp = Some(b);
         }
-        m.multi = m.load_multi()?;
         Ok(m)
     }
 
@@ -963,7 +970,6 @@ impl CudaSsm {
     pub(crate) fn forget_steps(&self) {
         *self.graph.borrow_mut() = None;
         if let Some(s) = &self.steps { s.forget(); }
-        if let Some(mu) = &self.multi { mu.graphs.borrow_mut().clear(); }
     }
 
     /// Attach the vision tower from an mmproj GGUF (`general.architecture = clip`).
@@ -994,7 +1000,10 @@ impl CudaSsm {
     /// (`win`, `wout`, `wqkv`, `wo`, `gate_up`, `down`).
     pub fn set_wide(&mut self, wide: &dyn Fn(usize, &str) -> bool) {
         for (i, ly) in self.layers.iter_mut().enumerate() {
-            let mut set = |w: &mut Lin, role: &str| if let Repr::Pq(g) = &mut w.w { for g in g { g.wide = wide(i, role); } };
+            let set = |w: &mut Lin, role: &str| match &mut w.w {
+                Repr::Pq(g) => for g in g { g.wide = wide(i, role); },
+                _ => {}
+            };
             match &mut ly.mixer {
                 Mixer::Ssm { win, wout, .. } => { set(win, "win"); set(wout, "wout"); }
                 Mixer::Attn { wqkv, wo, .. } => { set(wqkv, "wqkv"); set(wo, "wo"); }
@@ -1055,6 +1064,9 @@ impl CudaSsm {
         if let Repr::Pq(groups) = &w.w {
             return crate::pq::matmul(groups, x, &st.act, (y, 0), m, w.n, accum, self.prec(groups, m),
                 &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block));
+        }
+        if let Repr::Nv4(w4) = &w.w {
+            return self.mm_nv4(st, w4, crate::nv4::Before::Plain(x), y, m, accum);
         }
         if let Repr::Multi(parts) = &w.w {
             ensure!(!accum, "a fused weight of mixed formats cannot accumulate");
@@ -1128,7 +1140,7 @@ impl CudaSsm {
                     Repr::Q5K(wb) => self.k("gemm_mm_q5k_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Iq4Xs(wb) => self.k("gemm_mm_iq4xs_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
                     Repr::Iq4Nl(wb) => self.k("gemm_mm_iq4nl_sk", &[(xh, 0), (wb, 0), (y, 0)], &[k, n, mu, ns], grid, [256, 1, 1]),
-                    Repr::Multi(_) | Repr::Pq(_) => unreachable!("handled above"),
+                    Repr::Multi(_) | Repr::Pq(_) | Repr::Nv4(_) => unreachable!("handled above"),
                     Repr::S8 { .. } => bail!("int8 by int8 weights have no kernel on this path"),
                 };
             }
@@ -1167,6 +1179,14 @@ impl CudaSsm {
             &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))
     }
 
+    /// `y (+)= before . w` with an NVFP4 weight, the step before it done on the way.
+    fn mm_nv4(&self, st: &State, w: &crate::nv4::Nv4, before: crate::nv4::Before, y: &CuBuf, m: usize, accum: bool) -> Result<()> {
+        // the wide rows of a feed-forward have a buffer of their own; `act` is for the others
+        let act = if matches!(before, crate::nv4::Before::Swiglu(_)) { &st.act_ffn } else { &st.act };
+        let room = crate::nv4::Room { codes: &act.hi, scales: &act.meta };
+        crate::nv4::matmul(w, before, &room, ((y, 0), w.n), m, accum, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))
+    }
+
     /// `y = rmsnorm(st.x) . w`.
     fn norm_mm(&self, st: &State, norm: &CuBuf, w: &Lin, y: &CuBuf, m: usize) -> Result<()> {
         self.read_ahead(w, spec_wire::Gap::One, m)?;
@@ -1177,6 +1197,9 @@ impl CudaSsm {
             self.k(name, &[(&st.x, 0), (norm, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
                    &[self.d as u32, self.eps.to_bits()], [m as u32, 1, 1], [threads, 1, 1])?;
             return self.mm_act(st, g, w, y, m, false);
+        }
+        if let Repr::Nv4(w4) = &w.w {
+            return self.mm_nv4(st, w4, crate::nv4::Before::Norm { x: &st.x, w: norm, eps: self.eps }, y, m, false);
         }
         self.rmsnorm(&st.x, 0, norm, &st.h, 0, m)?;
         self.mm(st, (&st.h, 0), w, y, m, false)
@@ -1191,6 +1214,9 @@ impl CudaSsm {
                    &[self.hd as u32, qdim as u32, mu], [blocks(m * qdim / 32, per), 1, 1], [threads, 1, 1])?;
             return self.mm_act(st, g, wo, &st.x, m, true);
         }
+        if let Repr::Nv4(w4) = &wo.w {
+            return self.mm_nv4(st, w4, crate::nv4::Before::Gate { x: (&st.comb, st.at.att), qf, stride: 2 * qdim, head: self.hd }, &st.x, m, true);
+        }
         self.k("gate_mul_sigmoid", &[(&st.comb, st.at.att), qf], &[self.hd as u32, qdim as u32, mu], [blocks(m * qdim, 256), 1, 1], [256, 1, 1])?;
         self.mm(st, (&st.comb, st.at.att), wo, &st.x, m, true)
     }
@@ -1204,6 +1230,9 @@ impl CudaSsm {
             let act = &st.act_ffn;
             self.k(&name, &[(&st.comb, 0), (&act.hi, 0), (&act.lo, 0), (&act.meta, 0)], &[self.ffn as u32, mu], [blocks(t / 32, per), 1, 1], [threads, 1, 1])?;
             return crate::pq::matmul_act(g, act, (&st.x, 0), m, down.n, true, self.prec(g, m), &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block));
+        }
+        if let Repr::Nv4(w4) = &down.w {
+            return self.mm_nv4(st, w4, crate::nv4::Before::Swiglu(&st.comb), &st.x, m, true);
         }
         self.k("q35_swiglu_rows", &[(&st.comb, 0), (&st.comb, st.at.g)], &[self.ffn as u32, mu], [blocks(t, 256), 1, 1], [256, 1, 1])?;
         self.mm(st, (&st.comb, st.at.g), down, &st.x, m, true)
@@ -1226,8 +1255,6 @@ impl CudaSsm {
     /// Zero every slot's recurrent state (fresh sequences). KV rows need no clearing:
     /// attention only ever reads rows it has written in this sequence.
     pub fn reset(&self) {
-        *self.paused.borrow_mut() = None;
-        self.forget_kept(None);
         self.pending.set(None);
         self.kept.set(None);
         let st = &mut *self.st.borrow_mut();
@@ -1242,8 +1269,6 @@ impl CudaSsm {
     pub fn reset_slot(&self, slot: usize) {
         assert!(slot < self.opts.slots, "slot {slot} of {}", self.opts.slots);
         if slot == 0 { self.pending.set(None); self.kept.set(None); }
-        self.forget_kept(Some(slot));
-        self.drop_paused(slot);
         let (cb, sb, _) = self.slot_bytes();
         let st = &mut *self.st.borrow_mut();
         for (b, n) in st.conv.iter_mut().map(|b| (b, cb)).chain(st.ssm.iter_mut().map(|b| (b, sb))) {
@@ -1257,7 +1282,6 @@ impl CudaSsm {
     /// for the first one, so the state (50 MB for a 4B model) never crosses to
     /// the host. An error while a verify is unsettled: which of its rows count is not known here.
     pub fn save_state(&self) -> Result<()> {
-        self.finish_paused()?;
         ensure!(self.settled(), "save_state: the last verify's accepted rows are not settled yet");
         let st = &mut *self.st.borrow_mut();
         self.settle_all(st)?;
@@ -1274,7 +1298,6 @@ impl CudaSsm {
     /// Restore slot 0's recurrent state from the saved one: that of a fresh sequence if none was.
     pub fn restore_state(&self) -> Result<()> {
         self.kept.set(None);
-        self.forget_kept(Some(0));
         self.pending.set(None); // the rows of an unsettled verify are gone with the state
         if self.st.borrow().saved.is_empty() {
             self.reset_slot(0);
@@ -1288,12 +1311,10 @@ impl CudaSsm {
     pub fn copy_slot_prefix(&self, from: usize, to: usize, rows: usize) -> Result<()> {
         ensure!(from < self.opts.slots && to < self.opts.slots && rows <= self.opts.context, "copy_slot_prefix: slot or rows out of range");
         if from == to { return Ok(()); }
-        self.finish_paused()?;
-        ensure!(!self.slot_open(from) && (from != 0 || self.settled()), "copy_slot_prefix: the last verify's accepted rows are not settled yet");
+        ensure!(from != 0 || self.settled(), "copy_slot_prefix: the last verify's accepted rows are not settled yet");
         if to == 0 { self.pending.set(None); self.kept.set(None); }
-        self.forget_kept(Some(to));
         let st = &mut *self.st.borrow_mut();
-        if from == 0 { self.settle_all(st)?; } else { self.settle_slot(st, from, usize::MAX)?; }
+        if from == 0 { self.settle_all(st)?; }
         let kv_rows = rows * self.n_kv * self.hd * self.kv_elem();
         self.copy_slots(st, from, to, kv_rows)
     }
@@ -1432,9 +1453,7 @@ impl CudaSsm {
         let (d, m) = (self.d, tokens.len());
         ensure!(m > 0 && m <= self.opts.chunk && segs.len() <= self.opts.slots, "forward_segments: chunk of {m} rows, {} segments", segs.len());
         ensure!(tokens.iter().all(|&t| (t as usize) < self.vocab), "forward_segments: a token id is outside the {}-token vocabulary", self.vocab);
-        self.finish_paused()?;
         if let Some((_, _, base)) = segs.iter().find(|s| s.1 == 0) { self.settle(*base)?; }
-        for &(_, slot, base) in segs { self.settle_slot(&mut self.st.borrow_mut(), slot, base)?; }
         let st = &mut *self.st.borrow_mut();
         let (p4, mode): (Vec<u32>, u32) = match pos3 {
             Some(p) => (p.iter().flat_map(|v| v.iter().copied()).collect(), self.mrope_mode),
@@ -1475,17 +1494,7 @@ impl CudaSsm {
                pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
         ensure!(base + n <= self.opts.context,
             "rows {base}..{} exceed the CUDA context of {} (raise -c)", base + n, self.opts.context);
-        self.finish_paused()?;
-        match self.cur_slot.get() {
-            0 => {
-                self.settle(base)?;
-                self.follow_alone(base)?;
-            }
-            slot => {
-                self.settle_slot(&mut self.st.borrow_mut(), slot, base)?;
-                self.follow_release()?;
-            }
-        }
+        self.settle(base)?;
         let t0 = std::time::Instant::now();
         let mut out = None;
         let c = self.opts.chunk;
@@ -1494,7 +1503,6 @@ impl CudaSsm {
             if n > 1 && STREAM_CANCEL.load(Ordering::Relaxed) {
                 return Ok(None);
             }
-            self.finish_paused()?;
             let c1 = (c0 + c).min(n);
             let inside = given_inside(given, self.d, c0..c1);
             let r = self.forward_chunk(
@@ -1526,7 +1534,7 @@ impl CudaSsm {
     #[allow(clippy::too_many_arguments)]
     fn forward_chunk(&self, ids: Option<&[u32]>, rows: Option<&[f32]>, given: &[(usize, &[f32])], m: usize,
                      pos3: Option<&[[u32; 4]]>, base: usize, want: Want) -> Result<Option<Vec<f32>>> {
-        let (d, slot) = (self.d, self.cur_slot.get());
+        let d = self.d;
         let st = &mut *self.st.borrow_mut();
         // positions: (t,h,w,e) per row; mode 0 (plain partial rope from t) without coordinates
         let (p4, mode): (Vec<u32>, u32) = match pos3 {
@@ -1534,7 +1542,7 @@ impl CudaSsm {
             None => ((0..m).flat_map(|i| { let p = (base + i) as u32; [p, p, p, 0] }).collect(), 0),
         };
         self.gpu.write_bytes(&mut st.mpos, 0, &u32s_bytes(&p4))?;
-        self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[base as u32, (base + m) as u32, slot as u32, 0]))?;
+        self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[base as u32, (base + m) as u32, 0, 0]))?;
         match (ids, rows) {
             (Some(ids), _) => {
                 self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(ids))?;
@@ -1569,12 +1577,9 @@ impl CudaSsm {
         }
 
         let st: &State = st;
-        if self.pause.get() && want == Want::Nothing && traced.is_empty() && m > self.few_rows() {
-            return self.run_paused(st, slots::Paused { slot, base, m, mode, next: 0, ids: ids.map(<[u32]>::to_vec) }).map(|_| None);
-        }
-        let one = [Seg { rows: 0..m, slot, base, ctl: (&st.ctl, 0) }];
+        let one = [Seg { rows: 0..m, slot: 0, base, ctl: (&st.ctl, 0) }];
         self.run_layers(st, m, mode, false, &one, &mut |_l| if t_hidden { read_rows(&st.x, &mut hid) } else { Ok(()) })?;
-        if slot == 0 { self.mtp_capture(st, base, m, ids)?; } else { self.follow_chunk(st, slot, base, m)?; }
+        self.mtp_capture(st, base, m, ids)?;
 
         // final norm + head for the rows that need it (the last row, and traced rows)
         let head_row = |r: usize| -> Result<()> {
@@ -1643,11 +1648,10 @@ impl CudaSsm {
         if self.attn_steps(m, segs) { self.rope_rows(st, (&st.mpos, 0), mode, m)?; }
         // every way through a layer ends here: the draft model reads some layers' outputs
         let after_layer = &mut |l: usize| -> Result<()> {
-            if self.stepping_slots() { self.tap_slots(st, l, m, segs[0].ctl)?; } else if segs.len() == 1 { self.dflash_tap(st, l, m, segs[0].ctl)?; }
+            if let [one] = segs { if one.slot == 0 { self.dflash_tap(st, l, m, one.ctl)?; } }
             after_layer(l)
         };
-        let (from, to) = self.span.take().unwrap_or((0, self.layers.len()));
-        for (l, ly) in self.layers.iter().enumerate().take(to).skip(from) {
+        for (l, ly) in self.layers.iter().enumerate() {
             'mixer: {
             match &ly.mixer {
                 Mixer::Ssm { win, dt, a, conv_w, norm, wout } => {
@@ -1656,6 +1660,7 @@ impl CudaSsm {
                     if self.gdn_step(st, l, ly, m, segs)? { break 'mixer; }
                     let (nq, nz, hv) = (self.conv_ch, self.d_inner, self.h_v);
                     let out = self.fused(wout, m, "gated_rmsnorm");
+                    let out4 = match &wout.w { Repr::Nv4(w) if self.head_v == 128 => Some(w), _ => None };
                     let cs = st.conv[l].as_ref().unwrap();
                     let ss = st.ssm[l].as_ref().unwrap();
                     // every segment in one launch each, from the table of segments
@@ -1678,7 +1683,7 @@ impl CudaSsm {
                     } else if m == 1 {
                         ((&st.comb, 0u64), (&st.comb, 4 * nq as u64), nz, (&st.comb, 4 * (nq + nz) as u64), (&st.comb, 4 * (nq + nz + hv) as u64))
                     } else {
-                        let strided = sixteens && out.is_some();
+                        let strided = sixteens && (out.is_some() || out4.is_some());
                         if !strided {
                             self.k("q35_unpack4", &[(&st.comb, 0), (&st.comb, st.at.qkv), (&st.comb, st.at.z), (&st.comb, st.at.alpha), (&st.comb, st.at.beta)],
                                    &[nq as u32, nz as u32, hv as u32, hv as u32, mu], [blocks(m * win.n, 256), 1, 1], [256, 1, 1])?;
@@ -1693,9 +1698,10 @@ impl CudaSsm {
                         self.k("gdn_ab", &[(&st.comb, 4 * (nq + nz) as u64), al, be, (dt, 0), (a, 0)], &[hvu, mu, win.n as u32], [blocks(nab, 256), 1, 1], [256, 1, 1])?;
                         self.k("gdn_conv", &[(&st.comb, 0), qkv, (cs, 0), (conv_w, 0), tab], &conv, [blocks(nq, 512), blocks(long, 32), nseg], [128, 1, 1])?;
                         self.k("gdn_conv_keep", &[(&st.comb, 0), (cs, 0), tab], &conv, [blocks(nq, 128), nseg, 1], [128, 1, 1])?;
-                        self.k("gdn_prep", &[qkv, al, be, (&st.coef, 0), tab], &[s, hk, hvu, ch, self.eps.to_bits()],
-                               [blocks(long.div_ceil(16) * hv, 4), 1, nseg], [128, 1, 1])?;
-                        self.k(if self.fast && matches!(win.w, Repr::Pq(_)) { "gdn_run_h" } else { "gdn_run" }, &[(ss, 0), qkv, (&st.coef, 0), (&st.comb, st.at.o), tab], &[s, hk, hvu, ch, sf], [s / 32, hvu, nseg], [64, 1, 1])?;
+                        let (prep, run, heads) = if self.fast && matches!(win.w, Repr::Pq(_) | Repr::Nv4(_)) { ("gdn_prep_h", "gdn_run_h", self.h_k) } else { ("gdn_prep", "gdn_run", hv) };
+                        self.k(prep, &[qkv, al, be, (&st.coef, 0), tab], &[s, hk, hvu, ch, self.eps.to_bits()],
+                               [blocks(long.div_ceil(16) * heads, 4), 1, nseg], [128, 1, 1])?;
+                        self.k(run, &[(ss, 0), qkv, (&st.coef, 0), (&st.comb, st.at.o), tab], &[s, hk, hvu, ch, sf], [s / 32, hvu, nseg], [64, 1, 1])?;
                     } else if let Some(sn) = snaps {
                         let sh = sn.ssm[l].as_ref().unwrap();
                         self.k("deltanet_fused_keep", &[(ss, 0), qkv, al, be, (&st.comb, st.at.o), tab, (sh, 0)],
@@ -1713,6 +1719,8 @@ impl CudaSsm {
                         self.k(&name, &[(&st.comb, st.at.o), (norm, 0), z, (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
                                &[self.head_v as u32, self.eps.to_bits(), self.d_inner as u32, zs as u32, mu], [blocks(m * self.h_v, 8), 1, 1], [256, 1, 1])?;
                         self.mm_act(st, g, wout, &st.x, m, true)?;
+                    } else if let Some(w) = out4 {
+                        self.mm_nv4(st, w, crate::nv4::Before::GatedNorm { x: (&st.comb, st.at.o), w: norm, z, stride: zs, eps: self.eps }, &st.x, m, true)?;
                     } else {
                     self.k("gated_rmsnorm", &[(&st.comb, st.at.o), (norm, 0), z],
                            &[self.head_v as u32, self.eps.to_bits(), self.d_inner as u32], [self.h_v as u32, mu, 1], [32, 1, 1])?;
@@ -1778,11 +1786,11 @@ impl CudaSsm {
     }
 
     /// Whether `m` rows of `segs` take the kernels of `kernels::step`: one sequence's few rows.
-    fn steps(&self, m: usize, segs: &[Seg]) -> bool { m <= self.few_rows() && (segs.len() == 1 || self.stepping_slots()) }
+    fn steps(&self, m: usize, segs: &[Seg]) -> bool { m <= self.few_rows() && segs.len() == 1 }
 
     /// Whether `gdn_step` takes `m` rows of a sequence through this layer.
     fn gdn_steps(&self, ly: &Layer, m: usize) -> bool {
-        matches!(&ly.mixer, Mixer::Ssm { wout, .. } if self.fused(wout, m, "gated_rmsnorm").is_some())
+        matches!(&ly.mixer, Mixer::Ssm { wout, .. } if matches!(wout.w, Repr::Pq(_) | Repr::Nv4(_)))
             && m <= self.few_rows() && self.s_st == 128 && self.head_v == 128 && self.conv_k == 4
     }
 
@@ -1795,23 +1803,32 @@ impl CudaSsm {
     /// into `st.x`, if a `step` kernel covers it.
     fn gdn_step(&self, st: &State, l: usize, ly: &Layer, m: usize, segs: &[Seg]) -> Result<bool> {
         let Mixer::Ssm { dt, a, conv_w, norm, wout, .. } = &ly.mixer else { return Ok(false) };
-        let Some((g, _)) = self.fused(wout, m, "gated_rmsnorm") else { return Ok(false) };
         if !self.steps(m, segs) || !self.gdn_steps(ly, m) { return Ok(false); }
         let (conv_bytes, ssm_bytes, _) = self.slot_bytes();
-        if self.stepping_slots() {
-            self.gdn_slots(st, l, (dt, a, conv_w, norm), m)?;
-            self.mm_act(st, g, wout, &st.x, m, true)?;
-            return Ok(true);
-        }
         let mut bufs = vec![(&st.comb, 0u64), (st.ssm[l].as_ref().unwrap(), 0), (st.conv[l].as_ref().unwrap(), 0), (conv_w, 0), (dt, 0), (a, 0), (norm, 0),
                             (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0), segs[0].ctl, (&st.cnt, 0)];
         let keep = self.keep_on.get();
         if keep { *bufs.last_mut().unwrap() = (st.kept[l].as_ref().unwrap(), 0); }
-        self.k(if keep { "gdn_step_keep" } else { "gdn_step" }, &bufs,
+        let name = match (&wout.w, keep) {
+            (Repr::Nv4(_), true) => "nv4_gdn_step_keep",
+            (Repr::Nv4(_), false) => "nv4_gdn_step",
+            (_, true) => "gdn_step_keep",
+            (_, false) => "gdn_step",
+        };
+        self.k(name, &bufs,
                &[self.h_k as u32, self.h_v as u32, (conv_bytes / 4) as u32, (ssm_bytes / 4) as u32, self.eps.to_bits()],
                [self.h_v as u32, 1, 1], [1024, 1, 1])?;
-        self.mm_act(st, g, wout, &st.x, m, true)?;
+        self.mm_few_act(st, wout, m)?;
         Ok(true)
+    }
+
+    /// `st.x += act . w` of the few rows a `step` kernel has left.
+    fn mm_few_act(&self, st: &State, w: &Lin, m: usize) -> Result<()> {
+        match &w.w {
+            Repr::Pq(g) => self.mm_act(st, g, w, &st.x, m, true),
+            Repr::Nv4(w) => self.mm_nv4(st, w, crate::nv4::Before::Done, &st.x, m, true),
+            _ => bail!("a step kernel before a weight that is not quantised"),
+        }
     }
 
     /// The launches that attention over `m` rows at cache row `base` takes: their rows, the splits of
@@ -1847,27 +1864,22 @@ impl CudaSsm {
     #[allow(clippy::too_many_arguments)]
     fn attn_step(&self, st: &State, (q_norm, k_norm, wo): (&CuBuf, &CuBuf, &Lin), (kc, vc): (&CuBuf, &CuBuf),
                  fixed_split: bool, m: usize, segs: &[Seg]) -> Result<bool> {
-        let Some((g, _)) = self.fused(wo, m, "gate") else { return Ok(false) };
-        if !self.attn_steps(m, segs) { return Ok(false); }
-        if self.stepping_slots() {
-            self.attn_slots(st, (q_norm, k_norm), (kc, vc), m)?;
-            self.mm_act(st, g, wo, &st.x, m, true)?;
-            return Ok(true);
-        }
+        if !self.attn_steps(m, segs) || !matches!(wo.w, Repr::Pq(_) | Repr::Nv4(_)) { return Ok(false); }
         let sg = &segs[0];
         // the splits are those of `attention`: a row's bits depend on where they are cut
         let group = self.n_head / self.n_kv;
         let kv_at = (sg.slot * self.slot_bytes().2) as u64;
+        let nv4 = matches!(wo.w, Repr::Nv4(_));
         for (rows, nsplit, chunk) in self.split_runs(sg.base, m, fixed_split) {
             let (at, m) = (rows.start as u64, rows.len());
             let blocks_at = at * (self.n_head * self.hd / 32) as u64;
-            self.k("q35_attn_step_h", &[at_rows((&st.comb, 0), at, 2 * (self.n_head + self.n_kv) * self.hd), (q_norm, 0), (k_norm, 0), (&st.rot, at * 32 * 8), (kc, kv_at), (vc, kv_at), (&st.po, 0), (&st.pml, 0), sg.ctl, (&st.cnt, 0),
-                                        (&st.act.hi, blocks_at * 32), (&st.act.lo, blocks_at * 32), (&st.act.meta, blocks_at * 8)],
+            self.k(if nv4 { "nv4_attn_step" } else { "q35_attn_step_h" }, &[at_rows((&st.comb, 0), at, 2 * (self.n_head + self.n_kv) * self.hd), (q_norm, 0), (k_norm, 0), (&st.rot, at * 32 * 8), (kc, kv_at), (vc, kv_at), (&st.po, 0), (&st.pml, 0), sg.ctl, (&st.cnt, 0),
+                                        (&st.act.hi, blocks_at * if nv4 { 64 } else { 32 }), (&st.act.lo, blocks_at * 32), (&st.act.meta, blocks_at * 8)],
                    &[self.n_head as u32, self.n_kv as u32, m as u32, chunk as u32, at as u32,
                      self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
                    [blocks(m, 4), self.n_kv as u32, nsplit as u32], [(32 * group * m.min(4)) as u32, 1, 1])?;
         }
-        self.mm_act(st, g, wo, &st.x, m, true)?;
+        self.mm_few_act(st, wo, m)?;
         Ok(true)
     }
 
@@ -1881,7 +1893,7 @@ impl CudaSsm {
         let scale = 1.0f32 / (self.hd as f32).sqrt();
         let m = g.rows.len();
         let total = g.base + m;
-        let lone = g.rows.start == 0 && g.slot == self.cur_slot.get();
+        let lone = g.rows.start == 0 && g.slot == 0;
         let (r0, kv_at) = (g.rows.start, (g.slot * self.slot_bytes().2) as u64);
         // rows `at..at + n` of the segment, their keys in `nsplit` runs of `keys` (0: the card works it out)
         let launch = |at: usize, n: usize, nsplit: usize, keys: usize| -> Result<()> {
@@ -1906,8 +1918,8 @@ impl CudaSsm {
         }
         if m >= ATTN_MMA_ROWS && self.kv_elem() == 2 && self.hd == 256 {
             let row = (r0 * qdim) as u64 * 4;
-            return self.k("q35_attn_mma_256", &[(&st.comb, st.at.q + row), (kc, kv_at), (vc, kv_at), (&st.comb, st.at.att + row), g.ctl],
-                          &[kvdim, m as u32, group, self.n_head as u32, scale.to_bits()], [blocks(m, 32), self.n_head as u32, 1], [64, 1, 1]);
+            return self.k("q35_attn_pack_256", &[(&st.comb, st.at.q + row), (kc, kv_at), (vc, kv_at), (&st.comb, st.at.att + row), g.ctl],
+                          &[kvdim, m as u32, group, self.n_head as u32, scale.to_bits()], [blocks(m * group as usize, 64) * self.n_kv as u32, 1, 1], [128, 1, 1]);
         }
         launch(0, m, 1, total)
     }
@@ -1930,9 +1942,6 @@ impl CudaSsm {
             return self.argmax_last();
         }
         ensure!(pos < self.opts.context, "position {pos} is past the CUDA context of {}", self.opts.context);
-        self.finish_paused()?;
-        self.follow_alone(pos)?;
-        self.follow_tip(pos + 1);
         self.dflash_catch_up(&self.st.borrow(), pos, 128)?;
         let t0 = std::time::Instant::now();
         {
@@ -1985,6 +1994,23 @@ impl CudaSsm {
         Ok(bytes_f32(&b))
     }
 
+    /// Read `tokens` at `base..`, at most a chunk of them, as a prompt is read, and give the logits after
+    /// every one that `want` asks for (its number in `tokens`). Position 0 starts a sequence.
+    pub fn prompt_logits(&self, tokens: &[u32], base: usize, want: &dyn Fn(usize) -> bool, each: &mut dyn FnMut(usize, &[f32]) -> Result<()>) -> Result<()> {
+        ensure!(!tokens.is_empty() && tokens.len() <= self.opts.chunk, "prompt_logits: {} tokens, a chunk is {}", tokens.len(), self.opts.chunk);
+        if base == 0 { self.reset(); }
+        self.forward(Some(tokens), None, &[], tokens.len(), None, base, Want::Nothing)?;
+        for r in (0..tokens.len()).filter(|&r| want(r)) {
+            {
+                let st = self.st.borrow();
+                self.rmsnorm(&st.x, (r * self.d * 4) as u64, &self.output_norm, &st.h, 0, 1)?;
+                self.head_logits(&st)?;
+            }
+            each(r, &self.last_logits()?)?;
+        }
+        Ok(())
+    }
+
     /// Forward one token at cache row / scalar position `pos` and return its logits.
     pub fn step_logits(&self, token: u32, pos: usize) -> Result<Vec<f32>> {
         Ok(self.forward(Some(&[token]), None, &[], 1, None, pos, Want::Logits)?.expect("last logits"))
@@ -2016,7 +2042,7 @@ impl Model for CudaSsm {
     fn prefill_step(&self) -> usize { self.opts.chunk }
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
         // an empty prefill at 0 starts a one-token prompt: it too must drop the last sequence's state
-        if base_pos == 0 { self.begin_sequence(); }
+        if base_pos == 0 { self.reset(); }
         if tokens.is_empty() { return; }
         self.forward(Some(tokens), None, &[], tokens.len(), None, base_pos, Want::Nothing).expect("CUDA qwen35 prefill");
     }
@@ -2028,7 +2054,7 @@ impl Model for CudaSsm {
         }
         if tokens.is_empty() { return true; }
         assert_eq!(x.len(), tokens.len() * self.d, "prefill_embeds: x must be tokens.len() * hidden_dim");
-        if base_pos == 0 { self.begin_sequence(); }
+        if base_pos == 0 { self.reset(); }
         self.forward(None, Some(x), &[], tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_embeds");
         true
     }
@@ -2046,7 +2072,7 @@ impl Model for CudaSsm {
         assert!(tokens.iter().all(|&t| (t as usize) < self.vocab), "prefill_rows: a token id is outside the vocabulary");
         if pos3.is_some() && self.mrope_sections.iter().all(|&s| s == 0) { return false; }
         if tokens.is_empty() { return true; }
-        if base_pos == 0 { self.begin_sequence(); }
+        if base_pos == 0 { self.reset(); }
         self.forward(Some(tokens), None, given, tokens.len(), pos3, base_pos, Want::Nothing).expect("CUDA qwen35 prefill_rows");
         true
     }
@@ -2065,44 +2091,7 @@ impl Model for CudaSsm {
         Some(self.encode_image_trace(img, w, h, false).map(|o| o.out))
     }
 
-    fn reset_session(&self) { self.begin_sequence(); }
-
-    fn max_slots(&self) -> usize { if self.multi.is_some() { self.opts.slots } else { 1 } }
-    fn decode_slots(&self, steps: &[(usize, u32, usize)]) -> Option<Vec<u32>> {
-        if STREAM_CANCEL.load(Ordering::Relaxed) || self.multi.is_none() { return None; }
-        Some(self.step_slots(steps).expect("CUDA qwen35 decode of several sequences"))
-    }
-    fn slot_logits(&self, i: usize) -> Option<Vec<f32>> { self.row_logits(i).expect("CUDA qwen35 logits") }
-    fn verify_slots_rows(&self) -> usize { if self.has_dflash() { self.run_rows() } else { 0 } }
-    fn verify_slots(&self, runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> {
-        if STREAM_CANCEL.load(Ordering::Relaxed) || self.multi.is_none() { return None; }
-        let runs: Vec<Run> = runs.iter().map(|r| Run { slot: r.0, pos: r.2, tokens: r.1 }).collect();
-        Some(self.step_runs(&runs).expect("CUDA qwen35 verify of several sequences"))
-    }
-    fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> {
-        if !self.drafts_beside_slots() { return None; }
-        Some(self.draft_together(seqs, most).expect("CUDA qwen35 drafts of several sequences"))
-    }
-    fn drafts_beside_slots(&self) -> bool { self.multi.is_some() && self.has_dflash() }
-    fn prefill_between(&self) -> usize { if self.multi.is_some() { self.opts.chunk } else { self.opts.chunk.min(256) } }
-    fn pause_prefill(&self, on: bool) { self.pause.set(on && self.multi.is_some()); }
-    fn prefill_paused(&self) -> bool { self.paused.borrow().is_some() }
-    fn resume_prefill(&self) { self.resume_paused().expect("CUDA qwen35 prefill") }
-    fn reset_slot(&self, s: usize) { CudaSsm::reset_slot(self, s) }
-    fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool {
-        if s >= self.max_slots() { return false; }
-        let before = self.cur_slot.replace(s);
-        f();
-        self.cur_slot.set(before);
-        true
-    }
-    fn prefill_slot(&self, s: usize, tokens: &[u32], base_pos: usize) -> bool {
-        self.with_slot(s, &mut || self.prefill(tokens, base_pos))
-    }
-    fn prefill_embeds_slot(&self, s: usize, tokens: &[u32], x: &[f32], base_pos: usize, pos3: Option<&[[u32; 4]]>) -> bool {
-        let mut taken = false;
-        self.with_slot(s, &mut || taken = self.prefill_embeds(tokens, x, base_pos, pos3)) && taken
-    }
+    fn reset_session(&self) { self.reset(); }
 
     fn forward_id(&self, token: u32, pos: usize) -> u32 {
         if STREAM_CANCEL.load(Ordering::Relaxed) { return u32::MAX; }
