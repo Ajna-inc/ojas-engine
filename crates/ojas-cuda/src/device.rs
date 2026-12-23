@@ -392,18 +392,17 @@ impl Libcuda {
     /// same device shares the primary context, so modules are shared too (a pipeline may plan a
     /// dozen executors on one device).
     fn compile(&self, source: &str, keep: bool) -> Result<Arc<CudaModule>> {
-        use std::hash::{Hash, Hasher};
-        static CACHE: std::sync::OnceLock<Mutex<HashMap<(usize, &'static str, u64), Arc<CudaModule>>>> = std::sync::OnceLock::new();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        source.hash(&mut h);
-        let key = (self.ordinal, self.arch, h.finish());
-        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(m) = cache.lock().unwrap().get(&key) {
+        // keyed by the source itself, not a hash of it: two sources can never share a kernel
+        type Modules = HashMap<(usize, &'static str), HashMap<String, Arc<CudaModule>>>;
+        static CACHE: std::sync::OnceLock<Mutex<Modules>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        let device = (self.ordinal, self.arch);
+        if let Some(m) = cache.lock().unwrap().get(&device).and_then(|m| m.get(source)) {
             return Ok(m.clone());
         }
+        // compiled without the lock: it takes seconds
         let m = self.compile_uncached(source, keep)?;
-        cache.lock().unwrap().insert(key, m.clone());
-        Ok(m)
+        Ok(cache.lock().unwrap().entry(device).or_default().entry(source.to_string()).or_insert(m).clone())
     }
 
     fn compile_uncached(&self, source: &str, keep: bool) -> Result<Arc<CudaModule>> {
@@ -477,19 +476,9 @@ impl Libcuda {
     }
 
     fn pipeline(&self, source: &str, entry: &str, keep: bool) -> Result<CudaFunction> {
-        // cache module by source identity (families are 'static, leaked once)
-        let key = format!("{:p}:{}", source.as_ptr(), source.len());
-        let module = {
-            let mut m = self.modules.lock().unwrap();
-            match m.get(&key) {
-                Some(md) => md.clone(),
-                None => {
-                    let md = self.compile(source, keep)?;
-                    m.insert(key, md.clone());
-                    md
-                }
-            }
-        };
+        // found by the whole source, some microseconds: callers keep the kernel, none asks for it
+        // at every launch
+        let module = self.compile(source, keep)?;
         module.load_function(entry).with_context(|| format!("entry '{entry}' not in module"))
     }
 
@@ -1061,6 +1050,9 @@ impl KernelProfile {
             totals: std::cell::RefCell::new(HashMap::new()),
         }
     }
+
+    /// Start or stop timing launches, whatever the environment said.
+    pub fn enable(&self, on: bool) { *self.launches.borrow_mut() = on.then(Vec::new); }
 
     /// Count what `f` launches under `name`, for launches that do not go through
     /// `dispatch_profiled`.

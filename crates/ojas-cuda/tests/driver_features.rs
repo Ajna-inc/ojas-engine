@@ -80,3 +80,22 @@ fn pinned_staging() {
         assert_eq!(b, if i < 2 * 4096 { (i % 4096 % 251) as u8 } else { 0 }, "byte {i}");
     }
 }
+
+/// Two sources of one length at one address, as when a source is made, compiled and dropped for
+/// each of several shapes: each is its own kernel.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn a_source_is_known_by_its_content() {
+    let g = CudaGpu::new(0).unwrap();
+    let mut source = String::new();
+    let mut address = None;
+    for value in [3u32, 5] {
+        source.clear();
+        source.push_str("extern \"C\" __global__ void fill(unsigned* out) { out[blockIdx.x * blockDim.x + threadIdx.x] = @u; }\n".replace('@', &value.to_string()).as_str());
+        assert_eq!(*address.get_or_insert(source.as_ptr()), source.as_ptr(), "the buffer moved, so the test shows nothing");
+        let f = g.generated_pipeline(&source, "fill").unwrap();
+        let out = g.alloc_bytes(BLOCKS * BLOCK * 4).unwrap();
+        g.dispatch_pipeline(&f, &[(&out, 0)], &[], [BLOCKS as u32, 1, 1], [BLOCK as u32, 1, 1], 0).unwrap();
+        assert!(words(&g, &out).iter().all(|&v| v == value), "the kernel of another source ran");
+    }
+}

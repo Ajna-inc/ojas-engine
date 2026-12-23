@@ -34,6 +34,7 @@ mod nvrtc_cubin;
 pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
 pub mod own;
+pub mod pq;
 pub mod qwen35;
 pub mod qwen_image;
 pub mod read_ahead;

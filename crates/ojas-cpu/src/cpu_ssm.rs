@@ -1082,8 +1082,8 @@ impl DecoderModel for CpuSsm {
     fn n_layers(&self) -> usize { self.layers.len() }
     fn hidden_dim(&self) -> usize { self.d }
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
+        if base_pos == 0 { self.reset(); } // fresh sequence, a one-token prompt's empty prefill included
         if tokens.is_empty() { return; }
-        if base_pos == 0 { self.reset(); } // fresh sequence, as the Metal prefill does
         self.prefill_rows(|i| self.embed_row(tokens[i] as usize), tokens.len(),
                           |i| RopeAt::Scalar(base_pos + i), base_pos, false);
     }

@@ -37,6 +37,7 @@ fn lin_buffers<'a>(l: &'a mut Lin, out: &mut Vec<&'a mut CuBuf>) {
         Repr::F16(b) | Repr::Q6K(b) | Repr::Q80(b) | Repr::Q5K(b) | Repr::Iq4Xs(b) | Repr::Iq4Nl(b) => out.push(b),
         Repr::S8 { w, scale } => out.extend([w, scale]),
         Repr::Q4L { w4, qa, qb } => out.extend([w4, qa, qb]),
+        Repr::Pq(parts) => parts.iter_mut().for_each(|p| out.push(&mut p.buf)),
         Repr::Multi(parts) => parts.iter_mut().for_each(|p| lin_buffers(p, out)),
     }
 }

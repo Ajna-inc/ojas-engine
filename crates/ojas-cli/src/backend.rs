@@ -75,7 +75,9 @@ pub const CUDA_ARCHS: &[&str] = &["qwen35", "qwen2", "qwen3"];
 fn load_cuda(path: &str, g: &mut Gguf, arch: &str, context: usize) -> Result<ojas_cuda::CudaSsm> {
     anyhow::ensure!(CUDA_ARCHS.contains(&arch),
         "no CUDA decoder for architecture {arch:?} (CUDA supports: {})", CUDA_ARCHS.join(", "));
-    let mut m = ojas_cuda::CudaSsm::load(g, context)?;
+    // rows per prefill pass: 512, a reference engine's default physical batch, unless `-ub` says otherwise
+    let chunk = ojas_core::config::EngineConfig::current().prefill_rows.unwrap_or(512);
+    let mut m = ojas_cuda::CudaSsm::load_with(g, ojas_cuda::CudaSsmOpts { context, chunk, ..Default::default() })?;
     let explicit = ojas_core::config::EngineConfig::current().mmproj;
     let attach = (|| -> Result<Option<std::path::PathBuf>> {
         let Some(mm) = ojas_formats::mmproj::discover(std::path::Path::new(path), explicit.as_deref())? else {
@@ -196,6 +198,7 @@ pub fn with_model<R>(
         match load_cuda(path, &mut g, &arch, context) {
             Ok(m) => {
                 info.backend = "cuda";
+                info.has_mtp = Model::has_mtp(&m);
                 info.n_layers = m.n_layers();
                 info.hidden_dim = m.hidden_dim();
                 info.context = m.context_capacity();

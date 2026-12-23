@@ -57,3 +57,7 @@ windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
 [features]
 # `vision-serve` on an NVIDIA GPU, and the CUDA text/vision decoders (qwen35 / surya-2)
 cuda = ["ojas-vision/cuda", "dep:ojas-cuda"]
+
+[[example]]
+name = "spec_gate"
+required-features = ["cuda"]

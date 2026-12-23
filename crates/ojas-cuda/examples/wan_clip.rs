@@ -12,7 +12,8 @@
 //! least B (0.875), or for N steps. At a guidance of 1 the negative prompt is not used. A text to
 //! video model has other defaults (832x480, 81 frames, 20 steps, shift 8, guidance 3.5), and with
 //! --lora those of the 4-step adapters (4 steps, shift 5, guidance 1). --words keeps the encoded
-//! prompts in a file: it is read if it exists, whatever the prompts, and else written.
+//! prompts in a file: it is read if it exists, whatever the prompts, and else written. With
+//! --steps 0 nothing but that is done.
 //!
 //! Writes the frames as PNG, `clip.avi`, `inputs.safetensors` (what the sampler was given, for
 //! `tools/wan/dump_step.py ... clip`) and `latent.safetensors` (`latent`, and `first`, the first
@@ -148,7 +149,8 @@ fn args() -> Result<Args> {
     ensure!(a.image.is_none() || !large, "only the 5B model starts from a picture");
     let side = if large { 16 } else { 32 };
     ensure!(a.width > 0 && a.height > 0 && a.width % side == 0 && a.height % side == 0, "{}x{}: sides are multiples of {side}", a.width, a.height);
-    ensure!(a.frames % 4 == 1 && steps > 0, "{} frames are not 4n + 1, or no steps", a.frames);
+    ensure!(a.frames % 4 == 1, "{} frames are not 4n + 1", a.frames);
+    ensure!(steps > 0 || a.words.is_some(), "no steps, and no --words to write");
     // an adapter that does not fit is found now, not after a minute of reading
     for e in &a.experts {
         ensure!(e.lora.as_ref().is_none_or(|l| Path::new(&l.0).is_file()), "no file {:?}", e.lora);
@@ -201,6 +203,9 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(out)?;
     let mut gpu = CudaGpu::new(0)?;
     let (positive, negative) = words(&mut gpu, &a)?;
+    if a.sigmas.len() < 2 {
+        return Ok(());
+    }
 
     let channels = a.experts[0].info.channels;
     // pixels a latent pixel, the autoencoder's statistics, frames a second

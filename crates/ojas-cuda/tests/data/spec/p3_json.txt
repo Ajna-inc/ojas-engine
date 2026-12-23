@@ -1,0 +1,1 @@
+Output a JSON array of 12 objects, each with the keys "id", "name", "city" and "active", filling in plausible values. Output only the JSON.

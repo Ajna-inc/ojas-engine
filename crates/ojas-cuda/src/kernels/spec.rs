@@ -32,6 +32,23 @@ extern "C" __global__ void spec_argmax_rows(const float* logits, unsigned int* o
 extern "C" __global__ void spec_copy_f32(float* dst, const float* src, unsigned int n) {
     for (unsigned g = blockIdx.x * blockDim.x + threadIdx.x; g < n; g += gridDim.x * blockDim.x) dst[g] = src[g];
 }
+
+// out[r] = [a[r] | b[r]] for m rows of d floats: the draft block's combiner input,
+// [norm(embedding) | norm(previous hidden)], one 2d-wide row each.
+extern "C" __global__ void spec_cat2(const float* a, const float* b, float* out, unsigned d, unsigned m) {
+    for (unsigned g = blockIdx.x * blockDim.x + threadIdx.x; g < m * 2 * d; g += gridDim.x * blockDim.x) {
+        unsigned r = g / (2 * d), j = g % (2 * d);
+        out[g] = j < d ? a[r * d + j] : b[r * d + (j - d)];
+    }
+}
+
+// hist[(mpos[0] + 1) * d ..] = x[0 .. d): keep the hidden of the position being decoded (the
+// position comes from device memory, so the same recorded graph serves every step). Row 0 of
+// `hist` stays zero: it is the "previous hidden" of position 0.
+extern "C" __global__ void spec_store_row(const float* x, float* hist, const unsigned* mpos, unsigned d) {
+    float* dst = hist + (size_t)(mpos[0] + 1) * d;
+    for (unsigned g = blockIdx.x * blockDim.x + threadIdx.x; g < d; g += gridDim.x * blockDim.x) dst[g] = x[g];
+}
 "#;
 
-pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_copy_f32"];
+pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_copy_f32", "spec_cat2", "spec_store_row"];

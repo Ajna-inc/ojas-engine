@@ -414,7 +414,8 @@ fn dit_two_experts_match_reference() {
         let mut x = f("noise");
         for (e, (name, steps)) in [("high", 0..split), ("low", split..sigmas.len() - 1)].into_iter().enumerate() {
             let m = &experts[e];
-            assert_eq!(m.loras(&if adapted { vec![(path(&format!("{name}.lora")).as_str(), 1.0)] } else { vec![] }), 0, "{}", last_error());
+            let lora = path(&format!("{name}.lora"));
+            assert_eq!(m.loras(&[(lora.as_str(), 1.0)][..usize::from(adapted)]), 0, "{}", last_error());
             assert_eq!(experts[1 - e].info().1.loaded, 0, "one expert at a time");
             for i in steps {
                 let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![] });

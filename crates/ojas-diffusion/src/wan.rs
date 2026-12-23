@@ -521,6 +521,26 @@ mod tests {
         }
     }
 
+    /// The CPU reference on one file against the dump of `tools/wan/dump_step.py ... step`:
+    /// `OJAS_WAN` and `OJAS_WAN_REF`, and in `OJAS_WAN_CASES` how many of its cases (all).
+    #[test]
+    #[ignore = "needs a transformer and its dump; minutes for a released one"]
+    fn a_dumped_step_matches_on_the_host() {
+        use ojas_formats::safetensors::SafeTensors;
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n}"));
+        let (model, r) = (Reference::open(&var("OJAS_WAN")).unwrap(), SafeTensors::open(&var("OJAS_WAN_REF")).unwrap());
+        let caption = r.f32("caption").unwrap();
+        let cases = std::env::var("OJAS_WAN_CASES").map_or(usize::MAX, |v| v.parse().unwrap());
+        for i in (0..cases).take_while(|i| r.shape(&format!("latent{i}")).is_ok()) {
+            let f = |n: &str| r.f32(&format!("{n}{i}")).unwrap();
+            let s = r.shape(&format!("latent{i}")).unwrap();
+            let (out, want) = (model.forward(&f("latent"), s[1], s[2], s[3], &f("sigmas"), &caption).unwrap(), f("out"));
+            let error = (out.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
+            eprintln!("case {i} {s:?}: rel-L2 {error:.2e}");
+            assert!(error < 1e-3, "case {i}: {error}");
+        }
+    }
+
     /// An expert's file with its adapter merged in, as float32.
     fn merged(model: &str, lora: &str, to: &std::path::Path) {
         let ix = SafeIndex::open_file(model).unwrap();

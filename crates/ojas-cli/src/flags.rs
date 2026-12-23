@@ -235,6 +235,7 @@ pub fn take_engine_flags(args: &mut Vec<String>) -> Result<EngineConfig> {
             "-ub" | "--ubatch-size" => {
                 let v = take(&mut i)?;
                 cfg.ubatch = v.parse::<usize>().with_context(|| format!("{a}: bad integer {v:?}"))?.max(1);
+                cfg.prefill_rows = Some(cfg.ubatch);
             }
             "--prefix-cache-gb" => {
                 let v = take(&mut i)?;
@@ -609,6 +610,7 @@ mod tests {
         let mut a = argv(&["ojas", "-b", "128", "-ub", "8", "run"]);
         let cfg = take_engine_flags(&mut a).unwrap();
         assert_eq!((cfg.prefill_m, cfg.ubatch), (128, 8));
+        assert_eq!(cfg.prefill_rows, Some(8), "the CUDA decoders' prefill rows");
         assert_eq!(a, argv(&["ojas", "run"]));
     }
 

@@ -144,6 +144,9 @@ pub struct EngineConfig {
     /// fatter experts pays proportionally more, and the load log prints the figure
     /// so it can be lowered.
     pub ubatch: usize,
+    /// The same flag or variable where it was given at all: rows per prefill pass of the CUDA
+    /// decoders, which otherwise take their own default.
+    pub prefill_rows: Option<usize>,
     /// OJAS_SNAP — SSM snapshot ladder interval in tokens (≥256). The prefix cache
     /// also keeps a snapshot at every multiple of it inside a long prompt.
     pub snap_interval: usize,
@@ -367,6 +370,7 @@ impl EngineConfig {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(16)
                 .max(1),
+            prefill_rows: var("OJAS_UBATCH").ok().and_then(|v| v.parse().ok()),
             prefix_cache_gb: var("OJAS_PREFIX_CACHE_GB").ok().and_then(|v| v.parse().ok()),
             parallel: None,
             doc_cache_gb: var("OJAS_DOC_CACHE_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
