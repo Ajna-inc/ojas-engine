@@ -335,10 +335,17 @@ mod gpu {
         let mut g = gpu();
         // every family the crate ships: a hardcoded list would stop covering new ones
         let families: Vec<&str> = ojas_cuda::kernels::families().map(|(f, _)| f).collect();
+        let cc = g.properties().unwrap().compute_capability;
+        let fp4 = cc >= (12, 0);
+        if !fp4 {
+            println!("skipping family 'nv4': compute capability {}.{} lacks the FP4 and FP8 conversion instructions (needs 12.0)", cc.0, cc.1);
+        }
         for fam in families {
+            if fam == "nv4" && !fp4 { continue; }
             g.ensure_family(fam).unwrap_or_else(|e| panic!("family '{fam}' failed NVRTC: {e:?}"));
         }
         for name in ojas_cuda::kernels::all_names() {
+            if !fp4 && ojas_cuda::kernels::family_of(name) == Some("nv4") { continue; }
             assert!(g.has_kernel(name), "'{name}' did not load");
         }
     }

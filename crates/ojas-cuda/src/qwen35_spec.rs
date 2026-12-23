@@ -256,6 +256,14 @@ impl CudaSsm {
         r
     }
 
+    /// The logits of the last verify's first `rows` rows, as bytes.
+    pub fn verify_logits(&self, rows: usize) -> Result<Vec<u8>> {
+        let snap = self.snap.borrow();
+        let mut b = vec![0u8; 4 * rows * self.vocab];
+        self.gpu.read_bytes(&snap.as_ref().context("no verify was run")?.logits, 0, &mut b)?;
+        Ok(b)
+    }
+
     fn verify_rows(&self, tokens: &[u32], base: usize) -> Result<Vec<u32>> {
         let m = tokens.len();
         ensure!(m >= 1, "verify_ids: no rows");

@@ -1180,11 +1180,15 @@ impl CudaSsm {
     }
 
     /// `y (+)= before . w` with an NVFP4 weight, the step before it done on the way.
-    fn mm_nv4(&self, st: &State, w: &crate::nv4::Nv4, before: crate::nv4::Before, y: &CuBuf, m: usize, accum: bool) -> Result<()> {
+    fn mm_nv4(&self, st: &State, w: &crate::nv4::Nv4, before: crate::nv4::Before, y: &CuBuf, m: usize, accum: bool) -> Result<()> { self.mm_nv4_to(st, w, before, y, m, accum, false) }
+
+    /// [`mm_nv4`](Self::mm_nv4), the rows in f16 if `half`.
+    #[allow(clippy::too_many_arguments)]
+    fn mm_nv4_to(&self, st: &State, w: &crate::nv4::Nv4, before: crate::nv4::Before, y: &CuBuf, m: usize, accum: bool, half: bool) -> Result<()> {
         // the wide rows of a feed-forward have a buffer of their own; `act` is for the others
-        let act = if matches!(before, crate::nv4::Before::Swiglu(_)) { &st.act_ffn } else { &st.act };
+        let act = if matches!(before, crate::nv4::Before::Swiglu { .. }) { &st.act_ffn } else { &st.act };
         let room = crate::nv4::Room { codes: &act.hi, scales: &act.meta };
-        crate::nv4::matmul(w, before, &room, ((y, 0), w.n), m, accum, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))
+        crate::nv4::matmul(w, before, &room, ((y, 0), w.n), m, accum, half, &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))
     }
 
     /// `y = rmsnorm(st.x) . w`.
@@ -1232,7 +1236,7 @@ impl CudaSsm {
             return crate::pq::matmul_act(g, act, (&st.x, 0), m, down.n, true, self.prec(g, m), &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block));
         }
         if let Repr::Nv4(w4) = &down.w {
-            return self.mm_nv4(st, w4, crate::nv4::Before::Swiglu(&st.comb), &st.x, m, true);
+            return self.mm_nv4(st, w4, crate::nv4::Before::Swiglu { x: &st.comb, half: false }, &st.x, m, true);
         }
         self.k("q35_swiglu_rows", &[(&st.comb, 0), (&st.comb, st.at.g)], &[self.ffn as u32, mu], [blocks(t, 256), 1, 1], [256, 1, 1])?;
         self.mm(st, (&st.comb, st.at.g), down, &st.x, m, true)
@@ -1728,11 +1732,22 @@ impl CudaSsm {
                     }
                 }
                 Mixer::Attn { wqkv, q_norm, k_norm, wo } => {
-                    self.norm_mm(st, &ly.attn_norm, wqkv, &st.comb, m)?;
+                    let kvdim = self.n_kv * self.hd;
+                    let parts = [(&st.comb, st.at.qfull), (&st.comb, st.at.kb), (&st.comb, st.at.vb)];
+                    let cut = match &wqkv.w {
+                        Repr::Nv4(w) if crate::nv4::cuts(m) => {
+                            let room = crate::nv4::Room { codes: &st.act.hi, scales: &st.act.meta };
+                            crate::nv4::matmul_cut(w, (&st.x, &ly.attn_norm, self.eps), &room, parts, [2 * qdim, kvdim, kvdim], m,
+                                &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))?;
+                            true
+                        }
+                        _ => { self.norm_mm(st, &ly.attn_norm, wqkv, &st.comb, m)?; false }
+                    };
                     self.read_ahead(wo, spec_wire::Gap::Attention, m)?;
                     if self.attn_step(st, (q_norm, k_norm, wo), (st.kc[l].as_ref().unwrap(), st.vc[l].as_ref().unwrap()), fixed_split, m, segs)? { break 'mixer; }
-                    let kvdim = self.n_kv * self.hd;
-                    let (qf, kin, vin) = if m == 1 {
+                    let (qf, kin, vin) = if cut {
+                        (parts[0], parts[1], parts[2])
+                    } else if m == 1 {
                         ((&st.comb, 0u64), (&st.comb, 4 * (2 * qdim) as u64), (&st.comb, 4 * (2 * qdim + kvdim) as u64))
                     } else {
                         let tot = m * wqkv.n;
@@ -1780,6 +1795,19 @@ impl CudaSsm {
                 crate::pq::matmul_act(down, &st.act_ffn, (&st.x, 0), m, ly.down.n, true, prec, &launch)?;
                 return Ok(());
             }
+        }
+        if let (Repr::Nv4(gu), Repr::Nv4(down), true) = (&ly.gate_up.w, &ly.down.w, crate::nv4::half_out(m)) {
+            // the gated rows are only read to be rounded to 4 bits
+            self.mm_nv4_to(st, gu, crate::nv4::Before::Norm { x: &st.x, w: &ly.post_norm, eps: self.eps }, &st.comb, m, false, true)?;
+            return self.mm_nv4(st, down, crate::nv4::Before::Swiglu { x: &st.comb, half: true }, &st.x, m, true);
+        }
+        if let (Repr::Nv4(gu), Repr::Nv4(down), true) = (&ly.gate_up.w, &ly.down.w, m > crate::nv4::FEW_ROWS && self.ffn % 256 == 0) {
+            // the gated rows are never written: the product leaves the 4-bit activations of the next
+            let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+            let [room, wide] = [&st.act, &st.act_ffn].map(|a| crate::nv4::Room { codes: &a.hi, scales: &a.meta });
+            crate::nv4::round_norm(gu, (&st.x, &ly.post_norm, self.eps), &room, m, &launch)?;
+            crate::nv4::matmul_glu(gu, down, &room, &wide, m, &launch)?;
+            return crate::nv4::matmul(down, crate::nv4::Before::Done, &wide, ((&st.x, 0), down.n), m, true, false, &launch);
         }
         self.norm_mm(st, &ly.post_norm, &ly.gate_up, &st.comb, m)?;
         self.swiglu_mm(st, &ly.down, m)

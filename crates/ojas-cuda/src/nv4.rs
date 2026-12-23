@@ -6,9 +6,12 @@
 //! The GGUF keeps the linear attention's value heads tiled (head `k + groups * rep`), the checkpoint
 //! grouped (`reps * k + rep`), so its rows, or `out_proj`'s columns, are put in the GGUF's order.
 use crate::qwen35::{blocks, f32_bytes, Launch};
+use crate::kernels::nv4::{ring_sums, RING_BLOCKS};
 use crate::{CuBuf, CudaGpu};
 use anyhow::{ensure, Context, Result};
 use ojas_formats::safetensors::SafeIndex;
+use std::cell::OnceCell;
+use std::sync::Arc;
 
 /// Rows up to which a matmul takes the form whose bits do not depend on the row count.
 pub const FEW_ROWS: usize = 16;
@@ -17,6 +20,9 @@ const LINES: usize = 64;
 /// Rows of W, and tokens, in a prefill tile.
 const TILE: usize = 128;
 
+/// Rows of W at most.
+const MAX_LINES: usize = 1 << 16;
+
 /// An `[n, k]` weight on the device.
 pub struct Nv4 {
     codes: CuBuf,
@@ -24,6 +30,8 @@ pub struct Nv4 {
     row_scale: CuBuf,
     /// The factor activations were trained to be multiplied by before their scales are rounded.
     input_scale: f32,
+    /// Room for sums that blocks leave for each other, one for all weights of a decoder, which are multiplied in turn.
+    sums: Arc<CuBuf>,
     pub n: usize,
     pub k: usize,
 }
@@ -35,6 +43,8 @@ pub struct Checkpoint {
     pub groups: usize,
     pub heads: usize,
     pub width: usize,
+    /// See [`Nv4`].
+    sums: OnceCell<Arc<CuBuf>>,
 }
 
 /// Lines of one weight in the kernels' order. `lines[i]` is the source row of line `i`, `pieces[j]`
@@ -70,13 +80,14 @@ impl Nv4 {
     /// E4M3, and weight = code x scale x `row_scale`.
     pub fn new(gpu: &CudaGpu, codes: &[u8], scales: &[u8], row_scale: &[f32], input_scale: f32, k: usize) -> Result<Nv4> {
         let order: Vec<usize> = (0..row_scale.len()).collect();
-        Nv4::relaid(gpu, codes, scales, row_scale.to_vec(), input_scale, k, &order, &[0])
+        Nv4::relaid(gpu, codes, scales, row_scale.to_vec(), input_scale, k, &order, &[0], sums(gpu)?)
     }
 
     /// Row `i` from row `order[i]`; its K in `pieces.len()` runs, the j-th from place `pieces[j]`.
     #[allow(clippy::too_many_arguments)]
-    fn relaid(gpu: &CudaGpu, codes: &[u8], scales: &[u8], mut row_scale: Vec<f32>, input_scale: f32, k: usize, order: &[usize], pieces: &[usize]) -> Result<Nv4> {
+    fn relaid(gpu: &CudaGpu, codes: &[u8], scales: &[u8], mut row_scale: Vec<f32>, input_scale: f32, k: usize, order: &[usize], pieces: &[usize], sums: Arc<CuBuf>) -> Result<Nv4> {
         let n = row_scale.len();
+        ensure!(n <= MAX_LINES, "{n} rows of weights");
         ensure!(k % 256 == 0, "NVFP4 weights are in runs of 256, K = {k}");
         ensure!(order.len() == n && codes.len() == n * k / 2 && scales.len() == n * k / 16, "{n} x {k}: {} codes, {} scales", 2 * codes.len(), scales.len());
         ensure!(scales.iter().all(|b| b & 0x80 == 0 && *b != 0x7f), "a weight scale is negative or not a number");
@@ -84,7 +95,7 @@ impl Nv4 {
         row_scale.resize(lines, 0.0);
         let (mut out, mut out_s) = (vec![0u8; lines * k / 2], vec![0u8; lines * k / 16]);
         relay(codes, scales, k, order, pieces, k / pieces.len(), &mut out, &mut out_s);
-        Ok(Nv4 { codes: gpu.upload_bytes(&out)?, scales: gpu.upload_bytes(&out_s)?, row_scale: gpu.upload_bytes(&f32_bytes(&row_scale))?, input_scale, n, k })
+        Ok(Nv4 { codes: gpu.upload_bytes(&out)?, scales: gpu.upload_bytes(&out_s)?, row_scale: gpu.upload_bytes(&f32_bytes(&row_scale))?, input_scale, sums, n, k })
     }
 
     pub(crate) fn buffers(&mut self) -> [&mut CuBuf; 3] { [&mut self.codes, &mut self.scales, &mut self.row_scale] }
@@ -93,7 +104,7 @@ impl Nv4 {
 impl Checkpoint {
     pub fn open(dir: &str, groups: usize, heads: usize, width: usize) -> Result<Checkpoint> {
         ensure!(groups > 0 && heads % groups == 0 && width % 16 == 0, "{heads} value heads of {width} in {groups} groups");
-        Ok(Checkpoint { index: SafeIndex::open(dir).with_context(|| format!("opening the NVFP4 checkpoint {dir}"))?, groups, heads, width })
+        Ok(Checkpoint { index: SafeIndex::open(dir).with_context(|| format!("opening the NVFP4 checkpoint {dir}"))?, groups, heads, width, sums: OnceCell::new() })
     }
 
     /// The checkpoint's name of a GGUF projection, without `weight_...`, and whether its rows or
@@ -170,11 +181,17 @@ impl Checkpoint {
             ensure!(k == self.heads * self.width, "{}: K = {k} is not the value heads", names[0]);
             (0..self.heads).map(|j| self.source_head(j)).collect()
         } else { vec![0] };
-        Nv4::relaid(gpu, &codes, &scales, row_scale, input.context("no parts")?, k, &order, &pieces).with_context(|| names.join("|")).map(Some)
+        if self.sums.get().is_none() { let _ = self.sums.set(sums(gpu)?); }
+        let room = self.sums.get().context("set above")?.clone();
+        Nv4::relaid(gpu, &codes, &scales, row_scale, input.context("no parts")?, k, &order, &pieces, room).with_context(|| names.join("|")).map(Some)
     }
 }
 
-/// Launch reads of about the first `bytes` of a weight, in the order the few-row matmul reads it, into the L2.
+/// The room for the ring's sums, its counts at zero.
+fn sums(gpu: &CudaGpu) -> Result<Arc<CuBuf>> { Ok(Arc::new(gpu.upload_bytes(&vec![0u8; ring_sums(MAX_LINES)])?)) }
+
+/// Launch reads of about the first `bytes` of a weight, in the order one row reads it, into the L2. The order of
+/// the ring, a piece or more at the start of each block, makes 5 to 16 rows 0.35 ms a step slower.
 pub fn fetch(w: &Nv4, bytes: usize, sink: &CuBuf, launch: &Launch) -> Result<()> {
     let rows = (bytes / (w.k * 9 / 16)).next_multiple_of(LINES).min(w.n.next_multiple_of(TILE));
     let mut bufs = vec![(&w.codes, 0u64), (&w.scales, 0)];
@@ -187,8 +204,8 @@ pub fn fetch(w: &Nv4, bytes: usize, sink: &CuBuf, launch: &Launch) -> Result<()>
 
 enum Heads { None, Columns, Rows { after_keys: bool, width: usize } }
 
-/// Warps that share K in the few-row form: about five steps of 256 each.
-fn few_warps(k: usize) -> u32 { match k / 256 { s if s > 40 => 17.min(s) as u32, s if s > 20 => 8, s => 4.min(s) as u32 } }
+/// Parts a few-row matmul sums K in: three to five steps of 256 each.
+fn parts(k: usize) -> usize { match k / 256 { s if s > 40 => 17.min(s), s if s > 20 => 8, s => 4.min(s) } }
 
 /// Where a matmul's activations are left for it: `codes` holds K / 2 bytes a row and `scales` K / 16, for
 /// rows rounded up to 128, or 2 K a row as f16 for up to [`FEW_ROWS`].
@@ -196,22 +213,26 @@ pub struct Room<'a> { pub codes: &'a CuBuf, pub scales: &'a CuBuf }
 
 /// The step before a matmul, which leaves the activations as the matmul reads them.
 pub enum Before<'a> {
-    /// Nothing: the f16 rows are in the room already.
+    /// Nothing: the room holds the activations already, f16 rows for a few of them and else codes.
     Done,
     /// The rows `x`.
     Plain((&'a CuBuf, u64)),
     /// `rmsnorm(x) * w`.
     Norm { x: &'a CuBuf, w: &'a CuBuf, eps: f32 },
-    /// `silu(gate) * up` of rows `[gate | up]`.
-    Swiglu(&'a CuBuf),
+    /// `silu(gate) * up` of rows `[gate | up]`, in f16 if `half` (see [`matmul`]).
+    Swiglu { x: &'a CuBuf, half: bool },
     /// `x * sigmoid(gate)`, `gate` being each head's second half in the rows `qf`, `stride` apart.
     Gate { x: (&'a CuBuf, u64), qf: (&'a CuBuf, u64), stride: usize, head: usize },
     /// `rmsnorm(x) * w * silu(z)` for each head of 128; the rows of `z` are `stride` apart.
     GatedNorm { x: (&'a CuBuf, u64), w: &'a CuBuf, z: (&'a CuBuf, u64), stride: usize, eps: f32 },
 }
 
-/// `out[m] = before[m, :] . W`.
-pub fn matmul(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), usize), m: usize, accum: bool, launch: &Launch) -> Result<()> {
+/// Whether the rows of a wide weight that only a rounded step reads are written in f16: for more than a few of them.
+pub fn half_out(m: usize) -> bool { m > FEW_ROWS && std::env::var("OJAS_NVFP4_OUT16").is_ok_and(|v| v == "1") }
+
+/// `out[m] = before[m, :] . W`, in f16 if `half`, which needs N > K, no `accum` and more than [`FEW_ROWS`] rows.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), usize), m: usize, accum: bool, half: bool, launch: &Launch) -> Result<()> {
     let (k, mu, gs, few) = (w.k as u32, m as u32, w.input_scale.to_bits(), m <= FEW_ROWS);
     let rows = m.next_multiple_of(TILE);
     ensure!(if few { m * w.k * 2 <= room.codes.len() } else { rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len() },
@@ -221,27 +242,81 @@ pub fn matmul(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), us
     let step = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid, block| {
         launch(&format!("nv4_{name}_{how}"), &[bufs, &[to, sc]].concat(), &[consts, &[gs]].concat(), grid, [block, 1, 1])
     };
+    ensure!(!half || (!few && !accum && w.n > w.k), "f16 rows of a [{}, {k}] weight, {m} of them", w.n);
     match before {
-        Before::Done => ensure!(few, "{m} rows are not kept as f16"),
+        Before::Done => {}
         Before::Plain(x) => step("plain", &[x], &[k, mu], each, 256)?,
         Before::Norm { x, w: g, eps } => {
             ensure!(w.k % 512 == 0 && w.k <= 16384, "a norm over {k} values");
             step("norm", &[(x, 0), (g, 0)], &[k, eps.to_bits()], [mu, 1, 1], k / 16)?
         }
-        Before::Swiglu(x) => step("swiglu", &[(x, 0)], &[k, mu], each, 256)?,
+        Before::Swiglu { x, half: false } => step("swiglu", &[(x, 0)], &[k, mu], each, 256)?,
+        Before::Swiglu { x, half: true } => {
+            ensure!(!few, "a few rows are in f32");
+            launch("nv4_swiglu_quant_h", &[(x, 0), to, sc], &[k, mu, gs], each, [256, 1, 1])?
+        }
         Before::Gate { x, qf, stride, head } => step("gate", &[x, qf], &[head as u32, k, mu, stride as u32], each, 256)?,
         Before::GatedNorm { x, w: g, z, stride, eps } => step("gated_norm", &[x, (g, 0), z], &[eps.to_bits(), k, stride as u32, mu], each, 256)?,
     }
     let weight = [(&w.codes, 0), (&w.scales, 0), (&w.row_scale, 0)];
     if few {
-        let (name, lines, warps) = match m {
-            0..=8 => ("nv4_few8", 16, few_warps(w.k)),
-            // four tiles a block need the registers of a block of few warps
-            _ if few_warps(w.k) <= 4 => ("nv4_few16_4", 64, few_warps(w.k)),
-            _ => ("nv4_few16", 32, few_warps(w.k)),
+        let s = parts(w.k);
+        let units = w.n.div_ceil(TILE) * s;
+        let per = units.div_ceil(RING_BLOCKS);
+        let (name, grid, block) = match m {
+            0..=4 => ("nv4_few8", blocks(w.n, 16), 32 * s as u32),
+            5..=8 => ("nv4_ring8", units.div_ceil(per) as u32, 288),
+            _ => ("nv4_ring16", units.div_ceil(per) as u32, 288),
         };
-        return launch(name, &[&weight[..], &[to, y]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32], [blocks(w.n, lines), 1, 1], [32 * warps, 1, 1]);
+        return launch(name, &[&weight[..], &[to, y, (&w.sums, 0)]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32, s as u32, per as u32],
+            [grid, 1, 1], [block, 1, 1]);
     }
-    launch("nv4_gemm", &[&weight[..], &[to, sc, y]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32, (1.0 / w.input_scale).to_bits()],
-        [blocks(w.n, TILE) * blocks(m, TILE), 1, 1], [512, 1, 1])
+    // tiles of 256 tokens read the weights half as often
+    let (name, tokens, threads) = match (half, m > 2 * TILE) {
+        (true, _) => ("nv4_gemm_wide_h", 2 * TILE, 32 * 17),
+        (_, true) => ("nv4_gemm_256", 2 * TILE, 384),
+        _ => ("nv4_gemm", TILE, 32 * 17),
+    };
+    let tiles = blocks(w.n, TILE) * blocks(m, tokens);
+    if threads == 384 { return gemm_256(w, room, [y, y, y], [w.n; 2], ldy, m, accum, launch); }
+    launch(name, &[&weight[..], &[to, sc, y]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32, (1.0 / w.input_scale).to_bits()],
+        [tiles.min(RING_BLOCKS as u32), 1, 1], [threads, 1, 1])
+}
+
+/// Many rows of W, from `cuts` on to the second and third of `y`.
+#[allow(clippy::too_many_arguments)]
+fn gemm_256(w: &Nv4, room: &Room, y: [(&CuBuf, u64); 3], cuts: [usize; 2], ldy: usize, m: usize, accum: bool, launch: &Launch) -> Result<()> {
+    let bufs = [(&w.codes, 0), (&w.scales, 0), (&w.row_scale, 0), (room.codes, 0), (room.scales, 0), y[0], y[1], y[2]];
+    launch("nv4_gemm_256", &bufs, &[w.k as u32, w.n as u32, m as u32, ldy as u32, accum as u32, (1.0 / w.input_scale).to_bits(), cuts[0] as u32, cuts[1] as u32],
+        [(blocks(w.n, TILE) * blocks(m, 2 * TILE)).min(RING_BLOCKS as u32), 1, 1], [384, 1, 1])
+}
+
+/// Whether [`matmul_cut`] takes `m` rows.
+pub fn cuts(m: usize) -> bool { m > 2 * TILE }
+
+/// `rmsnorm(x) * norm . W` in three parts of `widths`, each with its rows next to each other: the parts of a joined weight.
+pub fn matmul_cut(w: &Nv4, norm: (&CuBuf, &CuBuf, f32), room: &Room, y: [(&CuBuf, u64); 3], widths: [usize; 3], m: usize, launch: &Launch) -> Result<()> {
+    ensure!(cuts(m) && widths.iter().sum::<usize>() == w.n, "{m} rows in parts of {widths:?} of {}", w.n);
+    round_norm(w, norm, room, m, launch)?;
+    gemm_256(w, room, y, [widths[0], widths[0] + widths[1]], widths[0], m, false, launch)
+}
+
+/// The activations of `down` for more than [`FEW_ROWS`] rows, codes and scales in `to`: silu(gate) * up, where `x . W`
+/// is `[gate | up]` and `x` is in `room` as codes and scales. The bits of a [`matmul`] and [`Before::Swiglu`] after it.
+pub fn matmul_glu(w: &Nv4, down: &Nv4, room: &Room, to: &Room, m: usize, launch: &Launch) -> Result<()> {
+    let rows = m.next_multiple_of(TILE);
+    ensure!(m > FEW_ROWS && w.n == 2 * down.k && down.k % 256 == 0, "{m} gated rows of [{}, {}] for {}", w.n, w.k, down.k);
+    ensure!(rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len() && rows * down.k / 2 <= to.codes.len() && rows * down.k / 16 <= to.scales.len(),
+        "{m} rows of {} and {} activations do not fit their buffers", w.k, down.k);
+    let tiles = blocks(down.k, 64) * blocks(m, 2 * TILE);
+    launch("nv4_gemm_glu", &[(&w.codes, 0), (&w.scales, 0), (&w.row_scale, 0), (room.codes, 0), (room.scales, 0), (to.codes, 0), (to.scales, 0)],
+        &[w.k as u32, w.n as u32, m as u32, (1.0 / w.input_scale).to_bits(), down.input_scale.to_bits()], [tiles.min(RING_BLOCKS as u32), 1, 1], [384, 1, 1])
+}
+
+/// The rows of a [`Before`] alone, as `matmul` with `w` would leave them for more than [`FEW_ROWS`] rows.
+pub fn round_norm(w: &Nv4, (x, norm, eps): (&CuBuf, &CuBuf, f32), room: &Room, m: usize, launch: &Launch) -> Result<()> {
+    let rows = m.next_multiple_of(TILE);
+    ensure!(w.k % 512 == 0 && w.k <= 16384 && m > FEW_ROWS, "a norm over {k} values, {m} rows", k = w.k);
+    ensure!(rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len(), "{m} rows of {} activations do not fit their buffers", w.k);
+    launch("nv4_norm_quant", &[(x, 0), (norm, 0), (room.codes, 0), (room.scales, 0)], &[w.k as u32, eps.to_bits(), w.input_scale.to_bits()], [m as u32, 1, 1], [w.k as u32 / 16, 1, 1])
 }

@@ -184,7 +184,14 @@ fn part(body: &'static str, from: &str, to: &str) -> &'static str {
 
 /// Dynamic shared memory a block of `entry` needs beyond what its launch says.
 pub(crate) fn dynamic_shared(entry: &str) -> u32 {
-    if entry == "nv4_gemm" { nv4::GEMM_SHARED } else if entry.starts_with("pq_tall16_") { pq_wide::TALL_BYTES } else { 0 }
+    match entry {
+        "nv4_gemm" => nv4::GEMM_SHARED[0],
+        "nv4_gemm_wide" | "nv4_gemm_wide_h" | "nv4_gemm_256" | "nv4_gemm_glu" => nv4::GEMM_SHARED[1],
+        "nv4_ring8" => nv4::RING_SHARED[0],
+        "nv4_ring16" => nv4::RING_SHARED[1],
+        e if e.starts_with("pq_tall16_") => pq_wide::TALL_BYTES,
+        _ => 0,
+    }
 }
 
 pub fn family_source(family: &str) -> Option<&'static str> {
