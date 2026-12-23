@@ -481,6 +481,34 @@ mod tests {
         }
     }
 
+    /// The released transformer against the reference implementation in float32 on the same file: `OJAS_WAN` is
+    /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote.
+    #[test]
+    #[ignore = "needs a CUDA device, the released model and the dump of tools/wan/dump_step.py"]
+    fn released_wan_matches_reference() {
+        let (Ok(path), Ok(reference)) = (std::env::var("OJAS_WAN"), std::env::var("OJAS_WAN_REF")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let g = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = g.load_wan(&path).unwrap();
+        let r = SafeTensors::open(&reference).unwrap();
+        let caption = r.f32("caption").unwrap();
+        let mut wrong = Vec::new();
+        let cases = (0..).take_while(|i| r.shape(&format!("latent{i}")).is_ok()).count();
+        assert!(cases > 0, "no cases in {reference}");
+        for i in 0..cases {
+            let shape = r.shape(&format!("latent{i}")).unwrap().to_vec();
+            let (latent, sigmas, want) = (r.f32(&format!("latent{i}")).unwrap(), r.f32(&format!("sigmas{i}")).unwrap(), r.f32(&format!("out{i}")).unwrap());
+            let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
+            let err = rel_l2(&out, &want);
+            eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {err:.2e}");
+            // not `err >= 0.01`: NaN has to fail
+            if !(err < 0.01) {
+                wrong.push(format!("case {i}: {err}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
     /// Seconds a step of a real model: `OJAS_WAN` is the transformer, `OJAS_WAN_SIZE` the
     /// latent as `frames,height,width` (31,44,80 is 1280x704x121 for the 5B model).
     /// `OJAS_WAN=<file> cargo test -p ojas-cuda --release -- --ignored wan_step_time --nocapture`

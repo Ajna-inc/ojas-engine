@@ -39,6 +39,17 @@ pub struct WanConfig {
     pub freq_dim: usize,
 }
 
+/// Noise levels of `steps` flow steps, evenly spaced and then moved towards noise by
+/// `shift`: from 1 down to 0, `steps + 1` values.
+pub fn flow_sigmas(steps: usize, shift: f32) -> Vec<f32> {
+    (0..=steps)
+        .map(|i| {
+            let t = 1.0 - i as f32 / steps as f32;
+            shift * t / (1.0 + (shift - 1.0) * t)
+        })
+        .collect()
+}
+
 impl WanConfig {
     pub fn read(ix: &SafeIndex) -> Result<Self> {
         let dims = |name: &str, n: usize| -> Result<Vec<usize>> {
@@ -336,6 +347,14 @@ pub fn check(c: &WanConfig, latent: &[f32], frames: usize, height: usize, width:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_steps_run_from_noise_to_none_and_linger_at_noise() {
+        assert_eq!(flow_sigmas(4, 1.0), [1.0, 0.75, 0.5, 0.25, 0.0]);
+        let s = flow_sigmas(4, 5.0);
+        assert_eq!((s[0], s[4]), (1.0, 0.0));
+        assert!((s[2] - 2.5 / 3.0).abs() < 1e-6);
+    }
 
     #[test]
     fn fp8_values() {

@@ -591,6 +591,7 @@ dependencies = [
  "anyhow",
  "cudarc",
  "half",
+ "image",
  "libc",
  "libloading",
  "memmap2",

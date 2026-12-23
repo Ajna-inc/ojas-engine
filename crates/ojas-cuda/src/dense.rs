@@ -97,6 +97,8 @@ pub struct CudaDense {
     vcache: Vec<CuBuf>,
     ctl: RefCell<CuBuf>,
     graph: RefCell<Option<Recorded>>,
+    /// The last error from a `Model` method (the trait cannot return one); see [`CudaDense::take_error`].
+    last_error: RefCell<Option<String>>,
 }
 
 impl CudaDense {
@@ -112,7 +114,12 @@ impl CudaDense {
         ensure!(hd <= 512 && hd % 2 == 0, "head_dim {hd} unsupported by attention_short_g");
         ensure!(a.layers.iter().all(|l| l.n_head as usize == n_head && l.n_kv as usize == n_kv
                 && l.head_dim as usize == hd), "per-layer head shapes differ");
-        let context = context.clamp(2, MAX_SEQ);
+        ensure!(context >= 2, "context {context} is too small: need at least 2 positions");
+        let context = if context > MAX_SEQ {
+            eprintln!("CudaDense: requested context {context} exceeds the kernel limit of {MAX_SEQ}; \
+                       using {MAX_SEQ} (positions past it are refused with an error)");
+            MAX_SEQ
+        } else { context };
 
         let mut gpu = CudaGpu::new(0)?;
         for fam in ["ops", "gemv", "gemv_q8", "attn_core"] {
@@ -170,7 +177,7 @@ impl CudaDense {
             x: gpu.alloc(d), q: gpu.alloc(qdim), kvec: gpu.alloc(kvdim), vvec: gpu.alloc(kvdim),
             att: gpu.alloc(qdim), hb: gpu.alloc(ffn), logits: gpu.alloc(vocab),
             xq: gpu.alloc_bytes(qmax)?, d8: gpu.alloc(qmax / 32), d8sum: gpu.alloc(qmax / 32),
-            ctl: RefCell::new(ctl), graph: RefCell::new(None), gpu,
+            ctl: RefCell::new(ctl), graph: RefCell::new(None), last_error: RefCell::new(None), gpu,
         })
     }
 
@@ -267,29 +274,62 @@ impl CudaDense {
     }
 }
 
+impl CudaDense {
+    /// Feed `tokens` from `base_pos` without sampling; errors instead of panicking.
+    pub fn try_prefill(&self, tokens: &[u32], base_pos: usize) -> Result<()> {
+        for (i, &t) in tokens.iter().enumerate() {
+            self.run(t, base_pos + i)?;
+        }
+        self.gpu.sync()
+    }
+
+    /// One step; the argmax token.
+    pub fn try_forward_id(&self, token: u32, pos: usize) -> Result<u32> {
+        self.run(token, pos)?;
+        self.argmax()
+    }
+
+    /// One step; the full logits.
+    pub fn try_forward_logits(&self, token: u32, pos: usize) -> Result<Vec<f32>> {
+        self.run(token, pos)?;
+        let mut lg = vec![0f32; self.vocab];
+        self.gpu.read(&self.logits, &mut lg);
+        Ok(lg)
+    }
+
+    /// The error recorded by the last failing `Model` call (`Model` has no way to return one).
+    /// `forward_id` returns `u32::MAX` (outside any vocabulary) when it fails.
+    pub fn take_error(&self) -> Option<String> { self.last_error.borrow_mut().take() }
+
+    fn note<T>(&self, what: &str, r: Result<T>) -> Option<T> {
+        match r {
+            Ok(v) => Some(v),
+            Err(e) => {
+                let msg = format!("CudaDense {what}: {e:#}");
+                eprintln!("{msg}");
+                *self.last_error.borrow_mut() = Some(msg);
+                None
+            }
+        }
+    }
+}
+
 impl Model for CudaDense {
     fn context_capacity(&self) -> usize { self.context }
     fn n_layers(&self) -> usize { self.layers.len() }
     fn hidden_dim(&self) -> usize { self.d }
 
     fn prefill(&self, tokens: &[u32], base_pos: usize) {
-        for (i, &t) in tokens.iter().enumerate() {
-            self.run(t, base_pos + i).expect("CUDA dense prefill");
-        }
-        self.gpu.sync().expect("CUDA dense prefill sync");
+        self.note("prefill", self.try_prefill(tokens, base_pos));
     }
 
     fn reset_session(&self) {}
 
     fn forward_id(&self, token: u32, pos: usize) -> u32 {
-        self.run(token, pos).expect("CUDA dense decode");
-        self.argmax().expect("CUDA dense decode read")
+        self.note("decode", self.try_forward_id(token, pos)).unwrap_or(u32::MAX)
     }
 
     fn forward_logits(&self, token: u32, pos: usize) -> Option<Vec<f32>> {
-        self.run(token, pos).expect("CUDA dense decode");
-        let mut lg = vec![0f32; self.vocab];
-        self.gpu.read(&self.logits, &mut lg);
-        Some(lg)
+        self.note("decode", self.try_forward_logits(token, pos))
     }
 }

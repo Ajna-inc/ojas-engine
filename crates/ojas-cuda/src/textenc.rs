@@ -3,9 +3,11 @@
 //! reference, operation for operation.
 //!
 //! The weight file stays mapped and a layer goes to the device straight from the mapping,
-//! one at a time, so neither host memory nor device memory has to hold the encoder; int8
-//! matrices are repacked there into Q8_0 blocks for the shared GEMM. Layers that fit a
-//! byte budget can instead be kept on the device between prompts.
+//! one at a time, so neither host memory nor device memory has to hold the encoder. An int8
+//! matrix is multiplied as the file has it, its row scales applied in f32 to the sums: with
+//! scales and scaled weights rounded to f16 (Q8_0 blocks), UMT5's error on a long prompt
+//! passes 1e-2. Layers that fit a byte budget can instead be kept on the device between
+//! prompts.
 
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::textenc::weights::{Kind, Weights};
@@ -80,7 +82,7 @@ impl TextEncoder {
             let name = self.weights.linear(i, which);
             let values: usize = self.weights.st.shape(&format!("{name}.weight"))?.iter().product();
             total += match self.weights.kind(&name)? {
-                Kind::Int8 { .. } => values as u64 * 34 / 32,
+                Kind::Int8 { .. } => values as u64,
                 Kind::Float => values as u64 * 2,
             };
         }
@@ -101,10 +103,7 @@ impl LtxGpu<'_> {
                 ensure!(st.dtype(&scales)? == "F32" && st.shape(&scales)?.first() == Some(&n), "{scales}: not a float per row");
                 ensure!(!rotated || k % 256 == 0, "{weight}: a width of {k} cannot be rotated in runs of 256");
                 let scale = self.gpu.upload_bytes(e.mapped(&scales)?)?;
-                let total = n * k / 32;
-                let out = self.gpu.alloc_bytes(total * 34)?;
-                self.k("na_q8_blocks", &[(&raw, 0), (&scale, 0), (&out, 0)], &[(k / 32) as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
-                (Repr::Q80(out), rotated)
+                (Repr::S8 { w: raw, scale }, rotated)
             }
             Kind::Float => match st.dtype(&weight)? {
                 "F16" => (Repr::F16(raw), false),
@@ -158,15 +157,22 @@ impl LtxGpu<'_> {
     }
 
     fn te_mm(&self, x: &CuBuf, m: &Matrix, rows: usize) -> Result<CuBuf> {
-        let y = self.alloc(rows * m.lin.w.n)?;
-        if m.rotated {
-            let total = rows * m.lin.w.k;
-            let turned = self.alloc(total)?;
-            self.k("dit_hadamard256", &[(x, 0), (&turned, 0)], &[], [blocks(total, 256), 1, 1], [256, 1, 1])?;
-            self.mm(&turned, &m.lin, &y, rows)?;
-        } else {
+        let (n, k) = (m.lin.w.n, m.lin.w.k);
+        let y = self.alloc(rows * n)?;
+        let Repr::S8 { w, scale } = &m.lin.w.w else {
             self.mm(x, &m.lin, &y, rows)?;
-        }
+            return Ok(y);
+        };
+        // int8 weights by float inputs: `LtxGpu::mm` would make the inputs int8 too
+        let turned;
+        let x = if m.rotated {
+            turned = self.alloc(rows * k)?;
+            self.k("dit_hadamard256", &[(x, 0), (&turned, 0)], &[], [blocks(rows * k, 256), 1, 1], [256, 1, 1])?;
+            &turned
+        } else {
+            x
+        };
+        self.k("gemm_mm_q8", &[(x, 0), (w, 0), (&y, 0), (scale, 0)], &[k as u32, n as u32, 0, rows as u32], [blocks(n, 128), blocks(rows, 64), 1], [256, 1, 1])?;
         Ok(y)
     }
 
@@ -321,6 +327,56 @@ mod tests {
                         wrong.push(format!("{name} prompt {i} (held {held}): rel-L2 {err}"));
                     }
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The released UMT5 file against the reference implementation's output on it (`tools/wan/dump_umt5.py`):
+    /// `OJAS_TE_FILE` is the encoder file, `OJAS_TE_REF` the script's output directory.
+    #[test]
+    #[ignore = "needs a CUDA device, the released UMT5 file and the dump of tools/wan/dump_umt5.py"]
+    fn released_umt5_matches_reference() {
+        let (Ok(file), Ok(dir)) = (std::env::var("OJAS_TE_FILE"), std::env::var("OJAS_TE_REF")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let mut e = TextEncoder::open(&file).unwrap();
+        assert!(e.is_umt5());
+        // with OJAS_TE_HOLD_GB=8 the file is read once, not once a prompt
+        if let Some(gb) = std::env::var("OJAS_TE_HOLD_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
+            let held = ltx.hold_text_layers(&mut e, (gb * 1e9) as u64).unwrap();
+            eprintln!("{held} layers held");
+        }
+        let spiece = e.spiece().unwrap();
+        let tokenizer = Tokenizer::Umt5(&spiece);
+        // OJAS_TE_SUFFIX=.fp32 picks the dump whose weights were widened to f32, not f16
+        let suffix = std::env::var("OJAS_TE_SUFFIX").unwrap_or_default();
+        let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/wan{suffix}.json")).unwrap()).unwrap();
+        let outputs = SafeTensors::open(&format!("{dir}/wan{suffix}.out.safetensors")).unwrap();
+        let mut wrong = Vec::new();
+        for (i, case) in cases.as_array().unwrap().iter().enumerate() {
+            let want = outputs.f32(&format!("out{i}")).unwrap();
+            let p = prompt(Target::Wan, &tokenizer, case["prompt"].as_str().unwrap()).unwrap();
+            let ids: Vec<u32> = case["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
+            assert_eq!(&ids[..p.real], &p.ids[..], "prompt {i}: token ids");
+            let clock = std::time::Instant::now();
+            let (got, width) = ltx.encode_prompt(&e, Target::Wan, &p).unwrap();
+            let took = clock.elapsed();
+            // The reference implementation keeps the rows of the padding that exist; the target says how many
+            let rows = want.len() / width;
+            let err = rel_l2(&got[..want.len().min(got.len())], &want);
+            eprintln!("prompt {i}: {} tokens, {rows} rows ({} ours), rel-L2 {err:.2e}, {took:.2?}", p.ids.len(), got.len() / width);
+            if std::env::var_os("OJAS_TE_ROWS").is_some() {
+                // where the error sits: per row, and in the columns with the most of it
+                let total: f64 = got.iter().zip(&want).map(|(a, b)| f64::from(a - b).powi(2)).sum();
+                let mut by_row: Vec<(usize, f64)> = (0..rows).map(|r| (r, (0..width).map(|c| f64::from(got[r * width + c] - want[r * width + c]).powi(2)).sum::<f64>() / total)).collect();
+                let mut by_col: Vec<(usize, f64)> = (0..width).map(|c| (c, (0..rows).map(|r| f64::from(got[r * width + c] - want[r * width + c]).powi(2)).sum::<f64>() / total)).collect();
+                by_row.sort_by(|a, b| b.1.total_cmp(&a.1));
+                by_col.sort_by(|a, b| b.1.total_cmp(&a.1));
+                eprintln!("  share of the squared error, top rows {:?}, top columns {:?}", &by_row[..5], &by_col[..5]);
+            }
+            if got.len() < want.len() || !(err < 1e-2) {
+                wrong.push(format!("prompt {i}: {} values for {}, rel-L2 {err}", got.len(), want.len()));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
