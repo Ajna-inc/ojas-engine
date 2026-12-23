@@ -7,27 +7,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
-use ojas_diffusion::control::{self as control, ControlInfo, Family};
 use ojas_diffusion::convrot::Matrix;
 use ojas_diffusion::mmdit::Reference;
 use ojas_diffusion::placing::{self, Alias, Placed, Sites};
 use ojas_diffusion::update::Base;
 use ojas_diffusion::qwen_image::{Picture, Step};
-use ojas_diffusion::qwen_image_v1 as qv1;
 use ojas_diffusion::wan::WanConfig;
-use ojas_diffusion::{flux1, flux2, krea2, qwen_image, zimage as zhost};
+use ojas_diffusion::{flux2, krea2, qwen_image, zimage as zhost};
 use ojas_formats::gguf::Gguf;
 use ojas_formats::safetensors::SafeIndex;
 
 use crate::adapt::{self, Attached, Part, Small};
-use crate::control::{Control, QRun, ZRun};
-use crate::flux1::{Flux1, Flux1Text};
 use crate::flux2::{Flux2, Flux2Text};
 use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
 use crate::ltx::LtxGpu;
 use crate::qwen_image::QwenImage;
-use crate::qwen_image_v1::QwenImage1;
 use crate::wan::Wan;
 use crate::zimage::ZImage;
 use crate::CudaGpu;
@@ -114,26 +109,21 @@ fn blocks_in(time: Duration, each: Duration) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ZImage,
-    Flux1,
     Flux2,
     Krea2,
     QwenImage21,
-    /// The original Qwen-Image and its Edit variants.
-    QwenImage,
     Wan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [Kind::ZImage, Kind::Flux1, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Wan];
+    pub const ALL: [Kind; 5] = [Kind::ZImage, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::ZImage => "zimage",
-            Kind::Flux1 => "flux1",
             Kind::Flux2 => "flux2",
             Kind::Krea2 => "krea2",
             Kind::QwenImage21 => "qwen_image21",
-            Kind::QwenImage => "qwen_image",
             Kind::Wan => "wan",
         }
     }
@@ -149,8 +139,7 @@ impl Kind {
             Kind::Flux2 => placing::flux2_names(sites),
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
-            Kind::Flux1 => placing::flux1_names(sites),
-            Kind::QwenImage | Kind::Wan => vec![],
+            Kind::Wan => vec![],
         }
     }
 }
@@ -169,18 +158,10 @@ pub struct Info {
     pub patch: usize,
     /// Width of a caption row.
     pub context: usize,
-    /// Width of the pooled caption vector a step takes beside the caption (FLUX.1), else 0.
-    pub pooled: usize,
-    /// Takes a guidance scale (FLUX.1 dev).
-    pub guided: bool,
     /// Takes clips, and a noise level for every latent frame.
     pub video: bool,
     /// Takes reference pictures.
     pub references: bool,
-    /// Width of the model, and its blocks of the stack that control files are added to (Z-Image's
-    /// main layers, Qwen-Image's blocks); zero for a model that takes no control files.
-    pub dim: usize,
-    pub layers: usize,
     /// Bytes of the file, which is about what the weights take on the device.
     pub bytes: u64,
     /// The weights an adapter may change.
@@ -197,21 +178,13 @@ impl Info {
         let ix = SafeIndex::open_file(path)?;
         let prefix = ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("");
         let g = || Gguf::open_safetensors(path, prefix);
-        let (mut pooled, mut guided) = (0, false);
         let (channels, out_channels, patch, context) = match kind {
             Kind::ZImage => {
                 let (context, _) = ojas_diffusion::convrot::shape(&g()?, "cap_embedder.1")?;
                 (zhost::CHANNELS, zhost::CHANNELS, 2, context)
             }
-            Kind::Flux1 => {
-                let c = flux1::Config::read(&ix)?;
-                (pooled, guided) = (c.pooled, c.guidance);
-                (c.channels, c.channels, flux1::PATCH, c.context)
-            }
             Kind::Flux2 => {
                 let c = flux2::Config::from_weights(&g()?)?;
-                // FLUX.2 dev has a guidance embedding
-                guided = ix.contains(&format!("{prefix}guidance_in.in_layer.weight"));
                 (c.channels, c.channels, 1, c.context)
             }
             Kind::Krea2 => {
@@ -221,10 +194,6 @@ impl Info {
             Kind::QwenImage21 => {
                 let c = qwen_image::Config::read(&g()?)?;
                 (c.channels, c.channels, 1, c.text)
-            }
-            Kind::QwenImage => {
-                let c = qv1::Config::read(&qv1::Named { ix: &ix, prefix })?;
-                (c.channels, c.channels, qv1::PATCH, c.text)
             }
             Kind::Wan => {
                 ensure!(prefix.is_empty(), "a Wan file whose tensors are named {prefix}... (a whole checkpoint) is not supported: use the transformer's own file");
@@ -241,17 +210,8 @@ impl Info {
             }
         }
         let aliases = kind.names(&sites);
-        // the transformer's own tensors: a whole checkpoint also holds the text encoders and the autoencoder
-        let bytes = if prefix.is_empty() { std::fs::metadata(path)?.len() } else { ix.names().filter(|n| n.starts_with(prefix)).filter_map(|n| ix.get(n)).map(|t| t.nbytes() as u64).sum() };
-        let (dim, layers) = match kind {
-            Kind::ZImage => (ix.shape(&format!("{prefix}x_embedder.weight"))?[0], (0..).take_while(|i| ix.contains(&format!("{prefix}layers.{i}.attention.qkv.weight"))).count()),
-            Kind::QwenImage21 => {
-                let c = qwen_image::Config::read(&g()?)?;
-                (c.dim, c.layers)
-            }
-            _ => (0, 0),
-        };
-        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, pooled, guided, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21 | Kind::QwenImage), dim, layers, bytes, sites, aliases })
+        let bytes = std::fs::metadata(path)?.len();
+        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21), bytes, sites, aliases })
     }
 
     /// The weight `name` of the file as float32, and its bias. `open` keeps the file open.
@@ -261,19 +221,6 @@ impl Info {
             let bias = format!("{name}.bias");
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
-        }
-        if self.kind == Kind::QwenImage {
-            let ix = SafeIndex::open_file(&self.path)?;
-            let f = qv1::Named { ix: &ix, prefix: self.prefix };
-            let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
-            return Ok(Base { values: f.f32(&format!("{name}.weight"))?, bias });
-        }
-        if self.kind == Kind::Flux1 {
-            // fp8 weights are read with their scales; the file may be a whole checkpoint
-            let ix = SafeIndex::open_file(&self.path)?;
-            let bias = format!("{}{name}.bias", self.prefix);
-            let bias = ix.contains(&bias).then(|| ojas_diffusion::flux1::read(&ix, &bias)).transpose()?;
-            return Ok(Base { values: ojas_diffusion::flux1::read(&ix, &format!("{}{name}.weight", self.prefix))?, bias });
         }
         if open.is_none() {
             *open = Some(Gguf::open_safetensors(&self.path, self.prefix)?);
@@ -292,23 +239,10 @@ impl Info {
         ensure!(x.sigmas.len() == 1 || self.video && x.sigmas.len() == frames, "{name}: {} noise levels for {frames} latent frames", x.sigmas.len());
         ensure!(x.sigmas.iter().all(|s| (0.0..=1.0).contains(s)), "{name}: the noise levels {:?} are not all in 0..1", x.sigmas);
         ensure!(self.references || x.references.is_empty(), "{name} takes no reference pictures");
-        ensure!(x.pooled.len() == self.pooled, "{name}: a pooled vector of {} values, {} wanted", x.pooled.len(), self.pooled);
-        ensure!(self.guided || x.guidance.is_none(), "{name} has no guidance embedding: it takes no guidance scale");
-        ensure!(!self.guided || x.guidance.is_some_and(f32::is_finite), "{name} is guidance-distilled: it needs a guidance scale");
         for (i, r) in x.references.iter().map(|r| &r.picture).enumerate() {
             let len = [r.height, r.width].iter().try_fold(self.channels, |a, &b| a.checked_mul(b)).context("a reference of that size")?;
             ensure!(len > 0 && r.latent.len() == len, "{name}: reference {i} has {} values, not {}x{}x{}", r.latent.len(), self.channels, r.height, r.width);
             ensure!(r.height % self.patch == 0 && r.width % self.patch == 0, "{name}: the sides of reference {i}, {}x{}, are not multiples of {}", r.width, r.height, self.patch);
-        }
-        for (i, c) in x.controls.iter().enumerate() {
-            let family = match self.kind {
-                Kind::ZImage => Family::ZImage,
-                Kind::QwenImage21 => Family::QwenImage21,
-                _ => anyhow::bail!("{name} takes no control files"),
-            };
-            c.info.check_for(family, self.dim, self.layers)?;
-            ensure!(c.strength.is_finite(), "{name}: control {i} has a strength of {}", c.strength);
-            ensure!(c.strength == 0.0 || c.latent.len() == c.info.channels * height * width, "{name}: control {i} has {} values, not {}x{height}x{width}", c.latent.len(), c.info.channels);
         }
         let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
         ensure!(self.kind != Kind::QwenImage21 || slots.is_sorted() && slots.iter().all(|&s| s <= x.caption.len() / self.context), "{name}: the references do not follow each other in the caption");
@@ -333,26 +267,10 @@ pub struct StepIn<'a> {
     pub sigmas: &'a [f32],
     pub caption: &'a [f32],
     pub id: u64,
-    /// FLUX.1: the caption's pooled vector, and for dev the guidance scale. Empty and `None`
-    /// for the others.
-    pub pooled: &'a [f32],
-    pub guidance: Option<f32>,
     pub references: &'a [Beside<'a>],
-    /// Control files and the control pictures' latents (`[channels][height][width]`, the
-    /// target's height and width) of this step. One of strength zero is not run, and not loaded
-    /// if it was not; those the step does not list are given up.
-    pub controls: &'a [ControlIn<'a>],
     /// FLUX.2 and Krea-2: modulate the references as at noise level zero. Qwen-Image always
     /// does.
     pub clean: bool,
-}
-
-/// A control file and what it is given for one step.
-#[derive(Clone, Copy)]
-pub struct ControlIn<'a> {
-    pub info: &'a ControlInfo,
-    pub latent: &'a [f32],
-    pub strength: f32,
 }
 
 /// A reference picture and its place: FLUX.2 and Krea-2 put its tokens at `picture.at`,
@@ -365,11 +283,9 @@ pub struct Beside<'a> {
 
 enum Model {
     ZImage(ZImage),
-    Flux1(Flux1),
     Flux2(Flux2),
     Krea2(Krea2),
     QwenImage21(QwenImage),
-    QwenImage(QwenImage1),
     Wan(Wan),
 }
 
@@ -377,11 +293,9 @@ impl Model {
     fn parts(&mut self) -> Vec<Part<'_>> {
         match self {
             Model::ZImage(m) => m.parts(),
-            Model::Flux1(m) => m.parts(),
             Model::Flux2(m) => m.parts(),
             Model::Krea2(m) => m.parts(),
             Model::QwenImage21(m) => m.parts(),
-            Model::QwenImage(m) => m.parts(),
             Model::Wan(m) => m.parts(),
         }
     }
@@ -392,15 +306,13 @@ impl Model {
             Model::ZImage(m) => m.small(),
             Model::Krea2(m) => m.small(),
             Model::QwenImage21(m) => m.small(),
-            Model::QwenImage(m) => m.small(),
-            Model::Flux1(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
+            Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
 }
 
 /// What is made of a caption once for all steps.
 enum Ready {
-    Flux1(Flux1Text),
     Flux2(Flux2Text),
     Krea2(Krea2Text),
 }
@@ -412,28 +324,22 @@ pub struct Dit<'a> {
     info: Info,
     ready: Vec<(u64, Ready)>,
     attached: Attached,
-    /// The control files on the device, by their path and size.
-    controls: Vec<((String, u64), Control)>,
 }
 
 impl<'a> Dit<'a> {
     pub fn load(gpu: &'a mut CudaGpu, info: &Info, watch: Option<Arc<Watch>>) -> Result<Dit<'a>> {
-        crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
-        // the fp8 kernels are in the Wan family's
-        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::QwenImage) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if info.kind == Kind::Wan { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
             Kind::ZImage => Model::ZImage(g.load_zimage(&mut file()?)?),
-            Kind::Flux1 => Model::Flux1(g.load_flux1(&info.path)?),
             Kind::Flux2 => Model::Flux2(g.load_flux2(&mut file()?)?),
             Kind::Krea2 => Model::Krea2(g.load_krea2(&mut file()?)?),
             Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
-            Kind::QwenImage => Model::QwenImage(g.load_qwen_image_v1(&info.path)?),
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
-        Ok(Dit { gpu: g, model, info: info.clone(), ready: Vec::new(), attached: Attached::default(), controls: Vec::new() })
+        Ok(Dit { gpu: g, model, info: info.clone(), ready: Vec::new(), attached: Attached::default() })
     }
 
     /// The adapters beside the weights, each with its strength, in place of those before. After
@@ -474,66 +380,27 @@ impl<'a> Dit<'a> {
         self.gpu.gpu.keep_pool_memory()?;
         self.gpu.pace.set(None);
         let out = self.run(x);
-        self.gpu.profile.report(self.gpu.gpu, "step");
-        // experiment: keep the step's buffers on the device for the next step
-        if std::env::var("OJAS_DIT_KEEP_POOL").is_ok_and(|v| v == "1") {
-            self.gpu.gpu.sync()?;
-        } else {
-            self.gpu.gpu.release_pool_memory()?;
-        }
+        self.gpu.gpu.release_pool_memory()?;
         if let (Ok(_), Some(w)) = (&out, &self.gpu.watch) {
             w.done.store(w.total.load(Ordering::SeqCst), Ordering::SeqCst);
         }
         out
     }
 
-    /// The control files of the step on the device, those that the step does not list given up.
-    fn hold_controls(&mut self, x: &StepIn) -> Result<()> {
-        let key = |c: &ControlIn| (c.info.path.clone(), c.info.bytes);
-        self.controls.retain(|(k, _)| x.controls.iter().any(|c| key(c) == *k));
-        for c in x.controls.iter().filter(|c| c.strength != 0.0) {
-            if !self.controls.iter().any(|(k, _)| *k == key(c)) {
-                let loaded = self.gpu.load_control(c.info).with_context(|| format!("loading the control file {}", c.info.path))?;
-                self.controls.push((key(c), loaded));
-            }
-        }
-        Ok(())
-    }
-
     fn run(&mut self, x: &StepIn) -> Result<Vec<f32>> {
         let (h, w, sigma) = (x.height, x.width, x.sigmas[0]);
-        self.hold_controls(x)?;
         let at = self.prepare(x)?;
-        let loaded = |c: &ControlIn| self.controls.iter().find(|(k, _)| *k == (c.info.path.clone(), c.info.bytes)).map(|(_, m)| m);
         let beside: Vec<Reference> = x.references.iter().map(|r| r.picture).collect();
         let g = &self.gpu;
         match (&self.model, at.map(|i| &self.ready[i].1)) {
-            (Model::ZImage(m), _) => {
-                let tokens: Vec<Vec<f32>> = x.controls.iter().map(|c| if c.strength == 0.0 { vec![] } else { control::z_patchify(c.latent, c.info.channels, h, w) }).collect();
-                let runs: Vec<ZRun> = x.controls.iter().zip(&tokens).filter_map(|(c, t)| match loaded(c) {
-                    Some(Control::Z(model)) => Some(ZRun { model, tokens: t, strength: c.strength }),
-                    _ => None,
-                }).collect();
-                g.zimage_step_with(m, x.latent, h, w, sigma, x.caption, &runs)
-            }
-            (Model::Flux1(m), Some(Ready::Flux1(text))) => g.flux1_step(m, x.latent, h, w, sigma, x.guidance, x.pooled, text),
-            (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step_guided(m, x.latent, h, w, sigma, x.guidance, text, &beside, x.clean),
+            (Model::ZImage(m), _) => g.zimage_step(m, x.latent, h, w, sigma, x.caption),
+            (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step_beside(m, x.latent, h, w, sigma, text, &beside, x.clean),
             (Model::Krea2(m), Some(Ready::Krea2(text))) => g.krea2_step_beside(m, x.latent, h, w, sigma, text, &beside, x.clean),
             (Model::QwenImage21(m), _) => {
                 let target = Picture { latent: x.latent, height: h, width: w };
                 let references: Vec<Picture> = beside.iter().map(|r| Picture { latent: r.latent, height: r.height, width: r.width }).collect();
                 let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
-                let tokens: Vec<Vec<f32>> = x.controls.iter().map(|c| if c.strength == 0.0 { vec![] } else { qwen_image::tokens(c.latent, c.info.channels) }).collect();
-                let runs: Vec<QRun> = x.controls.iter().zip(&tokens).filter_map(|(c, t)| match loaded(c) {
-                    Some(Control::Qwen(model)) => Some(QRun { model, tokens: t, strength: c.strength }),
-                    _ => None,
-                }).collect();
-                g.qwen_image_step_with(m, &Step { target, sigma, context: x.caption, references: &references, slots: &slots }, &runs)
-            }
-            (Model::QwenImage(m), _) => {
-                let target = qv1::Picture { latent: x.latent, height: h, width: w, at: [0; 3] };
-                let references: Vec<qv1::Picture> = x.references.iter().map(|r| qv1::Picture { latent: r.picture.latent, height: r.picture.height, width: r.picture.width, at: r.picture.at.map(|v| v as i32) }).collect();
-                g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
+                g.qwen_image_step(m, &Step { target, sigma, context: x.caption, references: &references, slots: &slots })
             }
             (Model::Wan(m), _) => g.wan_step(m, x.latent, x.frames, h, w, x.sigmas, x.caption),
             _ => anyhow::bail!("a caption made for another model"),
@@ -547,7 +414,6 @@ impl<'a> Dit<'a> {
             return Ok(Some(i));
         }
         let made = match &self.model {
-            Model::Flux1(m) => Ready::Flux1(self.gpu.flux1_text(m, x.caption)?),
             Model::Flux2(m) => Ready::Flux2(self.gpu.flux2_text(m, x.caption)?),
             Model::Krea2(m) => Ready::Krea2(self.gpu.krea2_text(m, x.caption)?),
             _ => return Ok(None),
@@ -561,9 +427,9 @@ impl<'a> Dit<'a> {
 
     /// Give the device memory back.
     pub fn close(self) -> Result<()> {
-        let Dit { gpu, model, ready, controls, .. } = self;
+        let Dit { gpu, model, ready, .. } = self;
         gpu.sync()?;
-        drop((model, ready, controls));
+        drop((model, ready));
         gpu.gpu.release_pool_memory()
     }
 }

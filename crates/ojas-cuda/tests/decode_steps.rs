@@ -72,9 +72,6 @@ fn any_order_of_steps_gives_the_same_bits() { any_order(&model(), 8) }
 #[ignore = "requires an NVIDIA GPU"]
 fn wide_verifies_give_the_same_bits() {
     let mut m = model();
-    // a verify before that: nothing recorded for it may serve the ones after
-    m.prefill(&[1, 2, 3], 0);
-    m.verify_ids(&[4, 5, 6, 7], 3).unwrap();
     m.allow_wide_rows().unwrap();
     any_order(&m, 16)
 }

@@ -102,9 +102,9 @@ fn draft_kernels_match_plain_loops() {
     let pieces = n.div_ceil(2048);
     let (av, ai) = (t.f(&vec![0.0; rows * pieces * 16]), t.u(&vec![0; rows * pieces * 16]));
     let (bv, bi) = (t.f(&vec![0.0; 48]), t.u(&vec![0; 48]));
-    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0, n as u32, 0], [pieces as u32, 3, 1], 256);
+    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0], [pieces as u32, 3, 1], 256);
     let left = (pieces * 16) as u32;
-    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&bv, 0), (&bi, 0)], &[left, left, 16, 1, 0, 0], [1, 3, 1], 256);
+    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&bv, 0), (&bi, 0)], &[left, left, 16, 1], [1, 3, 1], 256);
     let mut cands = Vec::new();
     for r in 0..rows {
         let mut by: Vec<u32> = (0..n as u32).collect();
@@ -112,11 +112,6 @@ fn draft_kernels_match_plain_loops() {
         cands.push(by[..16].to_vec());
     }
     assert_eq!(t.ru(&bi, 48), cands.concat());
-    // columns that stand for tokens further on: the short head's last ones
-    let (fv, fi) = (t.f(&vec![0.0; 48]), t.u(&vec![0; 48]));
-    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0, 60000, 1000], [pieces as u32, 3, 1], 256);
-    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&fv, 0), (&fi, 0)], &[left, left, 16, 1, 0, 0], [1, 3, 1], 256);
-    assert_eq!(t.ru(&fi, 48), cands.concat().iter().map(|&c| if c < 60000 { c } else { c + 1000 }).collect::<Vec<_>>());
     let vals: Vec<f32> = cands.iter().enumerate().flat_map(|(r, c)| c.iter().map(|&i| l[r * n + i as usize]).collect::<Vec<_>>()).collect();
     assert_eq!(t.rf(&bv, 48), vals);
     let (z, prev, next) = (rnd(rows * 256, 12), half(&rnd(n * 256, 13)), half(&rnd(n * 256, 14)));
@@ -134,78 +129,6 @@ fn draft_kernels_match_plain_loops() {
     assert_eq!(t.ru(&ids, 4), path);
     near(&t.rf(&score, 48), &scores, 1e-4, "scores");
     near(&t.rf(&prob, 3), &probs, 1e-4, "confidences");
-}
-
-/// The launches of a draft block that do the work of several give what those give, up to the order
-/// of their sums.
-#[test]
-#[ignore = "needs a CUDA device"]
-fn joined_draft_kernels_match_the_single_ones() {
-    use ojas_cuda::pq::{matmul_act, matmul_parts, PqAct, PqFmt, PqGroup, PqPrec};
-    let mut gpu = CudaGpu::new(0).unwrap();
-    for f in ["dflash", "qwen35", "pq", "pq_few", "pq_wide", "ops"] { gpu.ensure_family(f).unwrap(); }
-    let t = T(gpu);
-    let (d, m, grp, eps) = (2560usize, 11usize, 16usize, 1e-6f32.to_bits());
-    let (du, mu) = (d as u32, m as u32);
-    // activations as numbers: q * s
-    let values = |a: &PqAct, n: usize| -> Vec<f32> {
-        let (hi, lo, meta) = (t.raw(&a.hi, n), t.raw(&a.lo, n), t.rf(&a.meta, n / 16));
-        (0..n).map(|i| { let b = i / 32; (256.0 * (hi[i] as i8) as f32 + (lo[i] as i8) as f32) * meta[b / 8 * 16 + b % 8] }).collect()
-    };
-    let quant = |x: &CuBuf, n: usize| { let a = PqAct::alloc(&t.0, n).unwrap(); t.k("pq_quant2", &[(x, 0), (&a.hi, 0), (&a.lo, 0), (&a.meta, 0)], &[n as u32], [n.div_ceil(8192) as u32, 1, 1], 256); a };
-    let sums = |b: &CuBuf, parts: usize, n: usize| -> Vec<f32> { let v = t.rf(b, parts * n); (0..n).map(|i| (0..parts).map(|z| v[z * n + i]).sum()).collect() };
-    let (x, y, e) = (rnd(m * d, 1), rnd(2 * m * d, 2), rnd(4 * m * 4 * d / grp, 3));
-    let (base, w) = (t.f(&rnd(4 * d, 4)), t.f(&rnd(d, 5)));
-    let (yb, eb) = (t.f(&y), t.f(&e));
-    let (y1, e1) = (t.f(&sums(&yb, 2, m * d)), t.f(&sums(&eb, 4, m * 4 * d / grp)));
-    // the taps, the norm, and its result quantised
-    let (xa, xb, ha, hb) = (t.f(&x), t.f(&x), t.f(&vec![0.0; m * d]), t.f(&vec![0.0; m * d]));
-    let conv = |x: &CuBuf, y: &CuBuf, side: u32| t.k("dflash_conv", &[(x, 0), (&e1, 0), (&base, 0), (y, 0)], &[du, grp as u32, mu, side, side], [(m * d).div_ceil(256) as u32, 1, 1], 256);
-    let got = PqAct::alloc(&t.0, m * d).unwrap();
-    let to = [(&got.hi, 0), (&got.lo, 0), (&got.meta, 0)];
-    conv(&y1, &xa, 1);
-    t.k("rmsnorm_m", &[(&xa, 0), (&w, 0), (&ha, 0)], &[du, eps], [mu, 1, 1], 256);
-    t.k("dflash_norm", &[(&xb, 0), (&yb, 0), (&eb, 0), (&base, 0), (&w, 0), (&hb, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 2, 4, eps, 1, mu], [mu, 1, 1], 320);
-    near(&t.rf(&xb, m * d), &t.rf(&xa, m * d), 1e-4, "x with the taps");
-    near(&t.rf(&hb, m * d), &t.rf(&ha, m * d), 1e-5, "the norm");
-    near(&values(&got, m * d), &values(&quant(&ha, m * d), m * d), 2e-4, "the norm, quantised");
-    // the taps before a product
-    let c = t.f(&vec![0.0; m * d]);
-    conv(&ha, &c, 0);
-    t.k("dflash_conv_quant", &[(&ha, 0), (&eb, 0), (&base, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 4, mu], [(m * d).div_ceil(1024) as u32, 1, 1], 256);
-    near(&values(&got, m * d), &values(&quant(&c, m * d), m * d), 1e-3, "the taps, quantised");
-    // heads: 16 | 4 | 4 of 128
-    let (src, qw, kw, ctl) = (t.f(&rnd(m * 3072, 6)), t.f(&rnd(128, 7)), t.f(&rnd(128, 8)), t.u(&[1000, 3]));
-    let z = || t.f(&vec![0.0; 20 * 2048]);
-    let (qa, ka, va, qb, kb, vb) = (z(), z(), z(), z(), z(), z());
-    let th = 1e7f32.to_bits();
-    for (w, col, heads, flags, c) in [(&qw, 0u32, 16u32, 1u32, &ka), (&kw, 2048, 4, 3, &ka), (&kw, 2560, 4, 2, &va)] {
-        t.k("dflash_heads", &[(&src, 0), (w, 0), (&ctl, 0), (&qa, 0), (c, 0)], &[mu, 3072, col, heads, 128, th, eps, flags], [(mu * heads).div_ceil(4), 1, 1], 128);
-    }
-    t.k("dflash_qkv", &[(&src, 0), (&qw, 0), (&kw, 0), (&ctl, 0), (&qb, 0), (&kb, 0), (&vb, 0)], &[mu, 3072, 16, 4, 128, th, eps], [(mu * 24).div_ceil(4), 1, 1], 128);
-    for (a, b) in [(&qa, &qb), (&ka, &kb), (&va, &vb)] { assert!(t.raw(a, 4 * 20 * 2048) == t.raw(b, 4 * 20 * 2048), "heads"); }
-    // splits of the keys, one of them empty
-    let po = t.f(&rnd(3 * m * 16 * 128, 9));
-    let pml = t.f(&(0..3 * m * 16).flat_map(|i| if i / (m * 16) == 2 { [-1e30, 0.0] } else { [(i % 7) as f32, 1.0 + (i % 3) as f32] }).collect::<Vec<_>>());
-    t.k("q35_attn_merge", &[(&po, 0), (&pml, 0), (&qa, 0)], &[128, 16, mu, 3], [mu * 16, 1, 1], 128);
-    t.k("dflash_merge_quant", &[(&po, 0), (&pml, 0), to[0], to[1], to[2]], &[16, mu, 3], [mu * 2, 1, 1], 256);
-    near(&values(&got, m * 2048), &values(&quant(&qa, m * 2048), m * 2048), 1e-4, "merged splits");
-    // a product in parts
-    for ty in [12u32, 13, 14, 23, 20, 8] {
-        let (k, n, per) = (2048usize, 203usize, if matches!(ty, 20 | 8) { 32 } else { 256 });
-        let g = [PqGroup::from_blocks(&t.0, PqFmt::of(ty).unwrap(), &[(ty, ojas_formats::synth::blocks(ty, n * k / per))], k, 0).unwrap()];
-        let a = quant(&t.f(&rnd(m * k, 10)), m * k);
-        a.wide.set(true);
-        let (one, many) = (t.f(&vec![0.0; m * n]), t.f(&vec![0.0; 4 * m * n]));
-        let run = |name: &str, b: &[(&CuBuf, u64)], c: &[u32], g: [u32; 3], bl: [u32; 3]| { t.k(name, b, c, g, bl[0]); Ok(()) };
-        matmul_act(&g, &a, (&one, 0), m, n, false, PqPrec::Int16, &run).unwrap();
-        let one = t.rf(&one, m * n);
-        let size = one.iter().map(|v| v.abs()).fold(0f32, f32::max);
-        for parts in [2, 4] {
-            matmul_parts(&g[0], &a, (&many, 0), m, parts, &run).unwrap();
-            near(&sums(&many, parts, m * n), &one, 1e-5 * size, &format!("type {ty} in {parts} parts"));
-        }
-    }
 }
 
 /// The layer outputs the draft model reads are kept for every row of a prompt, whichever way its

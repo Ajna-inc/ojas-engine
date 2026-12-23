@@ -219,12 +219,6 @@ extern "C" __global__ void dit_add_silu(const float* a, const float* b, float* o
     out[g] = v / (1.0f + expf(-v));
 }
 
-// x = tanh(x), in place
-extern "C" __global__ void dit_tanh(float* x, unsigned total) {
-    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
-    if (g < total) x[g] = tanhf(x[g]);
-}
-
 // x += sin(x * a[ch])^2 * ib[ch], channel-last
 extern "C" __global__ void dit_snake(float* x, const float* a, const float* ib,
     unsigned c, unsigned total) {
@@ -416,4 +410,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_tanh", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];

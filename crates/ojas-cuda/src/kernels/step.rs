@@ -18,11 +18,15 @@
 
 /// The parts of other families' sources used here.
 pub fn shared() -> String {
-    use super::part;
+    let part = |body: &'static str, from: &str, to: &str| {
+        let at = body.find(from).unwrap_or_else(|| panic!("no '{from}'"));
+        &body[at..at + body[at..].find(to).unwrap_or_else(|| panic!("no '{to}'"))]
+    };
     [
-        super::pq::quantisers(),
-        part(super::qwen35::BODY, "// cpu_ssm::mrope_sel", "// Gated-attention prologue").to_string(),
-        part(super::qwen35::BODY, "#define QA_BK 32", "template <int HD, class KVT>").to_string(),
+        part(super::pq::BODY, "// The two factors of block b", "// ---- activation quantisers"),
+        part(super::pq::BODY, "template <int P>\n__device__ __forceinline__ void pq_store_quad", "// rmsnorm_m; grid M"),
+        part(super::qwen35::BODY, "// cpu_ssm::mrope_sel", "// Gated-attention prologue"),
+        part(super::qwen35::BODY, "#define QA_BK 32", "template <int HD, class KVT>"),
     ].join("\n")
 }
 
@@ -67,7 +71,8 @@ __device__ __forceinline__ void gs_learn(float (&ls)[4][4], const float (&k)[4],
 // KEEP: the state is read as it was some rows ago, brought up to date by the kept rows
 // (seg[4] of them), and the new rows' updates are kept in their turn; it is written only when
 // there would be no room for them (seg[5]). The taps are in `cstate` at first (seg[6]), then kept.
-__device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src, float* state, float* cstate, const float* cw, const float* dt,
+template <bool KEEP>
+__device__ __forceinline__ void gdn_step_body(const float* src, float* state, float* cstate, const float* cw, const float* dt,
     const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt, float* kept,
     int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
     constexpr int S = 128, K = 4, taps = K - 1;
@@ -226,12 +231,12 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
 extern "C" __global__ void __launch_bounds__(1024) gdn_step(const float* src, float* state, float* cstate, const float* cw, const float* dt,
     const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt,
     int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
-    gdn_step_body(false, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, cnt, nullptr, Hk, Hv, conv_slot, ssm_slot, eps);
+    gdn_step_body<false>(src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, cnt, nullptr, Hk, Hv, conv_slot, ssm_slot, eps);
 }
 extern "C" __global__ void __launch_bounds__(1024) gdn_step_keep(const float* src, float* state, float* cstate, const float* cw, const float* dt,
     const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, float* kept,
     int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
-    gdn_step_body(true, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, nullptr, kept, Hk, Hv, conv_slot, ssm_slot, eps);
+    gdn_step_body<true>(src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, nullptr, kept, Hk, Hv, conv_slot, ssm_slot, eps);
 }
 // The state and the taps after the first seg[4] rows that `gdn_step_keep` kept, for a reader that
 // knows nothing of them. Only for taps that are no longer in `cstate`.
@@ -357,16 +362,14 @@ extern "C" __global__ void q35_rope_rows(const unsigned* mpos, float2* rot, unsi
 // `first` is the rows of the step before these. Splits past a block's last key do nothing.
 // A launch runs most of this once, so its time is the fetching of code as much as anything: short
 // code that loops beats unrolled code here.
-// `LONE`: the last of the M rows alone (`bx` = M - 1, a block of `group` warps), its partial results
-// and its count at the start of `po`, `pml` and `cnt`.
-__device__ __forceinline__ void q35_attn_step_body(const bool LONE, unsigned bx, const float* src, const float* qw, const float* kw, const float2* rot,
+extern "C" __global__ void __launch_bounds__(768) q35_attn_step_h(const float* src, const float* qw, const float* kw, const float2* rot,
     __half* kc, __half* vc, float* po, float* pml, const unsigned* ctl, unsigned* cnt, signed char* hi, signed char* lo, float2* meta,
     unsigned nh, unsigned nkv, unsigned M, unsigned chunk, unsigned first, float eps, float scale) {
     constexpr int HD = 256;
     __shared__ int last;
     const unsigned base = ctl[0] + first, total = ctl[1], group = nh / nkv, rpt = blockDim.x / (32u * group);
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, kvh = blockIdx.y, z = blockIdx.z;
-    const unsigned q0 = bx * rpt, rlast = min(q0 + rpt, M), kend = min(total, base + rlast);
+    const unsigned q0 = blockIdx.x * rpt, rlast = min(q0 + rpt, M), kend = min(total, base + rlast);
     if (chunk == 0u) chunk = q35_keys_per_split(total, gridDim.z);
     const unsigned active = (kend + chunk - 1u) / chunk;
     if (z >= active) return;
@@ -400,7 +403,7 @@ __device__ __forceinline__ void q35_attn_step_body(const bool LONE, unsigned bx,
     const unsigned r = q0 + warp / group, h = kvh * group + warp % group;
     const bool on = r < M;
     const float2* qp = (const float2*)(src + (unsigned long long)r * rs + h * 2u * HD) + lane;
-    const unsigned long long p0 = (LONE ? 0ull : (unsigned long long)r * nh) + h, step = LONE ? nh : (unsigned long long)M * nh;
+    const unsigned long long p0 = (unsigned long long)r * nh + h, step = (unsigned long long)M * nh;
     if (on) {
         float q[8], acc[8];
         #pragma unroll
@@ -489,7 +492,7 @@ __device__ __forceinline__ void q35_attn_step_body(const bool LONE, unsigned bx,
     __threadfence();
     __syncthreads();
     if (threadIdx.x == 0u) {
-        unsigned* mine = cnt + (LONE ? 0u : bx * nkv) + kvh;
+        unsigned* mine = cnt + blockIdx.x * nkv + kvh;
         last = atomicAdd(mine, 1u) == active - 1u;
         if (last) *mine = 0u;
     }
@@ -528,11 +531,6 @@ __device__ __forceinline__ void q35_attn_step_body(const bool LONE, unsigned bx,
         pq_store_two(num[2 * i] * per / (1.0f + expf(-g.x)), num[2 * i + 1] * per / (1.0f + expf(-g.y)),
                      ((long long)r * qdim + h * HD) / 32 + 2 * i + (lane >> 4), hi, lo, meta);
     }
-}
-extern "C" __global__ void __launch_bounds__(768) q35_attn_step_h(const float* src, const float* qw, const float* kw, const float2* rot,
-    __half* kc, __half* vc, float* po, float* pml, const unsigned* ctl, unsigned* cnt, signed char* hi, signed char* lo, float2* meta,
-    unsigned nh, unsigned nkv, unsigned M, unsigned chunk, unsigned first, float eps, float scale) {
-    q35_attn_step_body(false, blockIdx.x, src, qw, kw, rot, kc, vc, po, pml, ctl, cnt, hi, lo, meta, nh, nkv, M, chunk, first, eps, scale);
 }
 "#;
 

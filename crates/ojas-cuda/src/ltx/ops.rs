@@ -6,7 +6,7 @@ use super::video_vae::in_parallel;
 use anyhow::{ensure, Context, Result};
 use ojas_formats::safetensors::SafeTensors;
 
-use super::{Dense, GpuLin, LtxGpu};
+use super::{GpuLin, LtxGpu};
 use crate::qwen35::{blocks, Lin, Repr};
 use crate::CuBuf;
 
@@ -28,16 +28,6 @@ pub(crate) struct Conv {
     lin: GpuLin,
     kernel: [usize; 3],
     cin: usize,
-    exact: Option<Exact>,
-}
-
-/// A product in f32 (weights and sums), for convolutions whose f16 products cost accuracy.
-pub(crate) struct Exact {
-    d: Dense,
-    /// outputs wanted of the `d.n` (a multiple of four) computed
-    cout: usize,
-    /// taps of zeros the gather appends so that a row of the matrix is a multiple of four long
-    extra: usize,
 }
 
 impl Conv {
@@ -49,7 +39,6 @@ impl Conv {
 
 pub(crate) struct ConvTranspose {
     lin: GpuLin,
-    exact: Option<Exact>,
     stride: usize,
     kernel: usize,
     cin: usize,
@@ -83,46 +72,6 @@ impl LtxGpu<'_> {
 
     /// `[out, in, ((depth,) height,) width]` from a safetensors file.
     pub(crate) fn conv(&self, st: &SafeTensors, prefix: &str) -> Result<Conv> {
-        self.conv_with(st, prefix, false)
-    }
-
-    /// [`Self::conv`] with f32 weights and products.
-    pub(crate) fn conv_f32(&self, st: &SafeTensors, prefix: &str) -> Result<Conv> {
-        self.conv_with(st, prefix, true)
-    }
-
-    /// An f32 weight `[n, k]` with its bias; `n` is padded to a multiple of four with zero rows.
-    fn exact_of(&self, w: &[f32], n: usize, k: usize, bias: &[f32]) -> Result<Exact> {
-        ensure!(k % 4 == 0 && w.len() == n * k, "an f32 product of {n} x {k}");
-        let extra = 0;
-        let np = n.next_multiple_of(4);
-        let mut wp = w.to_vec();
-        wp.resize(np * k, 0.0);
-        let mut bp = bias.to_vec();
-        bp.resize(np, 0.0);
-        Ok(Exact { d: Dense { w: self.f32(&wp)?, bias: self.f32(&bp)?, n: np, k, lora: vec![] }, cout: n, extra })
-    }
-
-    /// `patches` (`m` rows) through the convolution's matrix: `m` rows of its outputs.
-    fn product(&self, patches: &crate::CuBuf, lin: &GpuLin, exact: &Option<Exact>, m: usize) -> Result<crate::CuBuf> {
-        match exact {
-            None => {
-                let y = self.alloc(m * lin.w.n)?;
-                self.mm(patches, lin, &y, m)?;
-                Ok(y)
-            }
-            Some(e) => {
-                let y = self.dense(patches, &e.d, m)?;
-                if e.d.n == e.cout {
-                    return Ok(y);
-                }
-                let off: Vec<i32> = (0..m).map(|i| (i * e.d.n) as i32).collect();
-                self.gather(&y, &off, e.cout, 1)
-            }
-        }
-    }
-
-    fn conv_with(&self, st: &SafeTensors, prefix: &str, exact: bool) -> Result<Conv> {
         let name = format!("{prefix}.weight");
         let s = st.shape(&name)?.to_vec();
         ensure!((3..=5).contains(&s.len()), "{name}: {} dimensions", s.len());
@@ -141,24 +90,7 @@ impl LtxGpu<'_> {
         });
         let bname = format!("{prefix}.bias");
         let bias = if st.shape(&bname).is_ok() { Some(st.f32(&bname).with_context(|| bname.clone())?) } else { None };
-        let zeros = vec![0.0; cout];
-        let exact = if exact {
-            // zero taps at the end make the row a multiple of four long
-            let extra = (0..4).find(|e| ((taps + e) * cin) % 4 == 0).unwrap_or(0);
-            let mut wide = Vec::with_capacity(cout * (taps + extra) * cin);
-            for row in w.chunks(taps * cin) {
-                wide.extend_from_slice(row);
-                wide.extend(std::iter::repeat(0.0).take(extra * cin));
-            }
-            let mut e = self.exact_of(&wide, cout, (taps + extra) * cin, bias.as_deref().unwrap_or(&zeros))?;
-            e.extra = extra;
-            Some(e)
-        } else {
-            None
-        };
-        // the f16 copy is not made when the product is f32
-        let lin = if exact.is_some() { self.lin_f16(&[0.0; 4], 1, 4, None)? } else { self.lin_f16(&w, cout, taps * cin, bias.as_deref())? };
-        Ok(Conv { lin, kernel, cin, exact })
+        Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, bias.as_deref())?, kernel, cin })
     }
 
     /// A 3-D convolution as it acts on a clip that repeats one frame: the frame slices summed.
@@ -179,20 +111,12 @@ impl LtxGpu<'_> {
             }
         }
         let bias = st.f32(&format!("{prefix}.bias"))?;
-        Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, Some(&bias))?, kernel: [1, s[3], s[4]], cin, exact: None })
+        Ok(Conv { lin: self.lin_f16(&w, cout, taps * cin, Some(&bias))?, kernel: [1, s[3], s[4]], cin })
     }
 
     /// A 1-D transposed convolution `[in, out, k]` with stride `s`, held as one matrix from
     /// `taps` input samples to the `s` output samples they share.
     pub(crate) fn conv_transpose(&self, st: &SafeTensors, prefix: &str, stride: usize) -> Result<ConvTranspose> {
-        self.conv_transpose_with(st, prefix, stride, false)
-    }
-
-    pub(crate) fn conv_transpose_f32(&self, st: &SafeTensors, prefix: &str, stride: usize) -> Result<ConvTranspose> {
-        self.conv_transpose_with(st, prefix, stride, true)
-    }
-
-    fn conv_transpose_with(&self, st: &SafeTensors, prefix: &str, stride: usize, exact: bool) -> Result<ConvTranspose> {
         let name = format!("{prefix}.weight");
         let d = st.shape(&name)?.to_vec();
         ensure!(d.len() == 3, "{name}: {} dimensions", d.len());
@@ -215,9 +139,7 @@ impl LtxGpu<'_> {
         }
         // the bias is per output channel, the matrix's rows hold `stride` of them
         let bias = st.f32(&format!("{prefix}.bias"))?.repeat(stride);
-        let exact = if exact { Some(self.exact_of(&w, stride * cout, taps * cin, &bias)?) } else { None };
-        let lin = if exact.is_some() { self.lin_f16(&[0.0; 4], 1, 4, None)? } else { self.lin_f16(&w, stride * cout, taps * cin, Some(&bias))? };
-        Ok(ConvTranspose { lin, exact, stride, kernel: k, cin, cout })
+        Ok(ConvTranspose { lin: self.lin_f16(&w, stride * cout, taps * cin, Some(&bias))?, stride, kernel: k, cin, cout })
     }
 
     /// `[len, c]` to `[(len - 1) s - 2 padding + k, out]`, padding `(k - s) / 2`.
@@ -238,7 +160,8 @@ impl LtxGpu<'_> {
             }
         }
         let patches = self.gather(&x.buf, &off, x.c, 1)?;
-        let wide = self.product(&patches, &c.lin, &c.exact, rows)?;
+        let wide = self.alloc(rows * c.lin.w.n)?;
+        self.mm(&patches, &c.lin, &wide, rows)?;
         // rows of `s` outputs are consecutive samples; drop `pad` of them at the front
         let keep: Vec<i32> = (0..out_len).map(|n| ((n + pad) * c.cout) as i32).collect();
         Ok(Tensor { buf: self.gather(&wide, &keep, c.cout, 1)?, shape: [1, 1, out_len], c: c.cout })
@@ -271,10 +194,9 @@ impl LtxGpu<'_> {
         let [f, h, w] = x.shape;
         let [kf, kh, kw] = c.kernel;
         let taps = kf * kh * kw;
-        let extra = c.exact.as_ref().map_or(0, |e| e.extra);
         let n = x.tokens();
         ensure!(n * x.c <= i32::MAX as usize, "tensor too large to index");
-        let mut off = Vec::with_capacity(n * (taps + extra));
+        let mut off = Vec::with_capacity(n * taps);
         for t in 0..f {
             for y in 0..h {
                 for x_ in 0..w {
@@ -289,37 +211,13 @@ impl LtxGpu<'_> {
                             }
                         }
                     }
-                    off.extend(std::iter::repeat(-1).take(extra));
                 }
             }
         }
         let patches = self.gather(&x.buf, &off, x.c, 1)?;
-        let y = self.product(&patches, &c.lin, &c.exact, n)?;
-        let cout = c.exact.as_ref().map_or(c.lin.w.n, |e| e.cout);
-        Ok(Tensor { buf: y, shape: x.shape, c: cout })
-    }
-
-    /// A 1-D convolution `[len, c]` with `stride` and zero padding `pad` on both sides.
-    pub(crate) fn conv1d_strided(&self, x: &Tensor, c: &Conv, stride: usize, pad: usize) -> Result<Tensor> {
-        ensure!(x.c == c.cin && x.shape[0] == 1 && x.shape[1] == 1, "convolution over {} channels, the tensor has {}", c.cin, x.c);
-        let (len, k) = (x.shape[2], c.kernel[2]);
-        ensure!(len + 2 * pad >= k, "a signal of {len} for a convolution {k} wide");
-        let out_len = (len + 2 * pad - k) / stride + 1;
-        let extra = c.exact.as_ref().map_or(0, |e| e.extra);
-        let mut off = Vec::with_capacity(out_len * (k + extra));
-        for j in 0..out_len {
-            for d in 0..k {
-                off.push(match (j * stride + d).checked_sub(pad).filter(|&q| q < len) {
-                    Some(q) => (q * x.c) as i32,
-                    None => -1,
-                });
-            }
-            off.extend(std::iter::repeat(-1).take(extra));
-        }
-        let patches = self.gather(&x.buf, &off, x.c, 1)?;
-        let y = self.product(&patches, &c.lin, &c.exact, out_len)?;
-        let cout = c.exact.as_ref().map_or(c.lin.w.n, |e| e.cout);
-        Ok(Tensor { buf: y, shape: [1, 1, out_len], c: cout })
+        let y = self.alloc(n * c.lin.w.n)?;
+        self.mm(&patches, &c.lin, &y, n)?;
+        Ok(Tensor { buf: y, shape: x.shape, c: c.lin.w.n })
     }
 
     pub(crate) fn group_norm(&self, x: &Tensor, n: &Norm, groups: usize) -> Result<()> {

@@ -178,36 +178,6 @@ pub(crate) fn matmul_half_source(shape: Option<(usize, usize, bool)>, exact: boo
     (format!("#define OJAS_TN_MATMUL 1\n{source}"), entry)
 }
 
-/// The kernel of [`matmul_half_act16`] for a shape and an activation.
-fn matmul_half_act16_source((n, k, bias): (usize, usize, bool), act: u32, exact: bool) -> (String, String) {
-    let v = [n, k, k, 1, k, n, k, 1, act as usize, usize::from(bias)].map(|c| c as u32);
-    let fixed: Vec<(&str, u32)> = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"].into_iter().zip(v).collect();
-    let (source, entry) = tile_source(ConvVariant::Tn { fused: false }, 128, !exact, &fixed);
-    (format!("#define OJAS_TN_MATMUL 1\n#define OJAS_TN_OUT16 1\n{source}"), entry)
-}
-
-/// [`matmul_half`] with the result as f16 after the activation `act` (the conv kernels' numbering:
-/// 14 is GELU with tanh), in a buffer of `m * n` halves: what a matrix that follows reads, without
-/// the f32 result and the pass that activates and narrows it. `n` is a multiple of 8.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_half_act16(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, act: u32) -> Result<()> {
-    ensure!(k % 32 == 0 && n % 8 == 0, "a {k} x {n} matrix is not a multiple of 32 by 8");
-    let exact = exact_sums();
-    type Made = std::collections::HashMap<((usize, usize, bool), u32, bool), crate::CuPipeline>;
-    let key = ((n, k, bias.is_some()), act, exact);
-    static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
-    let f = {
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        let made = made.get_or_insert_with(Default::default);
-        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry(key) {
-            let (source, entry) = matmul_half_act16_source(key.0, act, exact);
-            slot.insert(g.kept_pipeline(intern(source), &entry)?);
-        }
-        made[&key].clone()
-    };
-    launch_half(g, &f, x, w, y, bias, m, n, k)
-}
-
 /// The kernel for a shape. Where it is not at hand and cannot be compiled (`OJAS_NVRTC=0`, or no
 /// toolkit), the general one, which gives the same bytes.
 fn matmul_half_kernel(g: &CudaGpu, shape: (usize, usize, bool), exact: bool) -> Result<crate::CuPipeline> {
@@ -244,7 +214,7 @@ pub(crate) fn matmul_int8(g: &CudaGpu, x: &CuBuf, scale: &CuBuf, w: &CuBuf, wsca
 }
 
 /// `OJAS_GEMM_EXACT=1`: [`matmul_half`] keeps f32 sums, at about three quarters of the speed.
-pub(crate) fn exact_sums() -> bool {
+fn exact_sums() -> bool {
     std::env::var("OJAS_GEMM_EXACT").is_ok_and(|v| v == "1")
 }
 
@@ -253,24 +223,17 @@ pub(crate) fn exact_sums() -> bool {
 /// the tensor cores' half-sum rate. `k` is a multiple of 32, `n` of 4 (the kernel writes four outputs at a time).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_half(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
-    matmul_half_summed(g, x, w, y, bias, m, n, k, exact_sums())
-}
-
-/// [`matmul_half`], with f32 sums if `exact`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn matmul_half_summed(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, exact: bool) -> Result<()> {
     ensure!(k % 32 == 0, "a width of {k} is not a multiple of 32");
     ensure!(n % 4 == 0, "{n} outputs are not a multiple of 4");
-    type Made = std::collections::HashMap<((usize, usize, bool), bool), crate::CuPipeline>;
-    let key = ((n, k, bias.is_some()), exact);
+    type Made = std::collections::HashMap<(usize, usize, bool), crate::CuPipeline>;
     static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
     let f = {
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         let made = made.get_or_insert_with(Default::default);
-        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry(key) {
-            slot.insert(matmul_half_kernel(g, key.0, exact)?);
+        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry((n, k, bias.is_some())) {
+            slot.insert(matmul_half_kernel(g, (n, k, bias.is_some()), exact_sums())?);
         }
-        made[&key].clone()
+        made[&(n, k, bias.is_some())].clone()
     };
     launch_half(g, &f, x, w, y, bias, m, n, k)
 }

@@ -1197,18 +1197,7 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
         long long yo = (dense_out ? (long long)m * N : (long long)(m / opix) * oimg + yoff[m % opix]) + nc;
         union { uint4 u; __half h[8]; } in, out;
         in.u = *(const uint4*)(et + r * EP + ec * 8);
-#if defined(OJAS_TN_MATMUL) && defined(OJAS_TN_OUT16)
-        // a matrix multiply for a matrix that follows: f16, its bias added and its activation applied
-        // to the f32 sum here (N is a multiple of 8)
-        #pragma unroll
-        for (int j = 0; j < 8; j++) {
-            float v = __half2float(in.h[j]) + eb[j];
-            if (act != 0) v = cnn_act_slow(v, act);
-            out.h[j] = __float2half(v);
-        }
-        if (nc + 8 <= N) *(uint4*)(y + yo) = out.u;
-        continue;
-#elif defined(OJAS_TN_MATMUL)
+#ifdef OJAS_TN_MATMUL
         // a matrix multiply writes f32, its bias added here
         float* to = (float*)y + yo;
         #pragma unroll

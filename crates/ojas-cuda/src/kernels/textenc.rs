@@ -58,54 +58,6 @@ extern "C" __global__ void te_quick_gelu(float* x, unsigned total) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) x[i] = x[i] / (1.0f + expf(-1.702f * x[i]));
 }
-
-// Rotate the first `2 * pairs` entries of each of `heads` heads of a row, entry i with entry
-// i + pairs, by the row's own angles: cs is [rows][2 * pairs] (the cosines, then the sines).
-extern "C" __global__ void mm_rope_part(float* x, const float* cs, unsigned heads, unsigned hd,
-    unsigned pairs, unsigned total) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= total) return;
-    const unsigned p = i % pairs, head = (i / pairs) % heads, row = i / (pairs * heads);
-    const float c = cs[(unsigned long long)row * 2 * pairs + p], s = cs[(unsigned long long)row * 2 * pairs + pairs + p];
-    float* h = x + ((unsigned long long)row * heads + head) * hd;
-    const float a = h[p], b = h[p + pairs];
-    h[p] = c * a - s * b;
-    h[p + pairs] = c * b + s * a;
-}
-
-// x += scale * y, a scale for each of the `d` columns.
-extern "C" __global__ void mm_addcmul(float* x, const float* y, const float* scale, unsigned d, unsigned total) {
-    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < total) x[i] += scale[i % d] * y[i];
-}
-
-// LayerNorm with weight and bias, one block a row (eps as given).
-extern "C" __global__ void __launch_bounds__(256) mm_layernorm(const float* x, const float* w,
-    const float* b, float* out, unsigned d, float eps) {
-    __shared__ float part[8];
-    const float* r = x + (unsigned long long)blockIdx.x * d;
-    float* o = out + (unsigned long long)blockIdx.x * d;
-    float sum = 0.0f;
-    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) sum += r[i];
-    #pragma unroll
-    for (int k = 16; k > 0; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sum;
-    __syncthreads();
-    sum = 0.0f;
-    for (unsigned k = 0; k < (blockDim.x >> 5); k++) sum += part[k];
-    const float mean = sum / d;
-    __syncthreads();
-    float sq = 0.0f;
-    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) { float t = r[i] - mean; sq += t * t; }
-    #pragma unroll
-    for (int k = 16; k > 0; k >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, k);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
-    __syncthreads();
-    sq = 0.0f;
-    for (unsigned k = 0; k < (blockDim.x >> 5); k++) sq += part[k];
-    const float inv = rsqrtf(sq / d + eps);
-    for (unsigned i = threadIdx.x; i < d; i += blockDim.x) o[i] = (r[i] - mean) * inv * w[i] + b[i];
-}
 "#;
 
-pub const NAMES: &[&str] = &["te_attention", "te_scale", "te_quick_gelu", "mm_rope_part", "mm_addcmul", "mm_layernorm"];
+pub const NAMES: &[&str] = &["te_attention", "te_scale", "te_quick_gelu"];

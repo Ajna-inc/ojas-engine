@@ -3,7 +3,7 @@
 //! accuracy against f64 is in `pq_kernels.rs`.
 //! GPU-only: `cargo test --release -p ojas-cuda --test pq_few -- --ignored --nocapture --test-threads=1`
 use ojas_core::{Device, KernelRuntime};
-use ojas_cuda::pq::{matmul, matmul_act, FEW, FEW_AHEAD, FEW_WIDE, WIDE16, WIDE16L, TALL16, Form, PqAct, PqFmt, PqGroup, PqPrec};
+use ojas_cuda::pq::{matmul, matmul_act, FEW, FEW_WIDE, WIDE16, WIDE16L, Form, PqAct, PqFmt, PqGroup, PqPrec};
 use ojas_cuda::{CuBuf, CudaGpu};
 use ojas_formats::synth;
 
@@ -28,7 +28,7 @@ fn gpu() -> CudaGpu {
 /// The forms a weight of this type has alone.
 fn forms(ty: u32) -> Vec<Form> {
     let sixteen_chains = matches!(PqFmt::of(ty).unwrap(), PqFmt::Q5K | PqFmt::Q6K | PqFmt::Q80);
-    if sixteen_chains { vec![FEW, FEW_WIDE, WIDE16, WIDE16L] } else { vec![FEW, FEW_AHEAD, WIDE16, WIDE16L, TALL16] }
+    if sixteen_chains { vec![FEW, FEW_WIDE, WIDE16, WIDE16L] } else { vec![FEW, WIDE16, WIDE16L] }
 }
 
 fn go(g: &CudaGpu, grp: &[PqGroup], x: &CuBuf, act: &PqAct, y: &CuBuf, m: usize, ldy: usize, accum: bool) {
@@ -61,7 +61,7 @@ fn a_row_has_the_same_bits_alone_and_in_a_batch() {
                 assert!(alone[0].iter().any(|v| *v != 0.25f32.to_bits() && *v != 0), "type {ty}: nothing written");
                 for form in std::iter::once(None).chain(forms(ty).into_iter().map(Some)) {
                     act.force.set(form);
-                    let most = if form.is_some_and(|f| f == FEW || f == FEW_WIDE || f == FEW_AHEAD) { 8 } else { 16 };
+                    let most = if form.is_some_and(|f| f == FEW || f == FEW_WIDE) { 8 } else { 16 };
                     for m in 2..=most { assert!(run(0..m)[..] == alone[..m], "type {ty} N={n} K={k} M={m} accum={accum} {form:?}"); }
                 }
                 act.force.set(None);

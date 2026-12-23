@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use ojas_core::KernelRuntime;
 use ojas_diffusion::ltx::block::BlockIn;
 use ojas_diffusion::ltx::model::{self, StepIn};
 use ojas_diffusion::ltx::rope::RopeTable;
@@ -22,7 +23,7 @@ use crate::{CuBuf, CudaGpu};
 #[cfg(test)]
 mod bench;
 mod enhance;
-pub(crate) mod ops;
+mod ops;
 mod upscaler;
 pub use upscaler::Upscaler;
 mod video_vae;
@@ -32,7 +33,7 @@ mod text;
 mod video_enc;
 pub use video_enc::VideoEncoder;
 mod audio_vae;
-pub use audio_vae::{AudioDecoder, MinimaxAudioDecoder, MinimaxAudioEncoder, SAMPLE_RATE};
+pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
 mod pipeline;
 pub use pipeline::{Picture, Clip, Generated};
 mod session;
@@ -118,11 +119,9 @@ struct Rotary {
 /// The CUDA side of the block: the device and the launch helpers.
 pub struct LtxGpu<'a> {
     pub(crate) gpu: &'a CudaGpu,
-    pub(crate) profile: crate::KernelProfile,
+    profile: crate::KernelProfile,
     pub(crate) watch: Option<Arc<crate::dit::Watch>>,
     pub(crate) pace: Cell<Option<crate::dit::Pace>>,
-    /// `(used when measuring began, most used since)` bytes of the card, when a run is being measured
-    pub(crate) vram: Cell<Option<(usize, usize)>>,
 }
 
 fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize) -> Vec<f32> {
@@ -170,15 +169,17 @@ pub(crate) struct Dense {
 
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
-        gpu.ensure_families(&Self::FAMILIES)?;
+        for fam in Self::FAMILIES {
+            gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
+        }
         Ok(Self::shared(gpu))
     }
 
-    pub const FAMILIES: [&'static str; 11] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"];
+    pub(crate) const FAMILIES: [&'static str; 11] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"];
 
     /// Over a device others use too, whose [`Self::FAMILIES`] are compiled.
     pub(crate) fn shared(gpu: &'a CudaGpu) -> Self {
-        LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None), vram: Cell::new(None) }
+        LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None) }
     }
 
     pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
@@ -187,11 +188,6 @@ impl<'a> LtxGpu<'a> {
 
     pub(crate) fn f32(&self, v: &[f32]) -> Result<CuBuf> {
         self.gpu.upload_bytes(&f32_bytes(v))
-    }
-
-    /// `len` zeros.
-    pub(crate) fn zeros(&self, len: usize) -> Result<CuBuf> {
-        self.gpu.alloc_bytes(len * 4)
     }
 
     pub(crate) fn alloc(&self, len: usize) -> Result<CuBuf> {
@@ -307,7 +303,7 @@ impl<'a> LtxGpu<'a> {
             Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q6K(w) => self.k("gemm_mm_q6k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             // the shared dispatch launches over `x` from its start: move the first buffer along
-            _ => gemm_rows(&l.w, (x, 0), y, m, 0, "", &|name, bufs, consts, grid, block| {
+            _ => gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| {
                 let mut bufs = bufs.to_vec();
                 bufs[0].1 += at;
                 self.k(name, &bufs, consts, grid, block)

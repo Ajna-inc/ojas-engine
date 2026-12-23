@@ -131,13 +131,6 @@ pub(crate) struct Attached {
     fixed: bool,
 }
 
-impl Attached {
-    /// Other strengths need the adapters attached anew.
-    pub(crate) fn fixed(&self) -> bool {
-        self.fixed
-    }
-}
-
 /// A [`Small`] weight as the file has it, and what is mixed into it.
 struct Mixed {
     name: String,
@@ -241,18 +234,11 @@ pub(crate) fn attach_small(g: &LtxGpu, small: Vec<Small>, adapters: &[(Vec<Place
 /// Put adapters, each with its strength, beside the matrices of `parts`, after
 /// [`attach_small`]. After an error some may be attached: [`clear`] before the next product.
 pub(crate) fn attach(g: &LtxGpu, parts: Vec<Part>, adapters: &[(Vec<Placed>, f32)], held: &mut Attached, base: &mut dyn FnMut(&str) -> Result<Base>) -> Result<()> {
-    for name in wanted(adapters) {
-        ensure!(parts.iter().any(|p| p.name == name) || held.mixed.iter().any(|m| m.name == name), "{name} cannot take an adapter");
-    }
-    attach_some(g, parts, adapters, held, base)
-}
-
-/// [`attach`] for some of a model's matrices (a block of a model whose blocks come and go):
-/// adapters on weights that are not among `parts` are left for the other parts, so the caller
-/// has seen to it that every weight an adapter changes is a part of one of them.
-pub(crate) fn attach_some(g: &LtxGpu, parts: Vec<Part>, adapters: &[(Vec<Placed>, f32)], held: &mut Attached, base: &mut dyn FnMut(&str) -> Result<Base>) -> Result<()> {
     let wanted = wanted(adapters);
     let strengths: Vec<f32> = adapters.iter().map(|a| a.1).collect();
+    for name in &wanted {
+        ensure!(parts.iter().any(|p| p.name == *name) || held.mixed.iter().any(|m| m.name == *name), "{name} cannot take an adapter");
+    }
     // the parts of one weight share its layers
     let mut by_name: BTreeMap<String, Vec<Part>> = BTreeMap::new();
     for p in parts.into_iter().filter(|p| wanted.contains(p.name.as_str())) {
