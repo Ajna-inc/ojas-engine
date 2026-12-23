@@ -31,7 +31,7 @@ edition = "2021"
 license = "MIT"
 rust-version = "1.98"
 description = "All-Rust inference engine: GGUF language models and ONNX vision models on Metal, CPU, CUDA and Vulkan."
-repository = "https://github.com/Ajna-inc/ojas-engine-internal"
+repository = "https://github.com/Ajna-inc/ojas-engine"
 
 [workspace.dependencies]
 # --- async runtime ------------------------------------------------------------

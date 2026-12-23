@@ -9,6 +9,7 @@ use ojas_diffusion::zimage::{self as host, padded, TOKEN};
 use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
+use crate::adapt::Part;
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
 use crate::CuBuf;
@@ -54,6 +55,28 @@ pub struct ZImage {
     final_linear: Dense,
 }
 
+impl ZImage {
+    /// The matrices held on the device by their weight's name in the file; the noise level's
+    /// are applied on the host and are not among them.
+    pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
+        let mut out: Vec<Part> = Vec::new();
+        out.push(Part::new("cap_embedder.1", &mut self.caption));
+        out.push(Part::new("x_embedder", &mut self.picture));
+        for (stack, blocks) in [("context_refiner", &mut self.context_refiner), ("noise_refiner", &mut self.noise_refiner), ("layers", &mut self.layers)] {
+            for (i, b) in blocks.iter_mut().enumerate() {
+                let p = format!("{stack}.{i}");
+                let always = [("attention.qkv", &mut b.qkv), ("attention.out", &mut b.out), ("feed_forward.w1", &mut b.w1), ("feed_forward.w2", &mut b.w2), ("feed_forward.w3", &mut b.w3)];
+                out.extend(always.into_iter().map(|(name, l)| Part::new(format!("{p}.{name}"), l)));
+                if let Some(l) = &mut b.modulation {
+                    out.push(Part::new(format!("{p}.adaLN_modulation.0"), l));
+                }
+            }
+        }
+        out.push(Part::new("final_layer.linear", &mut self.final_linear));
+        out
+    }
+}
+
 /// The four modulations of one block, for every row.
 struct Modulation {
     scale_attention: Vec<f32>,
@@ -91,7 +114,7 @@ impl<'a> LtxGpu<'a> {
         let l = HostLin::load(g, prefix)?;
         ensure!(l.k % 4 == 0 && l.n % 4 == 0, "{prefix} is {}x{}", l.n, l.k);
         let bias = l.bias.unwrap_or_else(|| vec![0.0; l.n]);
-        Ok(Dense { w: self.f32(&l.w)?, bias: self.f32(&bias)?, n: l.n, k: l.k })
+        Ok(Dense { w: self.f32(&l.w)?, bias: self.f32(&bias)?, n: l.n, k: l.k, lora: vec![] })
     }
 
     /// Everything the model needs, from its safetensors file opened with no prefix stripped.
@@ -249,7 +272,8 @@ impl<'a> LtxGpu<'a> {
         joined.extend(self.download(&picture, picture_rows * DIM)?);
         let x = self.f32(&joined)?;
         let all_pe = self.z_rope(&[text_at, picture_at].concat())?;
-        for b in &z.layers {
+        for (i, b) in z.layers.iter().enumerate() {
+            self.tick(i, z.layers.len())?;
             self.z_forward(b, &x, rows, &all_pe, &t)?;
         }
 

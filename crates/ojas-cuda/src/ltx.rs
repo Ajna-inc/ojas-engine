@@ -16,6 +16,7 @@ use ojas_diffusion::ltx::LtxConfig;
 use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
+use crate::adapt::Beside;
 use crate::qwen35::{blocks, f32_bytes, gemm_rows, Lin, Repr};
 use crate::{CuBuf, CudaGpu};
 
@@ -47,6 +48,8 @@ pub(crate) const ACT_GELU_TANH: u32 = 1;
 pub(crate) struct GpuLin {
     pub(crate) w: Lin,
     pub(crate) bias: Option<CuBuf>,
+    /// Adapters whose products are added to this one's.
+    pub(crate) lora: Vec<Beside>,
 }
 
 struct Attn {
@@ -107,6 +110,7 @@ struct Rotary {
 pub struct LtxGpu<'a> {
     pub(crate) gpu: &'a CudaGpu,
     profile: crate::KernelProfile,
+    pub(crate) watch: Option<Arc<crate::dit::Watch>>,
 }
 
 fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize) -> Vec<f32> {
@@ -148,6 +152,8 @@ pub(crate) struct Dense {
     pub(crate) bias: CuBuf,
     pub(crate) n: usize,
     pub(crate) k: usize,
+    /// Adapters whose products are added to this one's.
+    pub(crate) lora: Vec<Beside>,
 }
 
 impl<'a> LtxGpu<'a> {
@@ -155,7 +161,7 @@ impl<'a> LtxGpu<'a> {
         for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
-        Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env() })
+        Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None })
     }
 
     pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
@@ -177,7 +183,7 @@ impl<'a> LtxGpu<'a> {
         ensure!(w.k as u64 == dims[0] && w.n as u64 == dims[1], "{name}: loaded {}x{}", w.n, w.k);
         let bname = format!("{prefix}.bias");
         let bias = if g.tensors.contains_key(&bname) { Some(self.f32(&g.read_f32(&bname)?)?) } else { None };
-        Ok(GpuLin { w, bias })
+        Ok(GpuLin { w, bias, lora: vec![] })
     }
 
     /// `y[m, n] = x[m, k] · Wᵀ + bias`
@@ -217,12 +223,14 @@ impl<'a> LtxGpu<'a> {
                         int8 = Some(self.rows_int8((x, 0), m, k)?);
                     }
                     self.mm_int8(int8.as_ref().expect("just made"), l, y, m)?;
+                    self.lora_add(&l.lora, (x, 0), y, m)?;
                 }
                 Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_) if through_half(m, k) => {
                     if half.is_none() {
                         half = Some(self.rows_half((x, 0), m, k)?);
                     }
                     self.mm_half(half.as_ref().expect("just made"), &l.w, l.bias.as_ref(), y, m)?;
+                    self.lora_add(&l.lora, (x, 0), y, m)?;
                 }
                 _ => self.mm(x, l, y, m)?,
             }
@@ -254,7 +262,12 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
-    pub(crate) fn mm_at(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+    pub(crate) fn mm_at(&self, x: (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
+        self.mm_base(x, l, y, m)?;
+        self.lora_add(&l.lora, x, y, m)
+    }
+
+    fn mm_base(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         ensure!(!matches!(l.w.w, Repr::Multi(_)), "fused weights are not used here");
         // the block-quantised formats take the wide-tile entries; the rest the shared ones
         if let Repr::S8 { .. } = l.w.w {
@@ -338,7 +351,7 @@ impl<'a> LtxGpu<'a> {
             let w = self.f32(&g.read_f32(&name)?)?;
             let bname = format!("{prefix}.bias");
             let bias = if g.tensors.contains_key(&bname) { g.read_f32(&bname)? } else { vec![0.0; n] };
-            Ok(Dense { w, bias: self.f32(&bias)?, n, k })
+            Ok(Dense { w, bias: self.f32(&bias)?, n, k, lora: vec![] })
         };
         Ok(Ends { patchify: load("patchify_proj")?, audio_patchify: load("audio_patchify_proj")?, proj_out: load("proj_out")?, audio_proj_out: load("audio_proj_out")?, rotary: RefCell::new(None) })
     }
@@ -347,6 +360,7 @@ impl<'a> LtxGpu<'a> {
         let y = self.alloc(rows * l.n)?;
         let tiles = rows.div_ceil(4) * (l.n / 4);
         self.k("dit_dense_f32", &[(x, 0), (&l.w, 0), (&l.bias, 0), (&y, 0)], &[rows as u32, l.k as u32, l.n as u32], [tiles.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
+        self.lora_add(&l.lora, (x, 0), &y, rows)?;
         Ok(y)
     }
 

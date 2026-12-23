@@ -67,7 +67,7 @@ impl LtxGpu<'_> {
             }
         });
         let w = Lin { w: Repr::F16(self.gpu.upload_bytes(&bytes)?), n, k };
-        Ok(GpuLin { w, bias: bias.map(|b| self.f32(b)).transpose()? })
+        Ok(GpuLin { w, bias: bias.map(|b| self.f32(b)).transpose()?, lora: vec![] })
     }
 
     /// `[out, in, ((depth,) height,) width]` from a safetensors file.

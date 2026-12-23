@@ -71,18 +71,46 @@ impl LoraSlot {
         rows * self.rank
     }
 
+    /// Every scale is zero: the slot adds nothing.
+    pub fn is_silent(&self) -> bool {
+        self.host_scale.iter().all(|&s| s == 0.0)
+    }
+
     /// `y[rows][n] += lora(x[rows][k])`, f32 activations. `h` is scratch of at least
     /// [`LoraSlot::scratch_len`] floats.
     pub fn add(&self, gpu: &CudaGpu, enc: &Enc, x: &Buf, h: &Buf, y: &Buf, rows: usize) -> Result<()> {
-        if rows == 0 || self.host_scale.iter().all(|&s| s == 0.0) {
+        self.add_at(gpu, enc, (x, 0), h, y, rows)
+    }
+
+    /// [`Self::add`] with `x` starting at a byte offset (a multiple of 16) into its buffer.
+    pub fn add_at(&self, gpu: &CudaGpu, enc: &Enc, x: (&Buf, u64), h: &Buf, y: &Buf, rows: usize) -> Result<()> {
+        if rows == 0 || self.is_silent() {
             return Ok(());
         }
-        let g = |m: usize, n: usize| [n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1];
-        gpu.dispatch(enc, "gemm_mm_f16", &[(x, 0), (&self.down, 0), (h, 0)], &[self.k as u32, self.rank as u32, 0, rows as u32], g(rows, self.rank), [256, 1, 1])?;
+        gpu.dispatch(enc, "gemm_mm_f16", &[x, (&self.down, 0), (h, 0)], &[self.k as u32, self.rank as u32, 0, rows as u32], grid(rows, self.rank), [256, 1, 1])?;
+        self.widen(gpu, enc, h, y, rows)
+    }
+
+    /// [`Self::add`] with f16 activations; `k` is a multiple of 32.
+    pub fn add_half(&self, gpu: &CudaGpu, enc: &Enc, x: &Buf, h: &Buf, y: &Buf, rows: usize) -> Result<()> {
+        if rows == 0 || self.is_silent() {
+            return Ok(());
+        }
+        crate::conv::matmul_half(gpu, x, &self.down, h, None, rows, self.rank, self.k)?;
+        self.widen(gpu, enc, h, y, rows)
+    }
+
+    /// `y += up * diag(scale) * h`.
+    fn widen(&self, gpu: &CudaGpu, enc: &Enc, h: &Buf, y: &Buf, rows: usize) -> Result<()> {
         let total = rows * self.rank;
         gpu.dispatch(enc, "lora_scale_cols", &[(h, 0), (&self.scale, 0)], &[total as u32, self.rank as u32], [total.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
-        gpu.dispatch(enc, "gemm_mm_f16", &[(h, 0), (&self.up, 0), (y, 0)], &[self.rank as u32, self.n as u32, 1, rows as u32], g(rows, self.n), [256, 1, 1])
+        gpu.dispatch(enc, "gemm_mm_f16", &[(h, 0), (&self.up, 0), (y, 0)], &[self.rank as u32, self.n as u32, 1, rows as u32], grid(rows, self.n), [256, 1, 1])
     }
+}
+
+/// The launch grid of the 128x128 f16 tile for an `[m][n]` product.
+fn grid(m: usize, n: usize) -> [u32; 3] {
+    [n.div_ceil(128) as u32, m.div_ceil(128) as u32, 1]
 }
 
 /// How many times an f16 weight may have an adapter merged in and taken out again before it

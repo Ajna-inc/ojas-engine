@@ -8,6 +8,7 @@ use ojas_diffusion::krea2::{self as host, norm_weight, Config, EPS, PATCH, TIME}
 use ojas_diffusion::ltx::embed::timestep_embedding;
 use ojas_formats::gguf::Gguf;
 
+use crate::adapt::Part;
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::mmdit::Groups;
 use crate::qwen35::blocks;
@@ -53,6 +54,40 @@ pub struct Krea2 {
     last_norm: Vec<f32>,
     last_linear: Dense,
     last_modulation: Vec<f32>,
+}
+
+impl Core {
+    fn parts<'m>(&'m mut self, p: &str, out: &mut Vec<Part<'m>>) {
+        let attention = [("attn.wq", &mut self.wq), ("attn.wk", &mut self.wk), ("attn.wv", &mut self.wv), ("attn.gate", &mut self.gate), ("attn.wo", &mut self.wo)];
+        let forward = [("mlp.gate", &mut self.ff_gate), ("mlp.up", &mut self.ff_up), ("mlp.down", &mut self.ff_down)];
+        out.extend(attention.into_iter().chain(forward).map(|(name, l)| Part::new(format!("{p}.{name}"), l)));
+    }
+}
+
+impl Krea2 {
+    /// Every matrix by its weight's name in the file, but the 12-wide layer mixer.
+    pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
+        let mut out: Vec<Part> = Vec::new();
+        out.push(Part::new("first", &mut self.first));
+        for (name, l) in ["tmlp.0", "tmlp.2"].into_iter().zip(&mut self.time) {
+            out.push(Part::new(name, l));
+        }
+        out.push(Part::new("tproj.1", &mut self.time_proj));
+        for (name, l) in ["txtmlp.1", "txtmlp.3"].into_iter().zip(&mut self.text_in) {
+            out.push(Part::new(name, l));
+        }
+        for (i, b) in self.layerwise.iter_mut().enumerate() {
+            b.parts(&format!("txtfusion.layerwise_blocks.{i}"), &mut out);
+        }
+        for (i, b) in self.refiner.iter_mut().enumerate() {
+            b.parts(&format!("txtfusion.refiner_blocks.{i}"), &mut out);
+        }
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            b.core.parts(&format!("blocks.{i}"), &mut out);
+        }
+        out.push(Part::new("last.linear", &mut self.last_linear));
+        out
+    }
 }
 
 /// A caption ready for the blocks: it does not depend on the noise level.
@@ -231,7 +266,8 @@ impl LtxGpu<'_> {
         let (cos, sin) = c.rope(&host::positions(words, height, width));
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
         let over = Over { heads: c.heads, kv_heads: c.kv_heads, head: c.head, pe: Some(&pe), groups: None };
-        for b in &m.blocks {
+        for (i, b) in m.blocks.iter().enumerate() {
+            self.tick(i, m.blocks.len())?;
             let modulation: Vec<f32> = shared.iter().zip(&b.modulation).map(|(a, b)| a + b).collect();
             self.krea_block(&b.core, &x, rows, Some(&modulation), over)?;
         }

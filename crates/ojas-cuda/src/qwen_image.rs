@@ -12,6 +12,7 @@ use ojas_diffusion::qwen_image::{self as host, Config, Part, Sequence, Step, EPS
 use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::{mma_bidir_launch, MMA_SPAN_BQ};
+use crate::adapt;
 use crate::ltx::{Dense, GpuLin, LtxGpu, ACT_GELU_TANH};
 use crate::qwen35::{blocks, u32s_bytes};
 use crate::CuBuf;
@@ -44,6 +45,27 @@ pub struct QwenImage {
 impl QwenImage {
     pub fn config(&self) -> Config {
         self.config
+    }
+
+    /// The matrices held on the device by their weight's name in the file; the noise level's
+    /// are applied on the host and are not among them.
+    pub(crate) fn parts(&mut self) -> Vec<adapt::Part<'_>> {
+        let mut out: Vec<adapt::Part> = Vec::new();
+        for (name, l) in ["txt_in.in_layer", "txt_in.out_layer"].into_iter().zip(&mut self.text_in) {
+            out.push(adapt::Part::new(name, l));
+        }
+        out.push(adapt::Part::new("img_in", &mut self.img_in));
+        out.push(adapt::Part::new("proj_out", &mut self.proj_out));
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = format!("transformer_blocks.{i}");
+            for (name, l) in [("attn.to_q", &mut b.q), ("attn.to_k", &mut b.k), ("attn.to_v", &mut b.v), ("attn.to_out.0", &mut b.out), ("img_mlp.out", &mut b.down)] {
+                out.push(adapt::Part::new(format!("{p}.{name}"), l));
+            }
+            let half = b.gate.w.n;
+            out.push(adapt::Part::new(format!("{p}.img_mlp.gate_up"), &mut b.gate));
+            out.push(adapt::Part::new(format!("{p}.img_mlp.gate_up"), &mut b.up).from_row(half));
+        }
+        out
     }
 }
 
@@ -252,7 +274,8 @@ impl LtxGpu<'_> {
         let (now, zero) = (upload(&now)?, upload(&zero)?);
         let shift = self.f32(&vec![0.0; d])?;
 
-        for b in &m.blocks {
+        for (i, b) in m.blocks.iter().enumerate() {
+            self.tick(i, m.blocks.len())?;
             let n = self.qwen_norm(&h, d, &joint, &zero[0], &now[0], &shift)?;
             let y = self.qwen_attention(b, &n, c.heads, &joint)?;
             self.qwen_gated(&h, &y, d, &joint, &zero[1], &now[1])?;

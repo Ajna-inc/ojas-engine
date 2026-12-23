@@ -16,6 +16,7 @@ use ojas_diffusion::wan::{self as host, WanConfig, EPS, HEAD, PATCH};
 use ojas_formats::safetensors::SafeIndex;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
+use crate::adapt::{Adapted, Beside, Part};
 use crate::ltx::LtxGpu;
 use crate::qwen35::blocks;
 use crate::{CuBuf, CudaGpu};
@@ -35,6 +36,10 @@ struct Lin {
     bias: CuBuf,
     n: usize,
     k: usize,
+    /// The file's width; the rest of `k` is zeros.
+    narrow: usize,
+    /// Adapters whose products are added to this one's.
+    lora: Vec<Beside>,
 }
 
 /// A weight as the f16 the product reads.
@@ -129,6 +134,41 @@ impl WanSlot {
     }
 }
 
+impl Adapted for Lin {
+    fn slots(&mut self) -> &mut Vec<Beside> {
+        &mut self.lora
+    }
+    fn size(&self) -> (usize, usize, usize) {
+        (self.n, self.narrow, self.k)
+    }
+}
+
+impl Wan {
+    /// Every matrix by its weight's name in the file.
+    pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
+        let mut out: Vec<Part> = Vec::new();
+        out.push(Part::new("patch_embedding", &mut self.patch));
+        for (i, l) in [0, 2].into_iter().zip(&mut self.text) {
+            out.push(Part::new(format!("text_embedding.{i}"), l));
+        }
+        for (i, l) in [0, 2].into_iter().zip(&mut self.time) {
+            out.push(Part::new(format!("time_embedding.{i}"), l));
+        }
+        out.push(Part::new("time_projection.1", &mut self.projection));
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            for (name, a) in [("self_attn", &mut b.own), ("cross_attn", &mut b.text)] {
+                for (part, l) in [("q", &mut a.q), ("k", &mut a.k), ("v", &mut a.v), ("o", &mut a.o)] {
+                    out.push(Part::new(format!("blocks.{i}.{name}.{part}"), l));
+                }
+            }
+            out.push(Part::new(format!("blocks.{i}.ffn.0"), &mut b.up));
+            out.push(Part::new(format!("blocks.{i}.ffn.2"), &mut b.down));
+        }
+        out.push(Part::new("head.head", &mut self.head));
+        out
+    }
+}
+
 impl<'a> LtxGpu<'a> {
     /// [`LtxGpu::new`] with the Wan kernels compiled as well.
     pub fn for_wan(gpu: &'a mut CudaGpu) -> Result<Self> {
@@ -165,7 +205,7 @@ impl<'a> LtxGpu<'a> {
         };
         let bias = ix.read_f32(&format!("{prefix}.bias"))?;
         ensure!(bias.len() == n, "{prefix}.bias holds {} values for {n} rows", bias.len());
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k })
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow, lora: vec![] })
     }
 
     fn wan_attn(&self, ix: &SafeIndex, p: &str) -> Result<Attn> {
@@ -238,6 +278,7 @@ impl<'a> LtxGpu<'a> {
     fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
         crate::conv::matmul_half(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k)?;
+        self.lora_add_half(&l.lora, x, &y, rows)?;
         Ok(y)
     }
 
@@ -391,7 +432,8 @@ impl<'a> LtxGpu<'a> {
             given: self.download(&projected, levels * 6 * dim)?,
             ones: self.f32(&vec![1.0; dim])?,
         };
-        for b in &m.blocks {
+        for (i, b) in m.blocks.iter().enumerate() {
+            self.tick(i, m.blocks.len())?;
             self.wan_forward(c, b, &x, &s, m.ffn_rows)?;
         }
 
@@ -439,7 +481,7 @@ mod tests {
         let g = LtxGpu::for_wan(&mut gpu).unwrap();
         let bytes: Vec<u8> = (0..=255).collect();
         for scale in [1.0f32, 0.000_310_238_6] {
-            let l = Lin { w: Weight::E4m3 { bytes: g.gpu.upload_bytes(&bytes).unwrap(), scale }, bias: g.f32(&[0.0]).unwrap(), n: 4, k: 64 };
+            let l = Lin { w: Weight::E4m3 { bytes: g.gpu.upload_bytes(&bytes).unwrap(), scale }, bias: g.f32(&[0.0]).unwrap(), n: 4, k: 64, narrow: 64, lora: vec![] };
             let half = g.wan_weights(&l).unwrap();
             let mut got = [0u8; 512];
             g.gpu.read_bytes(&half, 0, &mut got).unwrap();

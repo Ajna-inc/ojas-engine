@@ -19,7 +19,7 @@ impl LtxGpu<'_> {
             }
         };
         let bias = m.bias.as_ref().map(|b| self.f32(b)).transpose()?;
-        Ok(GpuLin { w: Lin { w, n: m.n, k: m.k }, bias })
+        Ok(GpuLin { w: Lin { w, n: m.n, k: m.k }, bias, lora: vec![] })
     }
 
     /// Rows `rows` of `{prefix}.weight`, or all of them.
@@ -36,7 +36,7 @@ impl LtxGpu<'_> {
         let Weights::Float(w) = &m.weights else { bail!("{prefix} is int8, not one of the small projections") };
         ensure!(m.k % 4 == 0 && m.n % 4 == 0, "{prefix} is {}x{}", m.n, m.k);
         let bias = m.bias.clone().unwrap_or_else(|| vec![0.0; m.n]);
-        Ok(Dense { w: self.f32(w)?, bias: self.f32(&bias)?, n: m.n, k: m.k })
+        Ok(Dense { w: self.f32(w)?, bias: self.f32(&bias)?, n: m.n, k: m.k, lora: vec![] })
     }
 
     /// Rows `[from, from + rows)` of `x` through `l`, written to `y` from row `to`.

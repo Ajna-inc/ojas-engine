@@ -17,15 +17,19 @@ use ojas_formats::safetensors::SafeIndex;
 
 use crate::guard;
 
-/// The architectures that can be run through this C interface, as `probe` names them. The
-/// engine has forward passes for more (`flux2`, `krea2`, `qwen_image`, `wan`), which are
-/// recognised by `probe` and not listed here until the interface can open them.
+/// The architectures that can be run through this C interface, as `probe` names them.
 pub const IMPLEMENTED: &[&str] = &[
     "diffusion:ltx",
     "diffusion:zimage",
+    "diffusion:flux2",
+    "diffusion:krea2",
+    "diffusion:qwen_image21",
+    "diffusion:wan",
     "text_encoder:qwen",
     "text_encoder:gemma",
+    "text_encoder:umt5",
     "vae:image",
+    "vae:wan",
     "vae:ltx",
     "upscaler:ltx",
 ];
@@ -56,7 +60,7 @@ impl<'a> Names<'a> {
 pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     let n = Names::new(names);
     let found = if n.has("lora_down") || n.has("lora_up") || n.has("lora_A") || n.has("lora_B") || n.has(".lora.") {
-        "unsupported:lora"
+        "adapter:lora"
     } else if n.starts("double_blocks.") && n.starts("single_blocks.") {
         if n.starts("vector_in.") {
             "unsupported:flux1"
@@ -65,7 +69,7 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         } else {
             "unknown"
         }
-    } else if n.starts("layerwise_blocks.") && n.starts("refiner_blocks.") {
+    } else if n.starts("txtfusion.layerwise_blocks.") && n.starts("txtfusion.refiner_blocks.") {
         "diffusion:krea2"
     } else if n.starts("noise_refiner.") && n.starts("context_refiner.") && n.starts("cap_embedder.") {
         "diffusion:zimage"
@@ -73,8 +77,10 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "diffusion:wan"
     } else if n.starts("transformer_blocks.") && n.has("audio_") {
         "diffusion:ltx"
-    } else if n.starts("transformer_blocks.") && (n.has(".img_mod.") || n.has("img_mlp")) && (n.has(".txt_mod.") || n.has("txt_mlp")) {
-        "diffusion:qwen_image"
+    } else if n.starts("transformer_blocks.") && n.has(".img_mlp.gate_up.") && n.starts("txt_in.text_norm.") {
+        "diffusion:qwen_image21"
+    } else if n.starts("transformer_blocks.") && n.has(".img_mod.") && n.has(".txt_mod.") {
+        "unsupported:qwen_image"
     } else if n.starts("input_blocks.") && n.starts("output_blocks.") {
         "unsupported:unet"
     } else if n.starts("res_blocks.") && n.starts("post_upsample_res_blocks.") {
@@ -83,8 +89,11 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "vae:ltx"
     } else if n.starts("decoder.up.") && n.starts("decoder.mid.") {
         "vae:image"
+    } else if n.starts("decoder.middle.0.residual.") && n.starts("decoder.upsamples.") {
+        "vae:wan"
     } else if n.has("encoder.block.") && n.has("SelfAttention") {
-        "unsupported:umt5"
+        // the converted UMT5 files carry their tokenizer; other T5 encoders do not
+        if n.starts("spiece_model") { "text_encoder:umt5" } else { "unsupported:t5" }
     } else if n.has("layers.") && n.has("pre_feedforward_layernorm") {
         "text_encoder:gemma"
     } else if n.has("layers.") && n.has("self_attn.q_proj") && n.has("embed_tokens") {
@@ -104,7 +113,7 @@ fn probe_gguf_arch(arch: &str) -> Option<&'static str> {
         "flux2" => "diffusion:flux2",
         "flux" => "unsupported:flux1",
         "krea2" => "diffusion:krea2",
-        "qwen_image" | "qwen-image" | "qwenimage" => "diffusion:qwen_image",
+        "qwen_image" | "qwen-image" | "qwenimage" => "unsupported:qwen_image",
         "wan" | "wan2" => "diffusion:wan",
         "gemma3" | "gemma3n" | "gemma2" | "gemma" => "text_encoder:gemma",
         "qwen2" | "qwen3" | "qwen25" | "qwen35" => "text_encoder:qwen",
@@ -224,9 +233,11 @@ mod tests {
         assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:zimage");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "double_stream_modulation_img.lin.weight"]), "diffusion:flux2");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "unsupported:flux1");
-        assert_eq!(of(&["layerwise_blocks.0.attn.qkv.weight", "refiner_blocks.0.attn.qkv.weight", "blocks.0.mod.lin.weight"]), "diffusion:krea2");
+        assert_eq!(of(&["txtfusion.layerwise_blocks.0.attn.wq.weight", "txtfusion.refiner_blocks.0.attn.wq.weight", "blocks.0.mod.lin"]), "diffusion:krea2");
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
-        assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "img_in.weight"]), "diffusion:qwen_image");
+        assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
+        // the first Qwen-Image and its edit models are another architecture
+        assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "img_in.weight"]), "unsupported:qwen_image");
     }
 
     #[test]
@@ -241,8 +252,10 @@ mod tests {
             of(&["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight", "model.layers.0.pre_feedforward_layernorm.weight"]),
             "text_encoder:gemma"
         );
-        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "unsupported:umt5");
-        assert_eq!(of(&["double_blocks.0.x.lora_down.weight", "double_blocks.0.x.lora_up.weight"]), "unsupported:lora");
+        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight", "spiece_model"]), "text_encoder:umt5");
+        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "unsupported:t5");
+        assert_eq!(of(&["decoder.middle.0.residual.2.weight", "decoder.upsamples.0.upsamples.0.residual.2.weight", "conv2.weight"]), "vae:wan");
+        assert_eq!(of(&["double_blocks.0.x.lora_down.weight", "double_blocks.0.x.lora_up.weight"]), "adapter:lora");
         assert_eq!(of(&["something.weight"]), "unknown");
         assert_eq!(of(&[]), "unknown");
     }

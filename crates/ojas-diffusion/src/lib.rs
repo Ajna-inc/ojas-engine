@@ -12,6 +12,7 @@ pub mod lora;
 pub mod ltx;
 pub mod minimax;
 pub mod mmdit;
+pub mod placing;
 pub mod qwen_image;
 pub mod textenc;
 pub mod vae;

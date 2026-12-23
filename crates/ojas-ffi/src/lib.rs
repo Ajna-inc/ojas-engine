@@ -4,6 +4,7 @@
 //! All of a model's device state lives on one thread the library owns, so the caller may use
 //! any of its own threads. Arrays are copied across the boundary.
 
+mod dit;
 mod vae;
 mod zimage;
 mod ltxstage;

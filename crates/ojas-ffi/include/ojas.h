@@ -76,6 +76,64 @@ void ojas_zimage_close(OjasZImage *model);
 int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size_t width,
                      float sigma, const float *context, size_t context_len, float *velocity);
 
+/* The picture and video transformers behind one interface: Z-Image, FLUX.2 klein, Krea-2,
+ * Qwen-Image 2.1 and Wan 2.x, from their the reference implementation safetensors files. open reads the header
+ * only; the weights go to the device with the first step or load, and leave it with unload
+ * (the bytes freed; 0 when nothing was loaded). Calls on one handle may come from any
+ * thread; steps wait for each other. close must be the only call left. */
+typedef struct OjasDit OjasDit;
+
+typedef struct {
+    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21" or "wan" */
+    size_t channels, out_channels; /* of the latent and of the velocity */
+    size_t patch;                  /* a latent's height and width are multiples of it */
+    size_t context_width;          /* values in a row of conditioning */
+    int video;                     /* takes several frames, and a noise level for each */
+    int loaded;                    /* the weights are on the device */
+    uint64_t weight_bytes;         /* the file's size, about what the weights take there */
+} OjasDitInfo;
+
+/* One denoising step. latent is [channels, frames, height, width] (frames is 1 for a picture)
+ * after the model's latent format; sigmas is one noise level in [0, 1] or, for a clip, one a
+ * latent frame. velocity receives [out_channels, frames, height, width]. The lengths are in
+ * values and are checked against the shape. */
+typedef struct {
+    const float *latent;
+    size_t latent_len, frames, height, width;
+    const float *sigmas;
+    size_t sigmas_len;
+    int64_t conditioning; /* from ojas_dit_condition */
+    float *velocity;
+    size_t velocity_len;
+} OjasDitStep;
+
+OjasDit *ojas_dit_open(const char *transformer_path, int cuda_device); /* NULL on failure */
+void ojas_dit_close(OjasDit *model);
+int ojas_dit_info(const OjasDit *model, OjasDitInfo *out);
+int ojas_dit_load(const OjasDit *model);
+int64_t ojas_dit_unload(const OjasDit *model);
+
+/* Hands over a caption, [tokens][context_width] from the text encoder, and returns its number,
+ * or -1. The same values get the same number, so this may be called before every step. The 16
+ * used last are kept. */
+int64_t ojas_dit_condition(const OjasDit *model, const float *context, size_t len);
+
+/* 0, -1 on failure, or 1 if ojas_dit_cancel stopped it. */
+int ojas_dit_step(const OjasDit *model, const OjasDitStep *step);
+/* Stops the step that is running before its next block; nothing if none is. */
+int ojas_dit_cancel(const OjasDit *model);
+/* Blocks done and blocks in all, of the step that runs or ran last. */
+int ojas_dit_progress(const OjasDit *model, size_t *done, size_t *total);
+
+/* Low-rank adapters (LoRA safetensors files) beside the weights, which stay as they are.
+ * set_loras makes the adapters exactly these count files, each at its strength; a call that
+ * changes nothing costs nothing, one that changes strengths alone does not read the files.
+ * A file with a tensor that has no place in the model, or that is of another kind, is refused
+ * as a whole, and no adapter is left. check_lora does those checks without changing anything
+ * and returns the number of weights the file changes, or -1. */
+int64_t ojas_dit_check_lora(const OjasDit *model, const char *path);
+int ojas_dit_set_loras(const OjasDit *model, const char *const *paths, const float *strengths, size_t count);
+
 /* The stages of LTX-2.5 around the transformer. kind is "text", "upscaler", "video",
  * "audio" or "encoder"; stats is the video autoencoder's file for the upscaler, else NULL. A run returns
  * the result's length in values, or -1; ojas_ltx_stage_take reads it.
@@ -93,13 +151,11 @@ int64_t ojas_ltx_stage_run(OjasLtxStage *stage, const float *latent, size_t len,
 int ojas_ltx_stage_take(OjasLtxStage *stage, float *out, size_t len);
 
 /* What a file is, from its header only (no device): "role:architecture", for example
- * "diffusion:ltx", "diffusion:zimage", "text_encoder:gemma", "vae:image", "upscaler:ltx"; or
- * "unsupported:<family>" for a recognised family that is not implemented (flux1, umt5, lora,
- * unet); or "unknown" / "unknown:<gguf architecture>". The engine also recognises "diffusion:flux2",
- * "diffusion:krea2", "diffusion:qwen_image" and "diffusion:wan", which this interface cannot open
- * yet. Both calls write a NUL-terminated string into out (cap bytes) and return its length, or
- * -1 with the reason in ojas_last_error(). ojas_architectures lists what can be opened,
- * comma separated. */
+ * "diffusion:wan", "text_encoder:gemma", "vae:image", "upscaler:ltx", "adapter:lora"; or
+ * "unsupported:<family>" for a recognised family that is not implemented (flux1, t5, qwen_image,
+ * unet); or "unknown" / "unknown:<gguf architecture>". Both calls write a NUL-terminated string
+ * into out (cap bytes) and return its length, or -1 with the reason in ojas_last_error().
+ * ojas_architectures lists what can be opened, comma separated. */
 int ojas_probe_file(const char *path, char *out, size_t cap);
 int ojas_architectures(char *out, size_t cap);
 

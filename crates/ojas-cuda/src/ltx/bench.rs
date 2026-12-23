@@ -32,7 +32,7 @@ fn gemm_rates() {
             let s = clock.elapsed().as_secs_f64() / 10.0;
             eprintln!("M={m} N={n}  {what:28} {:6.1} TFLOP/s  {:6.2} ms", 2.0 * (m * n * k) as f64 / s / 1e12, s * 1e3);
         };
-        let lin = GpuLin { w: Lin { w: Repr::Q5K(ltx.gpu.upload_bytes(&bytes(176)).unwrap()), n, k }, bias: None };
+        let lin = GpuLin { w: Lin { w: Repr::Q5K(ltx.gpu.upload_bytes(&bytes(176)).unwrap()), n, k }, bias: None, lora: vec![] };
         let clock_it = |what: &str, lin: &GpuLin| {
             ltx.mm(&x, lin, &y, m).unwrap();
             ltx.sync().unwrap();
@@ -47,8 +47,8 @@ fn gemm_rates() {
         clock_it("Q5_K through half", &lin);
         // int8 rows rotated at load time, as the file holds them; any bytes are a matrix
         let int8 = Repr::S8 { w: ltx.gpu.upload_bytes(&(0..n * k).map(|i| (i.wrapping_mul(2654435761) % 255) as u8).collect::<Vec<_>>()).unwrap(), scale: ltx.f32(&vec![0.01; n]).unwrap() };
-        clock_it("int8 x int8", &GpuLin { w: Lin { w: int8, n, k }, bias: None });
-        let biased = GpuLin { w: Lin { w: Repr::Q5K(ltx.gpu.upload_bytes(&bytes(176)).unwrap()), n, k }, bias: Some(ltx.f32(&vec![0.5; n]).unwrap()) };
+        clock_it("int8 x int8", &GpuLin { w: Lin { w: int8, n, k }, bias: None, lora: vec![] });
+        let biased = GpuLin { w: Lin { w: Repr::Q5K(ltx.gpu.upload_bytes(&bytes(176)).unwrap()), n, k }, bias: Some(ltx.f32(&vec![0.5; n]).unwrap()), lora: vec![] };
         clock_it("Q5_K through half, biased", &biased);
         let through_half = ltx.download(&y, m * n).unwrap();
         ltx.k("gemm_mm_q5k", &[(&x, 0), (&w5, 0), (&y, 0)], &consts, [blocks(n, 128), blocks(m, 64), 1], [256, 1, 1]).unwrap();
@@ -78,7 +78,7 @@ fn int8_matmul_is_the_host_product() {
         let ws: Vec<f32> = (0..n).map(|_| 0.001 + next().abs() * 0.01).collect();
         let bias: Vec<f32> = (0..n).map(|_| next()).collect();
         let bytes: Vec<u8> = w.iter().map(|v| *v as u8).collect();
-        let lin = GpuLin { w: Lin { w: Repr::S8 { w: ltx.gpu.upload_bytes(&bytes).unwrap(), scale: ltx.f32(&ws).unwrap() }, n, k }, bias: Some(ltx.f32(&bias).unwrap()) };
+        let lin = GpuLin { w: Lin { w: Repr::S8 { w: ltx.gpu.upload_bytes(&bytes).unwrap(), scale: ltx.f32(&ws).unwrap() }, n, k }, bias: Some(ltx.f32(&bias).unwrap()), lora: vec![] };
         let (xb, y) = (ltx.f32(&x).unwrap(), ltx.alloc(m * n).unwrap());
         ltx.mm(&xb, &lin, &y, m).unwrap();
         let got = ltx.download(&y, m * n).unwrap();

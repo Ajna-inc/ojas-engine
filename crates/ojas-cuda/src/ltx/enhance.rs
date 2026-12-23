@@ -376,7 +376,7 @@ mod tests {
                 w.extend(half::f16::from_f32(0.01).to_bits().to_le_bytes());
                 w.extend((0..32).map(|_| ((noise.uniform() * 255.0) as i32 - 127) as i8 as u8));
             }
-            let lin = GpuLin { w: Lin { w: Repr::Q80(ltx.gpu.upload_bytes(&w).unwrap()), n, k }, bias: None };
+            let lin = GpuLin { w: Lin { w: Repr::Q80(ltx.gpu.upload_bytes(&w).unwrap()), n, k }, bias: None, lora: vec![] };
             let x: Vec<f32> = (0..k).map(|_| noise.next()).collect();
             let two = ltx.f32(&[x.clone(), x.clone()].concat()).unwrap();
             let one = ltx.text_mm(&ltx.f32(&x).unwrap(), &lin, 1).unwrap();

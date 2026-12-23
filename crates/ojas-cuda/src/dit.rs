@@ -1,0 +1,339 @@
+//! One interface over the picture and video transformers: what a file holds, from its header
+//! alone ([`Info::read`]); the model on the device ([`Dit`]); a denoising step for a caption;
+//! and adapters beside the weights. Another thread can follow a step and stop it ([`Watch`]).
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use anyhow::{ensure, Context, Result};
+use ojas_diffusion::placing::{split_attention, Alias, Placed, Sites};
+use ojas_diffusion::qwen_image::{Picture, Step};
+use ojas_diffusion::wan::WanConfig;
+use ojas_diffusion::{flux2, krea2, qwen_image, zimage as zhost};
+use ojas_formats::gguf::Gguf;
+use ojas_formats::safetensors::SafeIndex;
+
+use crate::adapt::{self, Part};
+use crate::flux2::{Flux2, Flux2Text};
+use crate::krea2::{Krea2, Krea2Text};
+use crate::lora::LoraSlot;
+use crate::ltx::LtxGpu;
+use crate::qwen_image::QwenImage;
+use crate::wan::Wan;
+use crate::zimage::{self, ZImage};
+use crate::CudaGpu;
+
+/// Captions kept ready on the device; a guided step has two.
+const CAPTIONS: usize = 8;
+
+/// How far a step is, and the wish to stop it. The step looks at it before every block.
+#[derive(Default, Debug)]
+pub struct Watch {
+    stop: AtomicBool,
+    done: AtomicUsize,
+    total: AtomicUsize,
+}
+
+impl Watch {
+    /// Before a step: nothing done, no wish to stop.
+    pub fn reset(&self) {
+        self.stop.store(false, Ordering::SeqCst);
+        self.done.store(0, Ordering::SeqCst);
+        self.total.store(0, Ordering::SeqCst);
+    }
+    pub fn cancel(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+    /// Blocks done and blocks in all, of the step that runs or ran last.
+    pub fn progress(&self) -> (usize, usize) {
+        (self.done.load(Ordering::SeqCst), self.total.load(Ordering::SeqCst))
+    }
+}
+
+/// The error of a step that was stopped through its [`Watch`].
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the step was cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+impl LtxGpu<'_> {
+    /// Before block `done` of `total`: with a watcher, wait for the ones before it, say how
+    /// many they are, and stop if asked to.
+    pub(crate) fn tick(&self, done: usize, total: usize) -> Result<()> {
+        let Some(w) = &self.watch else { return Ok(()) };
+        self.sync()?;
+        w.total.store(total, Ordering::SeqCst);
+        w.done.store(done, Ordering::SeqCst);
+        if w.stop.load(Ordering::SeqCst) {
+            return Err(Cancelled.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    ZImage,
+    Flux2,
+    Krea2,
+    QwenImage21,
+    Wan,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::ZImage, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::Wan];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::ZImage => "zimage",
+            Kind::Flux2 => "flux2",
+            Kind::Krea2 => "krea2",
+            Kind::QwenImage21 => "qwen_image21",
+            Kind::Wan => "wan",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Kind> {
+        Kind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    /// Weights that are applied on the host, where nothing adds an adapter to them.
+    fn on_host(self, weight: &str) -> bool {
+        match self {
+            Kind::ZImage => weight.starts_with("t_embedder.") || weight == "final_layer.adaLN_modulation.1",
+            Kind::Krea2 => weight == "txtfusion.projector",
+            Kind::QwenImage21 => weight.starts_with("time_text_embed.") || weight == "modulation.1" || weight == "norm_out.linear",
+            Kind::Flux2 | Kind::Wan => false,
+        }
+    }
+}
+
+/// What a transformer's file holds, from its header.
+#[derive(Clone, Debug)]
+pub struct Info {
+    pub kind: Kind,
+    pub path: String,
+    /// What the names in the file have in front of the model's own.
+    prefix: &'static str,
+    /// Latent channels in and out.
+    pub channels: usize,
+    pub out_channels: usize,
+    /// A latent's sides are multiples of this.
+    pub patch: usize,
+    /// Width of a caption row.
+    pub context: usize,
+    /// Takes clips, and a noise level for every latent frame.
+    pub video: bool,
+    /// Bytes of the file, which is about what the weights take on the device.
+    pub bytes: u64,
+    /// The weights an adapter may change.
+    pub sites: Sites,
+    pub aliases: Vec<Alias>,
+}
+
+impl Info {
+    /// Reads the header of a safetensors file; no weights and no device.
+    pub fn read(kind: Kind, path: &str) -> Result<Info> {
+        let mut magic = [0; 4];
+        std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic)?;
+        ensure!(&magic != b"GGUF", "a GGUF file: {} models are read from safetensors files only", kind.name());
+        let ix = SafeIndex::open_file(path)?;
+        let prefix = ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("");
+        let g = || Gguf::open_safetensors(path, prefix);
+        let (channels, out_channels, patch, context) = match kind {
+            Kind::ZImage => {
+                let (context, _) = ojas_diffusion::convrot::shape(&g()?, "cap_embedder.1")?;
+                ensure!(context == zimage::TEXT, "a Z-Image model for captions {context} wide is not supported");
+                (zhost::CHANNELS, zhost::CHANNELS, 2, context)
+            }
+            Kind::Flux2 => {
+                let c = flux2::Config::from_weights(&g()?)?;
+                (c.channels, c.channels, 1, c.context)
+            }
+            Kind::Krea2 => {
+                let c = krea2::Config::from_weights(&g()?)?;
+                (c.channels, c.channels, krea2::PATCH, c.text_layers * c.text)
+            }
+            Kind::QwenImage21 => {
+                let c = qwen_image::Config::read(&g()?)?;
+                (c.channels, c.channels, 1, c.text)
+            }
+            Kind::Wan => {
+                ensure!(prefix.is_empty(), "a Wan file whose tensors are named {prefix}... (a whole checkpoint) is not supported: use the transformer's own file");
+                let c = WanConfig::read(&ix)?;
+                (c.in_dim, c.out_dim, ojas_diffusion::wan::PATCH, c.text_dim)
+            }
+        };
+        let mut sites = Sites::new();
+        for name in ix.names() {
+            let Some(weight) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".weight")) else { continue };
+            let shape = ix.shape(name)?;
+            if shape.len() >= 2 && !kind.on_host(weight) {
+                sites.insert(weight.to_string(), (shape[0], shape[1..].iter().product()));
+            }
+        }
+        let aliases = if kind == Kind::ZImage { split_attention(&sites) } else { vec![] };
+        let bytes = std::fs::metadata(path)?.len();
+        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, bytes, sites, aliases })
+    }
+
+    /// Whether a step with these sizes can be run; says what is wrong with them otherwise.
+    pub fn check(&self, x: &StepIn) -> Result<()> {
+        let (name, StepIn { frames, height, width, .. }) = (self.kind.name(), *x);
+        let len = [frames, height, width].iter().try_fold(self.channels, |a, &b| a.checked_mul(b)).context("a latent of that size")?;
+        ensure!(len > 0 && x.latent.len() == len, "{name}: a latent of {} values is not {}x{frames}x{height}x{width}", x.latent.len(), self.channels);
+        ensure!(height % self.patch == 0 && width % self.patch == 0, "{name}: the latent's sides, {width}x{height}, are not multiples of {}", self.patch);
+        ensure!(self.video || frames == 1, "{name} makes pictures: {frames} frames");
+        ensure!(x.sigmas.len() == 1 || self.video && x.sigmas.len() == frames, "{name}: {} noise levels for {frames} latent frames", x.sigmas.len());
+        ensure!(x.sigmas.iter().all(|s| (0.0..=1.0).contains(s)), "{name}: the noise levels {:?} are not all in 0..1", x.sigmas);
+        self.check_caption(x.caption)
+    }
+
+    pub fn check_caption(&self, caption: &[f32]) -> Result<()> {
+        ensure!(!caption.is_empty() && caption.len() % self.context == 0, "{}: a caption of {} values is not rows of {}", self.kind.name(), caption.len(), self.context);
+        Ok(())
+    }
+}
+
+/// One denoising step's inputs. `latent` is `[channels][frames][height][width]`; `sigmas` is
+/// one noise level in `[0, 1]`, or for a clip one a latent frame. `id` names the caption's
+/// content: a step with an id seen before uses what was made of the caption then.
+#[derive(Clone, Copy)]
+pub struct StepIn<'a> {
+    pub latent: &'a [f32],
+    pub frames: usize,
+    pub height: usize,
+    pub width: usize,
+    pub sigmas: &'a [f32],
+    pub caption: &'a [f32],
+    pub id: u64,
+}
+
+enum Model {
+    ZImage(ZImage),
+    Flux2(Flux2),
+    Krea2(Krea2),
+    QwenImage21(QwenImage),
+    Wan(Wan),
+}
+
+impl Model {
+    fn parts(&mut self) -> Vec<Part<'_>> {
+        match self {
+            Model::ZImage(m) => m.parts(),
+            Model::Flux2(m) => m.parts(),
+            Model::Krea2(m) => m.parts(),
+            Model::QwenImage21(m) => m.parts(),
+            Model::Wan(m) => m.parts(),
+        }
+    }
+}
+
+/// What is made of a caption once for all steps.
+enum Ready {
+    Flux2(Flux2Text),
+    Krea2(Krea2Text),
+}
+
+/// A transformer on the device.
+pub struct Dit<'a> {
+    gpu: LtxGpu<'a>,
+    model: Model,
+    info: Info,
+    ready: Vec<(u64, Ready)>,
+}
+
+impl<'a> Dit<'a> {
+    pub fn load(gpu: &'a mut CudaGpu, info: &Info, watch: Option<Arc<Watch>>) -> Result<Dit<'a>> {
+        LoraSlot::prepare(gpu)?;
+        let mut g = if info.kind == Kind::Wan { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let file = || Gguf::open_safetensors(&info.path, info.prefix);
+        let model = match info.kind {
+            Kind::ZImage => Model::ZImage(g.load_zimage(&mut file()?)?),
+            Kind::Flux2 => Model::Flux2(g.load_flux2(&mut file()?)?),
+            Kind::Krea2 => Model::Krea2(g.load_krea2(&mut file()?)?),
+            Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
+            Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
+        };
+        g.watch = watch;
+        Ok(Dit { gpu: g, model, info: info.clone(), ready: Vec::new() })
+    }
+
+    /// The adapters beside the weights, each with its strength, in place of those before. After
+    /// an error there are none.
+    pub fn set_adapters(&mut self, adapters: &[(Vec<Placed>, f32)]) -> Result<()> {
+        self.gpu.sync()?;
+        // the captions went through adapted weights
+        self.ready.clear();
+        let done = adapt::attach(&self.gpu, self.model.parts(), adapters);
+        if done.is_err() {
+            adapt::clear(self.model.parts());
+        }
+        done
+    }
+
+    /// Other strengths for the adapters that are there.
+    pub fn set_strengths(&mut self, strengths: &[f32]) -> Result<()> {
+        self.ready.clear();
+        adapt::restrength(&self.gpu, self.model.parts(), strengths)
+    }
+
+    /// The velocity of a latent: `[out channels][frames][height][width]`.
+    pub fn step(&mut self, x: &StepIn) -> Result<Vec<f32>> {
+        self.info.check(x)?;
+        // without this every wait gives the free memory back, to be mapped again by the next block
+        self.gpu.gpu.keep_pool_memory()?;
+        let out = self.run(x);
+        self.gpu.gpu.release_pool_memory()?;
+        out
+    }
+
+    fn run(&mut self, x: &StepIn) -> Result<Vec<f32>> {
+        let (h, w, sigma) = (x.height, x.width, x.sigmas[0]);
+        let at = self.prepare(x)?;
+        let g = &self.gpu;
+        match (&self.model, at.map(|i| &self.ready[i].1)) {
+            (Model::ZImage(m), _) => g.zimage_step(m, x.latent, h, w, sigma, x.caption),
+            (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step(m, x.latent, h, w, sigma, text),
+            (Model::Krea2(m), Some(Ready::Krea2(text))) => g.krea2_step(m, x.latent, h, w, sigma, text),
+            (Model::QwenImage21(m), _) => {
+                let target = Picture { latent: x.latent, height: h, width: w };
+                g.qwen_image_step(m, &Step { target, sigma, context: x.caption, references: &[], slots: &[] })
+            }
+            (Model::Wan(m), _) => g.wan_step(m, x.latent, x.frames, h, w, x.sigmas, x.caption),
+            _ => anyhow::bail!("a caption made for another model"),
+        }
+    }
+
+    /// Where the caption's rows are in `ready`, made now if they are not there; `None` for a
+    /// model that takes the caption as it is.
+    fn prepare(&mut self, x: &StepIn) -> Result<Option<usize>> {
+        if let Some(i) = self.ready.iter().position(|(id, _)| *id == x.id) {
+            return Ok(Some(i));
+        }
+        let made = match &self.model {
+            Model::Flux2(m) => Ready::Flux2(self.gpu.flux2_text(m, x.caption)?),
+            Model::Krea2(m) => Ready::Krea2(self.gpu.krea2_text(m, x.caption)?),
+            _ => return Ok(None),
+        };
+        if self.ready.len() == CAPTIONS {
+            self.ready.remove(0);
+        }
+        self.ready.push((x.id, made));
+        Ok(Some(self.ready.len() - 1))
+    }
+
+    /// Give the device memory back.
+    pub fn close(self) -> Result<()> {
+        let Dit { gpu, model, ready, .. } = self;
+        gpu.sync()?;
+        drop((model, ready));
+        gpu.gpu.release_pool_memory()
+    }
+}

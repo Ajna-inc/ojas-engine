@@ -7,6 +7,7 @@ use ojas_diffusion::flux2::{self as host, Config, NORM_EPS, QK_EPS, TIME};
 use ojas_diffusion::ltx::embed::timestep_embedding;
 use ojas_formats::gguf::Gguf;
 
+use crate::adapt::Part;
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
 use crate::CuBuf;
@@ -40,6 +41,36 @@ pub struct Flux2 {
     single: Vec<Single>,
     final_mod: GpuLin,
     final_linear: Dense,
+}
+
+impl Flux2 {
+    /// Every matrix by its weight's name in the file.
+    pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
+        let mut out: Vec<Part> = Vec::new();
+        out.push(Part::new("img_in", &mut self.img_in));
+        out.push(Part::new("txt_in", &mut self.txt_in));
+        for (name, l) in ["time_in.in_layer", "time_in.out_layer"].into_iter().zip(&mut self.time) {
+            out.push(Part::new(name, l));
+        }
+        for (name, l) in ["double_stream_modulation_img.lin", "double_stream_modulation_txt.lin"].into_iter().zip(&mut self.double_mod) {
+            out.push(Part::new(name, l));
+        }
+        out.push(Part::new("single_stream_modulation.lin", &mut self.single_mod));
+        for (i, pair) in self.double.iter_mut().enumerate() {
+            for (s, b) in ["img", "txt"].into_iter().zip(pair) {
+                for (part, l) in [("attn.qkv", &mut b.qkv), ("attn.proj", &mut b.proj), ("mlp.0", &mut b.up), ("mlp.2", &mut b.down)] {
+                    out.push(Part::new(format!("double_blocks.{i}.{s}_{part}"), l));
+                }
+            }
+        }
+        for (i, b) in self.single.iter_mut().enumerate() {
+            out.push(Part::new(format!("single_blocks.{i}.linear1"), &mut b.linear1));
+            out.push(Part::new(format!("single_blocks.{i}.linear2"), &mut b.linear2));
+        }
+        out.push(Part::new("final_layer.adaLN_modulation.1", &mut self.final_mod));
+        out.push(Part::new("final_layer.linear", &mut self.final_linear));
+        out
+    }
 }
 
 /// A caption ready for the blocks: it does not depend on the noise level.
@@ -204,13 +235,16 @@ impl LtxGpu<'_> {
         let (cos, sin) = c.rope(&positions);
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
 
-        for block in &f.double {
+        let blocks = f.double.len() + f.single.len();
+        for (i, block) in f.double.iter().enumerate() {
+            self.tick(i, blocks)?;
             self.flux2_double(c, block, &img, &txt, images, words, &pe, &img_mod, &txt_mod)?;
         }
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
         self.mmdit_copy((&img, 0, d), (&x, words * d, d), d, images)?;
-        for block in &f.single {
+        for (i, block) in f.single.iter().enumerate() {
+            self.tick(f.double.len() + i, blocks)?;
             self.flux2_single(c, block, &x, rows, &pe, &single_mod)?;
         }
 

@@ -27,7 +27,7 @@ impl LtxGpu<'_> {
         let l = ojas_diffusion::ltx::block::Lin::load(g, prefix)?;
         ensure!(l.k % 4 == 0 && l.n % 4 == 0, "{prefix} is {}x{}", l.n, l.k);
         let bias = l.bias.unwrap_or_else(|| vec![0.0; l.n]);
-        Ok(Dense { w: self.f32(&l.w)?, bias: self.f32(&bias)?, n: l.n, k: l.k })
+        Ok(Dense { w: self.f32(&l.w)?, bias: self.f32(&bias)?, n: l.n, k: l.k, lora: vec![] })
     }
 
     /// `x[m, k] · Wᵀ + bias` with `x` starting `at` bytes (a multiple of 16) into its buffer.
@@ -44,12 +44,14 @@ impl LtxGpu<'_> {
                 let rows = self.gpu.alloc_uninit((m * k).div_ceil(2))?;
                 self.k("copy_f32_half", &[(x, at), (&rows, 0)], &[(m * k) as u32], [blocks(m * k, 256), 1, 1], [256, 1, 1])?;
                 crate::conv::matmul_half(self.gpu, &rows, w, &y, l.bias.as_ref(), m, n, k)?;
+                self.lora_add(&l.lora, (x, at), &y, m)?;
             }
             Repr::F16(w) => {
                 self.k("gemm_mm_f16", &[(x, at), (w, 0), (&y, 0)], &[k as u32, n as u32, 0, m as u32], [blocks(n, 128), blocks(m, 128), 1], [256, 1, 1])?;
                 if let Some(b) = &l.bias {
                     self.k("add_rowbias_m", &[(&y, 0), (b, 0)], &[n as u32, (m * n) as u32], [blocks(m * n, 256), 1, 1], [256, 1, 1])?;
                 }
+                self.lora_add(&l.lora, (x, at), &y, m)?;
             }
             _ => {
                 ensure!(at == 0, "a block-quantised product from inside a buffer");

@@ -133,11 +133,10 @@ fn mix_matches_cpu_random() {
 #[test]
 #[ignore = "requires NVIDIA GPU"]
 fn mix_matches_cpu_real_layer0_weights() {
-    let path = std::env::var("OJAS_DS41_GGUF").unwrap_or_else(|_| {
-        "/path/to/models/deepseek-v41-flash/IQ2_XXS/\
-         DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf"
-            .into()
-    });
+    let Ok(path) = std::env::var("OJAS_DS41_GGUF") else {
+        eprintln!("OJAS_DS41_GGUF is not set; skipped");
+        return;
+    };
     let mut l = match ojas_cuda::deepseek41::Ds41Layout::open(&path) {
         Ok(l) => l,
         Err(e) => {

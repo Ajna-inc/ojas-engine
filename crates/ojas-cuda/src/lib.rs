@@ -7,12 +7,14 @@
 //! `#[ignore]`d conformance tests. `OJAS_CUDA_DRIVER=own` (Linux) runs the same
 //! [`CudaGpu`] on Ojas's own driver instead of libcuda.
 
+mod adapt;
 pub mod bert;
 pub mod conv;
 pub mod deepseek41;
 pub mod decision;
 pub mod dense;
 pub mod device;
+pub mod dit;
 mod dit_weights;
 pub mod expert_cache;
 pub mod expert_stream;

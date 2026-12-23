@@ -1001,15 +1001,11 @@ mod tests {
 
     /// Header-only check against the real six-shard file: config, every tensor shape and type,
     /// and the per-type expert tensor counts. No tensor data is read.
-    /// `OJAS_DS41_GGUF=<path of shard 00001>`, else the default model folder.
+    /// `OJAS_DS41_GGUF=<path of shard 00001>` names the file.
     #[test]
     #[ignore = "needs the real deepseek41 GGUF shards"]
     fn real_file_headers() {
-        let path = std::env::var("OJAS_DS41_GGUF").unwrap_or_else(|_| {
-            "/path/to/models/deepseek-v41-flash/IQ2_XXS/\
-             DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf"
-                .into()
-        });
+        let path = std::env::var("OJAS_DS41_GGUF").expect("set OJAS_DS41_GGUF to the first shard");
         let g = Gguf::open(&path).unwrap();
         assert_eq!(g.tensors.len(), 1043);
         let c = Ds41Config::from_gguf(&g).unwrap();

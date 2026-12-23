@@ -115,7 +115,7 @@ impl LtxGpu<'_> {
                 t => anyhow::bail!("{weight}: dtype {t} is not supported"),
             },
         };
-        Ok(Matrix { lin: GpuLin { w: Lin { w, n, k }, bias: None }, rotated })
+        Ok(Matrix { lin: GpuLin { w: Lin { w, n, k }, bias: None, lora: vec![] }, rotated })
     }
 
     fn te_layer(&self, e: &TextEncoder, i: usize) -> Result<Layer> {

@@ -271,11 +271,7 @@ mod tests {
     #[test]
     #[ignore = "needs the real deepseek41 GGUF shards"]
     fn real_layout() {
-        let path = std::env::var("OJAS_DS41_GGUF").unwrap_or_else(|_| {
-            "/path/to/models/deepseek-v41-flash/IQ2_XXS/\
-             DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-00001-of-00006.gguf"
-                .into()
-        });
+        let path = std::env::var("OJAS_DS41_GGUF").expect("set OJAS_DS41_GGUF to the first shard");
         let mut l = Ds41Layout::open(&path).unwrap();
         assert_eq!(l.cfg.n_layer, 40);
         let mut counts = std::collections::BTreeMap::new();

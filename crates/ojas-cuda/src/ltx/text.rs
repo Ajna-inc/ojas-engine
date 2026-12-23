@@ -151,7 +151,7 @@ impl LtxGpu<'_> {
         let out = self.gpu.alloc_bytes(total * 34)?;
         let consts = [(k / 32) as u32, total as u32];
         self.k("na_q8_blocks", &[(&raw, 0), (&scale, 0), (&out, 0)], &consts, [blocks(total, 256), 1, 1], [256, 1, 1])?;
-        Ok(GpuLin { w: Lin { w: Repr::Q80(out), n, k }, bias: None })
+        Ok(GpuLin { w: Lin { w: Repr::Q80(out), n, k }, bias: None, lora: vec![] })
     }
 
     /// A BF16 `[n][k]` matrix as half.
@@ -160,7 +160,7 @@ impl LtxGpu<'_> {
         let raw = self.gpu.upload_bytes(e.mapped(name)?)?;
         let out = self.gpu.alloc_bytes(n * k * 2)?;
         self.k("na_bf16_half", &[(&raw, 0), (&out, 0)], &[(n * k) as u32], [blocks(n * k, 256), 1, 1], [256, 1, 1])?;
-        Ok(GpuLin { w: Lin { w: Repr::F16(out), n, k }, bias: None })
+        Ok(GpuLin { w: Lin { w: Repr::F16(out), n, k }, bias: None, lora: vec![] })
     }
 
     pub(super) fn weighted_rms(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
