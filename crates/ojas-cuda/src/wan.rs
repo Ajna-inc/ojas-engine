@@ -33,6 +33,14 @@ enum Weight {
     E4m3 { bytes: CuBuf, scale: f32 },
 }
 
+/// Whether a matrix's products keep their sums in f32. In f16 they are a third faster but the
+/// largest rounding of a step, and these gain the most from f32 for their time: those outside
+/// the blocks, whose error every token or every block shares (a few rows, or few columns), and
+/// the keys of the self-attention. `tools/wan/sensitivity.py` has the share of each kind.
+fn f32_sums(prefix: &str) -> bool {
+    !prefix.starts_with("blocks.") || prefix.ends_with(".self_attn.k") || crate::conv::exact_sums()
+}
+
 /// A `[n][k]` matmul and its bias.
 struct Lin {
     w: Weight,
@@ -41,6 +49,8 @@ struct Lin {
     k: usize,
     /// The file's width; the rest of `k` is zeros.
     narrow: usize,
+    /// The product keeps its sums in f32.
+    exact: bool,
     /// Adapters whose products are added to this one's.
     lora: Vec<Beside>,
 }
@@ -257,7 +267,7 @@ impl<'a> LtxGpu<'a> {
         };
         let bias = ix.read_f32(&format!("{prefix}.bias"))?;
         ensure!(bias.len() == n, "{prefix}.bias holds {} values for {n} rows", bias.len());
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow, lora: vec![] })
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow, exact: f32_sums(prefix), lora: vec![] })
     }
 
     fn wan_attn(&self, ix: &SafeIndex, p: &str) -> Result<Attn> {
@@ -331,7 +341,7 @@ impl<'a> LtxGpu<'a> {
     /// `y[rows, n] = x . Wᵀ + bias`, `x` f16, `w` the weight from [`Self::wan_weights`].
     fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
-        crate::conv::matmul_half(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k)?;
+        crate::conv::matmul_half_summed(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k, l.exact)?;
         self.lora_add_half(&l.lora, x, (&y, l.n), l.k, rows)?;
         Ok(y)
     }
@@ -568,6 +578,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn f32_sums_are_for_the_keys_and_outside_the_blocks() {
+        for name in ["patch_embedding", "text_embedding.0", "time_projection.1", "head.head", "blocks.0.self_attn.k", "blocks.39.self_attn.k"] {
+            assert!(f32_sums(name), "{name}");
+        }
+        if !crate::conv::exact_sums() {
+            for name in ["blocks.0.self_attn.q", "blocks.0.cross_attn.k", "blocks.0.ffn.2"] {
+                assert!(!f32_sums(name), "{name}");
+            }
+        }
+    }
+
     /// Every fp8 byte on the device against the host's reading of it.
     /// `cargo test -p ojas-cuda --release -- --ignored wan_unpack`
     #[test]
@@ -577,7 +599,7 @@ mod tests {
         let g = LtxGpu::for_wan(&mut gpu).unwrap();
         let bytes: Vec<u8> = (0..=255).collect();
         for scale in [1.0f32, 0.000_310_238_6] {
-            let l = Lin { w: Weight::E4m3 { bytes: g.gpu.upload_bytes(&bytes).unwrap(), scale }, bias: g.f32(&[0.0]).unwrap(), n: 4, k: 64, narrow: 64, lora: vec![] };
+            let l = Lin { w: Weight::E4m3 { bytes: g.gpu.upload_bytes(&bytes).unwrap(), scale }, bias: g.f32(&[0.0]).unwrap(), n: 4, k: 64, narrow: 64, exact: false, lora: vec![] };
             let half = g.wan_weights(&l).unwrap();
             let mut got = [0u8; 512];
             g.gpu.read_bytes(&half, 0, &mut got).unwrap();
@@ -621,7 +643,8 @@ mod tests {
 
     /// The released transformer against the reference implementation in float32 on the same file: `OJAS_WAN` is
     /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote, or one of the
-    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference implementation's f16 pass too.
+    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference implementation's f16 pass too; or
+    /// several, with colons between them, whose cases are judged together.
     ///
     /// The limit. How far f16 arithmetic takes a velocity from the float32 one depends on the
     /// case far more than on the arithmetic: in the 14B high-noise expert one case turns a
@@ -629,8 +652,7 @@ mod tests {
     /// f16 pass, what it runs on these files, is 1.7e-2 from its float32 one there and 2.3e-3
     /// and 1.7e-3 in the others. No fixed number suits both. So where the file holds that f16
     /// pass (`half<i>`), it is the measure: over all cases this may be a quarter further from
-    /// float32 than the reference implementation's f16, and no case twice as far as those are together. Each file
-    /// is judged by itself, so that a case like that one does not widen the limit of others. A single
+    /// float32 than the reference implementation's f16, and no case twice as far as those are together. A single
     /// case varies about that much with the rounding alone. A fault in one operation shows in
     /// [`released_wan_block_by_block`], whose limit has no such spread.
     #[test]
@@ -640,22 +662,27 @@ mod tests {
         let mut gpu = CudaGpu::new(0).unwrap();
         let g = LtxGpu::for_wan(&mut gpu).unwrap();
         let model = g.load_wan(&path).unwrap();
-        let r = SafeTensors::open(&reference).unwrap();
-        let caption = r.f32("caption").unwrap();
-        let (mut ours, mut halves) = (Vec::new(), Vec::new());
-        let cases = (0..).take_while(|i| r.shape(&format!("latent{i}")).is_ok()).count();
-        assert!(cases > 0, "no cases in {reference}");
-        for i in 0..cases {
-            let shape = r.shape(&format!("latent{i}")).unwrap().to_vec();
-            let (latent, sigmas, want) = (r.f32(&format!("latent{i}")).unwrap(), r.f32(&format!("sigmas{i}")).unwrap(), r.f32(&format!("out{i}")).unwrap());
-            let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
-            ours.push(rel_l2(&out, &want));
-            let half = r.f32(&format!("half{i}")).ok().map(|half| rel_l2(&half, &want));
-            eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {:.2e}{}", ours[i], half.map_or(String::new(), |e| format!(", the reference implementation in f16 {e:.2e}")));
-            halves.extend(half);
-        }
         let together = |v: &[f32]| (v.iter().map(|e| e * e).sum::<f32>() / v.len() as f32).sqrt();
-        let (all, each) = if halves.len() == cases { (1.25 * together(&halves), 2.0 * together(&halves)) } else { (0.01, 0.01) };
+        let (mut ours, mut halves) = (Vec::new(), Vec::new());
+        for reference in reference.split(':') {
+            let r = SafeTensors::open(reference).unwrap();
+            let caption = r.f32("caption").unwrap();
+            let (first, first_half) = (ours.len(), halves.len());
+            for i in (0..).take_while(|i| r.shape(&format!("latent{i}")).is_ok()) {
+                let shape = r.shape(&format!("latent{i}")).unwrap().to_vec();
+                let f = |n: &str| r.f32(&format!("{n}{i}"));
+                let (latent, sigmas, want) = (f("latent").unwrap(), f("sigmas").unwrap(), f("out").unwrap());
+                let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
+                let error = rel_l2(&out, &want);
+                let half = f("half").ok().map(|half| rel_l2(&half, &want));
+                eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {error:.2e}{}", half.map_or(String::new(), |e| format!(", the reference implementation in f16 {e:.2e}")));
+                ours.push(error);
+                halves.extend(half);
+            }
+            assert!(ours.len() > first, "no cases in {reference}");
+            eprintln!("this file: {:.2e}, the reference implementation in f16 {:.2e}", together(&ours[first..]), together(&halves[first_half..]));
+        }
+        let (all, each) = if halves.len() == ours.len() { (1.25 * together(&halves), 2.0 * together(&halves)) } else { (0.01, 0.01) };
         eprintln!("together {:.2e} of {all:.2e}, a case of {each:.2e}", together(&ours));
         // not `>`: NaN has to fail
         assert!(together(&ours) <= all && ours.iter().all(|e| *e <= each), "{ours:?} against {halves:?}");

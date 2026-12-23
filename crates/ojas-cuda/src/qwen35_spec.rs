@@ -9,6 +9,11 @@
 //! ([`CudaSsm::settle`]). Attention keys and values are addressed by position, so rows past the
 //! accepted ones are simply overwritten; only the recurrent layers (conv taps and the DeltaNet
 //! state) need a copy-back, from the snapshot of the last accepted row.
+//!
+//! Where `gdn_step_keep` covers the recurrent layers (`CudaSsm::keeps`) there is nothing to copy
+//! back: the state stays as it was a few rows ago, the rows since are kept beside it, and a
+//! step says how many of them count ([`CudaSsm::feed`]). Plain steps do the same. Anything else
+//! that reads the state has the rows written into it first, by `settle` too.
 
 use super::*;
 #[path = "qwen35_dflash.rs"]
@@ -52,7 +57,7 @@ pub(super) fn max_rows() -> usize {
 
 impl CudaSsm {
     /// Most rows of one verify step: twice as many with a draft model, whose blocks can be long.
-    pub(super) fn most_rows(&self) -> usize { if self.dflash.is_some() { dflash::max_rows() } else { max_rows() } }
+    pub(super) fn most_rows(&self) -> usize { if self.wide.get() { dflash::max_rows() } else { max_rows() } }
 
     fn ensure_snaps(&self) -> Result<()> {
         if self.snap.borrow().is_some() {
@@ -65,7 +70,7 @@ impl CudaSsm {
         let mut ssm = Vec::new();
         let mut inputs = Vec::new();
         for l in 0..self.layers.len() {
-            if st.conv[l].is_some() {
+            if st.conv[l].is_some() && !self.keeps(rows) {
                 conv.push(Some(self.gpu.alloc_bytes((rows - 1) * cb)?));
                 ssm.push(Some(self.gpu.alloc_bytes(sb)?));
                 inputs.push(Some(self.gpu.alloc_bytes(sn_at(rows, self.conv_ch + 2 * self.h_v) as usize)?));
@@ -84,6 +89,47 @@ impl CudaSsm {
     /// verify, when every row was accepted, or when `pos` rewinds to the verify's own start
     /// (a new sequence: the state is reset by the caller).
     pub(super) fn settle(&self, pos: usize) -> Result<()> {
+        self.settle_in(&mut self.st.borrow_mut(), pos)
+    }
+
+    /// Whether it is known which of the rows fed so far count.
+    pub(super) fn settled(&self) -> bool { self.pending.get().is_none() && !self.kept.get().is_some_and(|k| k.open) }
+
+    /// Every kept row counts: write them into the state.
+    pub(super) fn settle_all(&self, st: &mut State) -> Result<()> {
+        let Some(k) = self.kept.get() else { return Ok(()) };
+        self.settle_in(st, k.base + k.rows)
+    }
+
+    /// The control words of a step of `m` rows from `pos` in slot 0: the rows, the slot, and for
+    /// `gdn_step_keep` how many of the kept rows count, whether they go into the state, and
+    /// whether the taps are still in the state's place. `verify`: some of the rows may be taken back.
+    pub(super) fn feed(&self, st: &mut State, pos: usize, m: usize, verify: bool) -> Result<[u32; 8]> {
+        let mut ctl = [pos as u32, (pos + m) as u32, 0, 0, 0, 0, 1, 0];
+        if !self.keeps(m) {
+            self.settle_in(st, pos)?;
+            return Ok(ctl);
+        }
+        let had = self.kept.get();
+        let (base, count) = had.map_or((pos, 0), |k| (k.base, pos.saturating_sub(k.base).min(k.rows)));
+        // eight kept rows cost a step less to take in than a write of the state does, many more do not
+        let write = count >= 8 || count + m > kernels::step::KEPT_ROWS;
+        if had.is_some_and(|k| k.open && count < k.rows) { self.vstats.borrow_mut().restores += 1; }
+        ctl[4..7].copy_from_slice(&[count as u32, write as u32, had.is_none() as u32]);
+        self.kept.set(Some(if write { Kept { base: pos, rows: m, open: verify } } else { Kept { base, rows: count + m, open: verify } }));
+        Ok(ctl)
+    }
+
+    fn settle_in(&self, st: &mut State, pos: usize) -> Result<()> {
+        if let Some(k) = self.kept.take() {
+            let count = pos.saturating_sub(k.base).min(k.rows);
+            self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[0, 0, 0, 0, count as u32, 0, 0, 0]))?;
+            for l in 0..self.layers.len() {
+                let (Some(s), Some(c), Some(kept)) = (&st.ssm[l], &st.conv[l], &st.kept[l]) else { continue };
+                self.k("gdn_step_settle", &[(s, 0), (c, 0), (kept, 0), (&st.ctl, 0)], &[self.h_k as u32, self.h_v as u32], [self.h_v as u32, 1, 1], [1024, 1, 1])?;
+            }
+            return Ok(());
+        }
         let Some((base, rows)) = self.pending.take() else { return Ok(()) };
         if pos <= base || pos >= base + rows {
             return Ok(());
@@ -92,7 +138,6 @@ impl CudaSsm {
         let snap = self.snap.borrow();
         let sn = snap.as_ref().context("a verify is pending but no snapshots exist")?;
         let (cb, _, _) = self.slot_bytes();
-        let st = &mut *self.st.borrow_mut();
         // the taps are copied back, the state is run again over the accepted rows
         let mut tab: Vec<u64> = Vec::new();
         for (c, sc) in st.conv.iter().zip(&sn.conv) {
@@ -137,7 +182,6 @@ impl CudaSsm {
         if m == 1 {
             return Ok(vec![self.decode_id(tokens[0], base)?]);
         }
-        self.settle(base)?;
         ensure!(m <= self.most_rows() && m <= self.opts.chunk, "verify_ids: {m} rows, at most {}", self.most_rows());
         ensure!(base + m <= self.opts.context, "verify rows {base}..{} exceed the CUDA context of {}", base + m, self.opts.context);
         ensure!(tokens.iter().all(|&t| (t as usize) < self.vocab), "verify_ids: a token id is outside the vocabulary");
@@ -147,7 +191,8 @@ impl CudaSsm {
             let st = &mut *self.st.borrow_mut();
             let p4: Vec<u32> = (0..m).flat_map(|i| { let p = (base + i) as u32; [p, p, p, 0] }).collect();
             self.gpu.write_bytes(&mut st.mpos, 0, &u32s_bytes(&p4))?;
-            self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[base as u32, (base + m) as u32, 0, 0]))?;
+            let ctl = self.feed(st, base, m, true)?;
+            self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&ctl))?;
             self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(tokens))?;
             self.verify_launch(st, (&st.ids, 0), m, base, (&st.ids, 0))?;
             self.mtp_note_rows(base, m, Some(tokens));
@@ -161,7 +206,7 @@ impl CudaSsm {
 
     /// The verify in `base..base + m` is the one to settle next.
     fn note_verify(&self, base: usize, m: usize, seconds: f64) {
-        self.pending.set(Some((base, m)));
+        if !self.keeps(m) { self.pending.set(Some((base, m))); }
         let mut vs = self.vstats.borrow_mut();
         vs.steps += 1;
         vs.rows += m as u64;
@@ -175,8 +220,10 @@ impl CudaSsm {
         self.embed_ids(st, ids, m)?;
         let one = [Seg { rows: 0..m, slot: 0, base, ctl: (&st.ctl, 0) }];
         self.snap_on.set(true);
+        self.keep_on.set(self.keeps(m));
         let r = self.run_layers(st, m, 0, false, &one, &mut |_| Ok(()));
         self.snap_on.set(false);
+        self.keep_on.set(false);
         r?;
         self.mtp_store_hidden(st, base, m)?;
         // the head reads its weights once for all rows
@@ -238,7 +285,7 @@ pub(super) struct Mtp {
     /// tokens the draft head covers, and the decayed share of the text beyond them
     short: usize,
     wide: std::cell::Cell<f64>,
-    synced: std::cell::Cell<usize>,
+    pub(super) synced: std::cell::Cell<usize>,
     toks: RefCell<Vec<u32>>,
     /// false once a row without a known token id was fed (embedding prompts)
     ok: std::cell::Cell<bool>,
@@ -713,7 +760,8 @@ impl CudaSsm {
         if fixed.is_none() { self.follow_text(mt, pos, most, &mut drafts, &mut from); }
         let m = drafts.len() + 1;
         self.gpu.write_bytes(&mut mt.tab.borrow_mut(), 4 * (cur_at + 1), &u32s_bytes(&drafts))?;
-        self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[pos as u32, (pos + m) as u32, 0, 0]))?;
+        let ctl = self.feed(st, pos, m, true)?;
+        self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&ctl))?;
         let dev = mt.tab.borrow();
         self.verify_launch(st, (&dev, 4 * cur_at as u64), m, pos, (&dev, 4 * tab::OUT as u64))?;
         let mut b = vec![0u8; 4 * m];
@@ -812,7 +860,6 @@ impl CudaSsm {
     pub fn mtp_step(&self, cur: u32, pos: usize) -> Result<Vec<u32>> {
         ensure!(pos + 2 <= self.opts.context, "mtp_step: position {pos} leaves no room for two rows");
         ensure!((cur as usize) < self.vocab, "mtp_step: token outside the vocabulary");
-        self.settle(pos)?;
         if let Some(df) = &self.dflash {
             self.one_pass.set(true);
             let r = self.dflash_step(df, cur, pos);

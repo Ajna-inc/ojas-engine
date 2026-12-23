@@ -33,6 +33,7 @@ impl Model for Primed<'_> {
     fn forward_batch_ids(&self, tokens: &[u32], base_pos: usize) -> Option<Vec<u32>> { self.0.forward_batch_ids(tokens, base_pos) }
     fn has_mtp(&self) -> bool { self.0.has_mtp() }
     fn mtp_verify_width(&self) -> usize { self.0.mtp_verify_width() }
+    fn mtp_catch_up(&self, pos: usize) -> usize { self.0.mtp_catch_up(pos) }
     fn mtp_step_cost(&self) -> Option<f64> { self.0.mtp_step_cost() }
     fn mtp_step_committed(&self, cur: u32, pos: usize) -> Option<Vec<u32>> { self.0.mtp_step_committed(cur, pos) }
 }

@@ -320,6 +320,8 @@ fn spec_draft() -> usize {
     *V.get_or_init(|| std::env::var("OJAS_SPEC_DRAFT").ok().and_then(|v| v.parse().ok()).unwrap_or(3))
 }
 const SPEC_NGRAM: usize = 4;
+/// Prompt rows the draft block has yet to take in from which the first token goes out before it does.
+const MTP_LONG_PROMPT: usize = 256;
 
 impl<M: Model> EngineCore<M> {
     pub fn new(model: M) -> Self {
@@ -641,7 +643,10 @@ impl<M: Model> EngineCore<M> {
             let mtp_pays = |cost: f64| mtp_steps >= 2.0 && mtp_acc + MTP_PRIOR * 1.2 * cost > 1.05 * cost * (mtp_steps + MTP_PRIOR);
             let mtp_worthwhile = self.model.mtp_step_cost().is_some_and(&mtp_pays)
                 || n_single > 0 && mtp_pays(mtp_t / mtp_steps.max(1.0) / (t_single / n_single as f64));
-            if mtp_on && self.model.mtp_verify_width() <= capacity.saturating_sub(pos) && (mtp_probe || mtp_worthwhile) {
+            // The first token does not wait for the draft block to take in a long prompt: an ordinary
+            // step gives it, and the block catches up before the second.
+            let put_off = out.is_empty() && mtp_on && self.model.mtp_catch_up(pos) >= MTP_LONG_PROMPT;
+            if mtp_on && !put_off && self.model.mtp_verify_width() <= capacity.saturating_sub(pos) && (mtp_probe || mtp_worthwhile) {
                 let tm0 = std::time::Instant::now();
                 if let Some(committed) = self.model.mtp_step_committed(cur, pos) {
                     if STREAM_CANCEL.load(Ordering::Relaxed) { return ended(out, FinishReason::Cancelled, cached_tokens, prompt_cache); }
@@ -954,6 +959,31 @@ mod context_tests {
         assert_eq!(core.generate(&[1; 8], 64, true), vec![1; 64]);
         assert!(core.model.verifies.get() > 8, "a winning lookup drafter must keep drafting: {}", core.model.verifies.get());
         assert!(core.model.singles.get() >= 1, "the gate must still take a scalar calibration sample");
+    }
+
+    #[test]
+    fn the_first_token_of_a_long_prompt_comes_before_the_drafter_catches_up() {
+        let _guard = GENERATION_TEST.lock().unwrap();
+        struct Behind { fed: std::cell::Cell<usize>, calls: RefCell<Vec<&'static str>> }
+        impl Model for Behind {
+            fn n_layers(&self) -> usize { 1 }
+            fn hidden_dim(&self) -> usize { 1 }
+            fn has_mtp(&self) -> bool { true }
+            fn mtp_catch_up(&self, pos: usize) -> usize { pos - self.fed.get() }
+            fn prefill(&self, _: &[u32], _: usize) {}
+            fn forward_id(&self, _: u32, _: usize) -> u32 { self.calls.borrow_mut().push("one"); 1 }
+            fn mtp_step_committed(&self, _: u32, p: usize) -> Option<Vec<u32>> {
+                self.fed.set(p + 1);
+                self.calls.borrow_mut().push("drafts");
+                Some(vec![1, 1])
+            }
+        }
+        for (prompt, first) in [(MTP_LONG_PROMPT, "drafts"), (MTP_LONG_PROMPT + 1, "one")] {
+            let core = EngineCore::new(Behind { fed: Default::default(), calls: Default::default() });
+            assert_eq!(core.generate(&vec![1; prompt], 8, true), vec![1; 8]);
+            let calls = core.model.calls.borrow();
+            assert_eq!(calls[..3], [first, "drafts", "drafts"], "a prompt of {prompt}");
+        }
     }
 
     #[test]

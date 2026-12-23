@@ -156,18 +156,25 @@ impl Dflash {
 impl CudaSsm {
     /// Draft with the DFlash model in `g` from here on, in place of the file's own draft block.
     pub fn attach_dflash(&mut self, g: &mut Gguf) -> Result<()> {
-        for f in ["dflash", "pq_wide"] { self.gpu.ensure_family(f)?; }
+        self.gpu.ensure_family("dflash")?;
         self.mtp = None;
         let df = Dflash::load(&self.gpu, g, self)?;
         self.gpu.sync()?;
         self.dflash = Some(df);
-        self.st.borrow().act.wide.set(true);
-        // room for the rows of the longest verify
-        *self.snap.borrow_mut() = None;
-        self.ensure_snaps()?;
+        self.allow_wide_rows()?;
         // the recorded decode step does not keep the tapped rows yet
         *self.graph.borrow_mut() = None;
         Ok(())
+    }
+
+    /// Verifies of up to sixteen rows from here on, as a draft model's blocks need.
+    pub fn allow_wide_rows(&mut self) -> Result<()> {
+        self.gpu.ensure_family("pq_wide")?;
+        self.st.borrow().act.wide.set(true);
+        self.wide.set(true);
+        // room for the rows of the longest verify
+        *self.snap.borrow_mut() = None;
+        self.ensure_snaps()
     }
 
     /// What a block's draft and verify stay under, in plain steps: 1.4 of them for a verify of

@@ -859,6 +859,7 @@ impl Model for VisionPrefill<'_> {
     // ---- pure forwarding below -------------------------------------------
     fn context_capacity(&self) -> usize { self.inner.context_capacity() }
     fn mtp_verify_width(&self) -> usize { self.inner.mtp_verify_width() }
+    fn mtp_catch_up(&self, pos: usize) -> usize { self.inner.mtp_catch_up(pos) }
     fn mtp_step_cost(&self) -> Option<f64> { self.inner.mtp_step_cost() }
     fn n_layers(&self) -> usize { self.inner.n_layers() }
     fn hidden_dim(&self) -> usize { self.inner.hidden_dim() }

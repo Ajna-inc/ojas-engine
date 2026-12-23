@@ -108,6 +108,9 @@ pub trait Model {
     fn context_capacity(&self) -> usize { usize::MAX }
     /// Number of input positions a committed MTP call may evaluate.
     fn mtp_verify_width(&self) -> usize { 2 }
+    /// Fed positions the draft block has yet to take in before a committed MTP call at `pos` can
+    /// draft: a whole prompt after its prefill, a token or a few between steps.
+    fn mtp_catch_up(&self, _pos: usize) -> usize { 0 }
     /// The most a drafted step costs, in plain steps, when the model knows; an engine then need not
     /// time a plain step to see that drafts bringing more tokens than that pay.
     fn mtp_step_cost(&self) -> Option<f64> { None }
@@ -367,6 +370,7 @@ pub trait Model {
 impl<T: Model + ?Sized> Model for Box<T> {
     fn context_capacity(&self) -> usize { (**self).context_capacity() }
     fn mtp_verify_width(&self) -> usize { (**self).mtp_verify_width() }
+    fn mtp_catch_up(&self, pos: usize) -> usize { (**self).mtp_catch_up(pos) }
     fn mtp_step_cost(&self) -> Option<f64> { (**self).mtp_step_cost() }
     fn n_layers(&self) -> usize { (**self).n_layers() }
     fn hidden_dim(&self) -> usize { (**self).hidden_dim() }
@@ -434,6 +438,7 @@ impl<T: Model + ?Sized> Model for Box<T> {
 impl<T: Model + ?Sized> Model for &T {
     fn context_capacity(&self) -> usize { (**self).context_capacity() }
     fn mtp_verify_width(&self) -> usize { (**self).mtp_verify_width() }
+    fn mtp_catch_up(&self, pos: usize) -> usize { (**self).mtp_catch_up(pos) }
     fn mtp_step_cost(&self) -> Option<f64> { (**self).mtp_step_cost() }
     fn n_layers(&self) -> usize { (**self).n_layers() }
     fn hidden_dim(&self) -> usize { (**self).hidden_dim() }
@@ -816,6 +821,7 @@ mod tests {
             // Everything below has a default that would mask a missing forward.
             fn context_capacity(&self) -> usize { 128 }
             fn mtp_verify_width(&self) -> usize { 4 }
+            fn mtp_catch_up(&self, pos: usize) -> usize { pos + 11 }
             fn mtp_step_cost(&self) -> Option<f64> { Some(1.5) }
             fn reuse_prefix_len(&self, p: &[u32]) -> usize { p.len() }
             fn has_mtp(&self) -> bool { true }
@@ -877,6 +883,7 @@ mod tests {
             assert!(m.has_mtp(), "{what}: must report MTP, not the default false");
             assert_eq!(m.mtp_step_committed(0, 0), Some(vec![1, 2]), "{what}");
             assert_eq!(m.mtp_verify_width(), 4, "{what}");
+            assert_eq!(m.mtp_catch_up(3), 14, "{what}");
             assert_eq!(m.mtp_step_cost(), Some(1.5), "{what}");
             assert_eq!(m.context_capacity(), 128, "{what}");
             assert_eq!(m.reuse_prefix_len(&[1, 2, 3]), 3, "{what}");

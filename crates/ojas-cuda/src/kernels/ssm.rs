@@ -29,6 +29,36 @@ extern "C" __global__ void conv1d_decode(float* qkv, float* cstate, const float*
     qkv[c] = acc / (1.0f + expf(-acc));   // SILU
 }
 
+// One token of the recurrence for a warp's four state columns `ls`, four values a lane each: decay
+// by the gate, the state's answer to the key, the update, and its answer to the query in `y`.
+__device__ __forceinline__ void delta_token(float (&ls)[4][4], const float (&qv)[4], const float (&kv)[4], float4 v4, float g, float b,
+    float eps, float scale, float (&y)[4]) {
+    float sq = 0.0f, s2 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; j++) { sq += qv[j] * qv[j]; s2 += kv[j] * kv[j]; }
+    sq = warp_all_sum(sq); s2 = warp_all_sum(s2);
+    const float qn = rsqrtf(sq + eps) * scale, kn = rsqrtf(s2 + eps), gexp = expf(g);
+    float sk[4];
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {
+        sk[c] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) { ls[c][j] *= gexp; sk[c] += ls[c][j] * kv[j]; }
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; c++) sk[c] = warp_all_sum(sk[c]) * kn;
+    const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
+    #pragma unroll
+    for (int c = 0; c < 4; c++) {
+        const float d = (vv[c] - sk[c]) * b;
+        y[c] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) { ls[c][j] += kv[j] * kn * d; y[c] += ls[c][j] * qv[j]; }
+    }
+    #pragma unroll
+    for (int c = 0; c < 4; c++) y[c] = warp_all_sum(y[c]) * qn;
+}
+
 // Gated-DeltaNet recurrence: one warp per four consecutive state columns, the 4 x 128
 // column values in registers (16/lane). q/k L2-norm fused in; 1/sqrt(S) folds into q's
 // normalizer. Token-serial (the recurrence is sequential), so a step is a latency chain:
@@ -94,33 +124,8 @@ __device__ __forceinline__ void deltanet_fused_body(float* state, const float* q
         float nq[4], nk[4], ng, nb;
         float4 nv;
         if (t + 1 < M) fetch(t + 1, nq, nk, &nv, &ng, &nb);
-        float sq = 0.0f, s2 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 4; j++) { sq += qv[j] * qv[j]; s2 += kv[j] * kv[j]; }
-        sq = warp_all_sum(sq); s2 = warp_all_sum(s2);
-        float qn = rsqrtf(sq + eps) * scale;
-        float kn = rsqrtf(s2 + eps);
-        float gexp = expf(g);
-        float sk[4];
-        #pragma unroll
-        for (int c = 0; c < 4; c++) {
-            sk[c] = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; j++) { ls[c][j] *= gexp; sk[c] += ls[c][j] * kv[j]; }
-        }
-        #pragma unroll
-        for (int c = 0; c < 4; c++) sk[c] = warp_all_sum(sk[c]) * kn;
-        const float vv[4] = {v4.x, v4.y, v4.z, v4.w};
         float y[4];
-        #pragma unroll
-        for (int c = 0; c < 4; c++) {
-            float d = (vv[c] - sk[c]) * b;
-            y[c] = 0.0f;
-            #pragma unroll
-            for (int j = 0; j < 4; j++) { ls[c][j] += kv[j] * kn * d; y[c] += ls[c][j] * qv[j]; }
-        }
-        #pragma unroll
-        for (int c = 0; c < 4; c++) y[c] = warp_all_sum(y[c]) * qn;
+        delta_token(ls, qv, kv, v4, g, b, eps, scale, y);
         if (out && lane == 0) *(float4*)(out + (long long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
         if (t + 1 < M) {
             if (snap) {

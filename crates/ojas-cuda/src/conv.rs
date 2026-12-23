@@ -214,7 +214,7 @@ pub(crate) fn matmul_int8(g: &CudaGpu, x: &CuBuf, scale: &CuBuf, w: &CuBuf, wsca
 }
 
 /// `OJAS_GEMM_EXACT=1`: [`matmul_half`] keeps f32 sums, at about three quarters of the speed.
-fn exact_sums() -> bool {
+pub(crate) fn exact_sums() -> bool {
     std::env::var("OJAS_GEMM_EXACT").is_ok_and(|v| v == "1")
 }
 
@@ -223,17 +223,24 @@ fn exact_sums() -> bool {
 /// the tensor cores' half-sum rate. `k` is a multiple of 32, `n` of 4 (the kernel writes four outputs at a time).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_half(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
+    matmul_half_summed(g, x, w, y, bias, m, n, k, exact_sums())
+}
+
+/// [`matmul_half`], with f32 sums if `exact`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_half_summed(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, exact: bool) -> Result<()> {
     ensure!(k % 32 == 0, "a width of {k} is not a multiple of 32");
     ensure!(n % 4 == 0, "{n} outputs are not a multiple of 4");
-    type Made = std::collections::HashMap<(usize, usize, bool), crate::CuPipeline>;
+    type Made = std::collections::HashMap<((usize, usize, bool), bool), crate::CuPipeline>;
+    let key = ((n, k, bias.is_some()), exact);
     static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
     let f = {
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         let made = made.get_or_insert_with(Default::default);
-        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry((n, k, bias.is_some())) {
-            slot.insert(matmul_half_kernel(g, (n, k, bias.is_some()), exact_sums())?);
+        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry(key) {
+            slot.insert(matmul_half_kernel(g, key.0, exact)?);
         }
-        made[&(n, k, bias.is_some())].clone()
+        made[&key].clone()
     };
     launch_half(g, &f, x, w, y, bias, m, n, k)
 }

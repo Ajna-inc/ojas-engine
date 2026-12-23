@@ -158,3 +158,53 @@ fn long_chunks_keep_the_taps() {
         assert!(cos > 0.98, "row {r}: the kept outputs of the two prefills agree to {cos}");
     }
 }
+
+/// The same layer outputs are kept by plain steps and by verifies of up to eight and up to sixteen
+/// rows, taken in part or whole, to the bit; and they are what a prefill keeps.
+/// Needs `OJAS_TEST_QWEN35` and its draft model, `OJAS_TEST_DFLASH`.
+#[test]
+#[ignore]
+fn steps_and_verifies_keep_the_taps() {
+    let (Ok(target), Ok(draft)) = (std::env::var("OJAS_TEST_QWEN35"), std::env::var("OJAS_TEST_DFLASH")) else {
+        eprintln!("OJAS_TEST_QWEN35 or OJAS_TEST_DFLASH not set: skipped");
+        return;
+    };
+    let open = |p: &str| ojas_formats::gguf::Gguf::open(p).unwrap();
+    let mut m = ojas_cuda::CudaSsm::load_with(&mut open(&target), ojas_cuda::CudaSsmOpts { context: 1024, draft_block: false, ..Default::default() }).unwrap();
+    m.attach_dflash(&mut open(&draft)).unwrap();
+    const N: usize = 96;
+    let ids: Vec<u32> = (0..N as u32 + 16).map(|i| 1000 + i * 7919 % 50000).collect();
+    // another text goes through first, so that a row left out holds that one's outputs
+    let other: Vec<u32> = ids.iter().map(|t| t + 1).collect();
+    let taps = |feed: &dyn Fn()| {
+        m.reset();
+        m.prefill(&other, 0);
+        m.reset();
+        feed();
+        m.dflash_taps(0..N).unwrap()
+    };
+    let plain = taps(&|| for i in 0..N { m.decode_id(ids[i], i).unwrap(); });
+    let row = plain.len() / N;
+    for most in [8usize, 16] {
+        let got = taps(&|| {
+            let (mut at, mut i) = (0, 0);
+            while at < N {
+                let rows = 2 + i * 5 % (most - 1);
+                let keep = if i % 3 == 0 { rows } else { 1 + i * 7 % rows };
+                let mut fed = ids[at..at + rows].to_vec();
+                for t in &mut fed[keep..] { *t += 1; }
+                m.verify_ids(&fed, at).unwrap();
+                (at, i) = (at + keep, i + 1);
+            }
+        });
+        for (r, (a, b)) in plain.chunks(row).zip(got.chunks(row)).enumerate() {
+            assert!(a.iter().any(|v| *v != 0.0) && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()), "row {r}: verifies of up to {most} rows keep other outputs than steps do");
+        }
+    }
+    let chunk = taps(&|| m.prefill(&ids[..N], 0));
+    for (r, (a, b)) in plain.chunks(row).zip(chunk.chunks(row)).enumerate() {
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| *x as f64 * *y as f64).sum::<f64>();
+        let cos = dot(a, b) / (dot(a, a) * dot(b, b)).sqrt();
+        assert!(cos > 0.98, "row {r}: the kept outputs of steps and of a prefill agree to {cos}");
+    }
+}

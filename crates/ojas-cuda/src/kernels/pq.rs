@@ -279,7 +279,15 @@ __device__ __forceinline__ void pq_rmsnorm_q(const float* x, const float* w, sig
     __shared__ float part[32];
     const float* xr = x + (long long)m * d;
     float s = 0.f;
-    for (int i = lid; i < d; i += ts) { const float v = xr[i]; s += v * v; }
+    // ten loads under way at a time: one after another they are most of a short launch
+    #pragma unroll 1
+    for (int i0 = lid; i0 < d; i0 += 10 * ts) {
+        float v[10];
+        #pragma unroll
+        for (int u = 0; u < 10; u++) v[u] = i0 + u * ts < d ? xr[i0 + u * ts] : 0.f;
+        #pragma unroll
+        for (int u = 0; u < 10; u++) s += v[u] * v[u];
+    }
     s = warp_sum(s);
     if (lane == 0) part[lid >> 5] = s;
     __syncthreads();
@@ -287,6 +295,7 @@ __device__ __forceinline__ void pq_rmsnorm_q(const float* x, const float* w, sig
     for (int j = 0; j < (ts >> 5); j++) tot += part[j];
     const float inv = rsqrtf(tot / (float)d + eps);
     // five fours a thread are a row of 5120
+    #pragma unroll 1
     for (int q0 = 0; q0 < 8 * nb; q0 += 5 * ts) {
         float4 a[5], c[5];
         #pragma unroll
