@@ -13,6 +13,7 @@ use std::thread::JoinHandle;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use ojas_cuda::dit::{Beside, Cancelled, Dit, Info, Kind, StepIn, Watch};
+use ojas_cuda::read_ahead::{self, Started};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::lora::LoraFile;
 use ojas_diffusion::mmdit::Reference;
@@ -105,7 +106,11 @@ impl Adapter {
 }
 
 fn read_adapter(info: &Info, path: &str) -> Result<Vec<Placed>> {
-    let read = || place(&LoraFile::open(path)?, &info.sites, &info.aliases);
+    let read = || {
+        // not beside the reading of a model from the same disk
+        read_ahead::finish(info.path.as_ref())?;
+        place(&LoraFile::open(path)?, &info.sites, &info.aliases)
+    };
     read().with_context(|| format!("the adapter {path} cannot be used with this {} model", info.kind.name()))
 }
 
@@ -377,6 +382,17 @@ pub unsafe extern "C" fn ojas_dit_load(p: *const OjasDit) -> c_int {
 #[no_mangle]
 pub unsafe extern "C" fn ojas_dit_unload(p: *const OjasDit) -> i64 {
     guard(-1, || Ok(handle(p)?.unload() as i64))
+}
+
+/// # Safety
+/// `path` is a NUL-terminated string; `loaded` is one, or null.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_read_ahead(path: *const c_char, loaded: *const c_char) -> c_int {
+    guard(-1, || {
+        let loaded = if loaded.is_null() { None } else { Some(text(loaded)?) };
+        let started = read_ahead::start(text(path)?.as_ref(), loaded.as_deref().map(std::path::Path::new))?;
+        Ok(c_int::from(started == Started::Reading))
+    })
 }
 
 /// # Safety

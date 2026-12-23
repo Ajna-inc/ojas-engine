@@ -328,6 +328,7 @@ pub struct Dit<'a> {
 
 impl<'a> Dit<'a> {
     pub fn load(gpu: &'a mut CudaGpu, info: &Info, watch: Option<Arc<Watch>>) -> Result<Dit<'a>> {
+        crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
         let mut g = if info.kind == Kind::Wan { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);

@@ -520,4 +520,63 @@ mod tests {
             assert!(error < 1e-3, "{tag}: {error}");
         }
     }
+
+    /// An expert's file with its adapter merged in, as float32.
+    fn merged(model: &str, lora: &str, to: &std::path::Path) {
+        let ix = SafeIndex::open_file(model).unwrap();
+        let known = WanConfig::read(&ix).unwrap().tensors();
+        let sites = known.iter().filter(|(_, s)| s.len() > 1).filter_map(|(n, s)| Some((n.strip_suffix(".weight")?.to_string(), (s[0], s[1..].iter().product())))).collect();
+        let mut placed: BTreeMap<String, _> = crate::placing::place(&crate::lora::LoraFile::open(lora).unwrap(), &sites, &[]).unwrap().into_iter().map(|p| (format!("{}.weight", p.weight), p.adapter)).collect();
+        assert!(!placed.is_empty());
+        let tensors: Vec<_> = known
+            .into_iter()
+            .map(|(name, shape)| {
+                let mut w = read(&ix, &name).unwrap();
+                if let Some(a) = placed.remove(&name) {
+                    let change = a.delta(w.len()).unwrap();
+                    w.iter_mut().zip(change).for_each(|(w, d)| *w += d);
+                }
+                (name, shape, w)
+            })
+            .collect();
+        ojas_formats::safetensors::write_f32(to, &tensors).unwrap();
+    }
+
+    /// The two experts by turns, without and with their adapters, against the reference implementation's sampler:
+    /// files and command as in `reference_matches_reference`.
+    #[test]
+    fn two_experts_match_reference() {
+        use ojas_formats::safetensors::SafeTensors;
+        let Ok(dir) = std::env::var("OJAS_WAN_TINY") else { return };
+        let r = SafeTensors::open(&format!("{dir}/wan_pair.ref.safetensors")).unwrap();
+        let f = |n: &str| r.f32(n).unwrap();
+        let (shape, sigmas, guidance) = (r.shape("noise").unwrap().to_vec(), f("sigmas"), f("guidance")[0]);
+        assert_eq!(sigmas, flow_sigmas(4, 5.0));
+        let split = switch_step(&sigmas, T2V_BOUNDARY);
+        for adapted in [false, true] {
+            let mut x = f("noise");
+            for (name, steps) in [("high", 0..split), ("low", split..sigmas.len() - 1)] {
+                let mut path = format!("{dir}/wan_{name}.safetensors");
+                let whole = std::env::temp_dir().join(format!("ojas-wan-{name}-merged-{}.safetensors", std::process::id()));
+                if adapted {
+                    merged(&path, &format!("{dir}/wan_{name}.lora.safetensors"), &whole);
+                    path = whole.to_str().unwrap().to_string();
+                }
+                let model = Reference::open(&path).unwrap();
+                for i in steps {
+                    let run = |caption: &str| model.forward(&x, shape[1], shape[2], shape[3], &sigmas[i..=i], &f(caption)).unwrap();
+                    let (yes, no) = (run("positive"), run("negative"));
+                    let by = sigmas[i + 1] - sigmas[i];
+                    x.iter_mut().zip(yes.iter().zip(&no)).for_each(|(x, (y, n))| *x += (n + guidance * (y - n)) * by);
+                }
+                if adapted {
+                    std::fs::remove_file(whole).unwrap();
+                }
+            }
+            let want = f(if adapted { "adapted" } else { "out" });
+            let error = (x.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
+            eprintln!("two experts, adapters {adapted}: rel-L2 {error:.6} against the reference implementation");
+            assert!(error < 1e-3, "{error}");
+        }
+    }
 }

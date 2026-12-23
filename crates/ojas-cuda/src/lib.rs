@@ -36,6 +36,7 @@ pub use nvrtc_cubin::cubin as compile_cubin;
 pub mod own;
 pub mod qwen35;
 pub mod qwen_image;
+pub mod read_ahead;
 pub mod spec;
 pub mod speech;
 pub mod vae;

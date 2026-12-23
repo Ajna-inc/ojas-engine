@@ -227,6 +227,19 @@ fn an_adapter_is_checked_against_the_header() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_file_is_read_ahead_and_nothing_else_is() {
+    let dir = scratch("ahead");
+    let model = wan_header(&dir);
+    let ahead = |p: &str, loaded: Option<&CString>| unsafe { ojas_read_ahead(c(p).as_ptr(), loaded.map_or(std::ptr::null(), |l| l.as_ptr())) };
+    // 0 on a machine without 4 GB to spare
+    assert!(ahead(&model, None) >= 0 && ahead(&model, Some(&c(&model))) >= 0, "{}", last_error());
+    assert_eq!(ahead(&format!("{model}.none"), None), -1);
+    assert!(last_error().contains(".none"), "{}", last_error());
+    assert_eq!(unsafe { ojas_read_ahead(std::ptr::null(), std::ptr::null()) }, -1);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Released transformers and the adapters made for them, as `<model>=<adapter>:...`: every module
 /// of an adapter finds its weight. No device; the adapters are read, of the models the header.
 #[test]
@@ -380,6 +393,43 @@ fn dit_loras_do_what_merged_weights_do() {
         // a file that does not fit leaves none
         assert_eq!(m.loras(&[(&lora, 1.0), (&format!("{at}.safetensors"), 1.0)]), -1);
         assert_eq!(m.step(&x), base, "{model}: after a refused file");
+    }
+}
+
+/// Two experts that take turns on the device, each with its adapter, under the reference implementation's sampling of
+/// the pair (`wan_pair.ref` of `scripts/wan_reference.py`).
+#[test]
+#[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
+fn dit_two_experts_match_reference() {
+    let Some(dir) = tiny() else { return };
+    let r = SafeTensors::open(&format!("{dir}/wan/wan_pair.ref.safetensors")).unwrap();
+    let f = |n: &str| r.f32(n).unwrap();
+    let (sigmas, guidance, shape) = (f("sigmas"), f("guidance")[0], r.shape("noise").unwrap());
+    let shape = [shape[1], shape[2], shape[3]];
+    let split = ojas_diffusion::wan::switch_step(&sigmas, ojas_diffusion::wan::T2V_BOUNDARY);
+    assert!(split > 0 && split + 1 < sigmas.len());
+    let path = |name: &str| format!("{dir}/wan/wan_{name}.safetensors");
+    let experts = ["high", "low"].map(|e| Open::new(&path(e)));
+    for adapted in [false, true] {
+        let mut x = f("noise");
+        for (e, (name, steps)) in [("high", 0..split), ("low", split..sigmas.len() - 1)].into_iter().enumerate() {
+            let m = &experts[e];
+            assert_eq!(m.loras(&if adapted { vec![(path(&format!("{name}.lora")).as_str(), 1.0)] } else { vec![] }), 0, "{}", last_error());
+            assert_eq!(experts[1 - e].info().1.loaded, 0, "one expert at a time");
+            for i in steps {
+                let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![] });
+                let (yes, no) = (run("positive"), run("negative"));
+                let by = sigmas[i + 1] - sigmas[i];
+                x.iter_mut().zip(yes.iter().zip(&no)).for_each(|(x, (y, n))| *x += (n + guidance * (y - n)) * by);
+            }
+            let next = path(["low", "high"][e]);
+            assert!(unsafe { ojas_read_ahead(c(&next).as_ptr(), c(&path(name)).as_ptr()) } >= 0, "{}", last_error());
+            assert!(unsafe { ojas_dit_unload(m.0) } > 0);
+        }
+        let want = f(if adapted { "adapted" } else { "out" });
+        let e = rel_l2(&x, &want);
+        eprintln!("two experts, adapters {adapted}: rel-L2 {e:.2e} of the last latent; the adapters change it by {:.2}", rel_l2(&f("adapted"), &f("out")));
+        assert!(e < 0.02, "{e}");
     }
 }
 

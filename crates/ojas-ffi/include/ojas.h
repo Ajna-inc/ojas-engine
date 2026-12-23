@@ -128,6 +128,14 @@ int ojas_dit_info(const OjasDit *model, OjasDitInfo *out);
 int ojas_dit_load(const OjasDit *model);
 int64_t ojas_dit_unload(const OjasDit *model);
 
+/* Reads the file of the model that is wanted next into the system's file cache, in the background,
+ * so that it loads from memory: for a pair of models of which the device holds one, while the
+ * other runs. loaded is the file of the model now on the device, or NULL: it leaves the cache if
+ * both do not fit. One file is read at a time; loading that model waits for the rest of it,
+ * loading another gives it up. 1 if it is being read, 0 if there is no room for it in memory, -1
+ * on failure. */
+int ojas_read_ahead(const char *path, const char *loaded);
+
 /* Hands over a caption, [tokens][context_width] from the text encoder, and returns its number,
  * or -1. The same values get the same number, so this may be called before every step. The 16
  * used last are kept. */
