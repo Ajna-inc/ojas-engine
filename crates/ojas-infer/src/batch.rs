@@ -5,12 +5,17 @@
 //! one token for every slot that is generating, all of them in one `decode_slots`
 //! pass that reads the weights once. Prompt chunks and decode steps alternate, so a
 //! long new prompt delays the replies already streaming by one chunk per token
-//! rather than by the whole prompt.
+//! rather than by the whole prompt, or by a part of a chunk where the model can stop inside
+//! one (`Model::pause_prefill`).
 //!
 //! Every token is decoded through `decode_slots`, whether the request is alone or
 //! not, so its output does not depend on what else is running: a greedy request is
 //! byte-identical alone or beside three others. Token choice is the `Picker` the
-//! single-sequence path uses. Speculative decoding belongs to that path alone.
+//! single-sequence path uses. A greedy request that is alone in slot 0 is decoded with the
+//! model's drafts where it can go back to plain steps at any token
+//! (`Model::drafts_beside_slots`); its tokens are the same. Several requests are drafted for
+//! together where the model verifies runs of several slots in one pass (`Model::verify_slots`),
+//! the rows shared by what each draft is worth (`share`).
 //!
 //! When every slot is busy, the waiting request whose prompt the prefix cache can
 //! restore furthest goes next; one that has waited `max_wait` goes first instead,
@@ -20,14 +25,12 @@
 //! foreground request waits, and with several slots the last free one is kept for
 //! foreground work, so bulk requests never fill the model.
 
+use crate::share::Share;
+pub use crate::share::Counts;
 use crate::{FinishReason, Generation, LogitProcessor, Picker, SampleOpts};
 use ojas_core::Model;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-
-/// Most prompt tokens processed for one request between two decode steps of the others. With no
-/// other request decoding, a step is the model's own (`Model::prefill_step`).
-const PREFILL_CHUNK: usize = 256;
 
 /// A generation to run.
 pub struct Request {
@@ -93,7 +96,37 @@ struct Running {
     out: Vec<u32>,
     cached_tokens: usize,
     prompt_cache: Option<ojas_core::PrefixRestore>,
+    drafts: Drafts,
 }
+
+/// Whether drafted steps of a request pay: their count, the tokens they gave, and the plain
+/// steps since the last of them.
+#[derive(Default)]
+struct Drafts { steps: u32, tokens: f64, since: u32 }
+
+impl Drafts {
+    /// Steps imagined beside the first few, which say little about the text.
+    const PRIOR: f64 = 8.0;
+    /// Plain steps after which drafts that did not pay are tried again.
+    const RETRY: u32 = 64;
+
+    /// `cost`: what a drafted step takes at most, in plain steps.
+    fn pay(&self, cost: f64) -> bool {
+        let steps = self.steps as f64;
+        self.steps < 4 || self.since >= Self::RETRY || self.tokens + Self::PRIOR * 1.2 * cost > 1.05 * cost * (steps + Self::PRIOR)
+    }
+
+    fn note(&mut self, tokens: usize) {
+        // the record fades, so that a change of text shows
+        if self.steps >= 64 { self.steps /= 2; self.tokens /= 2.0; }
+        self.steps += 1;
+        self.tokens += tokens as f64;
+        self.since = 0;
+    }
+}
+
+/// Prompt tokens the draft model has yet to read from which the first token goes out before it does.
+const LONG_PROMPT: usize = 256;
 
 impl Running {
     /// Whether the next token is chosen on the host from logits rather than taken
@@ -111,13 +144,19 @@ pub struct Batch<'m, M: Model + ?Sized> {
     /// The slot whose prompt the next prefill step serves, rotated so two long
     /// prompts progress together.
     prompt_turn: usize,
+    /// The slot whose chunk waits inside the model, and where that chunk ends.
+    paused: Option<(usize, usize)>,
+    share: Share,
+    counts: Counts,
+    /// When the last step ended, if it left requests.
+    left: Option<Instant>,
 }
 
 impl<'m, M: Model + ?Sized> Batch<'m, M> {
     pub fn new(model: &'m M, max_wait: Duration) -> Self {
         Batch {
             model, slots: (0..model.max_slots()).map(|_| None).collect(), waiting: VecDeque::new(), max_wait,
-            prompt_turn: 0,
+            prompt_turn: 0, paused: None, share: Share::default(), counts: Counts::default(), left: None,
         }
     }
 
@@ -134,12 +173,26 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     /// Requests running and waiting.
     pub fn load(&self) -> (usize, usize) { (self.slots.iter().flatten().count(), self.waiting.len()) }
 
+    /// What the steps so far did and where their time went.
+    pub fn counts(&self) -> Counts { self.counts }
+
+    /// The same, and count from zero again.
+    pub fn take_counts(&mut self) -> Counts { std::mem::take(&mut self.counts) }
+
     /// Admit, process one prompt chunk, and decode one token for every generating
     /// slot.
     pub fn step(&mut self, sink: &mut Sink<'_>) {
+        if let Some(t) = self.left.take() { self.counts.between += t.elapsed(); }
         self.admit(sink);
-        self.prompt_step(sink);
+        let t0 = Instant::now();
+        let ready = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
+        if self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Prompt(_))) {
+            self.prompt_step(sink);
+            self.counts.prompt += t0.elapsed();
+            if ready { self.counts.held += t0.elapsed(); }
+        }
         self.decode_step(sink);
+        self.left = (!self.is_idle()).then(Instant::now);
     }
 
     fn admit(&mut self, sink: &mut Sink<'_>) {
@@ -168,7 +221,9 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     }
 
     fn start(&mut self, slot: usize, w: Waiting, sink: &mut Sink<'_>) {
-        let Waiting { id, mut req, .. } = w;
+        let Waiting { id, mut req, arrived } = w;
+        self.counts.admitted += 1;
+        self.counts.queued += arrived.elapsed();
         let capacity = self.model.context_capacity();
         if req.prompt.is_empty() || req.max_tokens == 0 || req.prompt.len() > capacity {
             let finish = if req.prompt.len() > capacity { FinishReason::Refused } else { FinishReason::Length };
@@ -193,7 +248,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             id, picker: Picker::new(&req.prompt, req.opts.as_ref()),
             phase: if start < total { Phase::Prompt(start) } else { Phase::Decode },
             cur: *req.prompt.last().unwrap(), pos: total, out: Vec::new(),
-            cached_tokens: prompt_cache.map_or(start, |r| r.reused_tokens), prompt_cache, req,
+            cached_tokens: prompt_cache.map_or(start, |r| r.reused_tokens), prompt_cache, drafts: Drafts::default(), req,
         };
         self.slots[slot] = Some(running);
         if !addressed {
@@ -206,21 +261,37 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     /// Process the next chunk of one prompt still in progress.
     fn prompt_step(&mut self, sink: &mut Sink<'_>) {
         let n = self.slots.len();
+        let model = self.model;
+        let decoding = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
+        if let Some((slot, end)) = self.paused {
+            model.pause_prefill(decoding);
+            model.resume_prefill();
+            model.pause_prefill(false);
+            if !model.prefill_paused() { self.chunk_done(slot, end, true, sink); }
+            return;
+        }
         let Some(slot) = (0..n).map(|k| (self.prompt_turn + k) % n)
             .find(|&s| matches!(self.slots[s].as_ref().map(|r| &r.phase), Some(Phase::Prompt(_))))
         else { return };
         self.prompt_turn = (slot + 1) % n;
-        let model = self.model;
-        let decoding = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
-        let own = model.prefill_step().max(1);
-        let step = if decoding { own.min(PREFILL_CHUNK) } else { own };
+        let step = if decoding { model.prefill_between() } else { model.prefill_step() }.max(1);
         let r = self.slots[slot].as_mut().unwrap();
         let Phase::Prompt(done) = r.phase else { unreachable!() };
         let total = r.req.prompt.len() - 1;
         let end = (done + step).min(total);
         let chunk = &r.req.prompt[done..end];
         let mut taken = true;
+        model.pause_prefill(decoding);
         model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, r.req.images.as_ref(), chunk, done));
+        model.pause_prefill(false);
+        if taken && model.prefill_paused() { self.paused = Some((slot, end)); } else { self.chunk_done(slot, end, taken, sink); }
+    }
+
+    /// Slot `slot`'s prompt is processed up to `end`, unless the model did not take the chunk.
+    fn chunk_done(&mut self, slot: usize, end: usize, taken: bool, sink: &mut Sink<'_>) {
+        self.paused = None;
+        let r = self.slots[slot].as_mut().unwrap();
+        let total = r.req.prompt.len() - 1;
         r.phase = if end == total { Phase::Decode } else { Phase::Prompt(end) };
         let id = r.id;
         if ojas_core::device_fault::is_faulted() {
@@ -238,10 +309,14 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             .filter(|&s| matches!(self.slots[s].as_ref().map(|r| &r.phase), Some(Phase::Decode)))
             .collect();
         if slots.is_empty() { return; }
+        if self.drafted_step(sink) || self.shared_drafts(&slots, sink) { return; }
         let steps: Vec<(usize, u32, usize)> = slots.iter()
             .map(|&s| self.slots[s].as_ref().map(|r| (s, r.cur, r.pos)).unwrap())
             .collect();
+        let t0 = Instant::now();
         let ids = self.model.decode_slots(&steps);
+        self.share.stepped(steps.len(), t0.elapsed());
+        self.count(steps.len(), steps.len(), t0.elapsed());
         let faulted = ojas_core::device_fault::is_faulted();
         for (i, &slot) in slots.iter().enumerate() {
             let outcome = match (&ids, faulted) {
@@ -254,6 +329,109 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
                 Err(finish) => self.finish(slot, finish, sink),
             }
         }
+    }
+
+    /// Decode with drafts if the one request there is may: the tokens of one drafted step.
+    fn drafted_step(&mut self, sink: &mut Sink<'_>) -> bool {
+        let model = self.model;
+        if !model.drafts_beside_slots() || self.slots.iter().skip(1).any(Option::is_some) { return false; }
+        let Some(r) = self.slots[0].as_mut() else { return false };
+        let (left, room) = (r.req.max_tokens - r.out.len(), model.context_capacity().saturating_sub(r.pos));
+        if r.picks_on_host() || r.picker.sampled() || crate::spec_disabled() || left < 2 || !model.has_mtp() || model.mtp_verify_width() > room { return false; }
+        let first = r.out.is_empty() && model.mtp_catch_up(r.pos) >= LONG_PROMPT;
+        if first || !model.mtp_step_cost().is_some_and(|c| r.drafts.pay(c)) {
+            r.drafts.since += 1;
+            return false;
+        }
+        let t0 = Instant::now();
+        let Some(tokens) = model.mtp_step_committed(r.cur, r.pos) else { return false };
+        // its rows are the model's affair: the kept ones stand for them
+        self.counts.drafted += 1;
+        self.count(tokens.len(), tokens.len(), t0.elapsed());
+        let r = self.slots[0].as_mut().unwrap();
+        if ojas_core::device_fault::is_faulted() {
+            self.finish(0, FinishReason::Fault, sink);
+            return true;
+        }
+        r.drafts.note(tokens.len());
+        for t in tokens {
+            self.emit(0, t, sink);
+            if self.slots[0].is_none() { break; }
+        }
+        true
+    }
+
+    fn count(&mut self, rows: usize, tokens: usize, took: Duration) {
+        let c = &mut self.counts;
+        c.steps += 1;
+        c.rows += rows as u64;
+        c.tokens += tokens as u64;
+        c.step += took;
+    }
+
+    /// Decode every slot of `slots` with drafts for those whose tokens are the device's argmax,
+    /// all in one pass, or in two where the slots alone fill one.
+    fn shared_drafts(&mut self, slots: &[usize], sink: &mut Sink<'_>) -> bool {
+        let model = self.model;
+        let room = model.verify_slots_rows();
+        // a request alone in slot 0 has had its choice
+        let alone = slots == [0] && self.slots.iter().flatten().count() == 1 && model.drafts_beside_slots();
+        if room < 2 || alone || crate::spec_disabled() { return false; }
+        let seqs: Vec<(usize, u32, usize)> = slots.iter().filter_map(|&s| {
+            let r = self.slots[s].as_ref().unwrap();
+            let left = (r.req.max_tokens - r.out.len()).min(model.context_capacity().saturating_sub(r.pos));
+            (!r.picks_on_host() && left >= Share::block(slots.len())).then_some((s, r.cur, r.pos))
+        }).collect();
+        if seqs.is_empty() { return false; }
+        if !self.share.pays(seqs.len()) {
+            self.share.plain();
+            return false;
+        }
+        let t0 = Instant::now();
+        let Some(made) = model.draft_slots(&seqs, Share::block(slots.len()) - 1) else { return false };
+        let draft = t0.elapsed();
+        self.counts.draft += draft;
+        self.counts.drafted += 1;
+        let (mut kept, mut took) = (0, Duration::ZERO);
+        for part in slots.chunks(room) {
+            let drafts: Vec<&[(u32, f32)]> = part.iter().map(|s| seqs.iter().position(|q| q.0 == *s).map_or(&[][..], |i| &made[i][..])).collect();
+            let sure: Vec<Vec<f32>> = drafts.iter().map(|d| d.iter().map(|t| t.1).collect()).collect();
+            let take = self.share.choose(&sure, room);
+            let runs: Vec<(usize, Vec<u32>, usize)> = part.iter().zip(&drafts).zip(&take).map(|((&s, d), &n)| {
+                let r = self.slots[s].as_ref().unwrap();
+                (s, std::iter::once(r.cur).chain(d[..n].iter().map(|t| t.0)).collect(), r.pos)
+            }).collect();
+            let rows: usize = runs.iter().map(|r| r.1.len()).sum();
+            let t0 = Instant::now();
+            let got = model.verify_slots(&runs.iter().map(|r| (r.0, &r.1[..], r.2)).collect::<Vec<_>>());
+            let step = t0.elapsed();
+            let faulted = ojas_core::device_fault::is_faulted();
+            let mut taken = 0;
+            for (i, (slot, fed, _)) in runs.iter().enumerate() {
+                let Some(ids) = got.as_ref().filter(|_| !faulted) else {
+                    self.finish(*slot, if faulted { FinishReason::Fault } else { FinishReason::Refused }, sink);
+                    continue;
+                };
+                let right = fed[1..].iter().zip(&ids[i]).take_while(|(a, b)| a == b).count();
+                self.share.verified(&sure[i][..fed.len() - 1], right);
+                self.counts.drafts += fed.len() as u64 - 1;
+                self.counts.right += right as u64;
+                taken += right + 1;
+                for (j, &t) in ids[i][..=right].iter().enumerate() {
+                    match if j == 0 { self.choose(*slot, i, t) } else { Ok(t) } {
+                        Ok(t) => self.emit(*slot, t, sink),
+                        Err(finish) => self.finish(*slot, finish, sink),
+                    }
+                    if self.slots[*slot].is_none() { break; }
+                }
+            }
+            self.share.stepped(rows, step);
+            self.count(rows, taken, step);
+            kept += taken;
+            took += step;
+        }
+        self.share.drafted(seqs.len(), draft, took, kept);
+        true
     }
 
     /// Slot `slot`'s next token: entry `i` of the last decode step, `argmax` its
@@ -316,12 +494,21 @@ mod tests {
         calls: RefCell<Vec<String>>,
         /// Each entry's argmax in the last decode step.
         last: RefCell<Vec<u32>>,
+        /// Tokens a drafted step commits; 0 = no drafts.
+        drafts: usize,
+        /// Rows of a step that verifies runs of several slots; 0 = none.
+        verify: usize,
+        /// Calls a chunk takes where it may pause; 0 = chunks do not pause.
+        parts: usize,
+        pause: Cell<bool>,
+        left: Cell<usize>,
     }
 
     impl Mock {
         fn new(slots: usize) -> Self {
             Mock { slots, step: 256, cur: Cell::new(0), state: RefCell::new(vec![0; slots]), cached: HashMap::new(),
-                   calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()) }
+                   calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()), drafts: 0, verify: 0,
+                   parts: 0, pause: Cell::new(false), left: Cell::new(0) }
         }
         fn next(state: u64) -> u32 { (state * 7 % 61) as u32 }
     }
@@ -336,6 +523,15 @@ mod tests {
             if base == 0 { self.state.borrow_mut()[s] = 0; }
             self.state.borrow_mut()[s] += tokens.iter().map(|&t| t as u64).sum::<u64>();
             self.calls.borrow_mut().push(format!("prefill {s} {base}+{}", tokens.len()));
+            assert_eq!(self.left.get(), 0, "a chunk begins while another waits");
+            if self.pause.get() { self.left.set(self.parts); }
+        }
+        fn prefill_between(&self) -> usize { if self.parts > 0 { self.step } else { self.step.min(256) } }
+        fn pause_prefill(&self, on: bool) { self.pause.set(on); }
+        fn prefill_paused(&self) -> bool { self.left.get() > 0 }
+        fn resume_prefill(&self) {
+            self.calls.borrow_mut().push("resume".into());
+            self.left.set(if self.pause.get() { self.left.get() - 1 } else { 0 });
         }
         fn forward_id(&self, _: u32, _: usize) -> u32 { unreachable!("batched requests decode through slots") }
         fn max_slots(&self) -> usize { self.slots }
@@ -356,6 +552,48 @@ mod tests {
             }).collect();
             *self.last.borrow_mut() = ids.clone();
             Some(ids)
+        }
+        fn verify_slots_rows(&self) -> usize { self.verify }
+        fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> {
+            self.calls.borrow_mut().push(format!("draft {}x{most}", seqs.len()));
+            Some(seqs.iter().map(|&(s, cur, pos)| {
+                let (mut state, mut t) = (self.state.borrow()[s], cur);
+                (0..most).map(|j| {
+                    state += t as u64;
+                    t = Self::next(state);
+                    // every fifth position is drafted wrong, and rather sure of it
+                    if (pos + j) % 5 == 3 { t = (t + 1) % 61; }
+                    (t, 0.96)
+                }).collect()
+            }).collect())
+        }
+        fn verify_slots(&self, runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> {
+            let rows: usize = runs.iter().map(|r| r.1.len()).sum();
+            assert!(rows <= self.verify);
+            self.calls.borrow_mut().push(format!("verify {} of {rows}", runs.len()));
+            let mut state = self.state.borrow_mut();
+            let got: Vec<Vec<u32>> = runs.iter().map(|&(s, fed, _)| {
+                let (mut sum, mut going) = (state[s], true);
+                fed.iter().enumerate().map(|(j, &t)| {
+                    sum += t as u64;
+                    let next = Self::next(sum);
+                    // the rows up to the first wrong draft count
+                    if going { state[s] = sum; }
+                    going &= fed.get(j + 1) == Some(&next);
+                    next
+                }).collect()
+            }).collect();
+            *self.last.borrow_mut() = got.iter().map(|g| g[0]).collect();
+            Some(got)
+        }
+        fn has_mtp(&self) -> bool { self.drafts > 0 }
+        fn drafts_beside_slots(&self) -> bool { self.drafts > 0 }
+        fn mtp_step_cost(&self) -> Option<f64> { Some(2.0) }
+        fn mtp_step_committed(&self, cur: u32, _: usize) -> Option<Vec<u32>> {
+            self.calls.borrow_mut().push("draft".into());
+            let mut state = self.state.borrow_mut();
+            let mut t = cur;
+            Some((0..self.drafts).map(|_| { state[0] += t as u64; t = Self::next(state[0]); t }).collect())
         }
         /// Logits that depend on the entry's own state: a peak at its argmax over a
         /// spread wide enough for sampling to stray from it.
@@ -443,6 +681,62 @@ mod tests {
         }
     }
 
+    /// A request alone is decoded with drafts, in plain steps while others are there, and with
+    /// drafts again after: the same tokens, whatever length the drafted steps are cut to.
+    #[test]
+    fn a_lone_request_is_drafted_until_another_comes() {
+        let run = |drafts: usize, second: bool, len: usize| {
+            let model = Mock { drafts, ..Mock::new(3) };
+            let mut batch = Batch::new(&model, Duration::ZERO);
+            // no stop id: the lengths are what ends them
+            batch.submit(0, Request { stop: Vec::new(), ..request(vec![5, 9, 4], len) });
+            let (mut out, mut steps) = (vec![Vec::new(); 2], 0);
+            while !batch.is_idle() {
+                if steps == 3 && second { batch.submit(1, Request { stop: Vec::new(), ..request(vec![8, 3], 10) }); }
+                batch.step(&mut |id, e| { if let Event::Done(g) = e { out[id as usize] = g.tokens; } true });
+                steps += 1;
+            }
+            let calls = model.calls.borrow().iter().map(|c| if c == "draft" { 'd' } else if c == "decode 1" { '1' } else if c == "decode 2" { '2' } else { 'p' }).collect::<String>();
+            (out, calls)
+        };
+        for len in [1, 2, 37, 40] {
+            let (plain, calls) = run(0, true, len);
+            assert!(!calls.contains('d') && plain[0].len() == len);
+            let (alone, calls) = run(4, false, len);
+            assert_eq!(alone[0], plain[0]);
+            assert!(len < 2 || calls.contains('d') && !calls.contains('2'), "{calls}");
+            let (joined, calls) = run(4, true, len);
+            assert_eq!(joined, plain, "{calls}");
+            assert!(len < 37 || calls.trim_matches('p').starts_with("ddd") && calls.contains("2222222222d"), "{calls}");
+        }
+        // drafts that bring one token a step for the price of two are given up, and tried again later
+        let (_, calls) = run(1, false, 200);
+        assert!(calls.matches('d').count() < 40 && calls.contains(&"1".repeat(60)), "{calls}");
+    }
+
+    /// Requests drafted for together get the tokens they get in plain steps, sampled ones and ones
+    /// at their length limit among them.
+    #[test]
+    fn requests_drafted_for_together_answer_the_same() {
+        let reqs = |n: usize| (0..n).map(|i| {
+            let r = request(prompts()[i % 4].clone(), [30, 57, 9, 1, 40][i % 5]);
+            if i == 2 { Request { opts: Some(SampleOpts { temperature: 0.8, seed: 4, ..Default::default() }), ..r } } else { r }
+        }).collect::<Vec<_>>();
+        for (slots, verify) in [(4, 16), (8, 16), (8, 8), (6, 4), (3, 8)] {
+            let plain = run(&Mock::new(slots), reqs(11));
+            let model = Mock { verify, ..Mock::new(slots) };
+            let mut batch = Batch::new(&model, Duration::from_secs(3600));
+            for (id, r) in reqs(11).into_iter().enumerate() { batch.submit(id as u64, r); }
+            let (mut done, mut tokens) = (HashMap::new(), 0);
+            while !batch.is_idle() {
+                batch.step(&mut |id, e| { match e { Event::Done(g) => { done.insert(id, g); } Event::Token(_) => tokens += 1, _ => {} } true });
+            }
+            for id in 0..11 { assert_eq!(done[&id].tokens, plain[&id].tokens, "request {id}, {slots} slots, {verify} rows"); }
+            let c = batch.counts();
+            assert!(c.drafted > 0 && c.right > 0 && c.right < c.drafts && c.tokens >= tokens && c.rows >= c.tokens && c.admitted == 11, "{c}");
+        }
+    }
+
     #[test]
     fn long_prompts_are_processed_between_decode_steps() {
         let model = Mock::new(2);
@@ -454,6 +748,21 @@ mod tests {
         assert_eq!(decodes_between, 3, "one decode step after each chunk: {calls:?}");
     }
 
+    /// A chunk that waits inside the model is brought to its end with a decode step after each part,
+    /// before another begins; prompts are cut as they are when nothing else runs.
+    #[test]
+    fn a_chunk_in_parts_lets_decode_steps_in_between() {
+        let reqs = || vec![request(vec![1, 2], 20), request((0..1000).map(|i| i % 9 + 1).collect(), 5), request(vec![4; 700], 5)];
+        let whole = run(&Mock::new(3), reqs());
+        let model = Mock { step: 512, parts: 3, ..Mock::new(3) };
+        let parted = run(&model, reqs());
+        for id in 0..3 { assert_eq!(parted[&id].tokens, whole[&id].tokens, "request {id}"); }
+        let calls = model.calls.borrow();
+        assert!(calls.iter().any(|c| c == "prefill 1 0+512") && calls.iter().any(|c| c == "prefill 2 512+187"), "{calls:?}");
+        for w in calls.windows(2) { assert!(w[0] != "resume" || w[1].starts_with("decode"), "{calls:?}"); }
+        assert!(calls.iter().filter(|c| *c == "resume").count() >= 3);
+    }
+
     #[test]
     fn a_prompt_takes_the_models_own_step_while_nothing_decodes() {
         let long = || request((0..1000).map(|i| i % 9 + 1).collect(), 2);
@@ -461,7 +770,7 @@ mod tests {
         run(&model, vec![long()]);
         let prefills = |m: &Mock| m.calls.borrow().iter().filter(|c| c.starts_with("prefill")).cloned().collect::<Vec<_>>();
         assert_eq!(prefills(&model), ["prefill 0 0+512", "prefill 0 512+487"]);
-        // another request decodes: it waits for no more than PREFILL_CHUNK rows
+        // another request decodes: it waits for no more than `Model::prefill_between` rows
         let model = Mock { step: 512, ..Mock::new(2) };
         run(&model, vec![request(vec![1, 2], 20), long()]);
         assert!(prefills(&model).iter().any(|c| c == "prefill 1 0+256"), "{:?}", prefills(&model));

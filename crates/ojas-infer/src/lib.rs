@@ -4,6 +4,7 @@
 
 pub mod batch;
 pub mod image;
+mod share;
 mod stop;
 pub use stop::StopMatcher;
 
@@ -503,6 +504,8 @@ impl<M: Model> EngineCore<M> {
         // a block that shares the backbone, so it fires on novel text where lookup
         // finds nothing, but it costs a real forward.
         let (mut mtp_t, mut mtp_n, mut mtp_acc) = (0.0f64, 0u32, 0.0f64);
+        // where drafts that stopped paying are tried again, and how many tokens after the next stop
+        let (mut mtp_again, mut mtp_rest) = (None::<usize>, 8usize);
         let mtp_on = drafts && self.model.has_mtp();
         // Whether the measured accept rate pays for the measured verify cost.
         //
@@ -631,7 +634,6 @@ impl<M: Model> EngineCore<M> {
             // initial probes at least one ordinary step must be measured, or MTP
             // consumes every iteration, `n_single` stays zero, and `worth_it`'s
             // bootstrap keeps a losing drafter on forever.
-            let mtp_probe = mtp_n < 4 || (probe && n_single > 0);
             // The first few steps say little about the text: they are judged together with
             // MTP_PRIOR imagined ones that commit a fifth more than their time costs. A drafter
             // far below break-even is off after three steps, one just below it after about
@@ -643,6 +645,15 @@ impl<M: Model> EngineCore<M> {
             let mtp_pays = |cost: f64| mtp_steps >= 2.0 && mtp_acc + MTP_PRIOR * 1.2 * cost > 1.05 * cost * (mtp_steps + MTP_PRIOR);
             let mtp_worthwhile = self.model.mtp_step_cost().is_some_and(&mtp_pays)
                 || n_single > 0 && mtp_pays(mtp_t / mtp_steps.max(1.0) / (t_single / n_single as f64));
+            // Drafts that lost by their first tokens alone are tried again soon, then at growing
+            // distances: where a step costs under three plain ones, a single good one makes up for
+            // that, and an answer can be over before the next 64th token.
+            let cheap = n_single > 0 && mtp_n > 1 && mtp_t / mtp_steps < 3.0 * t_single / n_single as f64;
+            if mtp_worthwhile || !cheap { mtp_again = None; }
+            else if mtp_again.is_none() { mtp_again = Some(out.len() + mtp_rest); mtp_rest = (2 * mtp_rest).min(64); }
+            let mtp_due = mtp_again.is_some_and(|at| out.len() >= at);
+            if mtp_due { mtp_again = None; }
+            let mtp_probe = mtp_n < 4 || (probe && n_single > 0) || mtp_due;
             // The first token does not wait for the draft block to take in a long prompt: an ordinary
             // step gives it, and the block catches up before the second.
             let put_off = out.is_empty() && mtp_on && self.model.mtp_catch_up(pos) >= MTP_LONG_PROMPT;
@@ -1044,6 +1055,39 @@ mod context_tests {
             assert_eq!(core.model.singles.get() > 0, timed, "{tokens} tokens a step");
         }
     }
+    /// Drafts that miss at the start of an answer and land later are found again before the answer
+    /// is over, and ones that never land cost a few steps.
+    #[test]
+    fn a_drafter_that_starts_badly_is_soon_tried_again() {
+        let _guard = GENERATION_TEST.lock().unwrap();
+        struct Late { from: usize, drafts: std::cell::Cell<usize>, singles: std::cell::Cell<usize> }
+        impl Model for Late {
+            fn n_layers(&self) -> usize { 1 }
+            fn hidden_dim(&self) -> usize { 1 }
+            fn has_mtp(&self) -> bool { true }
+            fn prefill(&self, _: &[u32], _: usize) {}
+            fn forward_id(&self, _: u32, _: usize) -> u32 {
+                self.singles.set(self.singles.get() + 1);
+                std::thread::sleep(std::time::Duration::from_millis(4));
+                1
+            }
+            fn mtp_step_committed(&self, _: u32, p: usize) -> Option<Vec<u32>> {
+                self.drafts.set(self.drafts.get() + 1);
+                std::thread::sleep(std::time::Duration::from_millis(8));
+                Some(vec![1; if p >= self.from { 8 } else { 1 }])
+            }
+        }
+        let run = |from| {
+            let core = EngineCore::new(Late { from, drafts: Default::default(), singles: Default::default() });
+            assert_eq!(core.generate(&[1], 60, true), vec![1; 60]);
+            (core.model.drafts.get(), core.model.singles.get())
+        };
+        let (drafts, singles) = run(10);
+        assert!(singles < 30, "{drafts} drafted and {singles} plain steps");
+        let (drafts, _) = run(usize::MAX);
+        assert!(drafts <= 14, "{drafts} drafted steps that never paid");
+    }
+
     #[test]
     #[should_panic(expected="prompt exceeds allocated model context")]
     fn oversized_prompt_is_rejected_before_dispatch() {
