@@ -251,10 +251,12 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 6] = [
+const TINY: [(&str, &str, f32); 8] = [
     ("mmdit/flux2_model", "mmdit/flux2_golden", 0.02),
     ("mmdit/krea2_model", "mmdit/krea2_golden", 0.02),
     ("mmdit/krea2_int8_model", "mmdit/krea2_int8_golden", 0.05),
+    ("mmdit/zimage_model", "mmdit/zimage_golden", 0.02),
+    ("mmdit/zimage_int8_model", "mmdit/zimage_int8_golden", 0.05),
     ("wan/wan_f16", "wan/wan_f16.ref", 0.02),
     ("wan/wan_fp8", "wan/wan_fp8.ref", 0.02),
     ("qwen/weights", "qwen/io", 0.02),

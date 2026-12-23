@@ -12,9 +12,10 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_cuda::dit::{Cancelled, Dit, Info, Kind, StepIn, Watch};
+use ojas_cuda::dit::{Beside, Cancelled, Dit, Info, Kind, StepIn, Watch};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::lora::LoraFile;
+use ojas_diffusion::mmdit::Reference;
 use ojas_diffusion::placing::{place, Placed};
 
 use super::{copy, guard};
@@ -148,6 +149,31 @@ impl Captions {
     }
 }
 
+/// A step's inputs, copied for the thread that runs it.
+struct Inputs {
+    latent: Vec<f32>,
+    /// Frames, height, width.
+    size: [usize; 3],
+    sigmas: Vec<f32>,
+    caption: Arc<Vec<f32>>,
+    id: u64,
+    /// Latent, height and width, place, rows of the caption before it.
+    pictures: Vec<(Vec<f32>, [usize; 2], [u32; 3], usize)>,
+    clean: bool,
+}
+
+impl Inputs {
+    fn with<R>(&self, f: impl FnOnce(&StepIn) -> R) -> R {
+        let references: Vec<Beside> = self
+            .pictures
+            .iter()
+            .map(|(latent, [height, width], at, words_before)| Beside { picture: Reference { latent, height: *height, width: *width, at: *at }, words_before: *words_before })
+            .collect();
+        let [frames, height, width] = self.size;
+        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, references: &references, clean: self.clean })
+    }
+}
+
 pub struct OjasDit {
     info: Info,
     device: usize,
@@ -266,6 +292,17 @@ pub struct OjasDitStep {
     pub velocity_len: usize,
 }
 
+/// A reference picture; see `ojas.h`.
+#[repr(C)]
+pub struct OjasDitReference {
+    pub latent: *const f32,
+    pub latent_len: usize,
+    pub height: usize,
+    pub width: usize,
+    pub at: [u32; 3],
+    pub words_before: usize,
+}
+
 /// # Safety
 /// `p` is null or came from [`ojas_dit_open`] and was not closed.
 unsafe fn handle<'a>(p: *const OjasDit) -> Result<&'a OjasDit> {
@@ -360,6 +397,14 @@ pub unsafe extern "C" fn ojas_dit_condition(p: *const OjasDit, context: *const f
 /// `p` is an open handle and `step`'s arrays hold as much as it says.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_dit_step(p: *const OjasDit, step: *const OjasDitStep) -> c_int {
+    ojas_dit_step_beside(p, step, std::ptr::null(), 0, 0)
+}
+
+/// # Safety
+/// As [`ojas_dit_step`]; `references` holds `count` of them with arrays as long as they say, or
+/// `count` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_step_beside(p: *const OjasDit, step: *const OjasDitStep, references: *const OjasDitReference, count: usize, clean: c_int) -> c_int {
     let mut stopped = false;
     let failed = guard(-1, || {
         let h = handle(p)?;
@@ -368,14 +413,20 @@ pub unsafe extern "C" fn ojas_dit_step(p: *const OjasDit, step: *const OjasDitSt
         let (latent, sigmas) = (copy(s.latent, s.latent_len)?, copy(s.sigmas, s.sigmas_len)?);
         let (frames, height, width, id) = (s.frames, s.height, s.width, s.conditioning);
         let caption = lock(&h.captions).get(id)?;
-        let x = StepIn { latent: &latent, frames, height, width, sigmas: &sigmas, caption: &caption, id: id as u64 };
-        h.info.check(&x)?;
+        ensure!(count == 0 || !references.is_null(), "a null array");
+        let mut pictures = Vec::with_capacity(count);
+        for i in 0..count {
+            let r = &*references.add(i);
+            pictures.push((copy(r.latent, r.latent_len)?, [r.height, r.width], r.at, r.words_before));
+        }
+        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0 };
+        inputs.with(|x| h.info.check(x))?;
         // `check` has multiplied these out against the latent's length
         let want = h.info.out_channels * frames * height * width;
         ensure!(s.velocity_len == want, "the velocity is {want} values, the output {}", s.velocity_len);
         h.watch.reset();
         let v = h.with(|w| {
-            w.call(move |dit| dit.step(&StepIn { latent: &latent, frames, height, width, sigmas: &sigmas, caption: &caption, id: id as u64 }))
+            w.call(move |dit| inputs.with(|x| dit.step(x)))
         });
         if let Err(e) = &v {
             stopped = e.is::<Cancelled>();

@@ -5,6 +5,7 @@
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::flux2::{self as host, Config, NORM_EPS, QK_EPS, TIME};
 use ojas_diffusion::ltx::embed::timestep_embedding;
+use ojas_diffusion::mmdit::{grid_positions, Reference};
 use ojas_formats::gguf::Gguf;
 
 use crate::adapt::Part;
@@ -79,6 +80,10 @@ pub struct Flux2Text {
     words: usize,
 }
 
+/// Consecutive rows and the modulation they take: reference pictures may have that of a clean
+/// picture while the rest has the noise level's.
+type Runs<'a> = &'a [(usize, &'a [f32])];
+
 impl LtxGpu<'_> {
     /// Everything the model needs, from its safetensors file opened with
     /// `model.diffusion_model.` stripped.
@@ -139,26 +144,42 @@ impl LtxGpu<'_> {
         Ok(Flux2Text { rows, words })
     }
 
-    /// `layernorm(x) * (1 + scale) + shift`, `x` starting `at` values into its buffer.
-    fn flux2_norm(&self, x: &CuBuf, at: usize, scale: &[f32], shift: &[f32], rows: usize) -> Result<CuBuf> {
-        let d = scale.len();
-        let out = self.alloc(rows * d)?;
-        let (scale, shift) = (self.f32(scale)?, self.f32(shift)?);
-        self.k("dit_norm_adaln", &[(x, at as u64 * 4), (&scale, 0), (&shift, 0), (&out, 0)], &[d as u32, rows as u32, NORM_EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+    /// `layernorm(x) * (1 + scale) + shift` for rows of width `d` from `at` values into `x`;
+    /// `shift` and `scale` say which parts of the modulation those are.
+    fn flux2_norm(&self, x: &CuBuf, at: usize, runs: Runs, [shift, scale]: [usize; 2], d: usize) -> Result<CuBuf> {
+        let out = self.alloc(runs.iter().map(|(n, _)| n).sum::<usize>() * d)?;
+        let mut first = 0;
+        for &(rows, m) in runs {
+            let part = |i: usize| self.f32(&m[i * d..(i + 1) * d]);
+            let (from, to) = (((at + first * d) * 4) as u64, (first * d * 4) as u64);
+            self.k("dit_norm_adaln", &[(x, from), (&part(scale)?, 0), (&part(shift)?, 0), (&out, to)], &[d as u32, rows as u32, NORM_EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+            first += rows;
+        }
         Ok(out)
+    }
+
+    /// `x += y * gate`, the gate being part `gate` of each run's modulation.
+    fn flux2_gated(&self, x: &CuBuf, y: &CuBuf, runs: Runs, gate: usize, d: usize) -> Result<()> {
+        let mut first = 0;
+        for &(rows, m) in runs {
+            let (at, total) = ((first * d * 4) as u64, rows * d);
+            self.k("dit_addcmul", &[(x, at), (y, at), (&self.f32(&m[gate * d..(gate + 1) * d])?, 0)], &[d as u32, rows as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+            first += rows;
+        }
+        Ok(())
     }
 
     /// One double block on the caption and the picture in place. The modulations are shift,
     /// scale and gate, twice over.
-    #[allow(clippy::too_many_arguments)]
-    fn flux2_double(&self, c: &Config, block: &[Stream; 2], img: &CuBuf, txt: &CuBuf, images: usize, words: usize, pe: &(CuBuf, CuBuf), img_mod: &[f32], txt_mod: &[f32]) -> Result<()> {
+    fn flux2_double(&self, c: &Config, block: &[Stream; 2], (img, img_runs): (&CuBuf, Runs), (txt, txt_runs): (&CuBuf, Runs), pe: &(CuBuf, CuBuf)) -> Result<()> {
+        let count = |runs: Runs| runs.iter().map(|(n, _)| n).sum::<usize>();
+        let (images, words) = (count(img_runs), count(txt_runs));
         let (d, m, rows) = (c.hidden, c.mlp, words + images);
-        let part = |m: &'_ [f32], i: usize| m[i * d..(i + 1) * d].to_vec();
         let (q, k, v) = (self.alloc(rows * d)?, self.alloc(rows * d)?, self.alloc(rows * d)?);
         // caption rows go first in the joint attention
-        let streams = [(txt, &block[1], txt_mod, 0, words), (img, &block[0], img_mod, words, images)];
-        for &(x, s, modulation, first, n) in &streams {
-            let h = self.flux2_norm(x, 0, &part(modulation, 1), &part(modulation, 0), n)?;
+        let streams = [(txt, &block[1], txt_runs, 0, words), (img, &block[0], img_runs, words, images)];
+        for &(x, s, runs, first, n) in &streams {
+            let h = self.flux2_norm(x, 0, runs, [0, 1], d)?;
             let qkv = self.mmdit_mm((&h, 0), &s.qkv, n)?;
             for (i, to) in [&q, &k, &v].into_iter().enumerate() {
                 self.mmdit_copy((&qkv, i * d, 3 * d), (to, first * d, d), d, n)?;
@@ -169,26 +190,24 @@ impl LtxGpu<'_> {
         self.mmdit_rope(&q, pe, c.heads, c.head, rows)?;
         self.mmdit_rope(&k, pe, c.heads, c.head, rows)?;
         let attended = self.mmdit_attention(&q, &k, &v, rows, c.heads, c.heads, c.head, None)?;
-        for &(x, s, modulation, first, n) in streams.iter().rev() {
+        for &(x, s, runs, first, n) in streams.iter().rev() {
             let o = self.mmdit_mm((&attended, (first * d * 4) as u64), &s.proj, n)?;
-            self.addcmul(x, &o, &part(modulation, 2), d, n, n)?;
-            let h = self.flux2_norm(x, 0, &part(modulation, 4), &part(modulation, 3), n)?;
+            self.flux2_gated(x, &o, runs, 2, d)?;
+            let h = self.flux2_norm(x, 0, runs, [3, 4], d)?;
             let up = self.mmdit_mm((&h, 0), &s.up, n)?;
             let gated = self.alloc(n * m)?;
             self.mmdit_gate((&up, 0, 2 * m), (&gated, 0, m), m, n)?;
             let down = self.mmdit_mm((&gated, 0), &s.down, n)?;
-            self.addcmul(x, &down, &part(modulation, 5), d, n, n)?;
+            self.flux2_gated(x, &down, runs, 5, d)?;
         }
         Ok(())
     }
 
-    /// One single block on the joined rows in place; `modulation` is shift, scale, gate.
-    fn flux2_single(&self, c: &Config, b: &Single, x: &CuBuf, rows: usize, pe: &(CuBuf, CuBuf), modulation: &[f32]) -> Result<()> {
-        let (d, m) = (c.hidden, c.mlp);
-        let (shift, rest) = modulation.split_at(d);
-        let (scale, gate) = rest.split_at(d);
+    /// One single block on the joined rows in place; the modulations are shift, scale, gate.
+    fn flux2_single(&self, c: &Config, b: &Single, x: &CuBuf, runs: Runs, pe: &(CuBuf, CuBuf)) -> Result<()> {
+        let (d, m, rows) = (c.hidden, c.mlp, runs.iter().map(|(n, _)| n).sum::<usize>());
         let width = 3 * d + 2 * m;
-        let h = self.flux2_norm(x, 0, scale, shift, rows)?;
+        let h = self.flux2_norm(x, 0, runs, [0, 1], d)?;
         let y = self.mmdit_mm((&h, 0), &b.linear1, rows)?;
         let (q, k, v) = (self.alloc(rows * d)?, self.alloc(rows * d)?, self.alloc(rows * d)?);
         for (i, to) in [&q, &k, &v].into_iter().enumerate() {
@@ -204,54 +223,80 @@ impl LtxGpu<'_> {
         self.mmdit_copy((&attended, 0, d), (&joined, 0, d + m), d, rows)?;
         self.mmdit_gate((&y, 3 * d, width), (&joined, d, d + m), m, rows)?;
         let o = self.mmdit_mm((&joined, 0), &b.linear2, rows)?;
-        self.addcmul(x, &o, gate, d, rows, rows)
+        self.flux2_gated(x, &o, runs, 2, d)
     }
 
     /// The velocity of `latent` (`[channels][height][width]`) at noise level `sigma`, for a
     /// caption from [`LtxGpu::flux2_text`].
     pub fn flux2_step(&self, f: &Flux2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Flux2Text) -> Result<Vec<f32>> {
+        self.flux2_step_beside(f, latent, height, width, sigma, text, &[], false)
+    }
+
+    /// [`Self::flux2_step`] with reference pictures beside the one being made; with `clean`
+    /// they are modulated as at noise level zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux2_step_beside(&self, f: &Flux2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Flux2Text, references: &[Reference], clean: bool) -> Result<Vec<f32>> {
         let c = &f.config;
-        ensure!(latent.len() == c.channels * height * width && !latent.is_empty(), "a latent of {} values is not {}x{height}x{width}", latent.len(), c.channels);
-        let (d, images, words) = (c.hidden, height * width, text.words);
-        let rows = words + images;
+        for (len, h, w) in references.iter().map(|r| (r.latent.len(), r.height, r.width)).chain([(latent.len(), height, width)]) {
+            ensure!(len == c.channels * h * w && len > 0, "a latent of {len} values is not {}x{h}x{w}", c.channels);
+        }
+        let (d, target, words) = (c.hidden, height * width, text.words);
+        let beside: usize = references.iter().map(|r| r.height * r.width).sum();
+        let (images, rows) = (target + beside, words + target + beside);
 
         // silu of the embedded noise level, which every modulation is made from
         let silu = |v: CuBuf| -> Result<CuBuf> {
             self.k("dit_add_silu", &[(&v, 0), (&v, 0), (&v, 0)], &[0, d as u32], [blocks(d, 256), 1, 1], [256, 1, 1])?;
             Ok(v)
         };
-        let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
-        let h = silu(self.mmdit_mm((&embedded, 0), &f.time[0], 1)?)?;
-        let condition = silu(self.mmdit_mm((&h, 0), &f.time[1], 1)?)?;
-        let modulation = |l: &GpuLin| -> Result<Vec<f32>> { self.download(&self.mmdit_mm((&condition, 0), l, 1)?, l.w.n) };
-        let (img_mod, txt_mod) = (modulation(&f.double_mod[0])?, modulation(&f.double_mod[1])?);
-        let single_mod = modulation(&f.single_mod)?;
-        let last = modulation(&f.final_mod)?;
+        let condition = |sigma: f32| -> Result<CuBuf> {
+            let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
+            let h = silu(self.mmdit_mm((&embedded, 0), &f.time[0], 1)?)?;
+            silu(self.mmdit_mm((&h, 0), &f.time[1], 1)?)
+        };
+        let modulation = |condition: &CuBuf, l: &GpuLin| -> Result<Vec<f32>> { self.download(&self.mmdit_mm((condition, 0), l, 1)?, l.w.n) };
+        let now = condition(sigma)?;
+        let (img_mod, txt_mod) = (modulation(&now, &f.double_mod[0])?, modulation(&now, &f.double_mod[1])?);
+        let single_mod = modulation(&now, &f.single_mod)?;
+        let last = modulation(&now, &f.final_mod)?;
+        let zero = if clean && beside > 0 {
+            let zero = condition(0.0)?;
+            Some((modulation(&zero, &f.double_mod[0])?, modulation(&zero, &f.single_mod)?))
+        } else {
+            None
+        };
+        let (img_runs, single_runs) = match &zero {
+            Some((img, single)) => (vec![(target, &img_mod[..]), (beside, &img[..])], vec![(words + target, &single_mod[..]), (beside, &single[..])]),
+            None => (vec![(images, &img_mod[..])], vec![(rows, &single_mod[..])]),
+        };
 
-        let img = self.dense(&self.f32(&host::tokens(latent, c.channels))?, &f.img_in, images)?;
+        let mut tokens = host::tokens(latent, c.channels);
+        let mut positions = [host::text_positions(words), host::picture_positions(height, width)].concat();
+        for r in references {
+            tokens.extend(host::tokens(r.latent, c.channels));
+            positions.extend(grid_positions(r.height, r.width, r.at).map(|[i, y, x]| [i, y, x, 0]));
+        }
+        let img = self.dense(&self.f32(&tokens)?, &f.img_in, images)?;
         let txt = self.alloc(words * d)?;
         self.mmdit_copy((&text.rows, 0, d), (&txt, 0, d), d, words)?;
-        let positions = [host::text_positions(words), host::picture_positions(height, width)].concat();
         let (cos, sin) = c.rope(&positions);
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
 
         let blocks = f.double.len() + f.single.len();
         for (i, block) in f.double.iter().enumerate() {
             self.tick(i, blocks)?;
-            self.flux2_double(c, block, &img, &txt, images, words, &pe, &img_mod, &txt_mod)?;
+            self.flux2_double(c, block, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), &pe)?;
         }
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
         self.mmdit_copy((&img, 0, d), (&x, words * d, d), d, images)?;
         for (i, block) in f.single.iter().enumerate() {
             self.tick(f.double.len() + i, blocks)?;
-            self.flux2_single(c, block, &x, rows, &pe, &single_mod)?;
+            self.flux2_single(c, block, &x, &single_runs, &pe)?;
         }
 
-        // shift before scale here
-        let (shift, scale) = last.split_at(d);
-        let normed = self.flux2_norm(&x, words * d, scale, shift, images)?;
-        let out = self.download(&self.dense(&normed, &f.final_linear, images)?, images * f.final_linear.n)?;
+        let normed = self.flux2_norm(&x, words * d, &[(target, &last)], [0, 1], d)?;
+        let out = self.download(&self.dense(&normed, &f.final_linear, target)?, target * f.final_linear.n)?;
         Ok(host::latent(&out, f.final_linear.n))
     }
 }

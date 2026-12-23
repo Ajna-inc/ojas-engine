@@ -6,6 +6,7 @@
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::krea2::{self as host, norm_weight, Config, EPS, PATCH, TIME};
 use ojas_diffusion::ltx::embed::timestep_embedding;
+use ojas_diffusion::mmdit::{grid_positions, Reference};
 use ojas_formats::gguf::Gguf;
 
 use crate::adapt::Part;
@@ -197,22 +198,37 @@ impl LtxGpu<'_> {
         self.mmdit_mm((&a, 0), &b.ff_down, rows)
     }
 
-    /// One block on `x` in place. `modulation` is `[pre scale, shift, gate, post scale,
-    /// shift, gate]`, each a row; the text adapter has none.
-    fn krea_block(&self, b: &Core, x: &CuBuf, rows: usize, modulation: Option<&[f32]>, over: Over) -> Result<()> {
+    /// One block on `x` in place. `runs` are consecutive rows and their modulation, `[pre
+    /// scale, shift, gate, post scale, shift, gate]`, each a row; the text adapter has none.
+    fn krea_block(&self, b: &Core, x: &CuBuf, runs: &[(usize, Option<&[f32]>)], over: Over) -> Result<()> {
         let d = b.pre_norm.len();
+        let rows = runs.iter().map(|(n, _)| n).sum();
         let (zero, one) = (vec![0.0; d], vec![1.0; d]);
-        let part = |i: usize| modulation.map(|m| &m[i * d..(i + 1) * d]);
-        let normed = |w: &[f32], scale: Option<&[f32]>, shift: Option<&[f32]>| {
-            let scale = folded(w, scale.unwrap_or(&zero));
-            self.krea_norm(x, 0, &scale, shift.unwrap_or(&zero), rows)
+        let part = |m: Option<&'_ [f32]>, i: usize, none: &[f32]| m.map_or(none, |m| &m[i * d..(i + 1) * d]).to_vec();
+        let normed = |w: &[f32], scale: usize| -> Result<CuBuf> {
+            let out = self.alloc(rows * d)?;
+            let mut first = 0;
+            for &(n, m) in runs {
+                let (scale, shift) = (self.f32(&folded(w, &part(m, scale, &zero)))?, self.f32(&part(m, scale + 1, &zero))?);
+                let at = (first * d * 4) as u64;
+                self.k("dit_rms_adaln", &[(x, at), (&scale, 0), (&shift, 0), (&out, at)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                first += n;
+            }
+            Ok(out)
         };
-        let h = normed(&b.pre_norm, part(0), part(1))?;
-        let o = self.krea_attention(b, &h, rows, over)?;
-        self.addcmul(x, &o, part(2).unwrap_or(&one), d, rows, rows)?;
-        let h = normed(&b.post_norm, part(3), part(4))?;
-        let o = self.krea_feed_forward(b, &h, rows)?;
-        self.addcmul(x, &o, part(5).unwrap_or(&one), d, rows, rows)
+        let gated = |y: &CuBuf, gate: usize| -> Result<()> {
+            let mut first = 0;
+            for &(n, m) in runs {
+                let (at, total) = ((first * d * 4) as u64, n * d);
+                self.k("dit_addcmul", &[(x, at), (y, at), (&self.f32(&part(m, gate, &one))?, 0)], &[d as u32, n as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+                first += n;
+            }
+            Ok(())
+        };
+        let h = normed(&b.pre_norm, 0)?;
+        gated(&self.krea_attention(b, &h, rows, over)?, 2)?;
+        let h = normed(&b.post_norm, 3)?;
+        gated(&self.krea_feed_forward(b, &h, rows)?, 5)
     }
 
     /// The caption's rows from the text encoder's states `[tokens][text_layers * text]`, to
@@ -227,14 +243,14 @@ impl LtxGpu<'_> {
         let groups = self.mmdit_groups(taken, c.text_layers)?;
         let own = Over { heads: c.text_heads, kv_heads: c.text_kv_heads, head: c.head, pe: None, groups: Some(&groups) };
         for b in &m.layerwise {
-            self.krea_block(b, &x, taken, None, own)?;
+            self.krea_block(b, &x, &[(taken, None)], own)?;
         }
         let mixed = self.alloc(words * c.text)?;
         let total = words * c.text;
         self.k("mmdit_layer_mix", &[(&x, 0), (&m.projector, 0), (&mixed, 0)], &[c.text as u32, c.text_layers as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
         let all = Over { groups: None, ..own };
         for b in &m.refiner {
-            self.krea_block(b, &mixed, words, None, all)?;
+            self.krea_block(b, &mixed, &[(words, None)], all)?;
         }
         self.mmdit_rms(&mixed, 0, &m.text_norm, &mixed, words, c.text, EPS)?;
         let h = self.mmdit_mm((&mixed, 0), &m.text_in[0], words)?;
@@ -246,37 +262,63 @@ impl LtxGpu<'_> {
     /// The velocity of `latent` (`[channels][height][width]`, sizes even) at noise level
     /// `sigma`, for a caption from [`LtxGpu::krea2_text`].
     pub fn krea2_step(&self, m: &Krea2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Krea2Text) -> Result<Vec<f32>> {
+        self.krea2_step_beside(m, latent, height, width, sigma, text, &[], false)
+    }
+
+    /// [`Self::krea2_step`] with reference pictures beside the one being made; with `clean`
+    /// they are modulated as at noise level zero.
+    #[allow(clippy::too_many_arguments)]
+    pub fn krea2_step_beside(&self, m: &Krea2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Krea2Text, references: &[Reference], clean: bool) -> Result<Vec<f32>> {
         let c = &m.config;
-        ensure!(height % PATCH == 0 && width % PATCH == 0 && !latent.is_empty() && latent.len() == c.channels * height * width, "a latent of {} values is not {}x{height}x{width}", latent.len(), c.channels);
-        let (d, words, images) = (c.hidden, text.words, height / PATCH * (width / PATCH));
-        let rows = words + images;
+        for (len, h, w) in references.iter().map(|r| (r.latent.len(), r.height, r.width)).chain([(latent.len(), height, width)]) {
+            ensure!(h % PATCH == 0 && w % PATCH == 0 && len > 0 && len == c.channels * h * w, "a latent of {len} values is not {}x{h}x{w} with even sides", c.channels);
+        }
+        let tokens = |h: usize, w: usize| h / PATCH * (w / PATCH);
+        let (d, words, target) = (c.hidden, text.words, tokens(height, width));
+        let beside: usize = references.iter().map(|r| tokens(r.height, r.width)).sum();
+        let (images, rows) = (target + beside, words + target + beside);
 
-        let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
-        let h = self.mmdit_mm((&embedded, 0), &m.time[0], 1)?;
-        self.gelu(&h, d)?;
-        let t = self.mmdit_mm((&h, 0), &m.time[1], 1)?;
-        let time = self.download(&t, d)?;
-        self.gelu(&t, d)?;
-        let shared = self.download(&self.mmdit_mm((&t, 0), &m.time_proj, 1)?, 6 * d)?;
+        // the noise level's row, and the modulation the blocks share
+        let level = |sigma: f32| -> Result<(Vec<f32>, Vec<f32>)> {
+            let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
+            let h = self.mmdit_mm((&embedded, 0), &m.time[0], 1)?;
+            self.gelu(&h, d)?;
+            let t = self.mmdit_mm((&h, 0), &m.time[1], 1)?;
+            let time = self.download(&t, d)?;
+            self.gelu(&t, d)?;
+            Ok((time, self.download(&self.mmdit_mm((&t, 0), &m.time_proj, 1)?, 6 * d)?))
+        };
+        let (time, shared) = level(sigma)?;
+        let zero = if clean && beside > 0 { Some(level(0.0)?.1) } else { None };
 
-        let picture = self.dense(&self.f32(&host::patchify(latent, c.channels, height, width))?, &m.first, images)?;
+        let mut patches = host::patchify(latent, c.channels, height, width);
+        let mut positions = host::positions(words, height, width);
+        for r in references {
+            patches.extend(host::patchify(r.latent, c.channels, r.height, r.width));
+            positions.extend(grid_positions(r.height / PATCH, r.width / PATCH, r.at));
+        }
+        let picture = self.dense(&self.f32(&patches)?, &m.first, images)?;
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&text.rows, 0, d), (&x, 0, d), d, words)?;
         self.mmdit_copy((&picture, 0, d), (&x, words * d, d), d, images)?;
-        let (cos, sin) = c.rope(&host::positions(words, height, width));
+        let (cos, sin) = c.rope(&positions);
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
         let over = Over { heads: c.heads, kv_heads: c.kv_heads, head: c.head, pe: Some(&pe), groups: None };
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
-            let modulation: Vec<f32> = shared.iter().zip(&b.modulation).map(|(a, b)| a + b).collect();
-            self.krea_block(&b.core, &x, rows, Some(&modulation), over)?;
+            let own = |shared: &[f32]| -> Vec<f32> { shared.iter().zip(&b.modulation).map(|(a, b)| a + b).collect() };
+            let now = own(&shared);
+            match zero.as_deref().map(own) {
+                Some(zero) => self.krea_block(&b.core, &x, &[(words + target, Some(&now)), (beside, Some(&zero))], over)?,
+                None => self.krea_block(&b.core, &x, &[(rows, Some(&now))], over)?,
+            }
         }
 
         let (own_scale, own_shift) = m.last_modulation.split_at(d);
         let scale: Vec<f32> = time.iter().zip(own_scale).map(|(a, b)| a + b).collect();
         let shift: Vec<f32> = time.iter().zip(own_shift).map(|(a, b)| a + b).collect();
-        let normed = self.krea_norm(&x, words * d, &folded(&m.last_norm, &scale), &shift, images)?;
-        let out = self.download(&self.dense(&normed, &m.last_linear, images)?, images * m.last_linear.n)?;
+        let normed = self.krea_norm(&x, words * d, &folded(&m.last_norm, &scale), &shift, target)?;
+        let out = self.download(&self.dense(&normed, &m.last_linear, target)?, target * m.last_linear.n)?;
         Ok(host::unpatchify(&out, c.channels, height, width))
     }
 }

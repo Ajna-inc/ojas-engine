@@ -14,13 +14,7 @@ use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
 use crate::CuBuf;
 
-const DIM: usize = 3840;
-const HEADS: usize = 30;
 const HEAD: usize = 128;
-const MAIN: usize = 30;
-const REFINERS: usize = 2;
-/// Width of the text encoder's hidden states.
-pub const TEXT: usize = 2560;
 /// Width of the embedded noise level.
 const TIME: usize = 256;
 const NORM_EPS: f32 = 1e-5;
@@ -41,7 +35,17 @@ struct Block {
     modulation: Option<GpuLin>,
 }
 
+impl Block {
+    /// The model's width.
+    fn dim(&self) -> usize {
+        self.out.w.n
+    }
+}
+
 pub struct ZImage {
+    /// The model's width, and that of the text encoder's hidden states.
+    dim: usize,
+    text: usize,
     time: [HostLin; 2],
     caption_norm: CuBuf,
     caption: Dense,
@@ -119,19 +123,25 @@ impl<'a> LtxGpu<'a> {
 
     /// Everything the model needs, from its safetensors file opened with no prefix stripped.
     pub fn load_zimage(&self, g: &mut Gguf) -> Result<ZImage> {
-        let stack = |g: &mut Gguf, name: &str, n: usize, modulated: bool| -> Result<Vec<Block>> {
+        let (text, dim) = ojas_diffusion::convrot::shape(g, "cap_embedder.1")?;
+        ensure!(dim % HEAD == 0, "a Z-Image model {dim} wide does not divide into heads of {HEAD}");
+        let stack = |g: &mut Gguf, name: &str, modulated: bool| -> Result<Vec<Block>> {
+            let n = (0..).take_while(|i| g.tensors.contains_key(&format!("{name}.{i}.attention.qkv.weight"))).count();
+            ensure!(n > 0, "no {name}.0.attention.qkv.weight: not a Z-Image transformer");
             (0..n).map(|i| self.z_block(g, &format!("{name}.{i}"), modulated).with_context(|| format!("loading {name}.{i}"))).collect()
         };
         let model = ZImage {
+            dim,
+            text,
             time: [HostLin::load(g, "t_embedder.mlp.0")?, HostLin::load(g, "t_embedder.mlp.2")?],
             caption_norm: self.f32(&g.read_f32("cap_embedder.0.weight")?)?,
             caption: self.z_dense(g, "cap_embedder.1")?,
             picture: self.z_dense(g, "x_embedder")?,
             caption_pad: g.read_f32("cap_pad_token")?,
             picture_pad: g.read_f32("x_pad_token")?,
-            context_refiner: stack(g, "context_refiner", REFINERS, false)?,
-            noise_refiner: stack(g, "noise_refiner", REFINERS, true)?,
-            layers: stack(g, "layers", MAIN, true)?,
+            context_refiner: stack(g, "context_refiner", false)?,
+            noise_refiner: stack(g, "noise_refiner", true)?,
+            layers: stack(g, "layers", true)?,
             final_modulation: HostLin::load(g, "final_layer.adaLN_modulation.1")?,
             final_linear: self.z_dense(g, "final_layer.linear")?,
         };
@@ -146,45 +156,47 @@ impl<'a> LtxGpu<'a> {
     }
 
     fn z_attention(&self, b: &Block, x: &CuBuf, rows: usize, pe: &(CuBuf, CuBuf)) -> Result<CuBuf> {
-        let joined = self.alloc(rows * 3 * DIM)?;
+        let (dim, heads) = (b.dim(), b.dim() / HEAD);
+        let joined = self.alloc(rows * 3 * dim)?;
         self.mm(x, &b.qkv, &joined, rows)?;
         let part = |i: usize| -> Result<CuBuf> {
-            let out = self.alloc(rows * DIM)?;
-            let t = rows * DIM;
-            self.k("dit_columns", &[(&joined, 0), (&out, 0)], &[(3 * DIM) as u32, (i * DIM) as u32, DIM as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+            let out = self.alloc(rows * dim)?;
+            let t = rows * dim;
+            self.k("dit_columns", &[(&joined, 0), (&out, 0)], &[(3 * dim) as u32, (i * dim) as u32, dim as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
             Ok(out)
         };
         // the query and key norms are over one head
         let (q, k, v) = (part(0)?, part(1)?, part(2)?);
-        let (q, k) = (self.z_rms(&q, &b.q_norm, rows * HEADS, HEAD)?, self.z_rms(&k, &b.k_norm, rows * HEADS, HEAD)?);
+        let (q, k) = (self.z_rms(&q, &b.q_norm, rows * heads, HEAD)?, self.z_rms(&k, &b.k_norm, rows * heads, HEAD)?);
         for buf in [&q, &k] {
-            let t = rows * DIM / 2;
-            self.k("dit_rope_pairs", &[(buf, 0), (&pe.0, 0), (&pe.1, 0)], &[HEADS as u32, HEAD as u32, rows as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+            let t = rows * dim / 2;
+            self.k("dit_rope_pairs", &[(buf, 0), (&pe.0, 0), (&pe.1, 0)], &[heads as u32, HEAD as u32, rows as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
         }
         // K and V as f16, with the slack the tiled attention kernels read into
         let half = |src: &CuBuf| -> Result<CuBuf> {
-            let t = rows * DIM;
-            let dst = self.gpu.alloc_bytes((rows + 64) * DIM * 2)?;
+            let t = rows * dim;
+            let dst = self.gpu.alloc_bytes((rows + 64) * dim * 2)?;
             self.k("copy_f32_half", &[(src, 0), (&dst, 0)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
             Ok(dst)
         };
         let (kh, vh) = (half(&k)?, half(&v)?);
-        let attended = self.alloc(rows * DIM)?;
-        let (grid, block) = mma_bidir_launch(HEADS as u32, rows as u32);
+        let attended = self.alloc(rows * dim)?;
+        let (grid, block) = mma_bidir_launch(heads as u32, rows as u32);
         let scale = 1.0 / (HEAD as f32).sqrt();
-        self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&kh, 0), (&vh, 0), (&attended, 0)], &[HEAD as u32, DIM as u32, rows as u32, 1, scale.to_bits(), HEADS as u32, rows as u32], grid, block)?;
-        let out = self.alloc(rows * DIM)?;
+        self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&kh, 0), (&vh, 0), (&attended, 0)], &[HEAD as u32, dim as u32, rows as u32, 1, scale.to_bits(), heads as u32, rows as u32], grid, block)?;
+        let out = self.alloc(rows * dim)?;
         self.mm(&attended, &b.out, &out, rows)?;
         Ok(out)
     }
 
     fn z_feed_forward(&self, b: &Block, x: &CuBuf, rows: usize) -> Result<CuBuf> {
+        let dim = b.dim();
         let hidden = b.w1.w.n;
         let (a, gate) = (self.alloc(rows * hidden)?, self.alloc(rows * hidden)?);
         self.mm_shared(x, &[(&b.w1, &a), (&b.w3, &gate)], rows)?;
         let t = rows * hidden;
         self.k("dit_silu_mul", &[(&a, 0), (&gate, 0), (&a, 0)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
-        let y = self.alloc(rows * DIM)?;
+        let y = self.alloc(rows * dim)?;
         self.mm(&a, &b.w2, &y, rows)?;
         Ok(y)
     }
@@ -192,12 +204,13 @@ impl<'a> LtxGpu<'a> {
     /// The block's modulations for a noise level embedded as `t`.
     fn z_modulation(&self, b: &Block, t: &CuBuf) -> Result<Option<Modulation>> {
         let Some(lin) = &b.modulation else { return Ok(None) };
-        let out = self.alloc(4 * DIM)?;
+        let dim = b.dim();
+        let out = self.alloc(4 * dim)?;
         self.mm(t, lin, &out, 1)?;
-        let mut all = self.download(&out, 4 * DIM)?;
-        let mut gate_ff = all.split_off(3 * DIM);
-        let scale_ff = all.split_off(2 * DIM);
-        let mut gate_attention = all.split_off(DIM);
+        let mut all = self.download(&out, 4 * dim)?;
+        let mut gate_ff = all.split_off(3 * dim);
+        let scale_ff = all.split_off(2 * dim);
+        let mut gate_attention = all.split_off(dim);
         for g in gate_attention.iter_mut().chain(&mut gate_ff) {
             *g = g.tanh();
         }
@@ -206,21 +219,22 @@ impl<'a> LtxGpu<'a> {
 
     /// One block, adding to `x` (`rows` of the model's width) in place.
     fn z_forward(&self, b: &Block, x: &CuBuf, rows: usize, pe: &(CuBuf, CuBuf), t: &CuBuf) -> Result<()> {
+        let dim = b.dim();
         let m = self.z_modulation(b, t)?;
-        let zero = vec![0.0; DIM];
-        let one = vec![1.0; DIM];
+        let zero = vec![0.0; dim];
+        let one = vec![1.0; dim];
         let scaled = |y: CuBuf, scale: Option<&Vec<f32>>| -> Result<CuBuf> {
             match scale {
-                Some(scale) => self.modulate(&y, scale, &zero, DIM, rows, rows),
+                Some(scale) => self.modulate(&y, scale, &zero, dim, rows, rows),
                 None => Ok(y),
             }
         };
-        let h = scaled(self.z_rms(x, &b.attention_norm1, rows, DIM)?, m.as_ref().map(|m| &m.scale_attention))?;
-        let h = self.z_rms(&self.z_attention(b, &h, rows, pe)?, &b.attention_norm2, rows, DIM)?;
-        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_attention), DIM, rows, rows)?;
-        let h = scaled(self.z_rms(x, &b.ffn_norm1, rows, DIM)?, m.as_ref().map(|m| &m.scale_ff))?;
-        let h = self.z_rms(&self.z_feed_forward(b, &h, rows)?, &b.ffn_norm2, rows, DIM)?;
-        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_ff), DIM, rows, rows)
+        let h = scaled(self.z_rms(x, &b.attention_norm1, rows, dim)?, m.as_ref().map(|m| &m.scale_attention))?;
+        let h = self.z_rms(&self.z_attention(b, &h, rows, pe)?, &b.attention_norm2, rows, dim)?;
+        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_attention), dim, rows, rows)?;
+        let h = scaled(self.z_rms(x, &b.ffn_norm1, rows, dim)?, m.as_ref().map(|m| &m.scale_ff))?;
+        let h = self.z_rms(&self.z_feed_forward(b, &h, rows)?, &b.ffn_norm2, rows, dim)?;
+        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_ff), dim, rows, rows)
     }
 
     fn z_rope(&self, positions: &[[u32; 3]]) -> Result<(CuBuf, CuBuf)> {
@@ -230,8 +244,9 @@ impl<'a> LtxGpu<'a> {
 
     /// Rows of the model's width: the embedded tokens, then the pad token up to `rows`.
     fn z_embed(&self, tokens: &CuBuf, with: &Dense, count: usize, pad: &[f32]) -> Result<CuBuf> {
+        let dim = with.n;
         let rows = padded(count);
-        let mut out = self.download(&self.dense(tokens, with, count)?, count * DIM)?;
+        let mut out = self.download(&self.dense(tokens, with, count)?, count * dim)?;
         for _ in count..rows {
             out.extend_from_slice(pad);
         }
@@ -239,11 +254,11 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// The velocity of `latent` (`[16][height][width]`) at noise level `sigma` in `[0, 1]`,
-    /// for a caption's hidden states `[tokens][2560]`. Sizes are even.
+    /// for a caption's hidden states `[tokens][text width]`. Sizes are even.
     pub fn zimage_step(&self, z: &ZImage, latent: &[f32], height: usize, width: usize, sigma: f32, caption: &[f32]) -> Result<Vec<f32>> {
         ensure!(height % 2 == 0 && width % 2 == 0 && height * width > 0 && latent.len() == host::CHANNELS * height * width, "a latent of {} values is not 16x{height}x{width}", latent.len());
-        ensure!(!caption.is_empty() && caption.len() % TEXT == 0, "the caption is not {TEXT} wide");
-        let (words, patches) = (caption.len() / TEXT, height / 2 * (width / 2));
+        ensure!(!caption.is_empty() && caption.len() % z.text == 0, "the caption is not {} wide", z.text);
+        let (words, patches) = (caption.len() / z.text, height / 2 * (width / 2));
 
         // the noise level: the model is given how much of the picture there is
         let mut h = z.time[0].apply(&timestep_embedding((1.0 - sigma) * 1000.0, TIME));
@@ -251,7 +266,7 @@ impl<'a> LtxGpu<'a> {
         let embedded = z.time[1].apply(&h);
         let t = self.f32(&embedded)?;
 
-        let normed = self.z_rms(&self.f32(caption)?, &z.caption_norm, words, TEXT)?;
+        let normed = self.z_rms(&self.f32(caption)?, &z.caption_norm, words, z.text)?;
         let text = self.z_embed(&normed, &z.caption, words, &z.caption_pad)?;
         ensure!(TOKEN == z.picture.k, "the picture embedding takes {} values", z.picture.k);
         let picture = self.z_embed(&self.f32(&host::patchify(latent, height, width))?, &z.picture, patches, &z.picture_pad)?;
@@ -268,8 +283,8 @@ impl<'a> LtxGpu<'a> {
         }
 
         let rows = text_rows + picture_rows;
-        let mut joined = self.download(&text, text_rows * DIM)?;
-        joined.extend(self.download(&picture, picture_rows * DIM)?);
+        let mut joined = self.download(&text, text_rows * z.dim)?;
+        joined.extend(self.download(&picture, picture_rows * z.dim)?);
         let x = self.f32(&joined)?;
         let all_pe = self.z_rope(&[text_at, picture_at].concat())?;
         for (i, b) in z.layers.iter().enumerate() {
@@ -280,8 +295,8 @@ impl<'a> LtxGpu<'a> {
         let mut condition = embedded.clone();
         silu(&mut condition);
         let scale = z.final_modulation.apply(&condition);
-        let normed = self.alloc(rows * DIM)?;
-        self.k("dit_norm_adaln", &[(&x, 0), (&self.f32(&scale)?, 0), (&self.f32(&vec![0.0; DIM])?, 0), (&normed, 0)], &[DIM as u32, rows as u32, 1e-6f32.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+        let normed = self.alloc(rows * z.dim)?;
+        self.k("dit_norm_adaln", &[(&x, 0), (&self.f32(&scale)?, 0), (&self.f32(&vec![0.0; z.dim])?, 0), (&normed, 0)], &[z.dim as u32, rows as u32, 1e-6f32.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
         let out = self.download(&self.dense(&normed, &z.final_linear, rows)?, rows * TOKEN)?;
         let picture = &out[text_rows * TOKEN..(text_rows + patches) * TOKEN];
         // the model predicts the direction from noise to picture; the velocity is its opposite

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use ojas_diffusion::mmdit::Reference;
 use ojas_diffusion::placing::{split_attention, Alias, Placed, Sites};
 use ojas_diffusion::qwen_image::{Picture, Step};
 use ojas_diffusion::wan::WanConfig;
@@ -20,7 +21,7 @@ use crate::lora::LoraSlot;
 use crate::ltx::LtxGpu;
 use crate::qwen_image::QwenImage;
 use crate::wan::Wan;
-use crate::zimage::{self, ZImage};
+use crate::zimage::ZImage;
 use crate::CudaGpu;
 
 /// Captions kept ready on the device; a guided step has two.
@@ -130,6 +131,8 @@ pub struct Info {
     pub context: usize,
     /// Takes clips, and a noise level for every latent frame.
     pub video: bool,
+    /// Takes reference pictures.
+    pub references: bool,
     /// Bytes of the file, which is about what the weights take on the device.
     pub bytes: u64,
     /// The weights an adapter may change.
@@ -149,7 +152,6 @@ impl Info {
         let (channels, out_channels, patch, context) = match kind {
             Kind::ZImage => {
                 let (context, _) = ojas_diffusion::convrot::shape(&g()?, "cap_embedder.1")?;
-                ensure!(context == zimage::TEXT, "a Z-Image model for captions {context} wide is not supported");
                 (zhost::CHANNELS, zhost::CHANNELS, 2, context)
             }
             Kind::Flux2 => {
@@ -180,7 +182,7 @@ impl Info {
         }
         let aliases = if kind == Kind::ZImage { split_attention(&sites) } else { vec![] };
         let bytes = std::fs::metadata(path)?.len();
-        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, bytes, sites, aliases })
+        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21), bytes, sites, aliases })
     }
 
     /// Whether a step with these sizes can be run; says what is wrong with them otherwise.
@@ -192,6 +194,14 @@ impl Info {
         ensure!(self.video || frames == 1, "{name} makes pictures: {frames} frames");
         ensure!(x.sigmas.len() == 1 || self.video && x.sigmas.len() == frames, "{name}: {} noise levels for {frames} latent frames", x.sigmas.len());
         ensure!(x.sigmas.iter().all(|s| (0.0..=1.0).contains(s)), "{name}: the noise levels {:?} are not all in 0..1", x.sigmas);
+        ensure!(self.references || x.references.is_empty(), "{name} takes no reference pictures");
+        for (i, r) in x.references.iter().map(|r| &r.picture).enumerate() {
+            let len = [r.height, r.width].iter().try_fold(self.channels, |a, &b| a.checked_mul(b)).context("a reference of that size")?;
+            ensure!(len > 0 && r.latent.len() == len, "{name}: reference {i} has {} values, not {}x{}x{}", r.latent.len(), self.channels, r.height, r.width);
+            ensure!(r.height % self.patch == 0 && r.width % self.patch == 0, "{name}: the sides of reference {i}, {}x{}, are not multiples of {}", r.width, r.height, self.patch);
+        }
+        let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
+        ensure!(self.kind != Kind::QwenImage21 || slots.is_sorted() && slots.iter().all(|&s| s <= x.caption.len() / self.context), "{name}: the references do not follow each other in the caption");
         self.check_caption(x.caption)
     }
 
@@ -213,6 +223,18 @@ pub struct StepIn<'a> {
     pub sigmas: &'a [f32],
     pub caption: &'a [f32],
     pub id: u64,
+    pub references: &'a [Beside<'a>],
+    /// FLUX.2 and Krea-2: modulate the references as at noise level zero. Qwen-Image always
+    /// does.
+    pub clean: bool,
+}
+
+/// A reference picture and its place: FLUX.2 and Krea-2 put its tokens at `picture.at`,
+/// Qwen-Image 2.1 puts them behind `words_before` rows of the caption.
+#[derive(Clone, Copy)]
+pub struct Beside<'a> {
+    pub picture: Reference<'a>,
+    pub words_before: usize,
 }
 
 enum Model {
@@ -297,14 +319,17 @@ impl<'a> Dit<'a> {
     fn run(&mut self, x: &StepIn) -> Result<Vec<f32>> {
         let (h, w, sigma) = (x.height, x.width, x.sigmas[0]);
         let at = self.prepare(x)?;
+        let beside: Vec<Reference> = x.references.iter().map(|r| r.picture).collect();
         let g = &self.gpu;
         match (&self.model, at.map(|i| &self.ready[i].1)) {
             (Model::ZImage(m), _) => g.zimage_step(m, x.latent, h, w, sigma, x.caption),
-            (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step(m, x.latent, h, w, sigma, text),
-            (Model::Krea2(m), Some(Ready::Krea2(text))) => g.krea2_step(m, x.latent, h, w, sigma, text),
+            (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step_beside(m, x.latent, h, w, sigma, text, &beside, x.clean),
+            (Model::Krea2(m), Some(Ready::Krea2(text))) => g.krea2_step_beside(m, x.latent, h, w, sigma, text, &beside, x.clean),
             (Model::QwenImage21(m), _) => {
                 let target = Picture { latent: x.latent, height: h, width: w };
-                g.qwen_image_step(m, &Step { target, sigma, context: x.caption, references: &[], slots: &[] })
+                let references: Vec<Picture> = beside.iter().map(|r| Picture { latent: r.latent, height: r.height, width: r.width }).collect();
+                let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
+                g.qwen_image_step(m, &Step { target, sigma, context: x.caption, references: &references, slots: &slots })
             }
             (Model::Wan(m), _) => g.wan_step(m, x.latent, x.frames, h, w, x.sigmas, x.caption),
             _ => anyhow::bail!("a caption made for another model"),

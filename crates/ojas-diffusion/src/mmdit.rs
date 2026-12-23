@@ -160,6 +160,21 @@ pub fn rope<const A: usize>(positions: &[[u32; A]], axes: &[usize; A], theta: f6
     (cos, sin)
 }
 
+/// A clean picture given beside the one being made: its latent `[channels][height][width]`,
+/// and where the first of its tokens sits (picture index, row, column).
+#[derive(Clone, Copy, Debug)]
+pub struct Reference<'a> {
+    pub latent: &'a [f32],
+    pub height: usize,
+    pub width: usize,
+    pub at: [u32; 3],
+}
+
+/// The positions of a grid of `height * width` tokens whose first is `at`, row by row.
+pub fn grid_positions(height: usize, width: usize, at: [u32; 3]) -> impl Iterator<Item = [u32; 3]> {
+    (0..height * width).map(move |i| [at[0], at[1] + (i / width) as u32, at[2] + (i % width) as u32])
+}
+
 /// Turn each head's adjacent pairs, in place; `x` is `[rows][heads * head]`.
 pub fn apply_rope(x: &mut [f32], (cos, sin): &(Vec<f32>, Vec<f32>), heads: usize, head: usize) {
     let half = head / 2;

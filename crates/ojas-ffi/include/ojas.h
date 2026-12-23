@@ -120,6 +120,22 @@ int64_t ojas_dit_condition(const OjasDit *model, const float *context, size_t le
 
 /* 0, -1 on failure, or 1 if ojas_dit_cancel stopped it. */
 int ojas_dit_step(const OjasDit *model, const OjasDitStep *step);
+/* A picture the model sees beside the one it makes ("reference picture"): latent is
+ * [channels, height, width] after the model's latent format, with no noise. FLUX.2 and Krea-2
+ * place its tokens at (picture index, row, column) = at, counted in tokens, the picture being
+ * made starting at 0, 0, 0. Qwen-Image 2.1 places it behind words_before rows of the caption
+ * and does not read at; the references are then in the order of the caption. */
+typedef struct {
+    const float *latent;
+    size_t latent_len, height, width;
+    uint32_t at[3];
+    size_t words_before;
+} OjasDitReference;
+/* ojas_dit_step with count reference pictures. clean: FLUX.2 and Krea-2 treat them as pictures
+ * at noise level zero, not at the step's (Qwen-Image 2.1 always does). An error for "zimage"
+ * and "wan", which take none. */
+int ojas_dit_step_beside(const OjasDit *model, const OjasDitStep *step,
+                         const OjasDitReference *references, size_t count, int clean);
 /* Stops the step that is running before its next block; nothing if none is. */
 int ojas_dit_cancel(const OjasDit *model);
 /* Blocks done and blocks in all, of the step that runs or ran last. */
