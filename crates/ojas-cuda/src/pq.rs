@@ -45,6 +45,10 @@ impl PqFmt {
     pub fn tag(self) -> &'static str {
         match self { PqFmt::Q4K => "q4k", PqFmt::Q5K => "q5k", PqFmt::Q6K => "q6k", PqFmt::Iq4Xs => "iq4xs", PqFmt::Iq4Nl => "iq4nl", PqFmt::Q80 => "q80" }
     }
+    /// The kernels' `PQ_*` number.
+    fn id(self) -> u32 { self as u32 }
+    /// Chains a row's block sums are added in by the `pq_few` kernels.
+    fn chains(self) -> usize { match self { PqFmt::Q4K | PqFmt::Iq4Xs | PqFmt::Iq4Nl => 8, _ => 16 } }
     /// Bytes per 256 weights in the planes `[nib, ext, hdr, dd]`.
     fn planes(self) -> [usize; 4] {
         match self {
@@ -228,13 +232,16 @@ pub struct PqGroup {
 
 /// The integer activations of one matmul input (see `kernels::pq`): two planes and the block
 /// factors. `meta` is a second set of factors, for the two-pass GEMM.
-pub struct PqAct { pub hi: CuBuf, pub lo: CuBuf, pub meta: CuBuf, meta_lo: CuBuf }
+///
+/// `as_batched`: one row gives the bits it has among up to [`GEMV_ROWS`] rows (`pq_few`). Off, a
+/// lone row takes `pq_gemv1`, up to a tenth faster, which adds in another order.
+pub struct PqAct { pub hi: CuBuf, pub lo: CuBuf, pub meta: CuBuf, meta_lo: CuBuf, pub as_batched: std::cell::Cell<bool> }
 
 impl PqAct {
     /// Room for `values` activations.
     pub fn alloc(gpu: &CudaGpu, values: usize) -> Result<PqAct> {
         let v = values.next_multiple_of(256);
-        Ok(PqAct { hi: gpu.alloc_bytes(v)?, lo: gpu.alloc_bytes(v)?, meta: gpu.alloc_bytes(v / 4)?, meta_lo: gpu.alloc_bytes(v / 4)? })
+        Ok(PqAct { hi: gpu.alloc_bytes(v)?, lo: gpu.alloc_bytes(v)?, meta: gpu.alloc_bytes(v / 4)?, meta_lo: gpu.alloc_bytes(v / 4)?, as_batched: Default::default() })
     }
 }
 
@@ -248,7 +255,7 @@ pub enum PqPrec {
 }
 
 /// Rows up to which a matmul takes the GEMV form (16-bit activations, one pass over the
-/// weights for all rows together).
+/// weights for all rows together), whose bits do not depend on the row count (`pq_few`).
 pub const GEMV_ROWS: usize = 8;
 
 impl PqGroup {
@@ -323,22 +330,57 @@ pub fn matmul(groups: &[PqGroup], x: (&CuBuf, u64), act: &PqAct, y: (&CuBuf, u64
     matmul_act(groups, act, y, m, ldy, accum, prec, launch)
 }
 
+/// `y[..rows] = act . w[..rows, :]`: one row of activations by the first rows of a weight.
+pub fn matmul_first_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), rows: usize, launch: &crate::qwen35::Launch) -> Result<()> {
+    let (rows, w) = (rows.min(g.n), g.off.map(|o| (&g.buf, o as u64)));
+    launch(&format!("pq_gemv1_{}", g.fmt.tag()), &[(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], y],
+           &[g.k as u32, rows as u32, 1, g.n as u32, 0], [blocks(rows, 8), 1, 1], [256, 1, 1])
+}
+
+/// The groups of a fused weight by a few rows, three groups to a launch: the narrow ones first,
+/// so they run beside the widest and do not each leave the card idle around them.
+fn few_groups(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, ldy: usize, accum: bool, launch: &crate::qwen35::Launch) -> Result<()> {
+    let mut by: Vec<&PqGroup> = groups.iter().collect();
+    by.sort_by_key(|g| g.n);
+    for part in by.chunks(3) {
+        let mut bufs = vec![(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), y];
+        let mut c = vec![part[0].k as u32, m as u32, ldy as u32, accum as u32];
+        for i in 0..3 {
+            let (g, n) = part.get(i).map_or((part[0], 0), |g| (*g, g.n));
+            bufs.extend(g.off.map(|o| (&g.buf, o as u64)));
+            c.extend([g.fmt.id(), g.col as u32, n as u32]);
+        }
+        let grid = part.iter().map(|g| blocks(g.n, 256 / g.fmt.chains())).sum();
+        launch("pq_few_groups", &bufs, &c, [grid, 1, 1], [256, 1, 1])?;
+    }
+    Ok(())
+}
+
 /// `y[m, col..] (+)= x[m, :] . W` for every group of a fused weight, rows of `y` being `ldy`
-/// apart, of the activations already in `act`. Up to [`GEMV_ROWS`] rows take the GEMV (a row's
-/// result does not depend on how many run together); more take the GEMM at `prec`.
+/// apart, of the activations already in `act`. Up to [`GEMV_ROWS`] rows take one pass of
+/// 16-bit activations (a row's result does not depend on how many run together, one included
+/// with [`PqAct::as_batched`]); more take the GEMM at `prec`.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_act(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, ldy: usize, accum: bool,
                   prec: PqPrec, launch: &crate::qwen35::Launch) -> Result<()> {
     let k = groups[0].k;
     let gemv = m <= GEMV_ROWS;
+    if gemv && groups.len() > 1 && (m > 1 || act.as_batched.get()) {
+        return few_groups(groups, act, y, m, ldy, accum, launch);
+    }
     for g in groups {
         let (t, w) = (g.fmt.tag(), g.off.map(|o| (&g.buf, o as u64)));
         let out = (y.0, y.1 + 4 * g.col as u64);
         let c = |acc: bool| [k as u32, g.n as u32, m as u32, ldy as u32, acc as u32];
         if gemv {
-            let r = m.next_power_of_two();
-            launch(&format!("pq_gemv{r}_{t}"), &[(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], out], &c(accum),
-                   [blocks(g.n, 8), 1, 1], [256, 1, 1])?;
+            let bufs = [(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], out];
+            if m == 1 && !act.as_batched.get() {
+                launch(&format!("pq_gemv1_{t}"), &bufs, &c(accum), [blocks(g.n, 8), 1, 1], [256, 1, 1])?;
+            } else {
+                // one row of Q4_K is as fast on the tensor cores
+                let form = if m == 1 && g.fmt != PqFmt::Q4K { "line" } else { "few" };
+                launch(&format!("pq_{form}_{t}"), &bufs, &c(accum), [blocks(g.n, 256 / g.fmt.chains()), 1, 1], [256, 1, 1])?;
+            }
             continue;
         }
         let passes: &[(&CuBuf, &CuBuf)] = if prec == PqPrec::Int8 { &[(&act.hi, &act.meta)] } else { &[(&act.hi, &act.meta), (&act.lo, &act.meta_lo)] };

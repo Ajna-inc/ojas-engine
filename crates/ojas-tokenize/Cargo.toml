@@ -11,5 +11,8 @@ ojas-core = { path = "../ojas-core" }
 ojas-formats = { path = "../ojas-formats" }
 # `\p{L}`/`\p{N}`/`\p{M}` for the pre-tokenizer patterns (`PreSplit`).
 unicode-general-category = "1.1"
+# CLIP normalizes its prompts to NFC.
+unicode-normalization = "0.1"
 
 [dev-dependencies]
+serde_json = { workspace = true }

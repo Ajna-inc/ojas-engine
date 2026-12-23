@@ -99,7 +99,7 @@ fn run(c: &Case, m: usize, prec: PqPrec, accum: bool) -> (Vec<f32>, Vec<f64>, Ve
     (out, want, size)
 }
 
-fn gpu() -> CudaGpu { let mut g = CudaGpu::new(0).expect("a CUDA box"); g.ensure_family("pq").unwrap(); g }
+fn gpu() -> CudaGpu { let mut g = CudaGpu::new(0).expect("a CUDA box"); for f in ["pq", "pq_few"] { g.ensure_family(f).unwrap(); } g }
 
 #[test]
 #[ignore]
@@ -143,6 +143,7 @@ fn gemv_rows_are_independent() {
         let go = |rows: std::ops::Range<usize>| {
             let m = rows.len();
             let (xd, yd, act) = (g.upload(&x[rows.start * k..rows.end * k]), g.upload(&vec![0f32; m * n]), PqAct::alloc(&g, m * k).unwrap());
+            act.as_batched.set(true);
             matmul(&c.grp, (&xd, 0), &act, (&yd, 0), m, n, false, PqPrec::Int8, &|name, b, v, gr, bl| {
                 let enc = g.begin(); g.dispatch(&enc, name, b, v, gr, bl)?; g.submit(enc) }).unwrap();
             let mut o = vec![0f32; m * n];
@@ -191,7 +192,7 @@ fn speed() {
 #[ignore]
 fn fused_producers_equal_the_pair() {
     let mut g = CudaGpu::new(0).expect("a CUDA box");
-    for f in ["pq", "ops", "qwen35"] { g.ensure_family(f).unwrap(); }
+    for f in ["pq", "pq_few", "ops", "qwen35"] { g.ensure_family(f).unwrap(); }
     let run = |name: &str, b: &[(&ojas_cuda::CuBuf, u64)], v: &[u32], gr: [u32; 3], bl: u32| {
         let enc = g.begin(); g.dispatch(&enc, name, b, v, gr, [bl, 1, 1]).unwrap(); g.submit(enc).unwrap();
     };

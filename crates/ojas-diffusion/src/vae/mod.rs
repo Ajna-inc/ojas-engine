@@ -43,7 +43,7 @@ impl Shape {
 /// A convolution as the file holds it.
 ///
 /// Space: a 3 x 3 kernel of stride 1 is padded by one on every side; of stride 2, by one at
-/// the bottom and the right only; a 1 x 1 kernel by nothing. Time: stride 1 is causal, `kt - 1`
+/// the bottom and the right only, or on every side if `centred`; a 1 x 1 kernel by nothing. Time: stride 1 is causal, `kt - 1`
 /// earlier frames (zeros where there are none) before the input; stride 2 takes no padding.
 pub struct ConvDef {
     /// `[out, in, kt, kh, kw]`, row-major
@@ -52,6 +52,18 @@ pub struct ConvDef {
     pub bias: Vec<f32>,
     pub stride: usize,
     pub stride_t: usize,
+    pub centred: bool,
+}
+
+impl ConvDef {
+    /// Zeros before and after each row and each column.
+    pub fn border(&self) -> (usize, usize) {
+        match (self.dims[3], self.stride) {
+            (1, _) => (0, 0),
+            (_, 1) => (1, 1),
+            _ => (usize::from(self.centred), 1),
+        }
+    }
 }
 
 pub enum NormDef {

@@ -28,6 +28,31 @@ extern "C" __global__ void spec_argmax_rows(const float* logits, unsigned int* o
     if (lid == 0) out[blockIdx.x] = idxs[0] == 0xffffffffu ? 0u : idxs[0];
 }
 
+// out[0] = the argmax of logits[0 .. n) and p[0] = its softmax probability. One block of 1024.
+extern "C" __global__ void spec_argmax_p(const float* logits, unsigned* out, float* p, int n) {
+    __shared__ float vals[1024];
+    __shared__ unsigned idxs[1024];
+    const int lid = threadIdx.x, ts = blockDim.x;
+    float bv = -3.4e38f; unsigned bi = 0u;
+    for (int i = lid; i < n; i += ts) { const float x = logits[i]; if (x > bv) { bv = x; bi = (unsigned)i; } }
+    vals[lid] = bv; idxs[lid] = bi;
+    __syncthreads();
+    for (int off = ts / 2; off > 0; off >>= 1) {
+        if (lid < off && (vals[lid + off] > vals[lid] || (vals[lid + off] == vals[lid] && idxs[lid + off] < idxs[lid]))) {
+            vals[lid] = vals[lid + off]; idxs[lid] = idxs[lid + off];
+        }
+        __syncthreads();
+    }
+    const float mx = vals[0]; const unsigned at = idxs[0];
+    __syncthreads();
+    float s = 0.f;
+    for (int i = lid; i < n; i += ts) s += expf(logits[i] - mx);
+    vals[lid] = s;
+    __syncthreads();
+    for (int off = ts / 2; off > 0; off >>= 1) { if (lid < off) vals[lid] += vals[lid + off]; __syncthreads(); }
+    if (lid == 0) { out[0] = at; p[0] = 1.f / vals[0]; }
+}
+
 // dst[i] = src[i] for i < n floats (buffer offsets come from the dispatch).
 extern "C" __global__ void spec_copy_f32(float* dst, const float* src, unsigned int n) {
     for (unsigned g = blockIdx.x * blockDim.x + threadIdx.x; g < n; g += gridDim.x * blockDim.x) dst[g] = src[g];
@@ -51,4 +76,4 @@ extern "C" __global__ void spec_store_row(const float* x, float* hist, const uns
 }
 "#;
 
-pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_copy_f32", "spec_cat2", "spec_store_row"];
+pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_argmax_p", "spec_copy_f32", "spec_cat2", "spec_store_row"];

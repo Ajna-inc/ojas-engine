@@ -620,7 +620,19 @@ mod tests {
     }
 
     /// The released transformer against the reference implementation in float32 on the same file: `OJAS_WAN` is
-    /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote.
+    /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote, or one of the
+    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference implementation's f16 pass too.
+    ///
+    /// The limit. How far f16 arithmetic takes a velocity from the float32 one depends on the
+    /// case far more than on the arithmetic: in the 14B high-noise expert one case turns a
+    /// change of 1e-4 in its latent into 1.2e-3 and the other two into 1e-4, and the reference implementation's own
+    /// f16 pass, what it runs on these files, is 1.7e-2 from its float32 one there and 2.3e-3
+    /// and 1.7e-3 in the others. No fixed number suits both. So where the file holds that f16
+    /// pass (`half<i>`), it is the measure: over all cases this may be a quarter further from
+    /// float32 than the reference implementation's f16, and no case twice as far as those are together. Each file
+    /// is judged by itself, so that a case like that one does not widen the limit of others. A single
+    /// case varies about that much with the rounding alone. A fault in one operation shows in
+    /// [`released_wan_block_by_block`], whose limit has no such spread.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the dump of tools/wan/dump_step.py"]
     fn released_wan_matches_reference() {
@@ -630,21 +642,64 @@ mod tests {
         let model = g.load_wan(&path).unwrap();
         let r = SafeTensors::open(&reference).unwrap();
         let caption = r.f32("caption").unwrap();
-        let mut wrong = Vec::new();
+        let (mut ours, mut halves) = (Vec::new(), Vec::new());
         let cases = (0..).take_while(|i| r.shape(&format!("latent{i}")).is_ok()).count();
         assert!(cases > 0, "no cases in {reference}");
         for i in 0..cases {
             let shape = r.shape(&format!("latent{i}")).unwrap().to_vec();
             let (latent, sigmas, want) = (r.f32(&format!("latent{i}")).unwrap(), r.f32(&format!("sigmas{i}")).unwrap(), r.f32(&format!("out{i}")).unwrap());
             let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
-            let err = rel_l2(&out, &want);
-            eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {err:.2e}");
-            // not `err >= 0.01`: NaN has to fail
-            if !(err < 0.01) {
-                wrong.push(format!("case {i}: {err}"));
-            }
+            ours.push(rel_l2(&out, &want));
+            let half = r.f32(&format!("half{i}")).ok().map(|half| rel_l2(&half, &want));
+            eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {:.2e}{}", ours[i], half.map_or(String::new(), |e| format!(", the reference implementation in f16 {e:.2e}")));
+            halves.extend(half);
         }
-        assert!(wrong.is_empty(), "{wrong:?}");
+        let together = |v: &[f32]| (v.iter().map(|e| e * e).sum::<f32>() / v.len() as f32).sqrt();
+        let (all, each) = if halves.len() == cases { (1.25 * together(&halves), 2.0 * together(&halves)) } else { (0.01, 0.01) };
+        eprintln!("together {:.2e} of {all:.2e}, a case of {each:.2e}", together(&ours));
+        // not `>`: NaN has to fail
+        assert!(together(&ours) <= all && ours.iter().all(|e| *e <= each), "{ours:?} against {halves:?}");
+    }
+
+    /// Each block of the released transformer against the reference implementation's in float32, over the blocks file
+    /// of `tools/wan/sensitivity.py ... roundings` (`OJAS_WAN_BLOCKS`): the error carried from
+    /// block to block, and that of the change one block makes to the true tokens. Rounding
+    /// shows as about the same error in every block, a fault as a jump: the reference implementation's network with
+    /// this one's roundings is off by 6.6e-4 to 2.9e-3 a block, as this is, so 5e-3 is a fault.
+    #[test]
+    #[ignore = "needs a CUDA device, the released model and the blocks file of tools/wan/sensitivity.py"]
+    fn released_wan_block_by_block() {
+        let (Ok(path), Ok(reference)) = (std::env::var("OJAS_WAN"), std::env::var("OJAS_WAN_BLOCKS")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let g = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = g.load_wan(&path).unwrap();
+        let r = SafeTensors::open(&reference).unwrap();
+        let (dim, context) = (model.config.dim, r.f32("context").unwrap());
+        let true_tokens: Vec<Vec<f32>> = (0..=model.blocks.len()).map(|i| r.f32(&format!("x{i}")).unwrap()).collect();
+        let rows = true_tokens[0].len() / dim;
+        // case 1 of dump_step.py: three latent frames of 16x20
+        let (cos, sin) = host::rope(3, 8, 10);
+        let s = Step {
+            rows,
+            per_level: rows,
+            pe: (g.f32(&cos).unwrap(), g.f32(&sin).unwrap()),
+            words: context.len() / dim,
+            context: g.wan_half(&g.f32(&context).unwrap(), 0, context.len()).unwrap(),
+            given: r.f32("given").unwrap(),
+            ones: g.f32(&vec![1.0; dim]).unwrap(),
+        };
+        let less = |a: &[f32], b: &[f32]| -> Vec<f32> { a.iter().zip(b).map(|(a, b)| a - b).collect() };
+        let carried = g.f32(&true_tokens[0]).unwrap();
+        for (i, b) in model.blocks.iter().enumerate() {
+            let (before, after) = (&true_tokens[i], &true_tokens[i + 1]);
+            g.wan_forward(&model, b, &carried, &s).unwrap();
+            let alone = g.f32(before).unwrap();
+            g.wan_forward(&model, b, &alone, &s).unwrap();
+            let (carried, alone) = (g.download(&carried, rows * dim).unwrap(), g.download(&alone, rows * dim).unwrap());
+            let change = rel_l2(&less(&alone, before), &less(after, before));
+            eprintln!("block {i:>2}: {:.2e} carried, {change:.2e} in its own change", rel_l2(&carried, after));
+            assert!(change < 5e-3, "block {i}: {change}");
+        }
     }
 
     /// Seconds a step of a real model: `OJAS_WAN` is the transformer, `OJAS_WAN_SIZE` the

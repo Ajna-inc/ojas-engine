@@ -87,6 +87,31 @@ fn side_path_matches_cpu_reference() {
     }
 }
 
+/// The path of the picture and video models, half activations in, for ranks of every remainder.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn half_side_path_matches_cpu_reference() {
+    let g = gpu();
+    for (rows, k, n, r) in [(300, 256, 136, 1), (300, 256, 136, 5), (37, 96, 136, 6), (130, 768, 768, 7), (257, 256, 64, 8), (64, 3072, 128, 101)] {
+        let f = factors(n, k, r, (rows + k + n + r) as u32);
+        let slot = LoraSlot::new(&g, &f).unwrap();
+        let x = f16s(&rnd(rows * k, 7));
+        let mut want = vec![0f32; rows * n];
+        f.side_path(&x, rows, &mut want);
+        let (xd, yd) = (g.upload_f16(&x), g.upload(&vec![0f32; rows * n]));
+        // what an earlier step left in the scratch must not matter
+        let h = g.upload(&vec![7.0f32; slot.scratch_len(rows)]);
+        let enc = g.begin();
+        slot.add_half(&g, &enc, &xd, &h, &yd, rows).unwrap();
+        g.submit(enc).unwrap();
+        let mut got = vec![0f32; rows * n];
+        g.read(&yd, &mut got);
+        let e = rel(&got, &want);
+        println!("rows {rows:4} k {k:5} n {n:4} rank {r:3}: rel-L2 {e:.2e}");
+        assert!(e <= 5e-3, "rank {r}: rel-L2 {e}");
+    }
+}
+
 #[test]
 #[ignore = "requires NVIDIA GPU"]
 fn zero_scale_is_bit_exact_and_scale_updates() {

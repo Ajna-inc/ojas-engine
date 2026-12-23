@@ -1,24 +1,32 @@
 //! The networks of a file, found by its tensor names and shapes.
 
+use std::sync::Arc;
+
 use anyhow::{bail, ensure, Context, Result};
-use ojas_formats::safetensors::SafeTensors;
+use ojas_formats::safetensors::SafeIndex;
 
 use super::*;
+use crate::source::Source;
 
-/// Where the tensors come from: an open safetensors file.
-pub struct Weights(SafeTensors);
+/// Where the tensors come from: an open safetensors file, or the part of a checkpoint under a
+/// prefix (`first_stage_model.`).
+pub struct Weights(Source);
 
 impl Weights {
     pub fn open(path: &str) -> Result<Self> {
-        Ok(Weights(SafeTensors::open(path).with_context(|| format!("opening {path}"))?))
+        Self::under(Arc::new(SafeIndex::open_file(path).with_context(|| format!("opening {path}"))?), "")
+    }
+
+    pub fn under(file: Arc<SafeIndex>, prefix: &str) -> Result<Self> {
+        Ok(Weights(Source::under(file, prefix)?))
     }
 
     fn has(&self, name: &str) -> bool {
-        self.0.shape(name).is_ok()
+        self.0.has(name)
     }
 
     fn shape(&self, name: &str) -> Result<Vec<usize>> {
-        Ok(self.0.shape(name)?.to_vec())
+        self.0.shape(name)
     }
 
     fn f32(&self, name: &str) -> Result<Vec<f32>> {
@@ -27,11 +35,7 @@ impl Weights {
 
     /// How many of `{prefix}.0`, `{prefix}.1`, ... exist.
     fn count(&self, prefix: &str) -> usize {
-        let dot = format!("{prefix}.");
-        let mut seen: Vec<usize> = self.0.names().filter_map(|n| n.strip_prefix(&dot)?.split('.').next()?.parse().ok()).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        seen.iter().enumerate().take_while(|(i, &n)| *i == n).count()
+        self.0.count(prefix)
     }
 
     /// The `[out, in, kt, kh, kw]` of a convolution's weight.
@@ -49,7 +53,14 @@ struct Loader<'a, B: Backend> {
     b: &'a B,
     w: &'a Weights,
     slots: usize,
+    /// The image coders carry their features divided by this. Every branch starts with a group
+    /// norm, so dividing what the convolutions write (and the norms' `eps` by its square) gives
+    /// the same picture, from features that stay inside half precision.
+    down: f32,
 }
+
+/// [`Loader::down`] for the four-channel autoencoders: SDXL's reaches past 65504, the largest half.
+const FOUR_CHANNEL_DOWN: f32 = 32.0;
 
 impl<B: Backend> Loader<'_, B> {
     fn def(&self, prefix: &str, stride: usize, stride_t: usize) -> Result<ConvDef> {
@@ -59,11 +70,25 @@ impl<B: Backend> Loader<'_, B> {
         let bias = self.w.f32(&format!("{prefix}.bias"))?;
         ensure!(bias.len() == dims[0], "{prefix}: bias size");
         ensure!(dims[3] == dims[4] && (dims[3] == 1 || dims[3] == 3), "{prefix}: a kernel of {}x{}", dims[3], dims[4]);
-        Ok(ConvDef { weight, dims, bias, stride, stride_t })
+        Ok(ConvDef { weight, dims, bias, stride, stride_t, centred: false })
     }
 
     fn conv(&self, prefix: &str) -> Result<B::Conv> {
         self.b.conv_def(self.def(prefix, 1, 1)?)
+    }
+
+    /// A convolution that writes features read from a norm: its result divided by `down`.
+    fn writes(&self, prefix: &str) -> Result<B::Conv> {
+        let mut def = self.def(prefix, 1, 1)?;
+        def.weight.iter_mut().chain(&mut def.bias).for_each(|v| *v /= self.down);
+        self.b.conv_def(def)
+    }
+
+    /// A convolution from features to features: only the bias is to divide.
+    fn carries(&self, prefix: &str, stride: usize) -> Result<B::Conv> {
+        let mut def = self.def(prefix, stride, 1)?;
+        def.bias.iter_mut().for_each(|v| *v /= self.down);
+        self.b.conv_def(def)
     }
 
     fn optional(&self, prefix: &str) -> Result<Option<B::Conv>> {
@@ -78,7 +103,7 @@ impl<B: Backend> Loader<'_, B> {
     fn group(&self, prefix: &str) -> Result<B::Norm> {
         let (weight, bias) = (self.w.f32(&format!("{prefix}.weight"))?, self.w.f32(&format!("{prefix}.bias"))?);
         ensure!(weight.len() % 32 == 0, "{prefix}: {} channels in 32 groups", weight.len());
-        self.b.norm_def(NormDef::Group { weight, bias, groups: 32, eps: 1e-6 })
+        self.b.norm_def(NormDef::Group { weight, bias, groups: 32, eps: 1e-6 / (self.down * self.down) })
     }
 
     fn rms(&self, prefix: &str) -> Result<B::Norm> {
@@ -90,10 +115,10 @@ impl<B: Backend> Loader<'_, B> {
         Ok(Module::Res(
             Res {
                 norm1: self.group(&format!("{p}.norm1"))?,
-                conv1: self.conv(&format!("{p}.conv1"))?,
+                conv1: self.writes(&format!("{p}.conv1"))?,
                 norm2: self.group(&format!("{p}.norm2"))?,
-                conv2: self.conv(&format!("{p}.conv2"))?,
-                shortcut: self.optional(&format!("{p}.nin_shortcut"))?,
+                conv2: self.writes(&format!("{p}.conv2"))?,
+                shortcut: if self.w.has(&format!("{p}.nin_shortcut.weight")) { Some(self.carries(&format!("{p}.nin_shortcut"), 1)?) } else { None },
             },
             slots,
         ))
@@ -105,7 +130,7 @@ impl<B: Backend> Loader<'_, B> {
             q: self.conv(&format!("{p}.q"))?,
             k: self.conv(&format!("{p}.k"))?,
             v: self.conv(&format!("{p}.v"))?,
-            out: self.conv(&format!("{p}.proj_out"))?,
+            out: self.writes(&format!("{p}.proj_out"))?,
         }))
     }
 
@@ -127,7 +152,7 @@ impl<B: Backend> Loader<'_, B> {
 
     fn image_coder(&mut self, p: &str, decoder: bool) -> Result<Coder<B>> {
         self.slots = 0;
-        let conv_in = (self.conv(&format!("{p}.conv_in"))?, self.slot());
+        let conv_in = (self.writes(&format!("{p}.conv_in"))?, self.slot());
         let mut stages = vec![];
         if decoder {
             stages.push(self.image_middle(&format!("{p}.mid"))?);
@@ -135,7 +160,7 @@ impl<B: Backend> Loader<'_, B> {
                 let level = format!("{p}.up.{i}");
                 let mut modules = self.image_level(&level)?;
                 if self.w.has(&format!("{level}.upsample.conv.weight")) {
-                    modules.push(Module::Up { time: None, conv: self.conv(&format!("{level}.upsample.conv"))? });
+                    modules.push(Module::Up { time: None, conv: self.carries(&format!("{level}.upsample.conv"), 1)? });
                 }
                 stages.push(Stage { modules, up: None, down: None });
             }
@@ -144,7 +169,7 @@ impl<B: Backend> Loader<'_, B> {
                 let level = format!("{p}.down.{i}");
                 let mut modules = self.image_level(&level)?;
                 if self.w.has(&format!("{level}.downsample.conv.weight")) {
-                    let conv = self.b.conv_def(self.def(&format!("{level}.downsample.conv"), 2, 1)?)?;
+                    let conv = self.carries(&format!("{level}.downsample.conv"), 2)?;
                     modules.push(Module::Down { conv, time: None });
                 }
                 stages.push(Stage { modules, up: None, down: None });
@@ -183,6 +208,7 @@ impl<B: Backend> Loader<'_, B> {
                 bias: all.bias[i * c..(i + 1) * c].to_vec(),
                 stride: 1,
                 stride_t: 1,
+                centred: false,
             })
         };
         Ok(Module::Attention(Attention { norm: self.rms(&format!("{p}.norm"))?, q: part(0)?, k: part(1)?, v: part(2)?, out: self.conv(&format!("{p}.proj"))? }))
@@ -256,8 +282,12 @@ impl<B: Backend> Loader<'_, B> {
 impl<B: Backend> Vae<B> {
     /// The autoencoder of `file`, its decoder and/or its encoder.
     pub fn load(b: &B, file: &str, decoder: bool, encoder: bool) -> Result<Self> {
-        let w = Weights::open(file)?;
-        let mut l = Loader { b, w: &w, slots: 0 };
+        Self::load_from(b, &Weights::open(file)?, decoder, encoder).with_context(|| format!("the autoencoder of {file}"))
+    }
+
+    /// [`Self::load`] from weights already open.
+    pub fn load_from(b: &B, w: &Weights, decoder: bool, encoder: bool) -> Result<Self> {
+        let mut l = Loader { b, w, slots: 0, down: 1.0 };
         if w.has("decoder.middle.0.residual.2.weight") || w.has("encoder.middle.0.residual.2.weight") {
             let nested = w.has("decoder.upsamples.0.upsamples.0.residual.2.weight") || w.has("encoder.downsamples.0.downsamples.0.residual.2.weight");
             let z = w.dims("conv2")?[1];
@@ -295,13 +325,16 @@ impl<B: Backend> Vae<B> {
                 time_scale: if temporal { 1 << times } else { 1 },
             });
         }
-        ensure!(w.has("decoder.conv_in.weight"), "{file} holds no autoencoder this knows");
+        ensure!(w.has("decoder.conv_in.weight"), "no autoencoder this knows");
         let norm = match w.has("bn.running_mean") {
             true => Some((w.f32("bn.running_mean")?, w.f32("bn.running_var")?)),
             false => None,
         };
         let either = |a: &str, b: &str| if w.has(&format!("{a}.weight")) { a.to_string() } else { b.to_string() };
         let z = w.dims("decoder.conv_in")?[1];
+        if z == 4 {
+            l.down = FOUR_CHANNEL_DOWN;
+        }
         let levels = w.count("decoder.up");
         ensure!(levels > 0, "no upsampling levels");
         Ok(Vae {

@@ -4,8 +4,10 @@
 //! tokens per second for both and the verify counters.
 //!
 //! ```text
-//! spec_gate MODEL.gguf -n 128 [-r REPS] [--probe] [--depths 1,3,7] PROMPT.txt...
+//! spec_gate MODEL.gguf -n 128 [-r REPS] [--probe] [--raw] [--show] [--depths 1,3,7] PROMPT.txt...
 //! ```
+//! `--raw` feeds the prompt text as it is, without the chat template (as a completion server does).
+//! `--show` prints the text.
 //! Needs `--features cuda` and a card; run under the GPU lock. The reference and the speculative
 //! run share the process, so the speculation switches (`OJAS_NO_SPEC`, ...) are the ones in the
 //! environment; the plain side never calls the batched paths.
@@ -37,7 +39,7 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let model = args.first().expect("model path").clone();
     let (mut n, mut reps, mut prompts) = (128usize, 1usize, Vec::new());
-    let mut do_probe = false;
+    let (mut do_probe, mut raw, mut show) = (false, false, false);
     let mut depths: Vec<usize> = Vec::new();
     let engine_depth = std::env::var("OJAS_MTP_DRAFT").ok().and_then(|v| v.parse().ok()).unwrap_or(0usize);
     let mut i = 1;
@@ -46,6 +48,8 @@ fn main() -> anyhow::Result<()> {
             "-n" => { n = args[i + 1].parse()?; i += 2; }
             "--depths" => { depths = args[i + 1].split(',').map(|v| v.parse().unwrap()).collect(); i += 2; }
             "--probe" => { do_probe = true; i += 1; }
+            "--show" => { show = true; i += 1; }
+            "--raw" => { raw = true; i += 1; }
             "-r" => { reps = args[i + 1].parse()?; i += 2; }
             p => { prompts.push(p.to_string()); i += 1; }
         }
@@ -56,21 +60,22 @@ fn main() -> anyhow::Result<()> {
     let m = ojas_cuda::CudaSsm::load(&mut g, 4096)?;
     let (free, total) = m.gpu().mem_info()?;
     println!("draft block: {} | {} MiB of {} free after load", m.has_mtp(), free >> 20, total >> 20);
-    let marker = bpe.encode(ojas_tokenize::chat_eos(&arch));
+    let marker = bpe.encode(if raw { "<|endoftext|>" } else { ojas_tokenize::chat_eos(&arch) });
     let eos = if let [one] = marker.as_slice() { Some(*one as u32) } else { None };
     let mut core = EngineCore::new(Primed(&m));
     core.eos = eos;
+    let framed = |t: &str| if raw { t.to_string() } else { ojas_tokenize::chat_template(&arch, t) };
     let mut all_same = true;
     if do_probe {
         if let Some(p) = prompts.first() {
             let text = std::fs::read_to_string(p)?;
-            let ids: Vec<u32> = bpe.encode(&ojas_tokenize::chat_template(&arch, &text)).into_iter().map(|v| v as u32).collect();
+            let ids: Vec<u32> = bpe.encode(&framed(&text)).into_iter().map(|v| v as u32).collect();
             probe(&m, &ids);
         }
     }
     for p in &prompts {
         let text = std::fs::read_to_string(p)?;
-        let ids: Vec<u32> = bpe.encode(&ojas_tokenize::chat_template(&arch, &text)).into_iter().map(|v| v as u32).collect();
+        let ids: Vec<u32> = bpe.encode(&framed(&text)).into_iter().map(|v| v as u32).collect();
         // how far plain decoding reproduces itself over a prefill of its own
         let own = || -> anyhow::Result<Vec<u32>> {
             m.prefill(&ids[..ids.len() - 1], 0);
@@ -114,12 +119,18 @@ fn main() -> anyhow::Result<()> {
             m.set_mtp_depth(engine_depth);
             let (v0, m0) = (m.verify_stats(), m.mtp_stats());
             let t1 = std::time::Instant::now();
-            let got = core.generate_with(&ids, n, None, &mut |_, _| {}, &mut |_| true);
-            ts.push(got.len() as f64 / t1.elapsed().as_secs_f64());
+            // the rate's clock starts when the prompt's state is in place, as llama-server's
+            // starts after the prompt; the rate with that restore is printed next to it
+            let mut t_in = t1;
+            let got = core.generate_with(&ids, n, None, &mut |_, _| t_in = std::time::Instant::now(), &mut |_| true);
+            ts.push(got.len() as f64 / t_in.elapsed().as_secs_f64());
+            let with_restore = got.len() as f64 / t1.elapsed().as_secs_f64();
             let (v1, m1) = (m.verify_stats(), m.mtp_stats());
-            println!("  engine: {:.2} tok/s ({:.3}x) | verify steps {} rows {} restores {} | mtp steps {} accepted {}",
+            println!("  engine: {:.2} tok/s ({:.3}x) | verify steps {} rows {} restores {} | mtp steps {} accepted {} | draft {:.2} ms verify {:.2} ms a step | {with_restore:.2} tok/s with the state's restore",
                 ts.last().unwrap(), ts.last().unwrap() / tp.last().unwrap(), v1.steps - v0.steps, v1.rows - v0.rows,
-                v1.restores - v0.restores, m1.steps - m0.steps, m1.accepted - m0.accepted);
+                v1.restores - v0.restores, m1.steps - m0.steps, m1.accepted - m0.accepted,
+                1e3 * (m1.draft_seconds - m0.draft_seconds) / (m1.steps - m0.steps).max(1) as f64,
+                1e3 * (v1.seconds - v0.seconds) / (v1.steps - v0.steps).max(1) as f64);
             same &= got == reference;
             if got != reference {
                 let at = got.iter().zip(&reference).position(|(a, b)| a != b).unwrap_or(got.len().min(reference.len()));
@@ -128,6 +139,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
         all_same &= same;
+        if show { println!("  text: {:?}", String::from_utf8_lossy(&reference.iter().flat_map(|&t| bpe.decode_bytes(t as usize)).collect::<Vec<u8>>())); }
         let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
         println!("{} | {} tokens | {} | plain {:.2} tok/s | spec {:.2} tok/s | ratio {:.3}",
             std::path::Path::new(p).file_name().unwrap().to_string_lossy(), reference.len(),
@@ -182,6 +194,17 @@ fn probe(m: &ojas_cuda::CudaSsm, ids: &[u32]) {
         m.profile_report(&format!("verify {rows} rows x21"));
         println!("probe: verify {rows} rows {tv:.2} ms ({:.2}x a plain step)", tv / t1);
     }
+    for n in [1usize, 3, 7].into_iter().filter(|_| m.has_mtp()) {
+        m.set_mtp_depth(n);
+        let step = || { m.mtp_step(tok, pos).unwrap(); };
+        step();
+        m.profile_report("discard");
+        let before = m.mtp_stats().draft_seconds;
+        let ts = time(&step);
+        m.profile_report(&format!("{n} drafts and their verify x21"));
+        println!("probe: {n} drafts and their verify {ts:.2} ms, the drafts {:.2}", 1e3 * (m.mtp_stats().draft_seconds - before) / 21.0);
+    }
+    m.set_mtp_depth(0);
 }
 
 /// Non-speculative greedy decoding, token for token what the engine's single-step path does.

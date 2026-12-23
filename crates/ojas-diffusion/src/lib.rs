@@ -14,8 +14,17 @@ pub mod minimax;
 pub mod mmdit;
 pub mod placing;
 pub mod qwen_image;
+pub mod source;
 pub mod textenc;
+pub mod unet;
 pub mod update;
 pub mod vae;
 pub mod wan;
 pub mod zimage;
+
+/// The L2 norm of the difference over that of `want`.
+pub fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
+    assert_eq!(got.len(), want.len(), "sizes differ");
+    let (n, d) = got.iter().zip(want).fold((0.0f64, 0.0f64), |(n, d), (&a, &b)| (n + f64::from(a - b).powi(2), d + f64::from(b).powi(2)));
+    (n / d.max(1e-300)).sqrt()
+}

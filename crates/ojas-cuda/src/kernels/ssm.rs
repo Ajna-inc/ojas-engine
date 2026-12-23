@@ -43,18 +43,21 @@ extern "C" __global__ void conv1d_decode(float* qkv, float* cstate, const float*
 // verify step can resume from the state after any accepted prefix: row t's copy goes to
 // snap + t * snap_stride (floats), laid out like one state slot. Writes use the same indexing
 // as the final state write, so the plain kernel's result is unchanged.
+// `before` receives the state the rows start from; `from` replaces it as that start. A null `out`
+// leaves the rows' outputs unwritten.
 __device__ __forceinline__ void deltanet_fused_body(float* state, const float* qkv,
                                           const float* gate, const float* beta,
                                           float* out, const unsigned* segs, int S, int H_k, int H_v,
                                           int conv_ch, int slot_floats, float eps,
-                                          float* snap, long long snap_stride) {
+                                          float* snap, long long snap_stride,
+                                          float* before = nullptr, const float* from = nullptr) {
     const unsigned* seg = segs + 4 * blockIdx.z;
     const int M = (int)(seg[1] - seg[0]), r0 = (int)seg[3];
     state += (long long)seg[2] * slot_floats;
     qkv += (long long)r0 * conv_ch;
     gate += (long long)r0 * H_v;
     beta += (long long)r0 * H_v;
-    out += (long long)r0 * H_v * S;
+    if (out) out += (long long)r0 * H_v * S;
     int h = blockIdx.y;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     int col0 = (blockIdx.x * 4 + warp) * 4;
@@ -66,7 +69,11 @@ __device__ __forceinline__ void deltanet_fused_body(float* state, const float* q
     #pragma unroll
     for (int c = 0; c < 4; c++)
         #pragma unroll
-        for (int j = 0; j < 4; j++) ls[c][j] = sb[c * S + j * 32 + lane];   // coalesced state layout
+        for (int j = 0; j < 4; j++) {                                       // coalesced state layout
+            const long long at = (long long)(h * S + col0 + c) * S + j * 32 + lane;
+            ls[c][j] = from ? from[at] : state[at];
+            if (before) before[at] = ls[c][j];
+        }
     const float* vcol = qkv + 2 * H_k * S + h * S + col0;
     auto fetch = [&](int t, float* qv, float* kv, float4* v4, float* g, float* b) {
         const float* row = qkv + (long long)t * conv_ch;
@@ -114,7 +121,7 @@ __device__ __forceinline__ void deltanet_fused_body(float* state, const float* q
         }
         #pragma unroll
         for (int c = 0; c < 4; c++) y[c] = warp_all_sum(y[c]) * qn;
-        if (lane == 0) *(float4*)(out + (long long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
+        if (out && lane == 0) *(float4*)(out + (long long)t * (H_v * S) + h * S + col0) = make_float4(y[0], y[1], y[2], y[3]);
         if (t + 1 < M) {
             if (snap) {
                 float* sn = snap + (long long)t * snap_stride + (long long)(h * S + col0) * S;
@@ -139,6 +146,19 @@ extern "C" __global__ void deltanet_fused(float* state, const float* qkv,
                                           float* out, const unsigned* segs, int S, int H_k, int H_v,
                                           int conv_ch, int slot_floats, float eps) {
     deltanet_fused_body(state, qkv, gate, beta, out, segs, S, H_k, H_v, conv_ch, slot_floats, eps, nullptr, 0);
+}
+
+// Same recurrence for one sequence, keeping the state it starts from in `before`: with the rows'
+// inputs, `deltanet_fused_redo` gets the state after any prefix of them from it.
+extern "C" __global__ void deltanet_fused_keep(float* state, const float* qkv, const float* gate, const float* beta,
+                                          float* out, const unsigned* segs, float* before,
+                                          int S, int H_k, int H_v, int conv_ch, float eps) {
+    deltanet_fused_body(state, qkv, gate, beta, out, segs, S, H_k, H_v, conv_ch, 0, eps, nullptr, 0, before);
+}
+extern "C" __global__ void deltanet_fused_redo(float* state, const float* qkv, const float* gate, const float* beta,
+                                          const unsigned* segs, const float* before,
+                                          int S, int H_k, int H_v, int conv_ch, float eps) {
+    deltanet_fused_body(state, qkv, gate, beta, nullptr, segs, S, H_k, H_v, conv_ch, 0, eps, nullptr, 0, nullptr, before);
 }
 
 // Same recurrence with per-row state snapshots (single segment use: the verify rows of one
@@ -189,6 +209,53 @@ extern "C" __global__ void conv1d_prefill(float* qkv, float* cstate, const float
 extern "C" __global__ void conv1d_prefill_snap(float* qkv, float* cstate, const float* cw,
     const unsigned* segs, float* snap, int n_ch, int K, int slot_floats, int snap_stride) {
     conv1d_prefill_body(qkv, cstate, cw, segs, n_ch, K, slot_floats, snap, snap_stride);
+}
+
+// The recurrence's inputs for the few rows of a verify, straight from the fused projection's rows
+// [conv channels | nz | gate | beta]: q35_unpack4, ssm_ab and conv1d_prefill_snap in one pass, a
+// thread a column. The projection's row t is at src + t * (n_ch + nz + 2 * hv); the outputs are
+// contiguous rows. One sequence; `snap` gets the taps after every row but the last.
+extern "C" __global__ void ssm_rows_prep(const float* src, float* qkv, float* z, float* gate, float* beta,
+    float* cstate, const float* cw, const float* dt, const float* a, const unsigned* seg, float* snap,
+    int n_ch, int nz, int hv, int K) {
+    const int M = (int)(seg[1] - seg[0]), stride = n_ch + nz + 2 * hv;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= stride) return;
+    src += c;
+    if (c < n_ch) {
+        const int taps = K - 1;
+        float ring[8];
+        for (int j = 0; j < taps; j++) ring[j] = cstate[j * n_ch + c];
+        const float wl = cw[c * K + (K - 1)];
+        for (int t = 0; t < M; t++) {
+            const float xin = src[(long long)t * stride];
+            float acc = wl * xin;
+            for (int j = 0; j < taps; j++) acc += cw[c * K + j] * ring[j];
+            for (int j = 0; j + 1 < taps; j++) ring[j] = ring[j + 1];
+            ring[taps - 1] = xin;
+            qkv[(long long)t * n_ch + c] = acc / (1.0f + expf(-acc));
+            if (t + 1 < M)
+                for (int j = 0; j < taps; j++) snap[((long long)t * taps + j) * n_ch + c] = ring[j];
+        }
+        for (int j = 0; j < taps; j++) cstate[j * n_ch + c] = ring[j];
+        return;
+    }
+    c -= n_ch;
+    if (c < nz) {
+        for (int t = 0; t < M; t++) z[(long long)t * nz + c] = src[(long long)t * stride];
+        return;
+    }
+    c -= nz;
+    if (c < hv) {
+        for (int t = 0; t < M; t++) {
+            const float x = src[(long long)t * stride] + dt[c];
+            const float sp = x > 20.0f ? x : logf(1.0f + expf(x));
+            gate[t * hv + c] = sp * a[c];
+        }
+        return;
+    }
+    c -= hv;
+    for (int t = 0; t < M; t++) beta[t * hv + c] = 1.0f / (1.0f + expf(-src[(long long)t * stride]));
 }
 
 // SSM prelude: L2-normalize q,k in-place in the conv output (per token, per
@@ -294,7 +361,10 @@ pub const NAMES: &[&str] = &[
     "deltanet_fused",
     "conv1d_prefill",
     "deltanet_fused_snap",
+    "deltanet_fused_keep",
+    "deltanet_fused_redo",
     "conv1d_prefill_snap",
+    "ssm_rows_prep",
     "deltanet_prenorm",
     "deltanet_scan",
 ];

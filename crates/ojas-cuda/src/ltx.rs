@@ -169,10 +169,17 @@ pub(crate) struct Dense {
 
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
-        for fam in ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"] {
+        for fam in Self::FAMILIES {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
-        Ok(LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None) })
+        Ok(Self::shared(gpu))
+    }
+
+    pub(crate) const FAMILIES: [&'static str; 11] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"];
+
+    /// Over a device others use too, whose [`Self::FAMILIES`] are compiled.
+    pub(crate) fn shared(gpu: &'a CudaGpu) -> Self {
+        LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None) }
     }
 
     pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {

@@ -37,7 +37,7 @@ fn rotate(x: &mut [f32], cos: &[f32], sin: &[f32], heads: usize, hd: usize) {
 /// Attention of `n` rows. Row `i` reads keys below `keys` (and, when `causal`, up to `i`);
 /// `bias` is `[heads][2n - 1]` by offset.
 #[allow(clippy::too_many_arguments)]
-fn attention(q: &[f32], k: &[f32], v: &[f32], bias: Option<&[f32]>, n: usize, heads: usize, kv_heads: usize, hd: usize, keys: usize, causal: bool) -> Vec<f32> {
+pub(super) fn attention(q: &[f32], k: &[f32], v: &[f32], bias: Option<&[f32]>, n: usize, heads: usize, kv_heads: usize, hd: usize, keys: usize, causal: bool) -> Vec<f32> {
     let mut out = vec![0.0f32; n * heads * hd];
     for row in 0..n {
         let count = if causal { keys.min(row + 1) } else { keys };

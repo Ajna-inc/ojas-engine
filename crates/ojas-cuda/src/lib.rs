@@ -9,6 +9,7 @@
 
 mod adapt;
 pub mod bert;
+pub mod clip;
 pub mod conv;
 pub mod deepseek41;
 pub mod decision;
@@ -30,6 +31,7 @@ pub mod lora;
 mod mmdit;
 pub mod nvdec;
 mod nvrtc_cubin;
+pub mod kernel_pack;
 /// NVRTC alone, to a binary for one architecture: for inspecting kernels without a GPU.
 pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
@@ -40,6 +42,8 @@ pub mod qwen_image;
 pub mod read_ahead;
 pub mod spec;
 pub mod speech;
+pub mod stable_diffusion;
+pub mod unet;
 pub mod vae;
 pub mod textenc;
 pub mod wan;

@@ -84,6 +84,39 @@ fn run_delta(g: &CudaGpu, inp: &Inputs, state: &CuBuf, rows: usize, r0: usize, s
     down(g, &ob, m * HV * S)
 }
 
+/// A verify that keeps its starting state can be taken back to any of its rows: the output and
+/// final state are the plain kernel's, and a redo over the first rows ends in the state a plain
+/// run over them ends in, bit for bit.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn a_kept_state_is_redone_to_any_row() {
+    let g = gpu();
+    const M: usize = 5;
+    let inp = inputs(M, 17);
+    let s0 = rnd(ST, 98, 0.3);
+    let plain = up(&g, &s0);
+    let out_plain = run_delta(&g, &inp, &plain, M, 0, None);
+    let (live, before) = (up(&g, &s0), up(&g, &vec![7f32; ST]));
+    let (qb, gb, bb, ob) = (up(&g, &inp.qkv), up(&g, &inp.gate), up(&g, &inp.beta), up(&g, &vec![0f32; M * HV * S]));
+    let (grid, c) = ([(S / 16) as u32, HV as u32, 1], [S as u32, HK as u32, HV as u32, CONV_CH as u32, EPS.to_bits()]);
+    let sg = seg(&g, M, 0);
+    let enc = g.begin();
+    g.dispatch(&enc, "deltanet_fused_keep", &[(&live, 0), (&qb, 0), (&gb, 0), (&bb, 0), (&ob, 0), (&sg, 0), (&before, 0)], &c, grid, [128, 1, 1]).unwrap();
+    g.submit(enc).unwrap();
+    assert_eq!(down(&g, &ob, M * HV * S), out_plain);
+    assert_eq!(down(&g, &live, ST), down(&g, &plain, ST));
+    assert_eq!(down(&g, &before, ST), s0);
+    for rows in 1..=M {
+        let want = up(&g, &s0);
+        run_delta(&g, &inp, &want, rows, 0, None);
+        let sg = seg(&g, rows, 0);
+        let enc = g.begin();
+        g.dispatch(&enc, "deltanet_fused_redo", &[(&live, 0), (&qb, 0), (&gb, 0), (&bb, 0), (&sg, 0), (&before, 0)], &c, grid, [128, 1, 1]).unwrap();
+        g.submit(enc).unwrap();
+        assert_eq!(down(&g, &live, ST), down(&g, &want, ST), "{rows} rows");
+    }
+}
+
 fn run_conv(g: &CudaGpu, inp: &Inputs, cw: &CuBuf, cstate: &CuBuf, rows: usize, r0: usize, snap: Option<&CuBuf>) -> Vec<f32> {
     let m = inp.gate.len() / HV;
     let qb = up(g, &inp.qkv);
@@ -171,6 +204,47 @@ fn conv_state_snapshots_per_row() {
         g.submit(enc).unwrap();
         run_conv(&g, &inp, &cw, &live, M - 1 - a, a + 1, None);
         assert_eq!(down(&g, &live, CST), final_plain, "conv resume after row {a}");
+    }
+}
+
+/// The one-pass preparation of a verify's recurrence inputs has the bits of the separate
+/// kernels: the convolution with its taps and their copies, the gate and beta transforms, z.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn rows_prep_equals_the_separate_kernels() {
+    let g = gpu();
+    const NZ: usize = HV * S;
+    let (cw, c0) = (up(&g, &rnd(CONV_CH * K, 5, 0.6)), rnd(CST, 3, 1.0));
+    let (dt, a) = (up(&g, &rnd(HV, 8, 1.0)), up(&g, &rnd(HV, 9, 1.0)));
+    for m in [1usize, 2, 5, 8] {
+        let (qkv, z) = (rnd(m * CONV_CH, 21, 1.0), rnd(m * NZ, 22, 1.0));
+        // a gate beyond 20 takes the other branch of the softplus
+        let (gate, beta) = (rnd(m * HV, 23, 25.0), rnd(m * HV, 24, 4.0));
+        let mut rows = Vec::new();
+        for t in 0..m {
+            for (part, n) in [(&qkv, CONV_CH), (&z, NZ), (&gate, HV), (&beta, HV)] { rows.extend(&part[t * n..(t + 1) * n]); }
+        }
+        let sg = seg(&g, m, 0);
+        let zeros = |n: usize| up(&g, &vec![0f32; n]);
+
+        let (qw, gw, bw, cs_w, sn_w) = (up(&g, &qkv), up(&g, &gate), up(&g, &beta), up(&g, &c0), zeros(m * CST));
+        let enc = g.begin();
+        g.dispatch(&enc, "ssm_ab", &[(&gw, 0), (&bw, 0), (&dt, 0), (&a, 0)], &[(m * HV) as u32, HV as u32], [1, 1, 1], [256, 1, 1]).unwrap();
+        g.dispatch(&enc, "conv1d_prefill_snap", &[(&qw, 0), (&cs_w, 0), (&cw, 0), (&sg, 0), (&sn_w, 0)],
+                   &[CONV_CH as u32, K as u32, 0, CST as u32], [CONV_CH.div_ceil(128) as u32, 1, 1], [128, 1, 1]).unwrap();
+        g.submit(enc).unwrap();
+
+        let (src, q, zo, go, bo, cs, sn) = (up(&g, &rows), zeros(m * CONV_CH), zeros(m * NZ), zeros(m * HV), zeros(m * HV), up(&g, &c0), zeros(m * CST));
+        let enc = g.begin();
+        g.dispatch(&enc, "ssm_rows_prep", &[(&src, 0), (&q, 0), (&zo, 0), (&go, 0), (&bo, 0), (&cs, 0), (&cw, 0), (&dt, 0), (&a, 0), (&sg, 0), (&sn, 0)],
+                   &[CONV_CH as u32, NZ as u32, HV as u32, K as u32], [(CONV_CH + NZ + 2 * HV).div_ceil(256) as u32, 1, 1], [256, 1, 1]).unwrap();
+        g.submit(enc).unwrap();
+        assert_eq!(down(&g, &q, m * CONV_CH), down(&g, &qw, m * CONV_CH), "{m} rows: conv");
+        assert_eq!(down(&g, &zo, m * NZ), z, "{m} rows: z");
+        assert_eq!(down(&g, &go, m * HV), down(&g, &gw, m * HV), "{m} rows: gate");
+        assert_eq!(down(&g, &bo, m * HV), down(&g, &bw, m * HV), "{m} rows: beta");
+        assert_eq!(down(&g, &cs, CST), down(&g, &cs_w, CST), "{m} rows: taps");
+        assert_eq!(down(&g, &sn, m * CST), down(&g, &sn_w, m * CST), "{m} rows: taps by row");
     }
 }
 

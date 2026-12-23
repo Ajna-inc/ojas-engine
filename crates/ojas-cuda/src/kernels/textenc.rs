@@ -47,6 +47,17 @@ extern "C" __global__ void __launch_bounds__(256) te_attention(const float* q, c
         to[d] = acc / sum;
     }
 }
+
+extern "C" __global__ void te_scale(float* x, unsigned total, float by) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] *= by;
+}
+
+// The GELU of OpenAI's CLIP: x sigmoid(1.702 x).
+extern "C" __global__ void te_quick_gelu(float* x, unsigned total) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) x[i] = x[i] / (1.0f + expf(-1.702f * x[i]));
+}
 "#;
 
-pub const NAMES: &[&str] = &["te_attention"];
+pub const NAMES: &[&str] = &["te_attention", "te_scale", "te_quick_gelu"];

@@ -239,7 +239,7 @@ impl BranchRec {
 /// NVRTC has no default search path. OJAS_CUDA_INCLUDE (':'-separated)
 /// wins; then the toolkit's include dir from CUDA_HOME / CUDA_PATH; then the toolkit found
 /// under `/usr/local` (`cuda`, else the newest `cuda-<version>`) that holds `cuda_fp16.h`.
-fn include_paths() -> Vec<String> {
+pub(crate) fn include_paths() -> Vec<String> {
     match std::env::var("OJAS_CUDA_INCLUDE") {
         Ok(p) => p.split(':').filter(|s| !s.is_empty()).map(String::from).collect(),
         Err(_) => ["CUDA_HOME", "CUDA_PATH"]

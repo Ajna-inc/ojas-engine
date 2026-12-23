@@ -1,6 +1,7 @@
 //! ojas-tokenize — BPE (GPT2/Qwen/Llama/SPM families) + SentencePiece (merged and unigram)
 //! + chat templates. Vocab comes from ojas-formats GGUF metadata.
 
+pub mod clip;
 pub mod pattern;
 pub mod script;
 pub mod sentencepiece;
@@ -9,6 +10,7 @@ pub mod tokenizer;
 pub mod translation;
 pub mod unigram;
 
+pub use clip::ClipTokenizer;
 pub use sentencepiece::Sp;
 pub use subword::Subword;
 pub use translation::TranslationText;

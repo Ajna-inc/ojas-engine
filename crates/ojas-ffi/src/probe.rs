@@ -25,6 +25,8 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:krea2",
     "diffusion:qwen_image21",
     "diffusion:wan",
+    "diffusion:sd15",
+    "diffusion:sdxl",
     "text_encoder:qwen",
     "text_encoder:gemma",
     "text_encoder:umt5",
@@ -82,7 +84,15 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     } else if n.starts("transformer_blocks.") && n.has(".img_mod.") && n.has(".txt_mod.") {
         "unsupported:qwen_image"
     } else if n.starts("input_blocks.") && n.starts("output_blocks.") {
-        "unsupported:unet"
+        // whole checkpoints, told apart by their text encoders; the rest (a UNet alone, SD 2, the
+        // refiner) is not opened
+        if n.starts("conditioner.embedders.0.transformer.") && n.starts("conditioner.embedders.1.model.") {
+            "diffusion:sdxl"
+        } else if n.starts("cond_stage_model.transformer.") {
+            "diffusion:sd15"
+        } else {
+            "unsupported:unet"
+        }
     } else if n.starts("res_blocks.") && n.starts("post_upsample_res_blocks.") {
         "upscaler:ltx"
     } else if n.has("per_channel_statistics") || n.starts("decoder.diff_blocks.") || n.starts("decoder.det_stages.") {
@@ -243,6 +253,16 @@ mod tests {
     #[test]
     fn others() {
         assert_eq!(of(&["input_blocks.0.0.weight", "output_blocks.0.0.weight", "middle_block.0.weight"]), "unsupported:unet");
+        let whole = |towers: &[&str]| {
+            let mut names = vec!["model.diffusion_model.input_blocks.0.0.weight", "model.diffusion_model.output_blocks.0.0.weight", "first_stage_model.decoder.up.0.block.0.conv1.weight"];
+            names.extend(towers);
+            of(&names)
+        };
+        assert_eq!(whole(&["cond_stage_model.transformer.text_model.encoder.layers.0.self_attn.q_proj.weight"]), "diffusion:sd15");
+        assert_eq!(whole(&["conditioner.embedders.0.transformer.text_model.final_layer_norm.weight", "conditioner.embedders.1.model.ln_final.weight"]), "diffusion:sdxl");
+        // SD 2 and the refiner
+        assert_eq!(whole(&["cond_stage_model.model.ln_final.weight"]), "unsupported:unet");
+        assert_eq!(whole(&["conditioner.embedders.0.model.ln_final.weight"]), "unsupported:unet");
         assert_eq!(of(&["res_blocks.0.conv1.weight", "post_upsample_res_blocks.0.conv1.weight"]), "upscaler:ltx");
         assert_eq!(of(&["decoder.up.0.block.0.conv1.weight", "decoder.mid.block_1.conv1.weight", "encoder.down.0.block.0.conv1.weight"]), "vae:image");
         assert_eq!(of(&["first_stage_model.decoder.up.0.block.0.conv1.weight", "first_stage_model.decoder.mid.block_1.conv1.weight"]), "vae:image");

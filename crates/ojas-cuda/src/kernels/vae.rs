@@ -159,29 +159,49 @@ extern "C" __global__ void __launch_bounds__(256) vae_rms(const __half* x, const
 }
 
 // s[m][np] = q[m][c] . k[np][c] in f32: q . k of the real autoencoders does not fit an f16.
-// `np` and `c` are multiples of 32. A 16 x 16 tile per block, 32 of c at a time.
+// `np` and `c` are multiples of 32. A 64 x 64 tile per block, 32 of c at a time, on the tensor
+// cores with sums in f32; a warp has 32 rows and 16 columns of the tile.
 extern "C" __global__ void __launch_bounds__(256) vae_scores(const __half* q, const __half* k, float* s,
     int m, int np, int c) {
-    __shared__ uint4 a[64], b[64];
-    const int tid = threadIdx.x, i = tid >> 4, j = tid & 15;
-    const int cols = np / 16, col = blockIdx.x % cols * 16, row = blockIdx.x / cols * 16;
-    float sum = 0.f;
+    __shared__ uint4 a[256], b[256];
+    const int tid = threadIdx.x, cols = (np + 63) / 64;
+    const int col = blockIdx.x % cols * 64, row = blockIdx.x / cols * 64;
+    const int wr = (tid >> 7) * 32, wc = (tid >> 5 & 3) * 16, g = (tid & 31) >> 2, p = tid & 3;
+    const int r = row + tid / 4, t = col + tid / 4;
+    float sum[2][2][4] = {};
     for (int d = 0; d < c; d += 32) {
-        if (tid < 64) {
-            const int r = row + tid / 4;
-            a[tid] = r < m ? *(const uint4*)(q + (long long)r * c + d + tid % 4 * 8) : make_uint4(0, 0, 0, 0);
-        } else if (tid < 128) {
-            const int t = tid - 64;
-            b[t] = *(const uint4*)(k + (long long)(col + t / 4) * c + d + t % 4 * 8);
+        a[tid] = r < m ? *(const uint4*)(q + (long long)r * c + d + tid % 4 * 8) : make_uint4(0, 0, 0, 0);
+        b[tid] = t < np ? *(const uint4*)(k + (long long)t * c + d + tid % 4 * 8) : make_uint4(0, 0, 0, 0);
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 32; h += 16) {
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                // pairs of halves: 16 to a row of the tile
+                const unsigned* A = (const unsigned*)a + (wr + i * 16 + g) * 16 + h / 2 + p;
+                const unsigned a0 = A[0], a1 = A[8 * 16], a2 = A[4], a3 = A[8 * 16 + 4];
+                #pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const unsigned* B = (const unsigned*)b + (wc + j * 8 + g) * 16 + h / 2 + p;
+                    float* f = sum[i][j];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(f[0]), "+f"(f[1]), "+f"(f[2]), "+f"(f[3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(B[0]), "r"(B[4]));
+                }
+            }
         }
         __syncthreads();
-        const __half* qr = (const __half*)a + i * 32;
-        const __half* kr = (const __half*)b + j * 32;
-        #pragma unroll
-        for (int x = 0; x < 32; x++) sum += __half2float(qr[x]) * __half2float(kr[x]);
-        __syncthreads();
     }
-    if (row + i < m) s[(long long)(row + i) * np + col + j] = sum;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int y = row + wr + i * 8 + g;
+        if (y >= m) continue;
+        #pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const int x = col + wc + j * 8 + p * 2;
+            if (x < np) *(float2*)(s + (long long)y * np + x) = make_float2(sum[i >> 1][j][(i & 1) * 2], sum[i >> 1][j][(i & 1) * 2 + 1]);
+        }
+    }
 }
 
 // Softmax of scale * s over the first n of each row of np; the rest of the row zero.

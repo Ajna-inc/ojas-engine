@@ -12,8 +12,20 @@
 //! `$XDG_CACHE_HOME/ojas`, else `~/.cache/ojas`). `OJAS_KERNEL_CACHE=0` turns it off. A cache
 //! that cannot be read or written never fails a compile. Nothing is ever evicted; the
 //! directory may be deleted at any time.
+//!
+//! Cubins, which Ojas's own driver loads, are looked for before NVRTC is: first in the kernel
+//! packs (`OJAS_KERNEL_PACK`, directories separated by ':'), then here under the compiler's
+//! noted name. A process that finds all its kernels never loads the compiler; one that misses
+//! a kernel does, and says so in the log. `OJAS_NVRTC=0` forbids it: a missing kernel is then
+//! an error that names it. A pack is a set of cubins to ship with the library. Its entries are
+//! named by architecture and source alone, so neither a toolkit nor `CUDA_PATH` matters to
+//! them; `OJAS_KERNEL_PACK_WRITE` names a directory to which every cubin used is written as
+//! such an entry (`examples/kernel_pack.rs` fills one).
+//!
+//! Because the noted name is tried first, entries of an earlier toolkit are used until a kernel
+//! is missing. To compare toolkits use `OJAS_KERNEL_CACHE=0`.
 
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use cudarc::nvrtc::{compile_ptx, compile_ptx_with_opts, CompileOptions, Ptx};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -25,6 +37,12 @@ use std::sync::OnceLock;
 const MAGIC: &[u8; 8] = b"OJASKC1\n";
 /// Magic, payload length, digest.
 const HEADER: usize = 8 + 8 + 32;
+/// Notes beside the entries: what the compiler calls itself, and the include directories (a
+/// line each) it was last given for a cubin.
+const COMPILER: &str = "cubin.compiler";
+const INCLUDES: &str = "cubin.includes";
+
+fn hex(name: &[u8; 32]) -> String { name.iter().map(|b| format!("{b:02x}")).collect() }
 
 pub(crate) struct KernelCache {
     dir: PathBuf,
@@ -85,9 +103,8 @@ impl KernelCache {
     /// The entry for `key`, compiled and stored if there is no good one.
     pub(crate) fn get_or_compile(&self, key: &Key, compile: impl FnOnce() -> Result<Vec<u8>>) -> Result<Vec<u8>> {
         let name = key.digest();
-        let hex: String = name.iter().map(|b| format!("{b:02x}")).collect();
-        let path = self.dir.join(format!("{hex}.{}", key.kind));
-        if let Some(found) = std::fs::read(&path).ok().and_then(|b| open_entry(&name, &b)) {
+        let path = self.dir.join(format!("{}.{}", hex(&name), key.kind));
+        if let Some(found) = self.get(key) {
             return Ok(found);
         }
         let payload = compile()?;
@@ -97,24 +114,25 @@ impl KernelCache {
         Ok(payload)
     }
 
-    /// What the compiler calls itself: `asked`, noted beside the entries, or what was last
-    /// noted if it cannot be asked, so that a machine without the toolkit can still run what
-    /// is here. Entries are still found only by the same options, include paths among them.
-    fn compiler(&self, asked: Result<String>) -> Result<String> {
-        let path = self.dir.join("cubin.compiler");
-        let kept = std::fs::read(&path).ok();
-        let key = [0; 32];
-        match asked {
-            Ok(now) => {
-                if kept.and_then(|b| open_entry(&key, &b)).is_none_or(|k| k != now.as_bytes()) {
-                    if let Err(e) = self.store(&path, &key, now.as_bytes()) {
-                        tracing::warn!("kernel cache: {} not written: {e}", path.display());
-                    }
-                }
-                Ok(now)
+    /// The entry for `key`, if there is a good one.
+    fn get(&self, key: &Key) -> Option<Vec<u8>> {
+        let name = key.digest();
+        std::fs::read(self.dir.join(format!("{}.{}", hex(&name), key.kind))).ok().and_then(|b| open_entry(&name, &b))
+    }
+
+    /// Keep a word about the entries beside them: with the compiler's name noted, a machine
+    /// without the toolkit can still run what is here.
+    fn note(&self, file: &str, value: &str) {
+        if self.noted(file).as_deref() != Some(value) {
+            let path = self.dir.join(file);
+            if let Err(e) = self.store(&path, &[0; 32], value.as_bytes()) {
+                tracing::warn!("kernel cache: {} not written: {e}", path.display());
             }
-            Err(e) => kept.and_then(|b| open_entry(&key, &b)).and_then(|k| String::from_utf8(k).ok()).ok_or(e),
         }
+    }
+
+    fn noted(&self, file: &str) -> Option<String> {
+        String::from_utf8(open_entry(&[0; 32], &std::fs::read(self.dir.join(file)).ok()?)?).ok()
     }
 
     fn store(&self, path: &Path, name: &[u8; 32], payload: &[u8]) -> std::io::Result<()> {
@@ -148,21 +166,139 @@ impl KernelCache {
     }
 }
 
-/// NVRTC's binary of `source` for `arch`; with `keep`, through the cache.
-pub(crate) fn cubin(keep: bool, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
-    cubin_in(keep.then(KernelCache::from_env).flatten(), source, arch, include_paths)
+/// Where cubins are looked for, and whether they may be compiled.
+struct Sources {
+    packs: Vec<PathBuf>,
+    /// a pack to write every cubin used to
+    write: Option<PathBuf>,
+    cache: Option<KernelCache>,
+    compile: bool,
 }
 
-fn cubin_in(cache: Option<KernelCache>, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
-    let compile = || crate::nvrtc_cubin::cubin(source, arch, include_paths);
-    let identity = || match &cache {
-        Some(c) => c.compiler(crate::nvrtc_cubin::identity()),
-        None => crate::nvrtc_cubin::identity(),
+/// The binary of `source` for `arch`: from a kernel pack, else, with `keep`, from the cache,
+/// else from NVRTC unless `OJAS_NVRTC=0` forbids it.
+pub(crate) fn cubin(keep: bool, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
+    let dirs = |name| std::env::var_os(name).map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()).unwrap_or_default();
+    let from = Sources {
+        packs: dirs("OJAS_KERNEL_PACK"),
+        write: dirs("OJAS_KERNEL_PACK_WRITE").pop(),
+        cache: keep.then(KernelCache::from_env).flatten(),
+        compile: !std::env::var("OJAS_NVRTC").is_ok_and(|v| v == "0"),
     };
-    let named = named(cache.as_ref(), identity);
-    let Some((cache, compiler)) = named else { return compile() };
+    cubin_in(&from, source, arch, include_paths)
+}
+
+/// What a kernel is called in a pack: by architecture and source, with no include directories and
+/// no compiler.
+fn packed<'a>(options: &'a [String], source: &'a str) -> Key<'a> {
+    Key { kind: "cubin", compiler: "pack", options, source }
+}
+
+/// Whether the pack in `dir` has a kernel.
+pub(crate) fn in_pack(dir: &Path, source: &str, arch: &str) -> bool {
+    KernelCache { dir: dir.to_path_buf() }.get(&packed(&crate::nvrtc_cubin::options(arch, &[]), source)).is_some()
+}
+
+/// Puts a kernel into the pack in `dir`, from the cache or compiled.
+pub(crate) fn write_pack(dir: &Path, source: &str, arch: &str, include_paths: &[String]) -> Result<()> {
+    let from = Sources { packs: vec![dir.to_path_buf()], write: Some(dir.to_path_buf()), cache: KernelCache::from_env(), compile: true };
+    cubin_in(&from, source, arch, include_paths).map(|_| ())
+}
+
+fn cubin_in(from: &Sources, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
+    let options = crate::nvrtc_cubin::options(arch, &[]);
+    let packed = packed(&options, source);
+    let found = from.packs.iter().find_map(|dir| KernelCache { dir: dir.clone() }.get(&packed));
+    let binary = match found {
+        Some(b) => b,
+        None => cached_or_compiled(from, source, arch, include_paths)?,
+    };
+    if let Some(dir) = &from.write {
+        let (pack, name) = (KernelCache { dir: dir.clone() }, packed.digest());
+        if pack.get(&packed).is_none() {
+            pack.store(&dir.join(format!("{}.cubin", hex(&name))), &name, &binary).with_context(|| format!("writing the kernel pack {}", dir.display()))?;
+        }
+    }
+    Ok(binary)
+}
+
+fn cached_or_compiled(from: &Sources, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
     let options = crate::nvrtc_cubin::options(arch, include_paths);
+    let noted = |options: &[String]| {
+        let cache = from.cache.as_ref()?;
+        cache.get(&Key { kind: "cubin", compiler: &cache.noted(COMPILER)?, options, source })
+    };
+    if let Some(found) = noted(&options) {
+        return Ok(found);
+    }
+    // the compiler is needed: the first thing here that may load it
+    let asked = if from.compile { crate::nvrtc_cubin::identity() } else { Err(anyhow!("OJAS_NVRTC=0 forbids loading it")) };
+    let compiler = match asked {
+        Ok(c) => c,
+        Err(e) => {
+            // the toolkit may have gone, and CUDA_PATH with it, since the cache was filled
+            let includes = from.cache.as_ref().and_then(|c| c.noted(INCLUDES));
+            let before: Option<Vec<String>> = includes.map(|i| i.lines().map(String::from).collect());
+            if let Some(found) = before.and_then(|i| noted(&crate::nvrtc_cubin::options(arch, &i))) {
+                return Ok(found);
+            }
+            return Err(missing(from, source, arch, &e));
+        }
+    };
+    tracing::warn!("{} for {arch}: not in a kernel pack or the kernel cache, compiling with NVRTC", describe(source));
+    let compile = || crate::nvrtc_cubin::cubin(source, arch, include_paths);
+    let Some(cache) = &from.cache else { return compile() };
+    cache.note(COMPILER, &compiler);
+    cache.note(INCLUDES, &include_paths.join("\n"));
     cache.get_or_compile(&Key { kind: "cubin", compiler: &compiler, options: &options, source }, compile)
+}
+
+/// The root of the error for a kernel that is nowhere and cannot be compiled.
+#[derive(Debug)]
+struct Missing(String);
+
+impl std::fmt::Display for Missing {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.0) }
+}
+
+impl std::error::Error for Missing {}
+
+/// Whether an error says that a kernel is nowhere and cannot be compiled.
+pub(crate) fn is_missing(e: &anyhow::Error) -> bool { e.downcast_ref::<Missing>().is_some() }
+
+/// The error for such a kernel, with the places looked in.
+fn missing(from: &Sources, source: &str, arch: &str, why: &anyhow::Error) -> anyhow::Error {
+    let list = |dirs: Vec<&Path>| if dirs.is_empty() { "none".to_string() } else { dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ") };
+    anyhow::Error::new(Missing(format!(
+        "{} for {arch}: no compiled kernel, and NVIDIA's compiler (libnvrtc) cannot be used: {why:#}. Looked in kernel packs: {}; kernel cache: {}. \
+         Use the kernel pack made for this build of the library (OJAS_KERNEL_PACK), or run once with OJAS_NVRTC=1 and a CUDA toolkit to fill the cache.",
+        describe(source),
+        list(from.packs.iter().map(PathBuf::as_path).collect()),
+        list(from.cache.iter().map(|c| c.dir.as_path()).collect()),
+    )))
+}
+
+/// The first kernels a source defines, to name it in a message.
+fn describe(source: &str) -> String {
+    let names: Vec<&str> = source
+        .split("__global__")
+        .skip(1)
+        .filter_map(|rest| {
+            // `void name(` or `void __launch_bounds__(256, 1) name(`
+            let rest = rest.trim_start().strip_prefix("void")?.trim_start();
+            let rest = match rest.strip_prefix("__launch_bounds__") {
+                Some(bounds) => bounds.split_once(')')?.1,
+                None => rest,
+            };
+            Some(rest.split('(').next()?.trim())
+        })
+        .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .collect();
+    match names[..] {
+        [] => "a kernel".to_string(),
+        [one] => format!("kernel {one}"),
+        [first, ..] => format!("kernel {first} and {} more", names.len() - 1),
+    }
 }
 
 /// NVRTC's PTX of `source`, as cudarc compiles it; with `keep`, through the cache.
@@ -311,11 +447,52 @@ mod tests {
     fn the_compilers_name_outlives_the_compiler() {
         let scratch = Scratch::new("compiler");
         let cache = KernelCache::at(scratch.0.clone());
-        assert!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).is_err());
-        assert_eq!(cache.compiler(Ok("V1".into())).unwrap(), "V1");
-        assert_eq!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).unwrap(), "V1");
-        assert_eq!(cache.compiler(Ok("V2".into())).unwrap(), "V2");
-        assert_eq!(cache.compiler(Err(anyhow::anyhow!("no toolkit"))).unwrap(), "V2");
+        assert_eq!(cache.noted(COMPILER), None);
+        for now in ["V1", "V1", "V2"] {
+            cache.note(COMPILER, now);
+            assert_eq!(cache.noted(COMPILER).unwrap(), now);
+        }
+        // a damaged note is none
+        std::fs::write(scratch.0.join(COMPILER), b"V3").unwrap();
+        assert_eq!(cache.noted(COMPILER), None);
+    }
+
+    /// With the compiler forbidden, kernels come from a pack or from what the cache noted, and a
+    /// missing one is named.
+    #[test]
+    fn without_the_compiler() {
+        let (cached, pack) = (Scratch::new("nocompiler"), Scratch::new("pack"));
+        let source = "extern \"C\" __global__ void first(int* a) {}\n__global__ void second() {}";
+        let include = ["/toolkit/include".to_string()];
+        let from = |packs: &[&Scratch], write: Option<&Scratch>| Sources {
+            packs: packs.iter().map(|p| p.0.clone()).collect(),
+            write: write.map(|p| p.0.clone()),
+            cache: Some(KernelCache::at(cached.0.clone())),
+            compile: false,
+        };
+        let error = cubin_in(&from(&[&pack], None), source, "sm_86", &include).unwrap_err().to_string();
+        assert_eq!(describe("__global__ void __launch_bounds__(512, 1) tiled(int a) {}"), "kernel tiled");
+        let missed = cubin_in(&from(&[], None), source, "sm_86", &include).unwrap_err().context("around it");
+        assert!(is_missing(&missed) && !is_missing(&anyhow!("another")));
+        for part in ["first and 1 more", "sm_86", "OJAS_NVRTC=0", &pack.0.display().to_string(), &cached.0.display().to_string()] {
+            assert!(error.contains(part), "{part}: {error}");
+        }
+        assert!(cached.files().is_empty() && pack.files().is_empty());
+
+        let cache = KernelCache::at(cached.0.clone());
+        cache.note(COMPILER, "V1");
+        cache.note(INCLUDES, &include.join("\n"));
+        let options = crate::nvrtc_cubin::options("sm_86", &include);
+        cache.get_or_compile(&Key { kind: "cubin", compiler: "V1", options: &options, source }, || Ok(vec![5])).unwrap();
+        // under the same include directories, and under others, as when CUDA_PATH is gone
+        assert_eq!(cubin_in(&from(&[], None), source, "sm_86", &include).unwrap(), [5]);
+        assert_eq!(cubin_in(&from(&[], Some(&pack)), source, "sm_86", &[]).unwrap(), [5]);
+        assert!(cubin_in(&from(&[], None), source, "sm_120", &include).is_err());
+
+        // the pack written on the way needs no cache
+        std::fs::remove_dir_all(&cached.0).unwrap();
+        assert_eq!(cubin_in(&from(&[&pack], None), source, "sm_86", &[]).unwrap(), [5]);
+        assert!(cubin_in(&from(&[&pack], None), "another", "sm_86", &[]).is_err());
     }
 
     #[test]
@@ -350,14 +527,16 @@ mod tests {
             let options = || CompileOptions { arch: Some("sm_86"), include_paths: include.clone(), ..Default::default() };
             for kind in ["cubin", "ptx"] {
                 let get = |cache| match kind {
-                    "cubin" => cubin_in(cache, &source, "sm_86", &include).unwrap(),
+                    "cubin" => cubin_in(&Sources { packs: Vec::new(), write: None, cache, compile: true }, &source, "sm_86", &include).unwrap(),
                     _ => ptx_in(cache, &source, options()).unwrap().to_src().into_bytes(),
                 };
                 let t = std::time::Instant::now();
                 let fresh = get(cache());
                 let cold = t.elapsed();
-                assert_eq!(scratch.files().len(), entries + 1);
-                entries += 1;
+                // the first cubin also notes the compiler and the include directories
+                let notes = if entries == 0 { 2 } else { 0 };
+                assert_eq!(scratch.files().len(), entries + 1 + notes);
+                entries += 1 + notes;
                 let t = std::time::Instant::now();
                 let kept = get(cache());
                 println!("{variant:?} {kind}: {} bytes, compiled in {cold:?}, read back in {:?}", kept.len(), t.elapsed());

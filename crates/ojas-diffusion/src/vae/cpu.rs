@@ -12,7 +12,7 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    fn zeros(shape: Shape) -> Self {
+    pub(crate) fn zeros(shape: Shape) -> Self {
         Tensor { data: vec![0.0; shape.len()], shape }
     }
 
@@ -25,7 +25,7 @@ impl Tensor {
 pub struct Cpu;
 
 /// Split `out` into pixels of `c` values and fill them on every core.
-fn pixels(out: &mut [f32], c: usize, each: impl Fn(usize, &mut [f32]) + Sync) {
+pub(crate) fn pixels(out: &mut [f32], c: usize, each: impl Fn(usize, &mut [f32]) + Sync) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let share = (out.len() / c).div_ceil(threads).max(1);
     std::thread::scope(|s| {
@@ -80,12 +80,7 @@ impl Backend for Cpu {
                 *history = Some(Tensor { data: keep, shape: Shape { t: lead, ..s } });
             }
         }
-        // padding before and after along a side
-        let (before, after) = match (kh, conv.stride) {
-            (1, _) => (0, 0),
-            (_, 1) => (1, 1),
-            _ => (0, 1),
-        };
+        let (before, after) = conv.border();
         ensure!(input.shape.t >= kt, "{} frames for a kernel of {kt}", input.shape.t);
         let side = |n: usize| (n + before + after - kh) / conv.stride + 1;
         let out_shape = Shape::new((input.shape.t - kt) / conv.stride_t + 1, side(s.h), side(s.w), cout);

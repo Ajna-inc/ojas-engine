@@ -540,6 +540,10 @@ pub(crate) fn gemm_rows(w: &Lin, x: &CuBuf, y: &CuBuf, m: usize, accum: u32, h: 
     }
 }
 
+/// The byte offset of the part of a kept verify that starts `floats` into each of its `m` rows,
+/// parts lying one after the other.
+fn sn_at(m: usize, floats: usize) -> u64 { 4 * (m * floats) as u64 }
+
 pub(crate) fn blocks(n: usize, b: usize) -> u32 {
     n.div_ceil(b).max(1) as u32
 }
@@ -576,7 +580,7 @@ impl CudaSsm {
         let arch = g.arch();
         ensure!(arch == "qwen35", "CudaSsm runs dense qwen35 (surya-2); got {arch}");
         let mut gpu = CudaGpu::new(opts.ordinal)?;
-        for fam in ["ops", "ssm", "gemm_f16", "gemm_q", "pq", "qwen35", "vision", "attn_bidir", "bert", "spec"] {
+        for fam in ["ops", "ssm", "gemm_f16", "gemm_q", "pq", "pq_few", "qwen35", "vision", "attn_bidir", "bert", "spec"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("qwen35.{k}")).unwrap_or(0) as usize;
@@ -685,6 +689,8 @@ impl CudaSsm {
             mtp: None,
         };
         m.mtp = m.load_mtp(g, n_layers)?;
+        // one-row steps then agree with batched verifies to the bit
+        m.st.borrow().act.as_batched.set(m.mtp.is_some() || spec_wire::lookup_wanted());
         Ok(m)
     }
 
@@ -789,10 +795,13 @@ impl CudaSsm {
     }
 
     /// `x[m] = token_embd[ids[m]]` for `m` rows.
-    fn embed(&self, st: &State, m: usize) -> Result<()> {
+    fn embed(&self, st: &State, m: usize) -> Result<()> { self.embed_ids(st, (&st.ids, 0), m) }
+
+    /// [`embed`](Self::embed) of ids held elsewhere on the device.
+    fn embed_ids(&self, st: &State, ids: (&CuBuf, u64), m: usize) -> Result<()> {
         let d = self.d;
         let (name, table) = match &self.embd { Embd::F16(t) => ("q35_embed_f16", t), Embd::Q4K(t) => ("q35_embed_q4k", t) };
-        self.k(name, &[(table, 0), (&st.ids, 0), (&st.x, 0)], &[d as u32, m as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])
+        self.k(name, &[(table, 0), ids, (&st.x, 0)], &[d as u32, m as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])
     }
 
     /// `st.logits = head · st.h[0]`: the LM head (or the tied embedding) over one row.
@@ -927,6 +936,29 @@ impl CudaSsm {
         }
         self.rmsnorm(&st.x, 0, norm, &st.h, 0, m)?;
         self.mm(st, &st.h, w, y, m, false)
+    }
+
+    /// `st.x += (st.att * sigmoid(gate)) . wo`, the gates being half of the `qf` rows.
+    fn gate_mm(&self, st: &State, qf: (&CuBuf, u64), wo: &Lin, m: usize) -> Result<()> {
+        let (qdim, mu) = (self.n_head * self.hd, m as u32);
+        if let Some(g) = self.fused(wo, m) {
+            self.k("pq_gate_quant2", &[(&st.att, 0), qf, (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
+                   &[self.hd as u32, qdim as u32, mu], [blocks(m * qdim / 32, 256), 1, 1], [256, 1, 1])?;
+            return self.mm_act(st, g, wo, &st.x, m, true);
+        }
+        self.k("gate_mul_sigmoid", &[(&st.att, 0), qf], &[self.hd as u32, qdim as u32, mu], [blocks(m * qdim, 256), 1, 1], [256, 1, 1])?;
+        self.mm(st, &st.att, wo, &st.x, m, true)
+    }
+
+    /// `st.x += swiglu(st.comb) . down`.
+    fn swiglu_mm(&self, st: &State, down: &Lin, m: usize) -> Result<()> {
+        let (t, mu) = (m * self.ffn, m as u32);
+        if let Some(g) = self.fused(down, m) {
+            self.k("pq_swiglu_quant2", &[(&st.comb, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[self.ffn as u32, mu], [blocks(t / 32, 256), 1, 1], [256, 1, 1])?;
+            return self.mm_act(st, g, down, &st.x, m, true);
+        }
+        self.k("q35_swiglu_rows", &[(&st.comb, 0), (&st.g, 0)], &[self.ffn as u32, mu], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        self.mm(st, &st.g, down, &st.x, m, true)
     }
 
     fn rmsnorm(&self, x: &CuBuf, xoff: u64, w: &CuBuf, out: &CuBuf, ooff: u64, m: usize) -> Result<()> {
@@ -1318,29 +1350,36 @@ impl CudaSsm {
                 Mixer::Ssm { win, dt, a, conv_w, norm, wout } => {
                     self.norm_mm(st, &ly.attn_norm, win, &st.comb, m)?;
                     let (nq, nz, hv) = (self.conv_ch, self.d_inner, self.h_v);
-                    // one row: the parts in place; a chunk: unpacked to contiguous rows
-                    let (qkv, z, al, be) = if m == 1 {
+                    // one row: the parts in place; a chunk: unpacked to contiguous rows; a verify's
+                    // recurrence inputs stay with the layer until it is settled
+                    let kept = snaps.and_then(|sn| sn.rows[l].as_ref());
+                    let (qkv_to, al_to, be_to) = match kept {
+                        Some(b) => ((b, 0), (b, sn_at(m, nq)), (b, sn_at(m, nq + hv))),
+                        None => ((&st.qkv, 0), (&st.alpha, 0), (&st.beta, 0)),
+                    };
+                    let (cs, ss) = (st.conv[l].as_ref().unwrap(), st.ssm[l].as_ref().unwrap());
+                    let (qkv, z, al, be) = if let Some(sn) = snaps {
+                        self.k("ssm_rows_prep", &[(&st.comb, 0), qkv_to, (&st.z, 0), al_to, be_to, (cs, 0), (conv_w, 0), (dt, 0), (a, 0), segs[0].ctl, (sn.conv[l].as_ref().unwrap(), 0)],
+                               &[nq as u32, nz as u32, hv as u32, self.conv_k as u32], [blocks(win.n, 256), 1, 1], [256, 1, 1])?;
+                        (qkv_to, (&st.z, 0), al_to, be_to)
+                    } else if m == 1 {
                         ((&st.comb, 0u64), (&st.comb, 4 * nq as u64), (&st.comb, 4 * (nq + nz) as u64), (&st.comb, 4 * (nq + nz + hv) as u64))
                     } else {
                         let tot = m * win.n;
-                        self.k("q35_unpack4", &[(&st.comb, 0), (&st.qkv, 0), (&st.z, 0), (&st.alpha, 0), (&st.beta, 0)],
+                        self.k("q35_unpack4", &[(&st.comb, 0), qkv_to, (&st.z, 0), al_to, be_to],
                                &[nq as u32, nz as u32, hv as u32, hv as u32, mu], [blocks(tot, 256), 1, 1], [256, 1, 1])?;
-                        ((&st.qkv, 0), (&st.z, 0), (&st.alpha, 0), (&st.beta, 0))
+                        (qkv_to, (&st.z, 0), al_to, be_to)
                     };
-                    let nab = m * hv;
-                    self.k("ssm_ab", &[al, be, (dt, 0), (a, 0)], &[nab as u32, hv as u32], [blocks(nab, 256), 1, 1], [256, 1, 1])?;
-                    let cs = st.conv[l].as_ref().unwrap();
-                    let ss = st.ssm[l].as_ref().unwrap();
                     // every segment in one launch each, from the table of segments
                     let (tab, nseg) = (segs[0].ctl, segs.len() as u32);
                     if let Some(sn) = snaps {
-                        let (sc, sh) = (sn.conv[l].as_ref().unwrap(), sn.ssm[l].as_ref().unwrap());
-                        self.k("conv1d_prefill_snap", &[qkv, (cs, 0), (conv_w, 0), tab, (sc, 0)],
-                               &[self.conv_ch as u32, self.conv_k as u32, (conv_bytes / 4) as u32, (conv_bytes / 4) as u32], [blocks(self.conv_ch, 128), nseg, 1], [128, 1, 1])?;
-                        self.k("deltanet_fused_snap", &[(ss, 0), qkv, al, be, (&st.o, 0), tab, (sh, 0)],
-                               &[self.s_st as u32, self.h_k as u32, self.h_v as u32, self.conv_ch as u32, (ssm_bytes / 4) as u32, self.eps.to_bits(), (ssm_bytes / 4) as u32],
-                               [(self.s_st / 16) as u32, self.h_v as u32, nseg], [128, 1, 1])?;
+                        let sh = sn.ssm[l].as_ref().unwrap();
+                        self.k("deltanet_fused_keep", &[(ss, 0), qkv, al, be, (&st.o, 0), tab, (sh, 0)],
+                               &[self.s_st as u32, self.h_k as u32, self.h_v as u32, self.conv_ch as u32, self.eps.to_bits()],
+                               [(self.s_st / 16) as u32, self.h_v as u32, 1], [128, 1, 1])?;
                     } else {
+                        let nab = m * hv;
+                        self.k("ssm_ab", &[al, be, (dt, 0), (a, 0)], &[nab as u32, hv as u32], [blocks(nab, 256), 1, 1], [256, 1, 1])?;
                         self.k("conv1d_prefill", &[qkv, (cs, 0), (conv_w, 0), tab],
                                &[self.conv_ch as u32, self.conv_k as u32, (conv_bytes / 4) as u32], [blocks(self.conv_ch, 128), nseg, 1], [128, 1, 1])?;
                         self.k("deltanet_fused", &[(ss, 0), qkv, al, be, (&st.o, 0), tab],
@@ -1383,27 +1422,11 @@ impl CudaSsm {
                                [blocks(warps, 4), 1, 1], [128, 1, 1])?;
                         self.attention(st, kc, vc, g, fixed_split && segs.len() == 1)?;
                     }
-                    if let Some(g) = self.fused(wo, m) {
-                        self.k("pq_gate_quant2", &[(&st.att, 0), qf, (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
-                               &[self.hd as u32, qdim as u32, mu], [blocks(m * qdim / 32, 256), 1, 1], [256, 1, 1])?;
-                        self.mm_act(st, g, wo, &st.x, m, true)?;
-                    } else {
-                    self.k("gate_mul_sigmoid", &[(&st.att, 0), qf], &[self.hd as u32, qdim as u32, mu],
-                           [blocks(m * qdim, 256), 1, 1], [256, 1, 1])?;
-                    self.mm(st, &st.att, wo, &st.x, m, true)?;
-                    }
+                    self.gate_mm(st, qf, wo, m)?;
                 }
             }
             self.norm_mm(st, &ly.post_norm, &ly.gate_up, &st.comb, m)?;
-            let t = m * self.ffn;
-            if let Some(g) = self.fused(&ly.down, m) {
-                self.k("pq_swiglu_quant2", &[(&st.comb, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[self.ffn as u32, mu], [blocks(t / 32, 256), 1, 1], [256, 1, 1])?;
-                self.mm_act(st, g, &ly.down, &st.x, m, true)?;
-                after_layer(l)?;
-                continue;
-            }
-            self.k("q35_swiglu_rows", &[(&st.comb, 0), (&st.g, 0)], &[self.ffn as u32, mu], [blocks(t, 256), 1, 1], [256, 1, 1])?;
-            self.mm(st, &st.g, &ly.down, &st.x, m, true)?;
+            self.swiglu_mm(st, &ly.down, m)?;
             after_layer(l)?;
         }
 
@@ -1485,10 +1508,10 @@ impl CudaSsm {
         self.embed(st, 1)?;
         let one = [Seg { rows: 0..1, slot: 0, base: 0, ctl: (&st.ctl, 0) }];
         self.run_layers(st, 1, 0, true, &one, &mut |_| Ok(()))?;
-        if let Some(mt) = &self.mtp {
-            self.k("spec_store_row", &[(&st.x, 0), (&mt.hist, 0), (&st.mpos, 0)], &[self.d as u32], [blocks(self.d, 256), 1, 1], [256, 1, 1])?;
-        }
         self.rmsnorm(&st.x, 0, &self.output_norm, &st.h, 0, 1)?;
+        if let Some(mt) = &self.mtp {
+            self.k("spec_store_row", &[(&st.h, 0), (&mt.hist, 0), (&st.mpos, 0)], &[self.d as u32], [blocks(self.d, 256), 1, 1], [256, 1, 1])?;
+        }
         self.head_logits(st)?;
         self.k("argmax", &[(&st.logits, 0), (&st.amax, 0)], &[self.vocab as u32], [1, 1, 1], [1024, 1, 1])
     }

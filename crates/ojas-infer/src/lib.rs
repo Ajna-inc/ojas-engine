@@ -627,7 +627,16 @@ impl<M: Model> EngineCore<M> {
             // consumes every iteration, `n_single` stays zero, and `worth_it`'s
             // bootstrap keeps a losing drafter on forever.
             let mtp_probe = mtp_n < 4 || (probe && n_single > 0);
-            let mtp_worthwhile = n_single > 0 && worth_it(t_single, n_single, mtp_t, mtp_n.saturating_sub(1), mtp_acc);
+            // The first few steps say little about the text: they are judged together with
+            // MTP_PRIOR imagined ones that commit a fifth more than their time costs. A drafter
+            // far below break-even is off after three steps, one just below it after about
+            // MTP_PRIOR; without them an unlucky start turned a useful one off for 64 tokens.
+            const MTP_PRIOR: f64 = 8.0;
+            let mtp_worthwhile = n_single > 0 && {
+                let steps = mtp_n.saturating_sub(1) as f64;
+                let cost = mtp_t / steps.max(1.0) / (t_single / n_single as f64);
+                steps >= 2.0 && mtp_acc + MTP_PRIOR * 1.2 * cost > 1.05 * cost * (steps + MTP_PRIOR)
+            };
             if mtp_on && self.model.mtp_verify_width() <= capacity.saturating_sub(pos) && (mtp_probe || mtp_worthwhile) {
                 let tm0 = std::time::Instant::now();
                 if let Some(committed) = self.model.mtp_step_committed(cur, pos) {

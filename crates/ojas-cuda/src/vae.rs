@@ -21,28 +21,24 @@ use crate::{CuBuf, CuPipeline, CudaGpu};
 const QUERY_ROWS: usize = 1024;
 /// Pixels a block of `vae_sums` adds up.
 const SUM_PIXELS: usize = 4096;
-/// Output pixels from which the 256 x 128 tile is used.
-const WIDE_PIXELS: usize = 2048;
+/// Output pixels from which the 256 x 128 tile is used: faster from two blocks of them on.
+const WIDE_PIXELS: usize = 512;
 
 /// Zero borders around a volume.
 #[derive(Debug, Clone, Copy, Default)]
-struct Pad {
-    front: usize,
-    top: usize,
-    left: usize,
-    bottom: usize,
-    right: usize,
+pub(crate) struct Pad {
+    pub(crate) front: usize,
+    pub(crate) top: usize,
+    pub(crate) left: usize,
+    pub(crate) bottom: usize,
+    pub(crate) right: usize,
 }
 
 impl Pad {
     /// What `conv` reads past its input.
-    fn of(conv: &Conv) -> Pad {
+    pub(crate) fn of(conv: &Conv) -> Pad {
         let front = if conv.stride_t == 1 { conv.kernel[0] - 1 } else { 0 };
-        let (before, after) = match (conv.kernel[1], conv.stride) {
-            (1, _) => (0, 0),
-            (_, 1) => (1, 1),
-            _ => (0, 1),
-        };
+        let (before, after) = conv.border;
         Pad { front, top: before, left: before, bottom: after, right: after }
     }
 
@@ -52,38 +48,44 @@ impl Pad {
 }
 
 pub struct Tensor {
-    buf: CuBuf,
-    shape: Shape,
+    pub(crate) buf: CuBuf,
+    pub(crate) shape: Shape,
     /// channels stored to a pixel: a multiple of 8
-    cs: usize,
+    pub(crate) cs: usize,
     pad: Pad,
 }
 
 /// Offset of pixel (0, 0, 0) and the steps of a frame, a row and a pixel, in elements.
 #[derive(Debug, Clone, Copy)]
-struct View {
-    base: usize,
-    t: usize,
-    y: usize,
-    x: usize,
+pub(crate) struct View {
+    pub(crate) base: usize,
+    pub(crate) t: usize,
+    pub(crate) y: usize,
+    pub(crate) x: usize,
 }
 
 impl View {
-    fn consts(&self) -> [u32; 4] {
+    pub(crate) fn consts(&self) -> [u32; 4] {
         [self.base, self.t, self.y, self.x].map(|v| v as u32)
     }
 }
 
 impl Tensor {
-    fn view(&self) -> View {
+    pub(crate) fn view(&self) -> View {
         let x = self.cs;
         let y = (self.shape.w + self.pad.left + self.pad.right) * x;
         let t = (self.shape.h + self.pad.top + self.pad.bottom) * y;
         View { base: self.pad.front * t + self.pad.top * y + self.pad.left * x, t, y, x }
     }
 
-    fn pixels(&self) -> usize {
+    pub(crate) fn pixels(&self) -> usize {
         self.shape.t * self.shape.h * self.shape.w
+    }
+
+    /// Nothing between the pixels and no channels beside the shape's.
+    pub(crate) fn packed(&self) -> bool {
+        let v = self.view();
+        self.cs == self.shape.c && v.base == 0 && v.y == self.shape.w * v.x && v.t == self.shape.h * v.y
     }
 }
 
@@ -97,6 +99,8 @@ pub struct Conv {
     kernel: [usize; 3],
     stride: usize,
     stride_t: usize,
+    /// zeros before and after along a side
+    border: (usize, usize),
 }
 
 pub enum Norm {
@@ -104,40 +108,65 @@ pub enum Norm {
     Rms { w: CuBuf, c: usize },
 }
 
+/// Which implicit GEMM the large products run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tile {
+    /// 128 x 128, sums in f32
+    Narrow,
+    /// 256 x 128, sums in f32
+    Wide,
+    /// 256 x 128, sums of 128 inputs in f16 and then of those: the tensor cores' full rate
+    Half,
+}
+
+impl Tile {
+    /// `narrow`, `f32` (wide, sums in f32) or `half` as the variable says, else `usual`.
+    pub(crate) fn asked(variable: &str, usual: Tile) -> Result<Tile> {
+        Ok(match std::env::var(variable).as_deref() {
+            Err(_) => usual,
+            Ok("narrow") => Tile::Narrow,
+            Ok("f32") => Tile::Wide,
+            Ok("half") => Tile::Half,
+            Ok(v) => anyhow::bail!("{variable}={v} is none of half, f32 and narrow"),
+        })
+    }
+}
+
 /// The device side of the autoencoders.
 pub struct CudaVae<'a> {
     gpu: &'a CudaGpu,
-    /// the 256 x 128 tile compiled for a conv's numbers: `[n, k, taps, cin, bias]`
-    wide: RefCell<HashMap<[usize; 5], CuPipeline>>,
-    /// `OJAS_VAE_TN=0`: the 128-row tile only
-    use_wide: bool,
+    /// the 256 x 128 tile compiled for a conv's numbers: `[n, k, taps, cin, bias, f16 sums]`
+    /// (none where it cannot be compiled: the 128-row tile then runs)
+    wide: RefCell<HashMap<[usize; 6], Option<CuPipeline>>>,
+    pub(crate) tile: Tile,
+    pub(crate) profile: crate::KernelProfile,
 }
 
 /// One implicit GEMM: `y[p][n] = x[taps of p] . w[n] + bias`.
-struct Gemm<'a> {
-    x: (&'a CuBuf, u64),
-    w: &'a CuBuf,
-    y: &'a CuBuf,
-    xoff: &'a CuBuf,
-    yoff: &'a CuBuf,
-    toff: &'a CuBuf,
-    bias: Option<&'a CuBuf>,
-    m: usize,
-    n: usize,
-    k: usize,
+pub(crate) struct Gemm<'a> {
+    pub(crate) x: (&'a CuBuf, u64),
+    pub(crate) w: &'a CuBuf,
+    pub(crate) y: &'a CuBuf,
+    pub(crate) xoff: &'a CuBuf,
+    pub(crate) yoff: &'a CuBuf,
+    pub(crate) toff: &'a CuBuf,
+    pub(crate) bias: Option<&'a CuBuf>,
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
     /// rows to an image and the distance of two images: a dense matrix is images of one row
-    opix: usize,
-    iimg: usize,
-    oimg: usize,
-    cin: usize,
-    taps: usize,
+    pub(crate) opix: usize,
+    pub(crate) iimg: usize,
+    pub(crate) oimg: usize,
+    pub(crate) cin: usize,
+    pub(crate) taps: usize,
 }
 
 fn i32_bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-fn f16_bytes(v: &[f32]) -> Vec<u8> {
+pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect()
 }
 
@@ -146,20 +175,34 @@ impl<'a> CudaVae<'a> {
         for family in ["cnn", "vae"] {
             gpu.ensure_family(family).with_context(|| format!("compiling CUDA family {family}"))?;
         }
+        // not yet measured on the wide tile with every family's released weights
+        Self::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Narrow)?)
+    }
+
+    /// Over a device others use too, whose families `cnn` and `vae` are compiled.
+    pub(crate) fn shared(gpu: &'a CudaGpu, tile: Tile) -> Result<Self> {
         // chunks of a clip allocate the same sizes again and again
         gpu.keep_pool_memory()?;
-        // off unless asked for: with the published 2-D weights the 256-wide tile left a channel of
-        // a 256 -> 256 convolution NaN from finite inputs (cause not found)
-        let use_wide = std::env::var("OJAS_VAE_TN").map_or(false, |v| v != "0");
-        Ok(CudaVae { gpu, wide: Default::default(), use_wide })
+        Ok(CudaVae { gpu, wide: Default::default(), tile, profile: crate::KernelProfile::from_env() })
     }
 
     pub fn gpu(&self) -> &CudaGpu {
         self.gpu
     }
 
-    fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: u32) -> Result<()> {
-        self.gpu.dispatch_dyn_shared(name, bufs, consts, [grid, 1, 1], [256, 1, 1], 0).with_context(|| format!("launching {name}"))
+    pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: u32) -> Result<()> {
+        self.k3(name, bufs, consts, [grid, 1, 1])
+    }
+
+    /// [`Self::k`] over a grid of three dimensions.
+    pub(crate) fn k3(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3]) -> Result<()> {
+        let launch = || self.gpu.dispatch_dyn_shared(name, bufs, consts, grid, [256, 1, 1], 0);
+        self.profile.span(self.gpu, name, launch).with_context(|| format!("launching {name}"))
+    }
+
+    /// The offset tables of a dense product, whose rows need none.
+    pub(crate) fn zero_offsets(&self) -> Result<CuBuf> {
+        self.gpu.alloc_bytes(256)
     }
 
     /// `elements` of f16, not initialised.
@@ -168,7 +211,7 @@ impl<'a> CudaVae<'a> {
     }
 
     /// A volume for a kernel to fill: borders and channels past `shape.c` are zero.
-    fn volume(&self, shape: Shape, pad: Pad) -> Result<Tensor> {
+    pub(crate) fn volume(&self, shape: Shape, pad: Pad) -> Result<Tensor> {
         let cs = shape.c.div_ceil(8) * 8;
         let len = (shape.t + pad.front) * (shape.h + pad.top + pad.bottom) * (shape.w + pad.left + pad.right) * cs;
         ensure!(len <= i32::MAX as usize, "a volume of {len} values cannot be indexed");
@@ -179,7 +222,7 @@ impl<'a> CudaVae<'a> {
 
     /// `[t][h][w]` pixels of `cs` channels of `x` at `from` into `y` at `to`, rows and
     /// columns read `fs` times.
-    fn copy(&self, (x, from): (&CuBuf, View), (y, to): (&CuBuf, View), [t, h, w]: [usize; 3], cs: usize, fs: usize) -> Result<()> {
+    pub(crate) fn copy(&self, (x, from): (&CuBuf, View), (y, to): (&CuBuf, View), [t, h, w]: [usize; 3], cs: usize, fs: usize) -> Result<()> {
         let cv = cs / 8;
         let total = t * h * w * cv;
         let mut consts = vec![total as u32, h as u32, w as u32, cv as u32, fs as u32];
@@ -194,28 +237,43 @@ impl<'a> CudaVae<'a> {
         Ok(y)
     }
 
-    fn gemm(&self, g: &Gemm) -> Result<()> {
+    pub(crate) fn gemm(&self, g: &Gemm) -> Result<()> {
+        let what = match (g.taps, g.opix) {
+            (1, 1) => "a matrix",
+            (1, _) => "a 1 x 1 convolution",
+            _ => "a convolution",
+        };
+        self.profile.span(self.gpu, what, || self.gemm_launch(g))
+    }
+
+    fn gemm_launch(&self, g: &Gemm) -> Result<()> {
         let kpad = g.k.div_ceil(32) * 32;
         let has_bias = g.bias.is_some();
         let consts = [g.m, g.n, g.k, kpad, g.opix, g.iimg, g.oimg, g.cin, g.taps, 0, usize::from(has_bias)].map(|c| c as u32);
         let bias = g.bias.unwrap_or(g.w);
         let bufs = [g.x, (g.w, 0), (g.y, 0), (g.xoff, 0), (g.yoff, 0), (g.toff, 0), (bias, 0)];
-        if self.use_wide && g.m >= WIDE_PIXELS && g.n >= 128 && g.n % 8 == 0 && g.k >= 128 {
-            let key = [g.n, g.k, g.taps, g.cin, usize::from(has_bias)];
+        if self.tile != Tile::Narrow && g.m >= WIDE_PIXELS && g.n >= 128 && g.n % 8 == 0 && g.k >= 128 {
+            let key = [g.n, g.k, g.taps, g.cin, usize::from(has_bias), usize::from(self.tile == Tile::Half)];
             let entry = cnn::igemm_entry(256, 128, 32, 3, 4);
             let cached = self.wide.borrow().get(&key).cloned();
             let f = match cached {
                 Some(f) => f,
                 None => {
-                    let kind = cnn::SpecKind::Igemm { bm: 256, bn: 128, stages: 3, bk: 32, mw: 4, acc16: false };
+                    let kind = cnn::SpecKind::Igemm { bm: 256, bn: 128, stages: 3, bk: 32, mw: 4, acc16: self.tile == Tile::Half };
                     let fixed = [("N", g.n), ("K", g.k), ("kpad", kpad), ("cin", g.cin), ("ntaps", g.taps), ("act", 0), ("has_bias", usize::from(has_bias))].map(|(n, v)| (n, v as u32));
-                    let f = self.gpu.kept_pipeline(&cnn::spec_source(kind, &fixed), &entry)?;
+                    let source = format!("{}{}", if self.tile == Tile::Half { "#define OJAS_TN_BLOCKS 1\n" } else { "" }, cnn::spec_source(kind, &fixed));
+                    let f = match self.gpu.kept_pipeline(&source, &entry) {
+                        Err(e) if crate::kernel_cache::is_missing(&e) => None,
+                        made => Some(made?),
+                    };
                     self.wide.borrow_mut().insert(key, f.clone());
                     f
                 }
             };
-            // 3 stages of 256 + 128 rows of 32 halves
-            return self.gpu.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(g.m, g.n, 256, 128), [256, 1, 1], 3 * 384 * 64);
+            if let Some(f) = f {
+                // 3 stages of 256 + 128 rows of 32 halves
+                return self.gpu.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(g.m, g.n, 256, 128), [256, 1, 1], 3 * 384 * 64);
+            }
         }
         let bn: u16 = match g.n {
             0..=32 => 32,
@@ -256,6 +314,7 @@ impl Backend for CudaVae<'_> {
                 }
             }
         }
+        let border = def.border();
         let mut bias = def.bias;
         bias.resize(npad, 0.0);
         Ok(Conv {
@@ -266,6 +325,7 @@ impl Backend for CudaVae<'_> {
             kernel: [kt, kh, kw],
             stride: def.stride,
             stride_t: def.stride_t,
+            border,
         })
     }
 
@@ -462,7 +522,7 @@ impl Backend for CudaVae<'_> {
                 // f32: q . k of the real autoencoders does not fit an f16
                 let scores = self.gpu.alloc_uninit(m * np)?;
                 let rows = (&q.buf, ((t * n + q0) * c * 2) as u64);
-                self.k("vae_scores", &[rows, (&keys, 0), (&scores, 0)], &[m as u32, np as u32, c as u32], (m.div_ceil(16) * (np / 16)) as u32)?;
+                self.k("vae_scores", &[rows, (&keys, 0), (&scores, 0)], &[m as u32, np as u32, c as u32], (m.div_ceil(64) * np.div_ceil(64)) as u32)?;
                 let weights = self.scratch(m * np)?;
                 self.k("vae_softmax", &[(&scores, 0), (&weights, 0)], &[n as u32, np as u32, scale.to_bits()], m as u32)?;
                 let attended = self.scratch(m * c)?;
@@ -628,6 +688,7 @@ mod tests {
             bias: noise(cout, 5),
             stride,
             stride_t,
+            centred: false,
         };
         let same = |what: &str, got: &Tensor, want: &ojas_diffusion::vae::cpu::Tensor| {
             assert_eq!(b.shape(got), Cpu.shape(want), "{what}");

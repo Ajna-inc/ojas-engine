@@ -175,6 +175,65 @@ int ojas_dit_progress(const OjasDit *model, size_t *done, size_t *total);
 int64_t ojas_dit_check_lora(const OjasDit *model, const char *path);
 int ojas_dit_set_loras(const OjasDit *model, const char *const *paths, const float *strengths, size_t count);
 
+/* An SD 1.5 or SDXL base checkpoint: UNet, text encoders and autoencoder of one safetensors
+ * file. open reads the header only. A part goes to the device when it is first used, or with
+ * load, and leaves it with unload (its bytes; 0 if it was not there). Calls on one handle may
+ * come from any thread and wait for each other. close must be the only call left.
+ * Refused by open: SD 2, the refiner, v-prediction, inpainting UNets, a UNet without its text
+ * encoders. */
+typedef struct OjasSd OjasSd;
+enum { OJAS_SD_TEXT = 0, OJAS_SD_UNET = 1, OJAS_SD_AUTOENCODER = 2 };
+
+typedef struct {
+    char architecture[32];    /* "sd15" or "sdxl" */
+    size_t context_width;     /* values in a row of text: 768 or 2048 */
+    size_t vector_width;      /* values beside the text: 0 or 2816 */
+    int loaded[3];            /* by part: it is on the device */
+    uint64_t weight_bytes[3]; /* by part: what the weights take there */
+} OjasSdInfo;
+
+/* One run of the UNet. latent is [batch, 4, height, width], already divided by
+ * sqrt(sigma^2 + 1); timesteps one a latent, 0 to 999, fractions allowed; context
+ * [batch, tokens, context_width]; vector [batch, vector_width]: the pooled text and the
+ * embedded sizes, NULL and 0 for SD 1.5. noise receives the noise found, in latent's shape. */
+typedef struct {
+    const float *latent;
+    size_t latent_len, batch, height, width;
+    const float *timesteps;
+    const float *context;
+    size_t context_len;
+    const float *vector;
+    size_t vector_len;
+    float *noise;
+    size_t noise_len;
+} OjasSdStep;
+
+OjasSd *ojas_sd_open(const char *checkpoint_path, int cuda_device); /* NULL on failure */
+void ojas_sd_close(OjasSd *model);
+int ojas_sd_info(const OjasSd *model, OjasSdInfo *out);
+int ojas_sd_load(const OjasSd *model, int part);
+int64_t ojas_sd_unload(const OjasSd *model, int part);
+int ojas_sd_step(const OjasSd *model, const OjasSdStep *step);
+
+/* Encodes tokens, each with its weight, in windows of 77 with start, end and padding: for SDXL
+ * all windows of CLIP-L (padded with 49407) and then as many of bigG (padded with 0). Returns
+ * the number of values of the text, [tokens][context_width], or -1; take_text reads it, and for
+ * SDXL the 1280 values of the pooled text (pooled_len is 0 for SD 1.5). SDXL reads the layer
+ * before the last, SD 1.5 the last. */
+int64_t ojas_sd_encode(const OjasSd *model, const uint32_t *ids, const float *weights, size_t len, size_t *tokens);
+int ojas_sd_take_text(const OjasSd *model, float *rows, size_t len, float *pooled, size_t pooled_len);
+
+/* The autoencoder: latent [4, h, w] in its own scale to pixels [3, 8h, 8w] in -1..1 (not
+ * clamped), and pixels with sides that are multiples of 8 to the mean of their latent. */
+int ojas_sd_decode(const OjasSd *model, const float *latent, size_t h, size_t w, float *pixels, size_t len);
+int ojas_sd_encode_picture(const OjasSd *model, const float *pixels, size_t height, size_t width, float *latent, size_t len);
+
+/* As ojas_dit_check_lora and ojas_dit_set_loras, with a strength for the UNet and one for the
+ * text encoders. The LoRAs are added to the weights; a change builds the changed layers again.
+ * On an error the adapters before stay. */
+int64_t ojas_sd_check_lora(const OjasSd *model, const char *path);
+int ojas_sd_set_loras(const OjasSd *model, const char *const *paths, const float *unet, const float *text, size_t count);
+
 /* The stages of LTX-2.5 around the transformer. kind is "text", "upscaler", "video",
  * "audio" or "encoder"; stats is the video autoencoder's file for the upscaler, else NULL. A run returns
  * the result's length in values, or -1; ojas_ltx_stage_take reads it.

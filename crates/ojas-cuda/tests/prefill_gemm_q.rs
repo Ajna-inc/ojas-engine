@@ -419,13 +419,171 @@ fn gemm_mm_f16_sk() { sweep(Kern::F16Sk) }
 #[ignore = "requires NVIDIA GPU"]
 fn gemm_mm_h() { for k in [Kern::Q4lH, Kern::Q80H, Kern::Q4lSkH, Kern::Q80SkH] { sweep(k) } }
 
-/// Fails if an entry of the `gemm_q` family has no test above.
+// ---------------- the entries whose launch differs from the grid above ----------------
+
+/// Block-quantised weights as the file holds them, or the Q4L relayout of Q4_K, with the f32
+/// values the CPU dequantiser gives. `ty` is a GGUF type; 1 is f16.
+fn file_weights(g: &CudaGpu, ty: u32, q4l: bool, n: usize, k: usize) -> Weights {
+    match (ty, q4l) {
+        (1, _) => make_weights(g, Fmt::F16, n, k, 5),
+        (12, true) => make_weights(g, Fmt::Q4l, n, k, 5),
+        _ => {
+            let raw = synth::blocks(ty, n * k / synth::block_shape(ty).unwrap().1);
+            let wref = f16_bytes_to_f32(&gguf::dequant_to_f16(&raw, ty, n * k));
+            Weights { bufs: vec![g.upload_bytes(&raw).unwrap()], wref }
+        }
+    }
+}
+
+/// `[(entry, GGUF type, Q4L layout)]`
+type Entries = &'static [(&'static str, u32, bool)];
+
+/// One row of f16 activations: `y[n] (+)= x . W[n]`.
+const ROW: Entries = &[("gemv_q4l", 12, true), ("gemv_q6k", 14, false), ("gemv_q8_0", 8, false),
+                       ("gemv_q5k", 13, false), ("gemv_iq4xs", 23, false), ("gemv_iq4nl", 20, false)];
+/// The plain launch over weights read as the file holds them.
+const IN_PLACE: Entries = &[("gemm_mm_q4k", 12, false), ("gemm_mm_q4k_h", 12, false), ("gemm_mm_q5_0", 6, false),
+                            ("gemm_mm_q5_0_h", 6, false), ("gemm_mm_q6k_h", 14, false), ("gemm_mm_f16w", 1, false)];
+/// The same over tiles of 128 rows.
+const WIDE: Entries = &[("gemm_mm_q4l_wide", 12, true), ("gemm_mm_q5k_wide", 13, false), ("gemm_mm_q6k_wide", 14, false)];
+/// The weights alone, to half.
+const UNPACK: Entries = &[("unpack_q4l", 12, true), ("unpack_q5k", 13, false), ("unpack_q6k", 14, false)];
+/// Rows grouped by expert, a matrix each.
+const MOE: Entries = &[("gemm_moe_q4k", 12, false), ("gemm_moe_q4k_h", 12, false), ("gemm_moe_q5_0", 6, false),
+                       ("gemm_moe_q5_0_h", 6, false), ("gemm_moe_q6k", 14, false), ("gemm_moe_q6k_h", 14, false),
+                       ("gemm_moe_q8_0", 8, false), ("gemm_moe_q8_0_h", 8, false)];
+/// Tested in another file, which is named.
+const ELSEWHERE: &[(&str, &str)] = &[
+    ("gemm_mm_q5k", "gemm_q_more.rs"), ("gemm_mm_q5k_sk", "gemm_q_more.rs"),
+    ("gemm_mm_iq4xs", "gemm_q_more.rs"), ("gemm_mm_iq4xs_sk", "gemm_q_more.rs"),
+    ("gemm_mm_iq4nl", "gemm_q_more.rs"), ("gemm_mm_iq4nl_sk", "gemm_q_more.rs"),
+];
+
+/// `got` within the family's bounds of `y0 + x . W` for x rounded to f16.
+fn close(name: &str, got: &[f32], y0: &[f32], x: &[f32], w: &[f32], m: usize, k: usize, n: usize, q4l: bool) {
+    let mut want = reference(x, w, m, k, n).1;
+    for (a, b) in want.iter_mut().zip(y0) { *a += b; }
+    let e = errs(got, &want);
+    println!("  {name:16} M={m:5} K={k:5} N={n:5}  x16 max {:.2e} rms {:.2e}", e.0, e.1);
+    let b = bound_x16(if q4l { Fmt::Q4l } else { Fmt::Q6k });
+    assert!(e.0 < b.0 && e.1 < b.1, "{name} M={m} K={k} N={n}: {e:?} (bound {b:?})");
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn gemv_rows() {
+    let g = gpu();
+    for &(name, ty, q4l) in ROW {
+        // N off the eight rows of a block; K of one, several and more than two fetches a lane
+        for (k, n, accum) in [(256usize, 1usize, false), (1024, 203, true), (5120, 1024, false), (2304, 77, true)] {
+            let w = file_weights(&g, ty, q4l, n, k);
+            let (x, y0) = (tvec(k, 3), if accum { tvec(n, 4) } else { vec![0.0; n] });
+            let mut init = y0.clone();
+            init.extend([7.5f32; 8]);
+            let (xd, yd) = (g.upload_f16(&x), g.upload(&init));
+            let mut bufs = vec![(&xd, 0), (&w.bufs[0], 0), (&yd, 0)];
+            bufs.extend(w.bufs[1..].iter().map(|b| (b, 0)));
+            let enc = g.begin();
+            g.dispatch(&enc, name, &bufs, &[k as u32, n as u32, accum as u32], [n.div_ceil(8) as u32, 1, 1], [256, 1, 1]).unwrap();
+            g.submit(enc).unwrap();
+            let mut got = vec![0f32; n + 8];
+            g.read(&yd, &mut got);
+            assert!(got[n..].iter().all(|&v| v == 7.5), "{name} wrote past N");
+            close(name, &got[..n], &y0, &x, &w.wref, 1, k, n, q4l);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn gemm_mm_in_place_and_wide() {
+    let g = gpu();
+    for (entries, tile) in [(IN_PLACE, 64usize), (WIDE, 128)] {
+        for &(name, ty, q4l) in entries {
+            for (m, k, n, accum) in [(1usize, 512usize, 70usize, false), (77, 1280, 1000, true), (300, 2304, 129, false)] {
+                let w = file_weights(&g, ty, q4l, n, k);
+                let (x, y0) = (tvec(m * k, 3), if accum { tvec(m * n, 4) } else { vec![0.0; m * n] });
+                let mut init = y0.clone();
+                init.extend(vec![7.5f32; n]);
+                let (xd, yd) = (g.upload(&x), g.upload(&init));
+                let mut bufs = vec![(&xd, 0), (&w.bufs[0], 0), (&yd, 0)];
+                bufs.extend(w.bufs[1..].iter().map(|b| (b, 0)));
+                let enc = g.begin();
+                g.dispatch(&enc, name, &bufs, &[k as u32, n as u32, accum as u32, m as u32],
+                           [n.div_ceil(128) as u32, m.div_ceil(tile) as u32, 1], [256, 1, 1]).unwrap();
+                g.submit(enc).unwrap();
+                let mut got = vec![0f32; m * n + n];
+                g.read(&yd, &mut got);
+                assert!(got[m * n..].iter().all(|&v| v == 7.5), "{name} wrote past row M");
+                close(name, &got[..m * n], &y0, &x, &w.wref, m, k, n, q4l);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn unpack_to_half() {
+    let g = gpu();
+    let (n, k) = (77usize, 1280usize);
+    for &(name, ty, q4l) in UNPACK {
+        let w = file_weights(&g, ty, q4l, n, k);
+        let od = g.upload_bytes(&vec![0u8; 2 * n * k]).unwrap();
+        let mut bufs = vec![(&w.bufs[0], 0), (&od, 0)];
+        bufs.extend(w.bufs[1..].iter().map(|b| (b, 0)));
+        let enc = g.begin();
+        g.dispatch(&enc, name, &bufs, &[k as u32, n as u32], [(n * k / 32).div_ceil(256) as u32, 1, 1], [256, 1, 1]).unwrap();
+        g.submit(enc).unwrap();
+        let mut raw = vec![0u8; 2 * n * k];
+        g.read_bytes(&od, 0, &mut raw).unwrap();
+        let e = errs(&f16_bytes_to_f32(&raw), &w.wref);
+        println!("  {name}: max {:.2e} rms {:.2e}", e.0, e.1);
+        // half's own rounding, and that of the relayout's factors
+        assert!(e.0 < 5e-3 && e.1 < 2e-3, "{name}: {e:?}");
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn gemm_moe_rows_by_expert() {
+    let g = gpu();
+    let (k, n) = (768usize, 200usize);
+    // an expert without rows, one with a single row and one of more than a tile
+    let rows = [5usize, 0, 1, 90, 64];
+    let offs: Vec<u32> = std::iter::once(0).chain(rows.iter().scan(0, |a, r| { *a += *r as u32; Some(*a) })).collect();
+    let m = offs[rows.len()] as usize;
+    let x = tvec(m * k, 6);
+    for &(name, ty, _) in MOE {
+        let (bb, be) = synth::block_shape(ty).unwrap();
+        let each = n * k / be * bb;
+        let w = file_weights(&g, ty, false, n * rows.len(), k);
+        let (xd, yd) = (g.upload(&x), g.upload(&vec![7.5f32; (m + 1) * n]));
+        let od = g.upload_bytes(&offs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+        let enc = g.begin();
+        g.dispatch(&enc, name, &[(&xd, 0), (&w.bufs[0], 0), (&yd, 0), (&od, 0)], &[k as u32, n as u32, each as u32],
+                   [n.div_ceil(128) as u32, 90usize.div_ceil(64) as u32, rows.len() as u32], [256, 1, 1]).unwrap();
+        g.submit(enc).unwrap();
+        let mut got = vec![0f32; (m + 1) * n];
+        g.read(&yd, &mut got);
+        assert!(got[m * n..].iter().all(|&v| v == 7.5), "{name} wrote past the last row");
+        for (e, &r) in rows.iter().enumerate().filter(|(_, r)| **r > 0) {
+            let a = offs[e] as usize;
+            close(name, &got[a * n..(a + r) * n], &vec![0.0; r * n], &x[a * k..(a + r) * k], &w.wref[e * n * k..(e + 1) * n * k], r, k, n, false);
+        }
+    }
+}
+
+/// Fails if an entry of the `gemm_q` family has no test: every one missing is named.
 #[test]
 fn every_gemm_q_entry_is_tested() {
-    let tested: Vec<&str> = Kern::ALL.iter().map(|k| k.name()).collect();
-    for name in ojas_cuda::kernels::gemm_q::NAMES {
-        assert!(tested.contains(name), "{name} has no test here");
-    }
+    let mut tested: Vec<&str> = Kern::ALL.iter().map(|k| k.name()).collect();
+    for part in [ROW, IN_PLACE, WIDE, UNPACK, MOE] { tested.extend(part.iter().map(|e| e.0)); }
+    tested.extend(ELSEWHERE.iter().map(|e| e.0));
+    let names = ojas_cuda::kernels::gemm_q::NAMES;
+    let missing: Vec<_> = names.iter().filter(|n| !tested.contains(n)).collect();
+    assert!(missing.is_empty(), "no test for {missing:?}");
+    let gone: Vec<_> = tested.iter().filter(|n| !names.contains(n)).collect();
+    assert!(gone.is_empty(), "tests for entries the family does not have: {gone:?}");
 }
 
 /// The Q4_K / Q8_0 projections of Kev-4B at the chunk sizes a decision request prefills,

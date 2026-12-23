@@ -5,6 +5,7 @@
 //! any of its own threads. Arrays are copied across the boundary.
 
 mod dit;
+mod sd;
 mod vae;
 mod zimage;
 mod ltxstage;

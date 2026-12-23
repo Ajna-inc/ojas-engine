@@ -4,6 +4,7 @@
 //! those states are cut and laid out, as the reference implementation does each. [`reference`] is the forward
 //! pass on the CPU, which the device one is checked against.
 
+pub mod clip;
 pub mod reference;
 pub mod tokens;
 pub mod weights;

@@ -31,7 +31,11 @@ pub struct LoraSlot {
     host_scale: Vec<f32>,
     pub n: usize,
     pub k: usize,
+    /// The adapter's own rank.
     pub rank: usize,
+    /// The rank held, `rank` brought to a multiple of 4 with zeros: [`crate::conv::matmul_half`]
+    /// writes its outputs four at a time and leaves out a remainder.
+    held: usize,
 }
 
 impl LoraSlot {
@@ -46,14 +50,22 @@ impl LoraSlot {
         ensure!(f.up.len() == f.n * f.rank && f.down.len() == f.rank * f.k && f.scale.len() == f.rank, "adapter factors have inconsistent sizes");
         ensure!(f.scale.iter().all(|s| s.is_finite()), "an adapter scale is not finite");
         ensure!(f.down.iter().chain(&f.up).all(|v| v.abs() <= F16_MAX), "an adapter factor exceeds the f16 range ({F16_MAX})");
+        let held = f.rank.next_multiple_of(4);
+        let mut down = f.down.clone();
+        down.resize(held * f.k, 0.0);
+        let mut up = vec![0.0; f.n * held];
+        for (from, to) in f.up.chunks_exact(f.rank).zip(up.chunks_exact_mut(held)) {
+            to[..f.rank].copy_from_slice(from);
+        }
         Ok(LoraSlot {
-            down: gpu.upload_f16(&f.down),
-            up: gpu.upload_f16(&f.up),
-            scale: gpu.upload(&f.scale),
+            down: gpu.upload_f16(&down),
+            up: gpu.upload_f16(&up),
+            scale: gpu.upload(&padded(&f.scale, held)),
             host_scale: f.scale.clone(),
             n: f.n,
             k: f.k,
             rank: f.rank,
+            held,
         })
     }
 
@@ -61,14 +73,14 @@ impl LoraSlot {
     pub fn set_scale(&mut self, gpu: &CudaGpu, scale: &[f32]) -> Result<()> {
         ensure!(scale.len() == self.rank, "{} scales for rank {}", scale.len(), self.rank);
         ensure!(scale.iter().all(|s| s.is_finite()), "an adapter scale is not finite");
-        self.scale = gpu.upload(scale);
+        self.scale = gpu.upload(&padded(scale, self.held));
         self.host_scale = scale.to_vec();
         Ok(())
     }
 
     /// Floats of scratch `add` needs for `rows` rows.
     pub fn scratch_len(&self, rows: usize) -> usize {
-        rows * self.rank
+        rows * self.held
     }
 
     /// Every scale is zero: the slot adds nothing.
@@ -87,7 +99,7 @@ impl LoraSlot {
         if rows == 0 || self.is_silent() {
             return Ok(());
         }
-        gpu.dispatch(enc, "gemm_mm_f16", &[x, (&self.down, 0), (h, 0)], &[self.k as u32, self.rank as u32, 0, rows as u32], grid(rows, self.rank), [256, 1, 1])?;
+        gpu.dispatch(enc, "gemm_mm_f16", &[x, (&self.down, 0), (h, 0)], &[self.k as u32, self.held as u32, 0, rows as u32], grid(rows, self.held), [256, 1, 1])?;
         self.widen(gpu, enc, h, y, rows)
     }
 
@@ -96,16 +108,22 @@ impl LoraSlot {
         if rows == 0 || self.is_silent() {
             return Ok(());
         }
-        crate::conv::matmul_half(gpu, x, &self.down, h, None, rows, self.rank, self.k)?;
+        crate::conv::matmul_half(gpu, x, &self.down, h, None, rows, self.held, self.k)?;
         self.widen(gpu, enc, h, y, rows)
     }
 
     /// `y += up * diag(scale) * h`.
     fn widen(&self, gpu: &CudaGpu, enc: &Enc, h: &Buf, y: &Buf, rows: usize) -> Result<()> {
-        let total = rows * self.rank;
-        gpu.dispatch(enc, "lora_scale_cols", &[(h, 0), (&self.scale, 0)], &[total as u32, self.rank as u32], [total.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
-        gpu.dispatch(enc, "gemm_mm_f16", &[(h, 0), (&self.up, 0), (y, 0)], &[self.rank as u32, self.n as u32, 1, rows as u32], grid(rows, self.n), [256, 1, 1])
+        let total = rows * self.held;
+        gpu.dispatch(enc, "lora_scale_cols", &[(h, 0), (&self.scale, 0)], &[total as u32, self.held as u32], [total.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
+        gpu.dispatch(enc, "gemm_mm_f16", &[(h, 0), (&self.up, 0), (y, 0)], &[self.held as u32, self.n as u32, 1, rows as u32], grid(rows, self.n), [256, 1, 1])
     }
+}
+
+fn padded(scale: &[f32], held: usize) -> Vec<f32> {
+    let mut scale = scale.to_vec();
+    scale.resize(held, 0.0);
+    scale
 }
 
 /// The launch grid of the 128x128 f16 tile for an `[m][n]` product.

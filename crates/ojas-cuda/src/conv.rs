@@ -160,6 +160,38 @@ fn acc16_asked() -> bool {
     std::env::var("OJAS_GEMM_ACC16").is_ok_and(|v| v == "1")
 }
 
+/// The one kernel of [`matmul_int8`], for every shape.
+pub(crate) fn matmul_int8_source() -> String {
+    format!("#define OJAS_Q8_MATMUL 1\n{}", crate::kernels::q8::source())
+}
+
+/// The kernel of [`matmul_half`] and its entry: with everything but the row count compiled in for
+/// a `shape` (`n`, `k`, whether there is a bias), or the general one, which takes those too.
+pub(crate) fn matmul_half_source(shape: Option<(usize, usize, bool)>, exact: bool) -> (String, String) {
+    // a row is a pixel of an image of one
+    let mut fixed = vec![("opix", 1), ("ntaps", 1), ("act", 0)];
+    if let Some((n, k, bias)) = shape {
+        let v = [n, k, k, 1, k, n, k, 1, 0, usize::from(bias)].map(|c| c as u32);
+        fixed = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"].into_iter().zip(v).collect();
+    }
+    let (source, entry) = tile_source(ConvVariant::Tn { fused: false }, 128, !exact, &fixed);
+    (format!("#define OJAS_TN_MATMUL 1\n{source}"), entry)
+}
+
+/// The kernel for a shape. Where it is not at hand and cannot be compiled (`OJAS_NVRTC=0`, or no
+/// toolkit), the general one, which gives the same bytes.
+fn matmul_half_kernel(g: &CudaGpu, shape: (usize, usize, bool), exact: bool) -> Result<crate::CuPipeline> {
+    let (source, entry) = matmul_half_source(Some(shape), exact);
+    match g.kept_pipeline(intern(source), &entry) {
+        Err(e) if crate::kernel_cache::is_missing(&e) => {
+            let (general, entry) = matmul_half_source(None, exact);
+            // the shape's own error says more than the general kernel's would
+            g.kept_pipeline(intern(general), &entry).map_err(|_| e)
+        }
+        made => made,
+    }
+}
+
 /// `y[m, n] = scale[m] * (x[m, k] · w[n, k]ᵀ) * wscale[n] + bias`, `x` and `w` int8, the
 /// rest f32: the int8 convolution as a dense 1x1 over `m` pixels in a row, on the int8
 /// tensor cores. `k` is a multiple of 64.
@@ -170,8 +202,7 @@ pub(crate) fn matmul_int8(g: &CudaGpu, x: &CuBuf, scale: &CuBuf, w: &CuBuf, wsca
     let f = {
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         if made.is_none() {
-            let source = format!("#define OJAS_Q8_MATMUL 1\n{}", crate::kernels::q8::source());
-            *made = Some(g.kept_pipeline(intern(source), crate::kernels::q8::Q8_ENTRY)?);
+            *made = Some(g.kept_pipeline(intern(matmul_int8_source()), crate::kernels::q8::Q8_ENTRY)?);
         }
         made.clone().context("the int8 kernel")?
     };
@@ -189,30 +220,30 @@ fn exact_sums() -> bool {
 
 /// `y[m, n] = x[m, k] · w[n, k]ᵀ + bias`, `x` and `w` half, `y` and `bias` f32, on the 256 x 128 tile with half sums: a 1x1
 /// convolution over `m` pixels in a row is exactly this product, and that tile runs it at
-/// the tensor cores' half-sum rate. `k` is a multiple of 32.
+/// the tensor cores' half-sum rate. `k` is a multiple of 32, `n` of 4 (the kernel writes four outputs at a time).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_half(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
     ensure!(k % 32 == 0, "a width of {k} is not a multiple of 32");
+    ensure!(n % 4 == 0, "{n} outputs are not a multiple of 4");
     type Made = std::collections::HashMap<(usize, usize, bool), crate::CuPipeline>;
     static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
-    let variant = ConvVariant::Tn { fused: false };
     let f = {
         let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
         let made = made.get_or_insert_with(Default::default);
         if let std::collections::hash_map::Entry::Vacant(slot) = made.entry((n, k, bias.is_some())) {
-            // everything but the row count compiled in (a row is a pixel of an image of one)
-            let v = [n, k, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
-            let names = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"];
-            let fixed: Vec<(&str, u32)> = names.into_iter().zip(v).collect();
-            let (source, entry) = tile_source(variant, 128, !exact_sums(), &fixed);
-            slot.insert(g.kept_pipeline(intern(format!("#define OJAS_TN_MATMUL 1\n{source}")), &entry)?);
+            slot.insert(matmul_half_kernel(g, (n, k, bias.is_some()), exact_sums())?);
         }
         made[&(n, k, bias.is_some())].clone()
     };
+    launch_half(g, &f, x, w, y, bias, m, n, k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_half(g: &CudaGpu, f: &crate::CuPipeline, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize) -> Result<()> {
     let consts = [m, n, k, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
     let bufs = [(x, 0), (w, 0), (y, 0), (w, 0), (w, 0), (w, 0), (bias.unwrap_or(w), 0)];
     // no `submit`: that waits for the stream, and the caller has more to queue behind this
-    g.dispatch_pipeline(&f, &bufs, &consts, cnn::igemm_grid(m, n, 256, 128), [256, 1, 1], gemm_shared(256, 128, 32, 3))
+    g.dispatch_pipeline(f, &bufs, &consts, cnn::igemm_grid(m, n, 256, 128), [256, 1, 1], gemm_shared(256, 128, 32, 3))
 }
 
 /// One copy of each distinct source, kept for the process: modules are cached by source.
@@ -1042,6 +1073,46 @@ mod tests {
                 let (generic, _) = tile_source(variant, bn, true, &[]);
                 assert!(!generic.contains(" = (int)"));
             }
+        }
+    }
+
+    /// The general half matmul gives the bytes of the one compiled for a shape; prints both times.
+    #[test]
+    #[ignore = "needs a CUDA device, and libnvrtc or a filled cache"]
+    fn the_general_half_matmul_gives_the_same_bytes() {
+        let g = CudaGpu::new(0).unwrap();
+        let mut state = 7u32;
+        let mut noise = move || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        // m, n, k as the released models and LoRA ranks have them, and uneven ones
+        for (m, n, k, with_bias) in [(4096usize, 3840usize, 3840usize, false), (4096, 10240, 3840, true), (4608, 27648, 3072, false), (4608, 3072, 12288, false),
+                                     (1560, 14336, 3072, true), (4096, 16, 3840, false), (300, 200, 96, true), (1, 8, 32, true), (257, 132, 2560, false)] {
+            let half = |v: Vec<f32>| v.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect::<Vec<u8>>();
+            let x = g.upload_bytes(&half((0..m * k).map(|_| noise()).collect())).unwrap();
+            // the tile reads 128 rows of weights at a time
+            let w = g.upload_bytes(&half((0..n.div_ceil(128) * 128 * k).map(|_| noise() * 0.05).collect())).unwrap();
+            let b = g.upload_bytes(&(0..n.div_ceil(128) * 128).flat_map(|_| noise().to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+            let bias = with_bias.then_some(&b);
+            let mut got = Vec::new();
+            for shape in [Some((n, k, with_bias)), None] {
+                let (source, entry) = matmul_half_source(shape, false);
+                let f = g.kept_pipeline(intern(source), &entry).unwrap();
+                let y = g.alloc_bytes(m * n * 4).unwrap();
+                let run = |times: usize| {
+                    (0..times).for_each(|_| launch_half(&g, &f, &x, &w, &y, bias, m, n, k).unwrap());
+                    g.read_bytes(&y, 0, &mut [0; 4]).unwrap();
+                };
+                run(1);
+                let best = (0..5).map(|_| { let t = std::time::Instant::now(); run(8); t.elapsed().as_secs_f64() / 8.0 }).fold(f64::MAX, f64::min);
+                let mut out = vec![0u8; m * n * 4];
+                g.read_bytes(&y, 0, &mut out).unwrap();
+                assert!(out.iter().any(|&v| v != 0));
+                got.push((out, best * 1e3));
+            }
+            println!("{m} x {k} x {n}, bias {with_bias}: {:.3} ms for the shape, {:.3} ms general", got[0].1, got[1].1);
+            assert!(got[0].0 == got[1].0, "{m} x {k} x {n}: other bytes");
         }
     }
 

@@ -350,6 +350,21 @@ extern "C" __global__ void __launch_bounds__(256) attention_m_mma_batch_32(const
         n_head, mtok);
 }
 
+// The same for the heads of SD 1.5's UNet: 40 filled up to 48, 80, and 160, whose tiles take 45
+// and 43 KB of shared memory, so 4 warps (64 query rows / block), and 32 keys for 160.
+#define BATCH_ENTRY(HD, BKV, NW)                                                                  \
+extern "C" __global__ void __launch_bounds__(NW * 32) attention_m_mma_batch_##HD(const __half* q, \
+    const __half* kc, const __half* vc, __half* out, unsigned seq, unsigned mtok,                 \
+    unsigned n_head, float scale) {                                                               \
+    const unsigned long long R = n_head * HD##u, z = blockIdx.z;                                  \
+    mma_bidir_core<HD, BKV, NW, false, false, __half, __half>(q + z * mtok * R, kc + z * seq * R, \
+        vc + z * seq * R, out + z * mtok * R, nullptr, nullptr, (unsigned)R, seq, 1u, scale,      \
+        n_head, mtok);                                                                            \
+}
+BATCH_ENTRY(48, 64, 8)
+BATCH_ENTRY(80, 64, 4)
+BATCH_ENTRY(160, 32, 4)
+
 // A batch of equal sequences in half precision, hd 64: q and out [batch, mtok, n_head*64],
 // k and v [batch, seq, n_head*64]; 8 warps (128 query rows / block), grid
 // [ceil(mtok/128), n_head, batch], block 256. What a vision model's attention is.
@@ -397,6 +412,9 @@ pub const NAMES: &[&str] = &[
     "attention_m_mma_bidir_64",
     "attention_m_mma_batch_64",
     "attention_m_mma_batch_32",
+    "attention_m_mma_batch_48",
+    "attention_m_mma_batch_80",
+    "attention_m_mma_batch_160",
     "attention_m_mma_bidir_128",
     "attention_m_mma_span_64",
     "attention_m_mma_span_128",

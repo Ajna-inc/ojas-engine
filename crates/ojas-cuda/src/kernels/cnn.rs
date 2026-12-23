@@ -1070,9 +1070,9 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
             hac[a][b][0] = 0u; hac[a][b][1] = 0u;
         }
     const int nk = (K + BK - 1) / BK;
-#ifdef OJAS_TN_MATMUL
+#if defined(OJAS_TN_MATMUL) || defined(OJAS_TN_BLOCKS)
     // a matrix's K is long, and one running half sum over it loses too much: sums of 128
-    // inputs are added into a second one
+    // inputs are added into a second one (OJAS_TN_BLOCKS: the same for an f16 result)
     unsigned big[MI][NI][2];
     #pragma unroll
     for (int a = 0; a < MI; a++)
@@ -1132,7 +1132,7 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
                 }
         }
         cur = cur + 1 == ST ? 0 : cur + 1;
-#ifdef OJAS_TN_MATMUL
+#if defined(OJAS_TN_MATMUL) || defined(OJAS_TN_BLOCKS)
         if (H && (kt & 3) == 3) {
             #pragma unroll
             for (int mi = 0; mi < MI; mi++)
@@ -1166,7 +1166,7 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
             for (int ni = 0; ni < NI; ni++) {
                 unsigned u;
                 if (H) {
-#ifdef OJAS_TN_MATMUL
+#if defined(OJAS_TN_MATMUL) || defined(OJAS_TN_BLOCKS)
                     asm("add.rn.f16x2 %0, %1, %2;" : "=r"(u) : "r"(big[mi][ni][hh]), "r"(hac[mi][ni][hh]));
 #else
                     u = hac[mi][ni][hh];

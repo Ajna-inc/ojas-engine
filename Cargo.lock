@@ -757,7 +757,9 @@ dependencies = [
  "anyhow",
  "ojas-core",
  "ojas-formats",
+ "serde_json",
  "unicode-general-category",
+ "unicode-normalization",
 ]
 
 [[package]]
