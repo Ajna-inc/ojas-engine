@@ -181,7 +181,7 @@ impl<'a> DecoderGpu<'a> {
             // Layer-0 captures only (see the dbg copies in encode_forward): ssm scratch
             // is reused per layer, so a direct readback would show the last layer.
             let f3 = |b: &metal::Buffer| { let s = unsafe { std::slice::from_raw_parts(b.contents() as *const f32, 3) }; format!("[{:.4} {:.4} {:.4}]", s[0], s[1], s[2]) };
-            tracing::trace!(target: "ssm", "L0 z={} (llama z-0=[-0.838 -1.200 -1.125])  l_out={} (llama l_out-0=[-0.0527 0.0667 0.0304])", f3(&self.st.gate), f3(&self.st.up));
+            tracing::trace!(target: "ssm", "L0 z={} (reference z-0=[-0.838 -1.200 -1.125])  l_out={} (reference l_out-0=[-0.0527 0.0667 0.0304])", f3(&self.st.gate), f3(&self.st.up));
         }
         unsafe { *(self.st.tmp.contents() as *const u32) }
     }

@@ -239,7 +239,7 @@ def bench_engine(name, cmd, port, prompts, n_predict, reps, warmups, cwd=None, e
     finally:
         # Teardown FIRST, and unconditionally. This block once read the memory
         # sampler before killing the server; the sampler raised, the kill never
-        # ran, and a 61 GB llama-server outlived the benchmark — the next model
+        # ran, and a 61 GB reference server outlived the benchmark — the next model
         # load then hit a genuine GPU OutOfMemory. Nothing may precede the kill.
         try:
             os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -271,16 +271,16 @@ def main():
                    help="suppress the end-of-generation set (llama.cpp semantics). Off by default: "
                         "it disables speculation on this engine and measures the wrong path.")
     p.add_argument("--cycles", type=int, default=1,
-                   help="alternate llama/ojas this many times; ratios are computed per cycle "
+                   help="alternate reference/ojas this many times; ratios are computed per cycle "
                         "so drift between batches cannot masquerade as an engine difference")
     p.add_argument("--warm-cache", action="store_true",
                    help="read the model before each engine so neither pays the cold-read cost")
     p.add_argument("--port-ojas", type=int, default=18981)
-    p.add_argument("--port-llama", type=int, default=18982)
+    p.add_argument("--port-reference", type=int, default=18982)
     p.add_argument("--output", required=True)
     p.add_argument("--ojas-env", default="", help="k=v,k=v applied to the ojas server only")
-    p.add_argument("--llama-extra", default="",
-                   help="extra space-separated llama-server flags (Flash needs --load-mode none --lazy-mode on)")
+    p.add_argument("--reference-extra", default="",
+                   help="extra space-separated flags for the reference server (Flash needs --load-mode none --lazy-mode on)")
     p.add_argument("--ojas-precision", type=int, default=None,
                    help="ojas decoder precision tier; 4 (default) streams weights from the GGUF")
     p.add_argument("--prompt", action="append", default=[],
@@ -292,13 +292,13 @@ def main():
         "def fibonacci(n):",
         "one two three one two three one two three",
     ]
-    llama_server = str(pathlib.Path(a.llama_bin) / "llama-server")
+    reference_server = str(pathlib.Path(a.reference_bin) / "llama-server")
 
     # Tokenize once, with llama.cpp, and send ids to both. Whoever tokenizes,
     # both engines then receive byte-identical input.
-    tok_port = a.port_llama + 7
-    extra = a.llama_extra.split() if a.llama_extra else []
-    tok_cmd = [llama_server, "-m", a.model, "-c", str(a.ctx), "-ngl", "99",
+    tok_port = a.port_reference + 7
+    extra = a.reference_extra.split() if a.reference_extra else []
+    tok_cmd = [reference_server, "-m", a.model, "-c", str(a.ctx), "-ngl", "99",
                "--host", "127.0.0.1", "--port", str(tok_port), "-np", "1", "--no-warmup"] + extra
     print("tokenizing prompts via llama.cpp ...", flush=True)
     tlog = pathlib.Path("/tmp/engine-bench-tokenize.log")
@@ -330,11 +330,11 @@ def main():
         "ojas_env": ojas_env,
         "ojas_precision": a.ojas_precision,
         "warm_cache": a.warm_cache,
-        "llama_extra": a.llama_extra,
+        "reference_extra": a.reference_extra,
         "host": {
             "load_at_start": os.getloadavg(),
-            "llama_commit": subprocess.run(
-                ["git", "-C", str(pathlib.Path(a.llama_bin).parents[1]), "rev-parse", "--short", "HEAD"],
+            "reference_commit": subprocess.run(
+                ["git", "-C", str(pathlib.Path(a.reference_bin).parents[1]), "rev-parse", "--short", "HEAD"],
                 capture_output=True, text=True).stdout.strip(),
         },
         "definition": "decode_tps = (n_predict-1)/(last arrival - first arrival); ttft separate; "
@@ -345,8 +345,8 @@ def main():
 
     if a.warm_cache:
         warm_page_cache(a.model)
-    llama_cmd = [llama_server, "-m", a.model, "-c", str(a.ctx), "-ngl", "99",
-                 "--host", "127.0.0.1", "--port", str(a.port_llama), "-np", "1",
+    reference_cmd = [reference_server, "-m", a.model, "-c", str(a.ctx), "-ngl", "99",
+                 "--host", "127.0.0.1", "--port", str(a.port_reference), "-np", "1",
                  "--no-warmup"] + extra
     ojas_cmd = [a.ojas, "serve", a.model, "-c", str(a.ctx), "--host", "127.0.0.1",
                 "--port", str(a.port_ojas)] \
@@ -392,15 +392,15 @@ def main():
             "ids_identical_first_rep": first,
             "ids_identical_every_rep": every_rep,
             "first_divergence_index": divergence,
-            "llama_self_consistent": case["self_consistent"],
+            "reference_self_consistent": case["self_consistent"],
             "ojas_self_consistent": other["self_consistent"],
-            "llama_counts_ok": case["count_ok"],
+            "reference_counts_ok": case["count_ok"],
             "ojas_counts_ok": other["count_ok"],
             # A row is only a valid speed comparison when both engines emitted the
             # same tokens, the same number of them, and repeated themselves.
             "valid": every_rep and case["count_ok"] and other["count_ok"]
                      and case["self_consistent"] and other["self_consistent"],
-            "llama_text": case["text"][:160],
+            "reference_text": case["text"][:160],
             "ojas_text": other["text"][:160],
         })
     report["output_agreement"] = agree
@@ -435,7 +435,7 @@ def main():
             why = []
             if not row["ids_identical_every_rep"]:
                 why.append(f"token ids differ (first at index {row['first_divergence_index']})")
-            if not row["llama_counts_ok"] or not row["ojas_counts_ok"]:
+            if not row["reference_counts_ok"] or not row["ojas_counts_ok"]:
                 why.append("token count != requested")
             if not row["llama_self_consistent"]:
                 why.append("llama.cpp not self-consistent across reps")

@@ -41,12 +41,12 @@ def main(patterns):
     for f in files:
         r = json.load(open(f))
         try:
-            llama, ojas = r["engines"][0], r["engines"][1]
+            reference, ojas = r["engines"][0], r["engines"][1]
         except (KeyError, IndexError):
             print(f"  (skipping incomplete {f})")
             continue
         ratios, matches = [], []
-        for i, c in enumerate(llama["cases"]):
+        for i, c in enumerate(reference["cases"]):
             o = ojas["cases"][i]
             if c["median_decode_tps"] > 0:
                 ratios.append(o["median_decode_tps"] / c["median_decode_tps"])
@@ -54,12 +54,12 @@ def main(patterns):
         rows.append({
             "label": r["label"],
             "file": pathlib.Path(f).name,
-            "llama_tps": statistics.median(c["median_decode_tps"] for c in llama["cases"]),
+            "reference_tps": statistics.median(c["median_decode_tps"] for c in reference["cases"]),
             "ojas_tps": statistics.median(c["median_decode_tps"] for c in ojas["cases"]),
             "ratio_median": statistics.median(ratios) if ratios else 0.0,
             "ratio_min": min(ratios) if ratios else 0.0,
             "ratio_max": max(ratios) if ratios else 0.0,
-            "llama_rss": peak_rss(llama),
+            "reference_rss": peak_rss(reference),
             "ojas_rss": peak_rss(ojas),
             "all_match": all(matches),
             "load": r["host"]["load_at_start"][0],
@@ -67,13 +67,13 @@ def main(patterns):
         })
 
     w = max(len(x["label"]) for x in rows) + 1
-    print(f"\n{'model':<{w}} {'llama':>9} {'ojas':>9} {'ratio':>7} {'range':>13} "
-          f"{'llama RSS':>10} {'ojas RSS':>9} {'same out':>9} {'load':>6}")
+    print(f"\n{'model':<{w}} {'reference':>9} {'ojas':>9} {'ratio':>7} {'range':>13} "
+          f"{'ref. RSS':>10} {'ojas RSS':>9} {'same out':>9} {'load':>6}")
     print("-" * (w + 78))
     for x in rows:
-        print(f"{x['label']:<{w}} {x['llama_tps']:>8.2f}/s {x['ojas_tps']:>8.2f}/s "
+        print(f"{x['label']:<{w}} {x['reference_tps']:>8.2f}/s {x['ojas_tps']:>8.2f}/s "
               f"{x['ratio_median']:>6.2f}x {x['ratio_min']:>5.2f}-{x['ratio_max']:<6.2f} "
-              f"{gib(x['llama_rss']):>10} {gib(x['ojas_rss']):>9} "
+              f"{gib(x['reference_rss']):>10} {gib(x['ojas_rss']):>9} "
               f"{'yes' if x['all_match'] else 'NO':>9} {x['load']:>6.1f}")
     bad = [x["label"] for x in rows if not x["all_match"]]
     if bad:

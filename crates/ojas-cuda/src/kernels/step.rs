@@ -358,19 +358,17 @@ extern "C" __global__ void q35_rope_rows(const unsigned* mpos, float2* rot, unsi
 // Causal attention, online softmax over 32 keys at a time. A block has one KV head, a split of
 // `chunk` keys and up to four rows, each query head of a row a warp, which reads keys and values
 // straight from the cache. The rows' own are put there first by every block that reads them: they
-// all write the same bits. `chunk` 0 leaves the split to `q35_keys_per_split`, for a recorded step;
-// `first` is the rows of the step before these. Splits past a block's last key do nothing.
+// all write the same bits. Splits past a block's last key do nothing.
 // A launch runs most of this once, so its time is the fetching of code as much as anything: short
 // code that loops beats unrolled code here.
 extern "C" __global__ void __launch_bounds__(768) q35_attn_step_h(const float* src, const float* qw, const float* kw, const float2* rot,
     __half* kc, __half* vc, float* po, float* pml, const unsigned* ctl, unsigned* cnt, signed char* hi, signed char* lo, float2* meta,
-    unsigned nh, unsigned nkv, unsigned M, unsigned chunk, unsigned first, float eps, float scale) {
+    unsigned nh, unsigned nkv, unsigned M, unsigned chunk, float eps, float scale) {
     constexpr int HD = 256;
     __shared__ int last;
-    const unsigned base = ctl[0] + first, total = ctl[1], group = nh / nkv, rpt = blockDim.x / (32u * group);
+    const unsigned base = ctl[0], total = ctl[1], group = nh / nkv, rpt = blockDim.x / (32u * group);
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, kvh = blockIdx.y, z = blockIdx.z;
     const unsigned q0 = blockIdx.x * rpt, rlast = min(q0 + rpt, M), kend = min(total, base + rlast);
-    if (chunk == 0u) chunk = q35_keys_per_split(total, gridDim.z);
     const unsigned active = (kend + chunk - 1u) / chunk;
     if (z >= active) return;
     const unsigned qdim = nh * HD, kvdim = nkv * HD, rs = 2u * qdim + 2u * kvdim, kv_off = kvh * HD, pitch = kvdim / 2u;

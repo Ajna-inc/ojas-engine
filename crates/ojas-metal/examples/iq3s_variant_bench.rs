@@ -43,7 +43,7 @@ fn variant_source(src: &str, activation: bool, table: bool, split: bool, id: usi
         body = body.replace("iq3s_grid[i2]", "grid[i2]");
         // Match llama.cpp's Metal path: after staging uint32 entries, address
         // their four bytes directly. Merely staging the table while retaining
-        // eight shifts/masks per pair does not test the reference technique.
+        // eight shifts/masks per pair does not test it.
         body = body.replace(
             "uint g1 = grid[i1], g2 = grid[i2];",
             "threadgroup const uchar* g1 = ((threadgroup const uchar*)grid) + 4u*i1; threadgroup const uchar* g2 = ((threadgroup const uchar*)grid) + 4u*i2;",

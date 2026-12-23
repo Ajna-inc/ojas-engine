@@ -497,7 +497,7 @@ pub struct CudaSsm {
     head: Option<Lin>,
     max_split: usize,
     /// Keys per attention split.
-    ksplit: Option<usize>,
+    ksplit: usize,
     vit: Option<CudaVit>,
     st: RefCell<State>,
     tracer: RefCell<Option<Tracer>>,
@@ -603,29 +603,22 @@ pub(crate) fn blocks(n: usize, b: usize) -> u32 {
     n.div_ceil(b).max(1) as u32
 }
 
-/// Most splits of a short launch's keys in a model with planar weights.
-const SPLITS: usize = 64;
-
-/// Splits a cache of `context` rows needs at most, and the keys of each; `None` lets the keys per
-/// split follow the keys in use ([`keys_per_split`]). Planar models are decoded fast enough for
-/// the longest range, which a split walks in order, to matter.
-fn split_plan(planar: bool, context: usize) -> (usize, Option<usize>) {
-    if planar { (context.div_ceil(32).clamp(1, SPLITS), None) } else { (context.div_ceil(KSPLIT).max(1), Some(KSPLIT)) }
+/// Keys per split of a one-row attention, from the size of the cache alone.
+fn split_len(planar: bool, context: usize) -> usize {
+    if planar { context.div_ceil(64).next_multiple_of(32) } else { KSPLIT }
 }
 
-/// Keys per split for a row that sees `total` keys: the smallest doubling of 32 with which
-/// `max_split` of them hold all. The kernels' `q35_keys_per_split` is the same rule.
-pub(crate) fn keys_per_split(total: usize, max_split: usize) -> usize {
-    let mut c = 32;
-    while c * max_split < total { c *= 2; }
-    c
-}
-
-/// Rows from `at` on, of `m` at cache row `base`, whose keys are split alike. How a row's keys are
-/// split shows in its last bits, so it has to depend on that row alone, not on its company.
-fn alike(base: usize, at: usize, m: usize, max_split: usize) -> usize {
-    let c = keys_per_split(base + at + 1, max_split);
-    (m - at).min((c * max_split).saturating_sub(base + at)).max(1)
+/// How attention cuts its `total` keys into runs of `ksplit`: `(splits, keys per split)`. `recorded` is the split
+/// count of a launch that a graph replays at every position. Its sizes are fixed when it is
+/// recorded, before any position is known, so they must not come from `total`; the kernel
+/// stops at the key count it reads from the device.
+fn key_splits(m: usize, total: usize, lone: bool, recorded: Option<usize>, max_split: usize, ksplit: usize) -> (usize, usize) {
+    let nsplit = match recorded {
+        Some(n) => n,
+        None if lone && m <= SPLIT_MAX_M => total.div_ceil(ksplit).clamp(1, max_split),
+        None => 1,
+    };
+    (nsplit, if nsplit > 1 || recorded.is_some() { ksplit } else { total.max(1) })
 }
 
 /// The part of each `(first row, rows)` run of `d`-wide rows that lies in `chunk`, at
@@ -734,8 +727,11 @@ impl CudaSsm {
         let fast = Self::fast(opts.gemm);
         let gemm = if opts.gemm == GemmMode::Auto { GemmMode::Split } else { opts.gemm };
         let opts = CudaSsmOpts { gemm, context: opts.context.max(16), chunk: opts.chunk.clamp(16, 4096), slots: opts.slots.max(1), ..opts };
+        // Planar models are decoded fast enough for the attention's longest key range to matter: a
+        // split walks its keys in order, so theirs are shorter, at most 64 of them a context.
         let planar = layers.iter().any(|l| matches!(&l.mixer, Mixer::Ssm { wout: w, .. } | Mixer::Attn { wo: w, .. } if matches!(w.w, Repr::Pq(_))));
-        let (max_split, ksplit) = split_plan(planar, opts.context);
+        let ksplit = split_len(planar, opts.context);
+        let max_split = opts.context.div_ceil(ksplit).max(1);
         let kv_elem = if opts.gemm == GemmMode::Exact { 4 } else { 2 };
         let st = Self::alloc_state(&gpu, &layers, &opts, d, n_head, n_kv, hd, conv_ch, conv_k, h_v, s_st, h_k, d_inner, ffn, vocab, max_split, kv_elem)?;
         gpu.sync()?;
@@ -1628,23 +1624,6 @@ impl CudaSsm {
         Ok(true)
     }
 
-    /// The launches that attention over `m` rows at cache row `base` takes: their rows, the splits of
-    /// their keys and the keys of a split. A recorded launch is replayed at every position, so nothing
-    /// in it comes from `base`: 0 keys leave the split to the card.
-    fn split_runs(&self, base: usize, m: usize, recorded: bool) -> Vec<(std::ops::Range<usize>, usize, usize)> {
-        if recorded { return vec![(0..m, self.max_split, self.ksplit.unwrap_or(0))]; }
-        let (mut runs, mut at) = (Vec::with_capacity(2), 0);
-        while at < m {
-            let (n, keys) = match self.ksplit {
-                Some(k) => (m, k),
-                None => (alike(base, at, m, self.max_split), keys_per_split(base + at + 1, self.max_split)),
-            };
-            runs.push((at..at + n, (base + at + n).div_ceil(keys), keys));
-            at += n;
-        }
-        runs
-    }
-
     /// Whether `attn_step` takes `m` rows of `segs`.
     fn attn_steps(&self, m: usize, segs: &[Seg]) -> bool {
         self.steps(m, segs) && self.hd == 256 && self.kv_elem() == 2 && self.n_rot == 64 && self.n_head / self.n_kv <= 6
@@ -1665,17 +1644,14 @@ impl CudaSsm {
         if !self.attn_steps(m, segs) { return Ok(false); }
         let sg = &segs[0];
         // the splits are those of `attention`: a row's bits depend on where they are cut
+        let (nsplit, chunk) = key_splits(m, sg.base + m, true, fixed_split.then_some(self.max_split), self.max_split, self.ksplit);
         let group = self.n_head / self.n_kv;
         let kv_at = (sg.slot * self.slot_bytes().2) as u64;
-        for (rows, nsplit, chunk) in self.split_runs(sg.base, m, fixed_split) {
-            let (at, m) = (rows.start as u64, rows.len());
-            let blocks_at = at * (self.n_head * self.hd / 32) as u64;
-            self.k("q35_attn_step_h", &[at_rows((&st.comb, 0), at, 2 * (self.n_head + self.n_kv) * self.hd), (q_norm, 0), (k_norm, 0), (&st.rot, at * 32 * 8), (kc, kv_at), (vc, kv_at), (&st.po, 0), (&st.pml, 0), sg.ctl, (&st.cnt, 0),
-                                        (&st.act.hi, blocks_at * 32), (&st.act.lo, blocks_at * 32), (&st.act.meta, blocks_at * 8)],
-                   &[self.n_head as u32, self.n_kv as u32, m as u32, chunk as u32, at as u32,
-                     self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
-                   [blocks(m, 4), self.n_kv as u32, nsplit as u32], [(32 * group * m.min(4)) as u32, 1, 1])?;
-        }
+        self.k("q35_attn_step_h", &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, kv_at), (vc, kv_at), (&st.po, 0), (&st.pml, 0), sg.ctl, (&st.cnt, 0),
+                                    (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
+               &[self.n_head as u32, self.n_kv as u32, m as u32, chunk as u32,
+                 self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
+               [blocks(m, 4), self.n_kv as u32, nsplit as u32], [(32 * group * m.min(4)) as u32, 1, 1])?;
         self.mm_act(st, g, wo, &st.x, m, true)?;
         Ok(true)
     }
@@ -1685,40 +1661,28 @@ impl CudaSsm {
     /// partial buffers are sized for one.
     fn attention(&self, st: &State, kc: &CuBuf, vc: &CuBuf, g: &Seg, fixed_split: bool) -> Result<()> {
         let group = (self.n_head / self.n_kv) as u32;
+        let rpt = kernels::qwen35::attn_rows_per_block(group) as usize;
         let kvdim = (self.n_kv * self.hd) as u32;
         let qdim = self.n_head * self.hd;
         let scale = 1.0f32 / (self.hd as f32).sqrt();
         let m = g.rows.len();
         let total = g.base + m;
         let lone = g.rows.start == 0 && g.slot == 0;
-        let (r0, kv_at) = (g.rows.start, (g.slot * self.slot_bytes().2) as u64);
-        // rows `at..at + n` of the segment, their keys in `nsplit` runs of `keys` (0: the card works it out)
-        let launch = |at: usize, n: usize, nsplit: usize, keys: usize| -> Result<()> {
-            let few = if self.kv_elem() == 2 && n <= SPLIT_MAX_M { kernels::qwen35::few_rows_launch(self.hd, group, n, self.n_kv as u32, nsplit as u32) } else { None };
-            let (name, grid, block) = few.unwrap_or_else(|| {
-                let per = kernels::qwen35::attn_rows_per_block(group) as usize;
-                (if self.kv_elem() == 2 { "q35_attn_256_h" } else { "q35_attn_256" }, [blocks(n, per), self.n_kv as u32, nsplit as u32], [128, 1, 1])
-            });
-            let row = ((r0 + at) * qdim) as u64 * 4;
-            self.k(name, &[(&st.q, row), (kc, kv_at), (vc, kv_at), (&st.att, row), (&st.po, 0), (&st.pml, 0), g.ctl],
-                   &[kvdim, n as u32, group, self.n_head as u32, keys as u32, 1 + at as u32, scale.to_bits()],
-                   grid, block)?;
-            if nsplit > 1 {
-                self.k("q35_attn_merge", &[(&st.po, 0), (&st.pml, 0), (&st.att, row)],
-                       &[self.hd as u32, self.n_head as u32, n as u32, nsplit as u32], [(n * self.n_head) as u32, 1, 1], [128, 1, 1])?;
-            }
-            Ok(())
-        };
-        if fixed_split || (lone && m <= SPLIT_MAX_M) {
-            for (rows, nsplit, keys) in self.split_runs(g.base, m, fixed_split) { launch(rows.start, rows.len(), nsplit, keys)?; }
-            return Ok(());
-        }
-        if m >= ATTN_MMA_ROWS && self.kv_elem() == 2 && self.hd == 256 {
-            let row = (r0 * qdim) as u64 * 4;
-            return self.k("q35_attn_mma_256", &[(&st.q, row), (kc, kv_at), (vc, kv_at), (&st.att, row), g.ctl],
+        let (nsplit, chunk) = key_splits(m, total, lone, fixed_split.then_some(self.max_split), self.max_split, self.ksplit);
+        let (r0, kv_at) = (g.rows.start as u64, (g.slot * self.slot_bytes().2) as u64);
+        if nsplit == 1 && !fixed_split && m >= ATTN_MMA_ROWS && self.kv_elem() == 2 && self.hd == 256 {
+            return self.k("q35_attn_mma_256", &[(&st.q, r0 * qdim as u64 * 4), (kc, kv_at), (vc, kv_at), (&st.att, r0 * qdim as u64 * 4), g.ctl],
                           &[kvdim, m as u32, group, self.n_head as u32, scale.to_bits()], [blocks(m, 32), self.n_head as u32, 1], [64, 1, 1]);
         }
-        launch(0, m, 1, total)
+        self.k(if self.kv_elem() == 2 { "q35_attn_256_h" } else { "q35_attn_256" },
+               &[(&st.q, r0 * qdim as u64 * 4), (kc, kv_at), (vc, kv_at), (&st.att, r0 * qdim as u64 * 4), (&st.po, 0), (&st.pml, 0), g.ctl],
+               &[kvdim, m as u32, group, self.n_head as u32, chunk as u32, 1, scale.to_bits()],
+               [blocks(m, rpt), self.n_kv as u32, nsplit as u32], [128, 1, 1])?;
+        if nsplit > 1 {
+            self.k("q35_attn_merge", &[(&st.po, 0), (&st.pml, 0), (&st.att, 0)],
+                   &[self.hd as u32, self.n_head as u32, m as u32, nsplit as u32], [(m * self.n_head) as u32, 1, 1], [128, 1, 1])?;
+        }
+        Ok(())
     }
 
     /// Greedy id of the last forward's logits (on device).
@@ -2202,32 +2166,23 @@ impl CudaVit {
 mod tests {
     use super::*;
 
-    /// Every key of every context size is in a split, for a recorded step (sizes from the cache
-    /// alone, or from the card's own rule) and for rows verified together, whose keys are split as
-    /// they are for each row alone.
+    /// The recorded decode step reaches every key of every context size, the ones that fit in a
+    /// single split included.
     #[test]
-    fn splits_reach_every_key_and_a_row_is_split_alike_in_any_company() {
-        for context in (16usize..=1100).chain([4096, 8192, 33000]) {
-            let (n, k) = split_plan(false, context);
-            assert!(n * k.unwrap() >= context);
-            let (n, k) = split_plan(true, context);
-            assert!(k.is_none() && n <= SPLITS);
-            for total in (1..=context.min(300)).chain([context / 2 + 1, context]) {
-                let c = keys_per_split(total, n);
-                assert!(n * c >= total && total.div_ceil(c) <= n && (c == 32 || n * c / 2 < total), "{context}: {total} keys in {n} x {c}");
-            }
-        }
-        let n = SPLITS;
-        for base in [0, 2030, 2047, 2048, 4090, 4095, 8180, 16383] {
-            for m in 1..=16 {
-                let (mut at, mut runs) = (0, 0);
-                while at < m {
-                    let k = alike(base, at, m, n);
-                    for r in at..at + k { assert_eq!(keys_per_split(base + r + 1, n), keys_per_split(base + at + 1, n), "base {base}, row {r} of {m}"); }
-                    at += k;
-                    runs += 1;
+    fn key_splits_reach_every_key() {
+        for context in (16usize..=1100).chain([4096, 8192]) {
+            for planar in [false, true] {
+            let ksplit = split_len(planar, context);
+            let max_split = context.div_ceil(ksplit).max(1);
+            // recorded at position 0, replayed up to the last one
+            let (n, chunk) = key_splits(1, 1, true, Some(max_split), max_split, ksplit);
+            assert!(n * chunk >= context, "context {context}: a recorded step reads {n} x {chunk} keys");
+            for (m, total) in [(1, 1), (1, context), (16, context), (17, context)] {
+                for lone in [true, false] {
+                    let (n, chunk) = key_splits(m, total, lone, None, max_split, ksplit);
+                    assert!(n <= max_split && n * chunk >= total, "context {context}, {m} rows, {total} keys: {n} x {chunk}");
                 }
-                assert!(at == m && runs <= 2);
+            }
             }
         }
     }

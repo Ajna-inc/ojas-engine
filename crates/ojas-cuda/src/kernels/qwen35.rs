@@ -21,7 +21,6 @@
 //! | q35_qk_prep_h   | the same, kc / vc f16                                 |                                                                     |                                   |
 //! | q35_attn_256    | q, kc, vc, out, po, pml, ctl(u32)                     | kvdim, M, group, n_head, chunk, causal, scale(f32)                  | grid [ceil(M/(32/group)), n_kv, nsplit], block 128 |
 //! | q35_attn_256_h  | the same, kc / vc f16                                 |                                                                     |                                   |
-//! | q35_attn_256_w6, _w8, q35_attn_128_w8 | the same, kc / vc f16           | (same)                                                              | [`few_rows_launch`]               |
 //! | q35_attn_mma_256 | q, kc(half), vc(half), out, ctl(u32)                 | kvdim, M, group, n_head, scale(f32)                                 | grid [ceil(M/32), n_head], block 64 |
 //! | q35_attn_64     | (same)                                                | (same)                                                              | (same) |
 //! | q35_attn_merge  | po, pml, out                                          | hd, n_head, M, nsplit                                               | grid M*n_head, block 128 |
@@ -48,10 +47,6 @@
 //! bidirectional queries attend `[0, total)`. Reading them from the device is what lets a
 //! decode step be recorded once as a CUDA graph and replayed at every position (with the
 //! split count fixed at its maximum; splits past `total` exit writing an empty partial).
-//! With `chunk = 0` the block works out the keys per split from `total` and `gridDim.z`, so a
-//! recorded step's splits follow the keys in use and not the cache's size. `causal` is 0
-//! (bidirectional) or 1 + the rows of the forward that lie before this launch's first.
-//! `q35_attn_<hd>_w<pairs>` is the form for up to sixteen rows over an f16 cache.
 pub const BODY: &str = r#"
 // Embed M tokens from a Q4_K table read in place: x[m, i] = row ids[m] of emb, 144-byte
 // super-blocks of 256 (half d, half dmin, 12 packed 6-bit scale/min pairs, 128 nibble bytes;
@@ -278,25 +273,16 @@ __device__ __forceinline__ float q35_treduce32(float (&v)[32], unsigned lane) {
 #define QA_BK 32
 #define QA_NEG -1e30f
 
-// Keys per split when a launch leaves it to the card: the smallest doubling of a tile with which
-// `splits` of them hold `total` keys. The host's `keys_per_split` is the same rule.
-__device__ __forceinline__ unsigned q35_keys_per_split(unsigned total, unsigned splits) {
-    unsigned c = QA_BK;
-    while ((unsigned long long)c * splits < total) c <<= 1;
-    return c;
-}
-
 template <int HD, class KVT>
 __device__ __forceinline__ void q35_attn_core(const float* q, const KVT* kc, const KVT* vc,
     float* out, float* po, float* pml, const unsigned* ctl, unsigned kvdim, unsigned M,
     unsigned group, unsigned n_head, unsigned chunk, unsigned causal, float scale) {
-    const unsigned total = ctl[1], base = ctl[0] + (causal ? causal - 1u : 0u);
+    const unsigned base = ctl[0], total = ctl[1];
     constexpr int DPL = HD / 32;
     constexpr int SROW = HD + 4;
     __shared__ __align__(16) float sm[QA_BK * SROW];
     const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const unsigned kvh = blockIdx.y, z = blockIdx.z, nsplit = gridDim.z;
-    if (chunk == 0u) chunk = q35_keys_per_split(total, nsplit);
     const unsigned rpt = (QA_NW * QA_PPW) / group;          // query rows per block (pairs past rpt*group idle)
     const unsigned q0 = blockIdx.x * rpt;
     const unsigned qdim = n_head * HD;
@@ -440,139 +426,6 @@ extern "C" __global__ void __launch_bounds__(128) q35_attn_128_h(const float* q,
     q35_attn_core<128, __half>(q, kc, vc, out, po, pml, ctl, kvdim, M, group, n_head, chunk,
                                causal, scale);
 }
-
-// Eight f16 values as f32.
-__device__ __forceinline__ void q35_half8(const __half* p, float (&o)[8]) {
-    const uint4 u = *reinterpret_cast<const uint4*>(p);
-    const unsigned w[4] = {u.x, u.y, u.z, u.w};
-    #pragma unroll
-    for (int i = 0; i < 4; i++) {
-        const __half2 h = *reinterpret_cast<const __half2*>(&w[i]);
-        o[2 * i] = __low2float(h);
-        o[2 * i + 1] = __high2float(h);
-    }
-}
-
-// Attention of a few rows over a long f16 cache. Every warp works alone: it holds up to NP
-// (row, head) pairs of one key head and walks one split of the keys, reading each key and value
-// straight from the cache once for all its pairs; a lane has HD/32 neighbouring dimensions. The
-// warps of a block take the rows, so they share what they read. A row's bits depend on its split
-// alone, never on the rows beside it. Same buffers and constants as q35_attn_<hd>.
-template <int HD, int NP>
-__device__ __forceinline__ void q35_attn_warp(const float* q, const __half* kc, const __half* vc,
-    float* out, float* po, float* pml, const unsigned* ctl, unsigned kvdim, unsigned M,
-    unsigned group, unsigned n_head, unsigned chunk, unsigned causal, float scale) {
-    const unsigned total = ctl[1], base = ctl[0] + (causal ? causal - 1u : 0u);
-    constexpr int DPL = HD / 32;
-    const unsigned lane = threadIdx.x & 31u, kvh = blockIdx.y, z = blockIdx.z, nsplit = gridDim.z;
-    if (chunk == 0u) chunk = q35_keys_per_split(total, nsplit);
-    const unsigned rpw = NP / group;                        // rows a warp holds
-    const unsigned q0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * rpw;
-    const unsigned qdim = n_head * HD, at = kvh * HD + lane * DPL;
-
-    float qr[NP][DPL], acc[NP][DPL];
-    #pragma unroll
-    for (int j = 0; j < NP; j++) {
-        unsigned r = q0 + j / group, h = kvh * group + j % group;
-        bool ok = r < M && j / group < rpw;
-        const float* qp = q + (unsigned long long)(ok ? r : 0u) * qdim + (ok ? h : 0u) * HD + lane * DPL;
-        #pragma unroll
-        for (int i = 0; i < DPL; i++) { qr[j][i] = ok ? qp[i] : 0.0f; acc[j][i] = 0.0f; }
-    }
-    // softmax state of pair (lane / 4), the same in its four lanes
-    const unsigned rl = q0 + min((lane >> 2) / group, rpw - 1u);
-    const unsigned lim = causal ? base + rl + 1u : total;
-    float mrun = QA_NEG, lrun = 0.0f;
-    const unsigned kend = causal ? min(total, base + M) : total;
-    const unsigned klo = z * chunk, khi = min(klo + chunk, kend);
-
-    for (unsigned t0 = klo; t0 < khi; t0 += 32u) {
-        // in step, so that one warp's reads serve them all
-        if (blockDim.x > 32u) __syncthreads();
-        float sc[8];
-        #pragma unroll
-        for (int g = 0; g < 8; g++) {
-            float v[32];
-            #pragma unroll
-            for (int a = 0; a < 32; a++) v[a] = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 4; k++) {
-                unsigned t = min(t0 + 4 * g + k, khi - 1u);  // past the end: read again, masked below
-                float kv[8];
-                q35_half8(kc + (unsigned long long)t * kvdim + (at & ~7u), kv);
-                #pragma unroll
-                for (int i = 0; i < DPL; i++) {
-                    float x = DPL == 8 ? kv[i] : kv[(at & 7u) + i];
-                    #pragma unroll
-                    for (int j = 0; j < NP; j++) v[j * 4 + k] = fmaf(qr[j][i], x, v[j * 4 + k]);
-                }
-            }
-            float s = q35_treduce32(v, lane) * scale;
-            unsigned t = t0 + 4u * g + (lane & 3u);
-            sc[g] = (t < khi && t < lim) ? s : QA_NEG;
-        }
-        float tmax = sc[0];
-        #pragma unroll
-        for (int g = 1; g < 8; g++) tmax = fmaxf(tmax, sc[g]);
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
-        tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
-        float mnew = fmaxf(mrun, tmax);
-        float corr = expf(mrun - mnew);
-        float pr[8], psum = 0.0f;
-        #pragma unroll
-        for (int g = 0; g < 8; g++) { pr[g] = (sc[g] <= QA_NEG) ? 0.0f : expf(sc[g] - mnew); psum += pr[g]; }
-        psum += __shfl_xor_sync(0xffffffffu, psum, 1);
-        psum += __shfl_xor_sync(0xffffffffu, psum, 2);
-        lrun = lrun * corr + psum;
-        mrun = mnew;
-        #pragma unroll
-        for (int j = 0; j < NP; j++) {
-            float cj = __shfl_sync(0xffffffffu, corr, 4 * j);
-            #pragma unroll
-            for (int i = 0; i < DPL; i++) acc[j][i] *= cj;
-        }
-        #pragma unroll
-        for (int kk = 0; kk < 32; kk++) {
-            float vv[8];
-            q35_half8(vc + (unsigned long long)min(t0 + kk, khi - 1u) * kvdim + (at & ~7u), vv);
-            #pragma unroll
-            for (int j = 0; j < NP; j++) {
-                float pj = __shfl_sync(0xffffffffu, pr[kk >> 2], 4 * j + (kk & 3));
-                #pragma unroll
-                for (int i = 0; i < DPL; i++) acc[j][i] = fmaf(pj, DPL == 8 ? vv[i] : vv[(at & 7u) + i], acc[j][i]);
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int j = 0; j < NP; j++) {
-        float lj = __shfl_sync(0xffffffffu, lrun, 4 * j);
-        float mj = __shfl_sync(0xffffffffu, mrun, 4 * j);
-        unsigned r = q0 + j / group, h = kvh * group + j % group;
-        if (r >= M || j / group >= rpw) continue;
-        if (nsplit == 1u) {
-            float* op = out + (unsigned long long)r * qdim + h * HD + lane * DPL;
-            #pragma unroll
-            for (int i = 0; i < DPL; i++) op[i] = lj > 0.0f ? acc[j][i] / lj : 0.0f;
-        } else {
-            unsigned long long pi = ((unsigned long long)z * M + r) * n_head + h;
-            float* op = po + pi * HD + lane * DPL;
-            #pragma unroll
-            for (int i = 0; i < DPL; i++) op[i] = acc[j][i];
-            if (lane == 0u) { pml[2 * pi] = mj; pml[2 * pi + 1] = lj; }
-        }
-    }
-}
-
-#define QA_WARP(HD, NP) \
-extern "C" __global__ void __launch_bounds__(256) q35_attn_##HD##_w##NP(const float* q, const __half* kc, \
-    const __half* vc, float* out, float* po, float* pml, const unsigned* ctl, unsigned kvdim, \
-    unsigned M, unsigned group, unsigned n_head, unsigned chunk, unsigned causal, float scale) { \
-    q35_attn_warp<HD, NP>(q, kc, vc, out, po, pml, ctl, kvdim, M, group, n_head, chunk, causal, scale); \
-}
-QA_WARP(256, 6)
-QA_WARP(256, 8)
-QA_WARP(128, 8)
 
 // Causal attention of a chunk's rows on the f16 tensor cores: a block takes one head and 32 query
 // rows, a warp sixteen of them, keys 32 at a time. Queries and probabilities are rounded to f16
@@ -929,9 +782,6 @@ pub const NAMES: &[&str] = &[
     "q35_qk_prep_h",
     "q35_attn_256",
     "q35_attn_256_h",
-    "q35_attn_256_w6",
-    "q35_attn_256_w8",
-    "q35_attn_128_w8",
     "q35_attn_128_h",
     "q35_attn_mma_256",
     "q35_attn_64",
@@ -945,19 +795,4 @@ pub const NAMES: &[&str] = &[
 /// Query rows per `q35_attn_<hd>` block for a GQA group size (32 pairs per block).
 pub fn attn_rows_per_block(group: u32) -> u32 {
     32 / group
-}
-
-/// The kernel for `m` rows (few) over an f16 cache with its grid and block, or `None` for a head
-/// shape it is not built for: a warp takes one row, or as many as fit eight heads, and a block at
-/// most eight warps.
-pub fn few_rows_launch(hd: usize, group: u32, m: usize, n_kv: u32, nsplit: u32) -> Option<(&'static str, [u32; 3], [u32; 3])> {
-    let (name, rows) = match (hd, group) {
-        (256, 6) => ("q35_attn_256_w6", 1),
-        (256, 1..=8) => ("q35_attn_256_w8", 8 / group),
-        (128, 1..=8) => ("q35_attn_128_w8", 8 / group),
-        _ => return None,
-    };
-    let warps = (m as u32).div_ceil(rows);
-    let block = warps.min(8);
-    Some((name, [warps.div_ceil(block), n_kv, nsplit], [32 * block, 1, 1]))
 }

@@ -548,8 +548,8 @@ pub fn dot_i8(a: &[i8], b: &[i8], dotprod: bool) -> i32 {
         // needs an unsigned operand, and paying for that with `w ^ 0x80` plus a second dot
         // against ones to recover `128·Σx` costs more than it saves ONCE A CORE IS
         // MEMORY-BOUND — measured on the EPYC, 6.35 tok/s widening against 5.82 VNNI on one
-        // core. It would win on weights stored unsigned (which is what a reference engine's repack
-        // does, and why it can use `vpdpbusd` with no correction at all).
+        // core. It would win on weights stored unsigned (a repack
+        // to unsigned can use `vpdpbusd` with no correction at all).
         if x86_avx512() { return unsafe { dot_i8_avx512(a, b) }; }
         if x86_vnni() { return unsafe { dot_i8_vnni(a, b) }; }
         if std::arch::is_x86_feature_detected!("avx2") { return unsafe { dot_i8_avx2(a, b) }; }
@@ -561,9 +561,9 @@ pub fn dot_i8(a: &[i8], b: &[i8], dotprod: bool) -> i32 {
     s
 }
 
-/// i8·i8 through VNNI, which is what a reference engine's x86 path uses and what this machine has.
+/// i8·i8 through VNNI, the x86 instruction for byte dot products, which this machine has.
 ///
-/// `vpdpbusd` wants its first operand UNSIGNED, which is why a reference engine keeps its quantised
+/// `vpdpbusd` wants its first operand UNSIGNED, which is why some engines keep quantised
 /// weights unsigned and why a signed `W::Q8` cannot use it directly. It does not need a new
 /// storage format though: `w ^ 0x80` reinterpreted as u8 IS `w + 128`, one instruction, and
 ///

@@ -134,8 +134,8 @@ fn main() -> anyhow::Result<()> {
             m.profile_report("plain decoding and the checks before");
             let (v0, m0, l0) = (m.verify_stats(), m.mtp_stats(), m.dflash_looked());
             let t1 = std::time::Instant::now();
-            // the rate's clock starts when the prompt's state is in place, as llama-server's
-            // starts after the prompt; the rate with that restore is printed next to it
+            // the rate's clock starts when the prompt's state is in place, as a server's
+            // decode rate starts after the prompt; the rate with that restore is printed next to it
             let mut t_in = t1;
             let got = core.generate_with(&ids, n, None, &mut |_, _| t_in = std::time::Instant::now(), &mut |_| true);
             let spent = t_in.elapsed().as_secs_f64();

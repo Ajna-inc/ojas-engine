@@ -142,7 +142,7 @@ pub trait Model {
     /// because llama.cpp's HunyuanVL XD-RoPE carries the image index in the fourth
     /// stream (`tools/mtmd/mtmd.cpp`, `pos.z = image_idx`). Following llama.cpp:
     ///
-    /// * text row at sequence position `p` — `(p, p, p, 0)` (`src/llama-graph.cpp`,
+    /// * text row at sequence position `p` — `(p, p, p, 0)` (as in
     ///   `llm_graph_input_pos::set_input`). Every section reads the same number, so a
     ///   sectioned kernel reproduces plain rope bit-for-bit and text-only models are
     ///   unaffected.

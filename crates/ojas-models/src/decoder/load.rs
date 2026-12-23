@@ -2394,7 +2394,7 @@ impl<'a> DecoderGpu<'a> {
     /// deepseek2 YaRN attention mscale: kq_scale = mscale²/sqrt(head_dim).
     ///
     /// The GGUF stores yarn_log_multiplier = 0.1·mscale_all_dim, so mscale =
-    /// yarn_log_multiplier/0.1 (0.707 for V2-Lite, matching llama's "mscale == 0.7" log).
+    /// yarn_log_multiplier/0.1 (0.707 for V2-Lite, matching a reference engine's "mscale == 0.7" log).
     /// `OJAS_KQMSCALE` overrides.
     pub(crate) fn ds_mscale(g: &Gguf) -> f32 {
         if let Ok(v)=ojas_core::config::var("OJAS_KQMSCALE"){ if let Ok(f)=v.parse::<f32>(){ return f; } }

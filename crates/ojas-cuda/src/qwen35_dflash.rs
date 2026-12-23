@@ -275,13 +275,11 @@ impl CudaSsm {
             self.dflash_heads(st, df, &ly.q_norm, word(at::POS), (&st.q, &df.kc[l]), m, ly.qkv.n, 0, c.heads, 1)?;
             self.dflash_heads(st, df, &ly.k_norm, word(at::POS), (&st.q, &df.kc[l]), m, ly.qkv.n, q, c.kv_heads, 3)?;
             self.dflash_heads(st, df, &ly.k_norm, word(at::POS), (&st.q, &df.vc[l]), m, ly.qkv.n, q + w, c.kv_heads, 2)?;
-            let keys = keys_per_split(total, self.max_split);
-            let (nsplit, off) = (total.div_ceil(keys), (low * w * 2) as u64);
-            let group = (c.heads / c.kv_heads) as u32;
-            let (name, grid, block) = kernels::qwen35::few_rows_launch(c.head_dim, group, m, c.kv_heads as u32, nsplit as u32).context("no attention kernel for the draft model's heads")?;
-            self.k(name, &[(&st.q, 0), (&df.kc[l], off), (&df.vc[l], off), (&st.att, 0), (&st.po, 0), (&st.pml, 0), word(at::ATTN)],
-                   &[w as u32, mu, group, c.heads as u32, keys as u32, 0, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
-                   grid, block)?;
+            let (nsplit, off) = (total.div_ceil(KSPLIT).clamp(1, self.max_split), (low * w * 2) as u64);
+            let keys = if nsplit > 1 { KSPLIT } else { total };
+            self.k("q35_attn_128_h", &[(&st.q, 0), (&df.kc[l], off), (&df.vc[l], off), (&st.att, 0), (&st.po, 0), (&st.pml, 0), word(at::ATTN)],
+                   &[w as u32, mu, (c.heads / c.kv_heads) as u32, c.heads as u32, keys as u32, 0, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
+                   [blocks(m, 8), c.kv_heads as u32, nsplit as u32], [128, 1, 1])?;
             if nsplit > 1 {
                 self.k("q35_attn_merge", &[(&st.po, 0), (&st.pml, 0), (&st.att, 0)], &[c.head_dim as u32, c.heads as u32, mu, nsplit as u32], [(m * c.heads) as u32, 1, 1], [128, 1, 1])?;
             }

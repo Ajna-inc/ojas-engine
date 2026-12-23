@@ -216,8 +216,8 @@ pub struct EngineConfig {
     /// experts, which that model does poorly because its output is not yet correct.
     /// Re-measure on a model that generates coherently before changing the default.
     pub moe_dbuf: bool,
-    /// Expert-memory strategy: Some(true) = keep every expert resident (llama-style,
-    /// fastest), Some(false) = stream through a bounded cache (low memory), None =
+    /// Expert-memory strategy: Some(true) = keep every expert resident (fastest),
+    /// Some(false) = stream through a bounded cache (low memory), None =
     /// default (resident for models that fit, else streaming). `--resident` /
     /// `--stream` / OJAS_FLASH_RESIDENT set it.
     pub flash_resident: Option<bool>,

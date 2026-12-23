@@ -28,7 +28,7 @@ run() { # name, ojas-env, ctx, n_predict
   python3 scripts/release/engine_bench.py \
     --model "$MODEL" --label "$name" \
     --ctx "$ctx" --n-predict "$npred" --reps "$REPS" --cycles "$CYCLES" \
-    --llama-extra "--load-mode none --lazy-mode on -fa off" \
+    --reference-extra "--load-mode none --lazy-mode on -fa off" \
     --ojas-env "$BASE,$env_extra" \
     --output "$OUT/$name.json" > "$OUT/$name.log" 2>&1 || echo "   FAILED (see $OUT/$name.log)"
   tail -14 "$OUT/$name.log" | sed 's/^/   /'

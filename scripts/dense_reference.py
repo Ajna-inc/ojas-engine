@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Write the reference file read by crates/ojas-cuda/examples/dense_gate.rs.
 
-Needs a running a reference engine server on the same GGUF (greedy, no chat template), e.g.
-  cd ~/Desktop/llama-b13043 && ./sys/ld-linux-x86-64.so.2 --library-path $PWD:$PWD/sys:/usr/lib/x86_64-linux-gnu \
-      ./llama-server -m model.gguf -ngl 0 -c 1024 --port 18099 --host 127.0.0.1
+Needs a reference engine's server running on the same GGUF (greedy, no chat template), with
+/tokenize and /completion taking and returning token ids. With $HOME_DIR its release folder and
+$SERVER the name of its server binary, e.g.
+  cd $HOME_DIR && ./sys/ld-linux-x86-64.so.2 --library-path $PWD:$PWD/sys:/usr/lib/x86_64-linux-gnu \
+      ./$SERVER -m model.gguf -ngl 0 -c 1024 --port 18099 --host 127.0.0.1
 then
   scripts/dense_reference.py http://127.0.0.1:18099 "prompt text" 64 ref.txt
 

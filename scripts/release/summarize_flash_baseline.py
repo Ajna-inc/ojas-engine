@@ -38,21 +38,23 @@ def main():
         cycles = r.get("cycles") or []
         per_prompt = []
         for pi, case in enumerate(r["engines"][0]["cases"]):
-            ratios, ojas, llama = [], [], []
+            ratios, ojas, reference = [], [], []
             for c in cycles:
-                lt = c["llama.cpp"]["cases"][pi]["median_decode_tps"]
+                # the entry that is not ojas: older result files name it differently
+                other = next(v for k, v in c.items() if k not in ("cycle", "ojas"))
+                lt = other["cases"][pi]["median_decode_tps"]
                 ot = c["ojas"]["cases"][pi]["median_decode_tps"]
                 if lt > 0:
                     ratios.append(ot / lt)
                 ojas.append(ot)
-                llama.append(lt)
+                reference.append(lt)
             spread = (max(ratios) - min(ratios)) / statistics.median(ratios) if len(ratios) > 1 and statistics.median(ratios) else 0.0
             per_prompt.append({
                 "prompt": case["prompt"],
                 "valid": agree[pi]["valid"],
                 "ratio": statistics.median(ratios) if ratios else 0.0,
                 "ojas": statistics.median(ojas) if ojas else 0.0,
-                "llama": statistics.median(llama) if llama else 0.0,
+                "reference": statistics.median(reference) if reference else 0.0,
                 "spread": spread,
                 "provisional": spread > a.tolerance,
                 "why_invalid": None if agree[pi]["valid"] else (
@@ -61,8 +63,8 @@ def main():
             })
         rows.append((name, r, per_prompt))
 
-    print(f"{'config':<32} {'prompt':<26} {'llama':>7} {'ojas':>7} {'ratio':>7} {'status':>13}")
-    print("-" * 96)
+    print(f"{'config':<32} {'prompt':<26} {'reference':>9} {'ojas':>7} {'ratio':>7} {'status':>13}")
+    print("-" * 98)
     for name, _, per_prompt in rows:
         for x in per_prompt:
             if not x["valid"]:
@@ -71,7 +73,7 @@ def main():
                 status = f"PROVISIONAL"
             else:
                 status = "ok"
-            print(f"{name:<32} {x['prompt'][:26]:<26} {x['llama']:>7.2f} {x['ojas']:>7.2f} "
+            print(f"{name:<32} {x['prompt'][:26]:<26} {x['reference']:>9.2f} {x['ojas']:>7.2f} "
                   f"{x['ratio']:>6.2f}x {status:>13}")
 
     print("\n=== performance summary (INVALID prompts excluded) ===")

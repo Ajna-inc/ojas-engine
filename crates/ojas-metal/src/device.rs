@@ -406,7 +406,7 @@ unsafe impl Send for ResidencySet {}
 unsafe impl Sync for ResidencySet {}
 impl ResidencySet {
     /// Re-request residency. `requestResidency` is a one-shot hint the OS lets
-    /// lapse; called each forward to keep the set warm (llama renews on a timer).
+    /// lapse; called each forward to keep the set warm (renewing on a timer is the alternative).
     pub fn renew(&self) {
         unsafe { let _: () = msg_send![self.set, requestResidency]; }
     }
