@@ -108,6 +108,7 @@ impl LtxGpu<'_> {
                         context,
                         fps: fps as f32,
                         first_frame: free,
+                        layout: Default::default(),
                     };
                     let (mut velocity, audio) = self.denoise(host, ends, c, &blocks, &x)?;
                     if let Some((image, _)) = image {

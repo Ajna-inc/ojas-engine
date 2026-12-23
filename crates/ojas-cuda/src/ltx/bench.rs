@@ -132,7 +132,7 @@ fn ends_match_the_host_and_a_block_is_timed() {
     let ends = ltx.load_ends(&mut g).unwrap();
     let block = ltx.load_block(&mut g, 0, &c).unwrap();
     let [video, audio, context] = full_size(&c);
-    let x = StepIn { video: &video, video_shape: [16, 22, 40], audio: &audio, audio_shape: [8, 126, 16], sigma: 0.9, context: &context, fps: 24.0, first_frame: 0.0 };
+    let x = StepIn { video: &video, video_shape: [16, 22, 40], audio: &audio, audio_shape: [8, 126, 16], sigma: 0.9, context: &context, fps: 24.0, first_frame: 0.0, layout: Default::default() };
     let apart = |a: &[f32], b: &[f32]| {
         let (n, d) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(n, d), (a, b)| (n + f64::from(a - b).powi(2), d + f64::from(*b).powi(2)));
         (n / d).sqrt()
@@ -263,7 +263,7 @@ fn transformer_costs() {
     let audio = noise(8 * 126 * 16, 2);
     for (stage, shape) in [(1, [16, 11, 20]), (2, [16, 22, 40])] {
         let video = noise(128 * shape.iter().product::<usize>(), 1);
-        let x = StepIn { video: &video, video_shape: shape, audio: &audio, audio_shape: [8, 126, 16], sigma: 0.9, context: &context, fps: 24.0, first_frame: 0.0 };
+        let x = StepIn { video: &video, video_shape: shape, audio: &audio, audio_shape: [8, 126, 16], sigma: 0.9, context: &context, fps: 24.0, first_frame: 0.0, layout: Default::default() };
         let mut took = Vec::new();
         let mut first: Option<Vec<u32>> = None;
         for _ in 0..steps {

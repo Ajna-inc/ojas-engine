@@ -280,7 +280,7 @@ fn dit_steps_match_reference() {
         assert!(e < limit, "{model}: {e}");
         let (mut done, mut total) = (0, 0);
         assert_eq!(unsafe { ojas_dit_progress(m.0, &mut done, &mut total) }, 0);
-        assert!(total > 0 && done + 1 == total, "{done} of {total}");
+        assert!(total > 0 && done == total, "{done} of {total}");
         assert_eq!(m.info().1.loaded, 1);
         assert!(unsafe { ojas_dit_unload(m.0) } > 0);
         assert_eq!(m.info().1.loaded, 0);

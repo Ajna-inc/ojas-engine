@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, bail, ensure, Result};
 use ojas_cuda::ltx::{LtxGpu, Transformer};
 use ojas_cuda::CudaGpu;
-use ojas_diffusion::ltx::model::StepIn;
+use ojas_diffusion::ltx::model::{Layout, StepIn};
 
 mod textenc;
 pub use probe::*;
@@ -49,6 +49,17 @@ pub struct OjasStep {
     pub sigma: f32,
     pub fps: f32,
     pub first_frame: f32,
+}
+
+/// Masks and keyframes of a step: see [`Layout`].
+#[repr(C)]
+pub struct OjasStepLayout {
+    pub shares: *const f32,
+    pub shares_len: usize,
+    pub guides: *const f32,
+    pub guide_tokens: usize,
+    pub stills_first: usize,
+    pub stills_count: usize,
 }
 
 thread_local! {
@@ -224,6 +235,17 @@ pub unsafe extern "C" fn ojas_ltx_take_context(p: *mut OjasLtx, out: *mut f32, l
 /// much as the latents.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_ltx_step(p: *mut OjasLtx, step: *const OjasStep, video_out: *mut f32, audio_out: *mut f32) -> c_int {
+    ojas_ltx_step_with(p, step, std::ptr::null(), video_out, audio_out)
+}
+
+/// [`ojas_ltx_step`] with noise levels a frame or a token, and with latent frames that stand
+/// elsewhere than after each other.
+///
+/// # Safety
+/// As [`ojas_ltx_step`]; `layout` is null or its arrays hold `shares_len` values and
+/// `guide_tokens` times six.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_ltx_step_with(p: *mut OjasLtx, step: *const OjasStep, layout: *const OjasStepLayout, video_out: *mut f32, audio_out: *mut f32) -> c_int {
     guard(-1, || {
         let s = step.as_ref().ok_or_else(|| anyhow!("no step"))?;
         ensure!(!video_out.is_null() && !audio_out.is_null(), "a null output");
@@ -234,9 +256,20 @@ pub unsafe extern "C" fn ojas_ltx_step(p: *mut OjasLtx, step: *const OjasStep, v
         let video = copy(s.video, 128 * shape.iter().product::<usize>())?;
         let audio = copy(s.audio, audio_shape.iter().product())?;
         let context = copy(s.context, s.context_len)?;
+        let (mut shares, mut guides, mut stills) = (vec![], vec![], (0, 0));
+        if let Some(l) = layout.as_ref() {
+            if l.shares_len > 0 {
+                shares = copy(l.shares, l.shares_len)?;
+            }
+            if l.guide_tokens > 0 {
+                let len = l.guide_tokens.checked_mul(6).ok_or_else(|| anyhow!("{} guide tokens", l.guide_tokens))?;
+                guides = copy(l.guides, len)?.chunks_exact(6).map(|g| [g[0], g[1], g[2], g[3], g[4], g[5]]).collect();
+            }
+            stills = (l.stills_first, l.stills_count);
+        }
         let lens = (video.len(), audio.len());
         let (v, a) = handle(p)?.call(move |ltx, t| {
-            let x = StepIn { video: &video, video_shape: shape, audio: &audio, audio_shape, sigma, context: &context, fps, first_frame };
+            let x = StepIn { video: &video, video_shape: shape, audio: &audio, audio_shape, sigma, context: &context, fps, first_frame, layout: Layout { shares: &shares, guides: &guides, stills } };
             ltx.transformer_step(t, &x)
         })?;
         ensure!((v.len(), a.len()) == lens, "the step returned other shapes");

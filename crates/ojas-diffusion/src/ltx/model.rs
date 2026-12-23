@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use ojas_formats::gguf::Gguf;
 
 use super::connector::Connector;
@@ -52,8 +52,12 @@ pub struct Positions {
     pub audio_cross: RopeTable,
 }
 
-pub fn positions(c: &LtxConfig, frames: usize, h: usize, w: usize, audio_tokens: usize, fps: f32) -> Result<Positions> {
-    let v = video_positions(frames, h, w, fps);
+pub fn positions(c: &LtxConfig, frames: usize, h: usize, w: usize, audio_tokens: usize, fps: f32, guides: &[[f32; 6]]) -> Result<Positions> {
+    let mut v = video_positions(frames, h, w, fps);
+    let clip = v.len().checked_sub(guides.len()).context("more guides than tokens")?;
+    for (place, g) in v[clip..].iter_mut().zip(guides) {
+        *place = vec![(g[0] / fps, g[1] / fps), (g[2], g[3]), (g[4], g[5])];
+    }
     let a = audio_positions(audio_tokens);
     let time_only: Vec<Pos> = v.iter().map(|p| vec![p[0]]).collect();
     let cross_max = [c.max_pos[0].max(c.audio_max_pos[0])];
@@ -99,6 +103,74 @@ pub struct StepIn<'a> {
     /// Share of `sigma` the first latent frame is denoised at: 1 is an ordinary frame,
     /// below 1 the frame holds a picture the clip starts from.
     pub first_frame: f32,
+    pub layout: Layout<'a>,
+}
+
+/// What masks and keyframes change in a step. The default is an ordinary clip.
+#[derive(Clone, Copy, Default)]
+pub struct Layout<'a> {
+    /// Shares of `sigma`, one a latent frame or one a video token, in place of `first_frame`.
+    pub shares: &'a [f32],
+    /// The places of the last video tokens, which stand for whole latent frames that are not
+    /// part of the clip: start and end in pixel frames, rows and columns.
+    pub guides: &'a [[f32; 6]],
+    /// Latent frames, as `(first, count)`, that hold a single picture each like the clip's first.
+    pub stills: (usize, usize),
+}
+
+/// Noise levels a step tells apart in a mask that varies inside a frame. A mask with more has
+/// its shares rounded to steps of one in this many.
+const LEVELS: usize = 256;
+
+impl StepIn<'_> {
+    /// Tokens, as `(first, count)`, that get the mark of a single picture.
+    pub fn marked(&self) -> [(usize, usize); 2] {
+        let [_, h, w] = self.video_shape;
+        let (first, count) = self.layout.stills;
+        [(0, h * w), (first * h * w, count * h * w)]
+    }
+
+    fn check(&self) -> Result<()> {
+        let [frames, h, w] = self.video_shape;
+        let (tokens, Layout { shares, guides, stills: (first, count) }) = (frames * h * w, self.layout);
+        ensure!((0.0..=1.0).contains(&self.first_frame), "first_frame is not in 0..=1");
+        ensure!(shares.is_empty() || shares.len() == frames || shares.len() == tokens, "{} noise levels for {frames} latent frames of {} tokens", shares.len(), h * w);
+        ensure!(shares.iter().all(|s| (0.0..=1.0).contains(s)), "a share of the noise level is not in 0..=1");
+        ensure!(guides.len() < tokens && guides.len().is_multiple_of(h * w), "{} guide tokens in {frames} latent frames of {}", guides.len(), h * w);
+        ensure!(guides.iter().flatten().all(|v| v.is_finite()), "a guide's place is not finite");
+        // the first frame is marked already
+        ensure!(count == 0 || first > 0 && first.checked_add(count).is_some_and(|end| end <= frames), "{count} single pictures from latent frame {first} of {frames}");
+        Ok(())
+    }
+
+    /// The distinct shares of `sigma`, and which of them each token has; without the latter the
+    /// tokens are split evenly over the shares.
+    fn shares(&self) -> (Vec<f32>, Option<Vec<u32>>) {
+        let frames = self.video_shape[0];
+        let shares = self.layout.shares;
+        if shares.is_empty() {
+            return match self.first_frame {
+                1.0 => (vec![1.0], None),
+                first => ((0..frames).map(|f| if f == 0 { first } else { 1.0 }).collect(), None),
+            };
+        }
+        if shares.len() == frames {
+            return (shares.to_vec(), None);
+        }
+        let distinct = |of: &[f32]| {
+            let mut v = of.to_vec();
+            v.sort_by(f32::total_cmp);
+            v.dedup();
+            v
+        };
+        let (mut all, mut levels) = (shares.to_vec(), distinct(shares));
+        if levels.len() > LEVELS {
+            all.iter_mut().for_each(|s| *s = (*s * LEVELS as f32).round() / LEVELS as f32);
+            levels = distinct(&all);
+        }
+        let of = all.iter().map(|s| levels.partition_point(|l| l < s) as u32).collect();
+        (levels, Some(of))
+    }
 }
 
 pub fn step(g: &mut Gguf, c: &LtxConfig, x: &StepIn) -> Result<(Vec<f32>, Vec<f32>)> {
@@ -138,9 +210,25 @@ pub struct Prepared {
     a_gate: Vec<f32>,
     pe: Arc<Positions>,
     v_frames: usize,
+    v_level: Option<Vec<u32>>,
 }
 
 impl Prepared {
+    /// Which row of the video's timestep tables each token uses, if they are not split evenly.
+    pub fn video_levels(&self) -> Option<&[u32]> {
+        self.v_level.as_deref()
+    }
+
+    /// The tables with a row for every token, for the reference, which splits evenly.
+    fn spread(&mut self) {
+        let Some(of) = self.v_level.take() else { return };
+        for table in [&mut self.v_mod, &mut self.v_emb, &mut self.v_cross_ss, &mut self.v_gate] {
+            let width = table.len() / self.v_frames;
+            *table = of.iter().flat_map(|&l| table[l as usize * width..][..width].iter().copied()).collect();
+        }
+        self.v_frames = of.len();
+    }
+
     /// The rotary tables, shared by every step over the same grid.
     pub fn positions(&self) -> &Arc<Positions> {
         &self.pe
@@ -198,8 +286,8 @@ pub struct Host {
     positions: Mutex<Option<(Grid, Arc<Positions>)>>,
 }
 
-/// Frames, height, width, audio tokens and the frame rate's bits.
-type Grid = (usize, usize, usize, usize, u32);
+/// Frames, height, width, audio tokens, the frame rate's bits and those of the guides' places.
+type Grid = (usize, usize, usize, usize, u32, Vec<u32>);
 
 impl Host {
     /// The first-frame mark the video stream gets after patchify, if the model has one.
@@ -295,12 +383,13 @@ pub fn prepare(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
     p.vx = host.patchify.apply(&vin);
     p.ax = host.audio_patchify.apply(&ain);
     if let Some(mark) = &host.keyframe_mark {
-        // the tokens that hold a single pixel frame (the first latent frame) are marked
-        let [_, h, w] = x.video_shape;
-        for row in p.vx.chunks_exact_mut(c.video.width()).take(h * w) {
-            row.iter_mut().zip(mark).for_each(|(a, b)| *a += b);
+        for (first, count) in x.marked() {
+            for row in p.vx.chunks_exact_mut(c.video.width()).skip(first).take(count) {
+                row.iter_mut().zip(mark).for_each(|(a, b)| *a += b);
+            }
         }
     }
+    p.spread();
     Ok(p)
 }
 
@@ -310,11 +399,12 @@ pub fn condition(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
     let [frames, h, w] = x.video_shape;
     let atok = x.audio_shape[1];
 
-    ensure!((0.0..=1.0).contains(&x.first_frame), "first_frame is not in 0..=1");
+    x.check()?;
     let ts = x.sigma * c.timestep_scale;
     let av = c.av_ca_timestep_scale / c.timestep_scale;
-    // One video timestep for the whole grid, or one per latent frame when the first differs.
-    let v_ts: Vec<f32> = if x.first_frame == 1.0 { vec![ts] } else { (0..frames).map(|f| if f == 0 { ts * x.first_frame } else { ts }).collect() };
+    // One video timestep for the whole grid, one per latent frame, or the distinct ones.
+    let (shares, v_level) = x.shares();
+    let v_ts: Vec<f32> = shares.iter().map(|s| ts * s).collect();
     let v_frames = v_ts.len();
     let ts_max = v_ts.iter().copied().fold(0.0f32, f32::max);
     // the frames after the first share a timestep: each distinct one goes through once
@@ -348,13 +438,13 @@ pub fn condition(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
         (of(video), of(audio), of(prompt), of(audio_prompt), of(audio_cross), of(video_cross), of(to_video), of(to_audio))
     });
 
-    let grid = (frames, h, w, atok, x.fps.to_bits());
+    let grid = (frames, h, w, atok, x.fps.to_bits(), x.layout.guides.iter().flatten().map(|v| v.to_bits()).collect());
     let pe = {
         let mut held = host.positions.lock().map_err(|_| anyhow::anyhow!("the positions cache is poisoned"))?;
         match &*held {
             Some((of, pe)) if *of == grid => pe.clone(),
             _ => {
-                let pe = Arc::new(positions(c, frames, h, w, atok, x.fps)?);
+                let pe = Arc::new(positions(c, frames, h, w, atok, x.fps, x.layout.guides)?);
                 *held = Some((grid, pe.clone()));
                 pe
             }
@@ -365,7 +455,7 @@ pub fn condition(host: &Host, c: &LtxConfig, x: &StepIn) -> Result<Prepared> {
     let v_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[..vd].iter().copied()).collect();
     let a_context: Vec<f32> = x.context.chunks_exact(width).flat_map(|r| r[vd..].iter().copied()).collect();
 
-    Ok(Prepared { vx: Vec::new(), ax: Vec::new(), v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe, v_frames })
+    Ok(Prepared { vx: Vec::new(), ax: Vec::new(), v_context, a_context, v_mod, a_mod, v_emb, a_emb, v_prompt, a_prompt, v_cross_ss, a_cross_ss, v_gate, a_gate, pe, v_frames, v_level })
 }
 
 /// The output heads: the streams leaving the last block to channel-major velocity latents.
@@ -461,6 +551,7 @@ mod tests {
             context: &context,
             fps: 24.0,
             first_frame: 1.0,
+            layout: Default::default(),
         };
         let (v, a) = step_traced(&mut g, &c, &x, &mut |i, vx, ax| {
             let (file, key) = match i {
@@ -536,7 +627,7 @@ mod tests {
         let (i, b0) = (open("dit0.in"), open("dit0.block0"));
         let (video, audio, context) = (i.f32("x.0").unwrap(), i.f32("x.1").unwrap(), i.f32("context").unwrap());
         let (vs, as_) = (i.shape("x.0").unwrap().to_vec(), i.shape("x.1").unwrap().to_vec());
-        let x = StepIn { video: &video, video_shape: [vs[2], vs[3], vs[4]], audio: &audio, audio_shape: [as_[1], as_[2], as_[3]], sigma: i.f32("timestep.0").unwrap()[0], context: &context, fps: 24.0, first_frame: 1.0 };
+        let x = StepIn { video: &video, video_shape: [vs[2], vs[3], vs[4]], audio: &audio, audio_shape: [as_[1], as_[2], as_[3]], sigma: i.f32("timestep.0").unwrap()[0], context: &context, fps: 24.0, first_frame: 1.0, layout: Default::default() };
         let p = prepare(&Host::load(&mut g, &c).unwrap(), &c, &x).unwrap();
         let b = p.block_in();
         for (name, got) in [

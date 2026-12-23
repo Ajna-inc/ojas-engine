@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::convrot::Matrix;
@@ -29,12 +30,26 @@ use crate::CudaGpu;
 /// Captions kept ready on the device; a guided step has two.
 const CAPTIONS: usize = 8;
 
-/// How far a step is, and the wish to stop it. The step looks at it before every block.
+/// How far a step is, and the wish to stop it. The step looks at the wish before every block it
+/// queues, and waits for the device only once in about [`WAIT`]: a stop takes that long.
 #[derive(Default, Debug)]
 pub struct Watch {
     stop: AtomicBool,
     done: AtomicUsize,
     total: AtomicUsize,
+}
+
+/// Work queued ahead of what the device does, at most, but for a block that takes longer.
+const WAIT: Duration = Duration::from_millis(100);
+
+/// The device's pace in the step that runs.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+    /// The last wait's end, and the blocks done then.
+    since: Instant,
+    done: usize,
+    /// The block before which to wait next.
+    next: usize,
 }
 
 impl Watch {
@@ -66,18 +81,29 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 impl LtxGpu<'_> {
-    /// Before block `done` of `total`: with a watcher, wait for the ones before it, say how
-    /// many they are, and stop if asked to.
+    /// Before queueing block `done` of `total`: with a watcher, stop if asked to, and now and
+    /// then wait for the blocks before it and say how many they are.
     pub(crate) fn tick(&self, done: usize, total: usize) -> Result<()> {
         let Some(w) = &self.watch else { return Ok(()) };
-        self.sync()?;
         w.total.store(total, Ordering::SeqCst);
-        w.done.store(done, Ordering::SeqCst);
-        if w.stop.load(Ordering::SeqCst) {
-            return Err(Cancelled.into());
+        let stopped = || if w.stop.load(Ordering::SeqCst) { Err(Cancelled.into()) } else { Ok(()) };
+        stopped()?;
+        let last = self.pace.get().filter(|p| done > p.done);
+        if last.is_some_and(|p| done < p.next) {
+            return Ok(());
         }
-        Ok(())
+        self.sync()?;
+        w.done.store(done, Ordering::SeqCst);
+        // what one block took since the last wait; before the first block there was no wait
+        let ahead = last.map_or(1, |p| blocks_in(WAIT, p.since.elapsed() / (done - p.done) as u32));
+        self.pace.set(Some(Pace { since: Instant::now(), done, next: done + ahead }));
+        stopped()
     }
+}
+
+/// How many blocks that take `each` fit into `time`; one at least.
+fn blocks_in(time: Duration, each: Duration) -> usize {
+    (time.as_nanos() / each.as_nanos().max(1)).clamp(1, 1 << 16) as usize
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,8 +378,12 @@ impl<'a> Dit<'a> {
         self.info.check(x)?;
         // without this every wait gives the free memory back, to be mapped again by the next block
         self.gpu.gpu.keep_pool_memory()?;
+        self.gpu.pace.set(None);
         let out = self.run(x);
         self.gpu.gpu.release_pool_memory()?;
+        if let (Ok(_), Some(w)) = (&out, &self.gpu.watch) {
+            w.done.store(w.total.load(Ordering::SeqCst), Ordering::SeqCst);
+        }
         out
     }
 

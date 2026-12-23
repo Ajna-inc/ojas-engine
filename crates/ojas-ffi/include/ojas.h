@@ -37,6 +37,21 @@ int ojas_ltx_take_context(OjasLtx *model, float *out, size_t len);
 
 int ojas_ltx_step(OjasLtx *model, const OjasStep *step, float *video_velocity, float *audio_velocity);
 
+/* Masks and keyframes of a step. All zero is an ordinary clip. */
+typedef struct {
+    const float *shares; /* shares of sigma in 0..1, one a latent frame or one a video token, */
+    size_t shares_len;   /* in place of first_frame; 0 for none */
+    const float *guides; /* places of the last guide_tokens video tokens, whole latent frames */
+    size_t guide_tokens; /* outside the clip: start and end in pixel frames, rows, columns */
+    size_t stills_first; /* latent frames that hold one picture each, like the clip's first */
+    size_t stills_count;
+} OjasStepLayout;
+
+/* ojas_ltx_step with such a layout, which may be NULL. Shares by token are told apart in 256
+ * levels at most. */
+int ojas_ltx_step_with(OjasLtx *model, const OjasStep *step, const OjasStepLayout *layout,
+                       float *video_velocity, float *audio_velocity);
+
 /* The image and video autoencoders: ae, FLUX.2, Wan 2.1 (also Qwen-Image), Wan 2.2 and
  * Qwen-Image 2.1, from their the reference implementation files. Arrays are channel-major, [channels, frames,
  * height, width]; latents are those after the model's latent format, pixels are -1..1.
@@ -136,9 +151,11 @@ typedef struct {
  * and "wan", which take none. */
 int ojas_dit_step_beside(const OjasDit *model, const OjasDitStep *step,
                          const OjasDitReference *references, size_t count, int clean);
-/* Stops the step that is running before its next block; nothing if none is. */
+/* Stops the step that is running within about a tenth of a second, or a block if one takes
+ * longer; nothing if none is. */
 int ojas_dit_cancel(const OjasDit *model);
-/* Blocks done and blocks in all, of the step that runs or ran last. */
+/* Blocks done and blocks in all, of the step that runs or ran last. The first is brought up to
+ * date about ten times a second. */
 int ojas_dit_progress(const OjasDit *model, size_t *done, size_t *total);
 
 /* Low-rank adapters (LoRA safetensors files) beside the weights, which stay as they are.

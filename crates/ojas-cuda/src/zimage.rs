@@ -10,7 +10,7 @@ use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
 use crate::adapt::{Held, Part, Small};
-use crate::ltx::{Dense, GpuLin, LtxGpu};
+use crate::ltx::{By, Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
 use crate::CuBuf;
 
@@ -236,10 +236,10 @@ impl<'a> LtxGpu<'a> {
         };
         let h = scaled(self.z_rms(x, &b.attention_norm1, rows, dim)?, m.as_ref().map(|m| &m.scale_attention))?;
         let h = self.z_rms(&self.z_attention(b, &h, rows, pe)?, &b.attention_norm2, rows, dim)?;
-        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_attention), dim, rows, rows)?;
+        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_attention), dim, rows, By::Run(rows))?;
         let h = scaled(self.z_rms(x, &b.ffn_norm1, rows, dim)?, m.as_ref().map(|m| &m.scale_ff))?;
         let h = self.z_rms(&self.z_feed_forward(b, &h, rows)?, &b.ffn_norm2, rows, dim)?;
-        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_ff), dim, rows, rows)
+        self.addcmul(x, &h, m.as_ref().map_or(&one, |m| &m.gate_ff), dim, rows, By::Run(rows))
     }
 
     fn z_rope(&self, positions: &[[u32; 3]]) -> Result<(CuBuf, CuBuf)> {

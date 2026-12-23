@@ -1,10 +1,11 @@
 //! The diffusion transformer's own operators, over row-major `[rows, d]` f32 tensors. Modulation
-//! vectors are per latent frame: row `r` uses table row `r / tpf`. The CPU reference of each is
+//! vectors are per latent frame: row `r` uses table row `r / tpf`, or `at[r]` in the kernels that
+//! end in `_at`. The CPU reference of each is
 //! in `ojas_diffusion::ltx::ops` / `rope`.
 pub const BODY: &str = r#"
 // out = rmsnorm(x) * (1 + scale[f]) + shift[f]; one block per row, warp partial sums.
-extern "C" __global__ void dit_rms_adaln(const float* x, const float* scale,
-    const float* shift, float* out, int d, int tpf, float eps) {
+__device__ __forceinline__ void rms_adaln_row(const float* x, const float* scale,
+    const float* shift, float* out, int d, int f, float eps) {
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
     const float* xr = x + (long long)m * d;
@@ -18,14 +19,22 @@ extern "C" __global__ void dit_rms_adaln(const float* x, const float* scale,
     float tot = 0.0f;
     for (int j = 0; j < (ts >> 5); j++) tot += part[j];
     float inv = rsqrtf(tot / (float)d + eps);
-    const float* sc = scale + (long long)(m / tpf) * d;
-    const float* sh = shift + (long long)(m / tpf) * d;
+    const float* sc = scale + (long long)f * d;
+    const float* sh = shift + (long long)f * d;
     for (int i = lid; i < d; i += ts) outr[i] = xr[i] * inv * (1.0f + sc[i]) + sh[i];
+}
+extern "C" __global__ void dit_rms_adaln(const float* x, const float* scale,
+    const float* shift, float* out, int d, int tpf, float eps) {
+    rms_adaln_row(x, scale, shift, out, d, blockIdx.x / tpf, eps);
+}
+extern "C" __global__ void dit_rms_adaln_at(const float* x, const float* scale,
+    const float* shift, float* out, const unsigned* at, int d, float eps) {
+    rms_adaln_row(x, scale, shift, out, d, at[blockIdx.x], eps);
 }
 
 // out = layernorm(x) * (1 + scale[f]) + shift[f], no weights; one block per row.
-extern "C" __global__ void dit_norm_adaln(const float* x, const float* scale,
-    const float* shift, float* out, int d, int tpf, float eps) {
+__device__ __forceinline__ void norm_adaln_row(const float* x, const float* scale,
+    const float* shift, float* out, int d, int f, float eps) {
     int m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
     __shared__ float part[32];
     const float* xr = x + (long long)m * d;
@@ -46,9 +55,17 @@ extern "C" __global__ void dit_norm_adaln(const float* x, const float* scale,
     s = 0.0f;
     for (int i = lid; i < d; i += ts) { float v = xr[i] - mean; s += v * v; }
     const float inv = rsqrtf(over_row(s) + eps);
-    const float* sc = scale + (long long)(m / tpf) * d;
-    const float* sh = shift + (long long)(m / tpf) * d;
+    const float* sc = scale + (long long)f * d;
+    const float* sh = shift + (long long)f * d;
     for (int i = lid; i < d; i += ts) outr[i] = (xr[i] - mean) * inv * (1.0f + sc[i]) + sh[i];
+}
+extern "C" __global__ void dit_norm_adaln(const float* x, const float* scale,
+    const float* shift, float* out, int d, int tpf, float eps) {
+    norm_adaln_row(x, scale, shift, out, d, blockIdx.x / tpf, eps);
+}
+extern "C" __global__ void dit_norm_adaln_at(const float* x, const float* scale,
+    const float* shift, float* out, const unsigned* at, int d, float eps) {
+    norm_adaln_row(x, scale, shift, out, d, at[blockIdx.x], eps);
 }
 
 // y[m, n] = x[m, k] . w[n, k]^T + bias, all in float32, for the small projections into and out
@@ -99,6 +116,11 @@ extern "C" __global__ void dit_addcmul(float* x, const float* y, const float* ga
     unsigned d, unsigned tpf, unsigned total) {
     unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g < total) x[g] += y[g] * gate[(g / d / tpf) * d + g % d];
+}
+extern "C" __global__ void dit_addcmul_at(float* x, const float* y, const float* gate,
+    const unsigned* at, unsigned d, unsigned total) {
+    unsigned g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g < total) x[g] += y[g] * gate[at[g / d] * d + g % d];
 }
 
 // Split-half rotary in place: inside a head, element i pairs with i + hd/2. cos and sin are
@@ -388,4 +410,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_dense_f32", "dit_norm_adaln", "dit_modulate", "dit_addcmul", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
