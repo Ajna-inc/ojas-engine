@@ -12,6 +12,8 @@ use anyhow::{ensure, Context, Result};
 pub mod cpu;
 pub mod latent;
 mod load;
+#[cfg(test)]
+mod meter;
 
 pub use load::Weights;
 
@@ -336,6 +338,11 @@ impl<B: Backend> Vae<B> {
         }
         let ys = size.context("no frames")?;
         let y = Planar::from_interleaved(&out, Shape { t: frames, ..ys });
+        // a long clip's pixels are a gigabyte: not three times
+        drop(out);
+        if self.patch == 1 {
+            return Ok(y);
+        }
         latent::unpatchify(&y, self.patch)
     }
 

@@ -6,6 +6,8 @@
 //! is the fp8 value times the scale. The `scale_input` such files also carry is for hardware
 //! that multiplies in fp8; a product with float activations does not use it.
 
+use std::collections::BTreeMap;
+
 use anyhow::{ensure, Context, Result};
 use ojas_formats::safetensors::SafeIndex;
 
@@ -24,6 +26,13 @@ const THETA: f64 = 10000.0;
 /// The 14B text-to-video pair: the high-noise expert runs while the noise level is at least
 /// this, the low-noise expert from there down.
 pub const T2V_BOUNDARY: f32 = 0.875;
+
+/// How many of the steps `sigmas` (their levels and the last one's end) belong to the
+/// high-noise expert.
+pub fn switch_step(sigmas: &[f32], boundary: f32) -> usize {
+    let steps = sigmas.len().saturating_sub(1);
+    sigmas[..steps].iter().position(|&s| s < boundary).unwrap_or(steps)
+}
 
 /// The model's shape, read from its file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,7 +59,55 @@ pub fn flow_sigmas(steps: usize, shift: f32) -> Vec<f32> {
         .collect()
 }
 
+/// What a file may hold for a matrix beside its weight and bias: the scales of fp8, and
+/// The reference implementation's note of the format.
+const BESIDE: [&str; 4] = ["scale_weight", "weight_scale", "scale_input", "reference_quant"];
+
 impl WanConfig {
+    /// Every tensor of a transformer of this shape.
+    pub fn tensors(&self) -> BTreeMap<String, Vec<usize>> {
+        let (dim, token) = (self.dim, PATCH * PATCH);
+        let mut out = BTreeMap::new();
+        let mut lin = |name: String, shape: Vec<usize>| {
+            out.insert(format!("{name}.bias"), vec![shape[0]]);
+            out.insert(format!("{name}.weight"), shape);
+        };
+        lin("patch_embedding".into(), vec![dim, self.in_dim, 1, PATCH, PATCH]);
+        lin("text_embedding.0".into(), vec![dim, self.text_dim]);
+        lin("text_embedding.2".into(), vec![dim, dim]);
+        lin("time_embedding.0".into(), vec![dim, self.freq_dim]);
+        lin("time_embedding.2".into(), vec![dim, dim]);
+        lin("time_projection.1".into(), vec![6 * dim, dim]);
+        lin("head.head".into(), vec![token * self.out_dim, dim]);
+        for i in 0..self.layers {
+            for part in ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"] {
+                lin(format!("blocks.{i}.{part}"), vec![dim, dim]);
+            }
+            lin(format!("blocks.{i}.ffn.0"), vec![self.ffn, dim]);
+            lin(format!("blocks.{i}.ffn.2"), vec![dim, self.ffn]);
+        }
+        for i in 0..self.layers {
+            for norm in ["self_attn.norm_q", "self_attn.norm_k", "cross_attn.norm_q", "cross_attn.norm_k"] {
+                out.insert(format!("blocks.{i}.{norm}.weight"), vec![dim]);
+            }
+            out.insert(format!("blocks.{i}.norm3.weight"), vec![dim]);
+            out.insert(format!("blocks.{i}.norm3.bias"), vec![dim]);
+            out.insert(format!("blocks.{i}.modulation"), vec![1, 6, dim]);
+        }
+        out.insert("head.modulation".into(), vec![1, 2, dim]);
+        out
+    }
+
+    /// That the file holds every tensor of the model in its shape: before minutes of reading.
+    pub fn require(&self, ix: &SafeIndex) -> Result<()> {
+        for (name, shape) in self.tensors() {
+            ensure!(ix.shape(&name)? == shape, "{name} is {:?}, not {shape:?}", ix.shape(&name)?);
+        }
+        Ok(())
+    }
+
+    /// The shape of the model in a file. A file with a tensor that has no place in the model
+    /// is another model, and is refused.
     pub fn read(ix: &SafeIndex) -> Result<Self> {
         let dims = |name: &str, n: usize| -> Result<Vec<usize>> {
             let s = ix.shape(name)?.to_vec();
@@ -64,7 +121,7 @@ impl WanConfig {
         let layers = (0..).take_while(|i| ix.contains(&format!("blocks.{i}.modulation"))).count();
         ensure!(layers > 0, "no blocks: not a Wan transformer");
         ensure!(!ix.contains("img_emb.proj.0.bias"), "a model with a picture encoder is not supported");
-        Ok(WanConfig {
+        let config = WanConfig {
             dim,
             heads: dim / HEAD,
             layers,
@@ -73,7 +130,16 @@ impl WanConfig {
             out_dim: dims("head.head.weight", 2)?[0] / (PATCH * PATCH),
             text_dim: dims("text_embedding.0.weight", 2)?[1],
             freq_dim: dims("time_embedding.0.weight", 2)?[1],
-        })
+        };
+        let known = config.tensors();
+        let has_place = |name: &str| {
+            let beside = || BESIDE.iter().any(|b| name.strip_suffix(b).is_some_and(|stem| known.get(&format!("{stem}weight")).is_some_and(|s| s.len() > 1)));
+            name == "scaled_fp8" || known.contains_key(name) || beside()
+        };
+        if let Some(name) = ix.names().filter(|n| !has_place(n)).min() {
+            anyhow::bail!("{name} has no place in a Wan text-to-video transformer of {layers} blocks: this is another kind of Wan model");
+        }
+        Ok(config)
     }
 }
 
@@ -354,6 +420,60 @@ mod tests {
         let s = flow_sigmas(4, 5.0);
         assert_eq!((s[0], s[4]), (1.0, 0.0));
         assert!((s[2] - 2.5 / 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_experts_take_turns_at_the_boundary() {
+        // the 4-step schedule: two steps each
+        let s = flow_sigmas(4, 5.0);
+        assert_eq!(switch_step(&s, T2V_BOUNDARY), 2, "{s:?}");
+        // the level at the boundary is still the high-noise expert's
+        assert_eq!(switch_step(&[1.0, 0.875, 0.5, 0.0], 0.875), 2);
+        assert_eq!((switch_step(&s, 0.0), switch_step(&s, 2.0), switch_step(&[], 0.5)), (4, 0, 0));
+    }
+
+    fn file(name: &str, more: &[(&str, &str, usize)]) -> std::path::PathBuf {
+        let c = WanConfig { dim: 128, heads: 1, layers: 1, ffn: 256, in_dim: 16, out_dim: 16, text_dim: 64, freq_dim: 32 };
+        let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = c.tensors().into_iter().map(|(n, s)| (n, "F16", s.clone(), vec![0; 2 * s.iter().product::<usize>()])).collect();
+        tensors.extend(more.iter().map(|&(n, t, len)| (n.to_string(), t, vec![len], vec![0; len * ojas_formats::safetensors::dtype_size(t).unwrap()])));
+        let borrowed: Vec<_> = tensors.iter().map(|(n, t, s, d)| (n.as_str(), *t, s.clone(), d.clone())).collect();
+        let path = std::env::temp_dir().join(format!("ojas-wan-{name}-{}.safetensors", std::process::id()));
+        std::fs::write(&path, ojas_formats::safetensors::serialize(&borrowed)).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_tensor_without_a_place_is_refused_by_name() {
+        let good = file("good", &[("scaled_fp8", "F8_E4M3", 0), ("blocks.0.ffn.2.scale_weight", "F32", 1), ("head.head.scale_input", "F32", 1)]);
+        let ix = SafeIndex::open_file(&good).unwrap();
+        let c = WanConfig::read(&ix).unwrap();
+        assert_eq!((c.in_dim, c.out_dim, c.layers), (16, 16, 1));
+        c.require(&ix).unwrap();
+        assert!(WanConfig { layers: 2, ..c }.require(&ix).is_err());
+        for name in ["blocks.0.cross_attn.k_img.weight", "vace_patch_embedding.weight", "blocks.0.norm3.scale_weight", "blocks.7.modulation"] {
+            let bad = file("bad", &[(name, "F16", 4)]);
+            let e = WanConfig::read(&SafeIndex::open_file(&bad).unwrap()).unwrap_err().to_string();
+            assert!(e.contains(name), "{e}");
+            std::fs::remove_file(bad).unwrap();
+        }
+        std::fs::remove_file(good).unwrap();
+    }
+
+    /// The headers of released transformers, their weights not read:
+    /// `OJAS_WAN_HEADERS=<file>:<file> cargo test -p ojas-diffusion --release -- --ignored wan_headers`
+    #[test]
+    #[ignore = "needs released files (OJAS_WAN_HEADERS)"]
+    fn released_wan_headers_fit() {
+        for path in std::env::var("OJAS_WAN_HEADERS").expect("OJAS_WAN_HEADERS").split(':') {
+            let ix = SafeIndex::open_file(path).unwrap();
+            let c = WanConfig::read(&ix).unwrap();
+            c.require(&ix).unwrap();
+            let scaled = ix.names().filter(|n| ix.dtype(n).unwrap() == "F8_E4M3" && *n != "scaled_fp8").inspect(|n| {
+                let scale = format!("{}.scale_weight", n.strip_suffix(".weight").unwrap());
+                assert!(ix.get(&scale).is_some_and(|t| t.numel() == 1), "{scale}");
+            });
+            eprintln!("{path}: {} tensors, {} in fp8 with a scale each; {c:?}", ix.len(), scaled.count());
+        }
     }
 
     #[test]

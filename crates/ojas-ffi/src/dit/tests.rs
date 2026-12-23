@@ -43,7 +43,10 @@ impl Open {
     fn condition(&self, rows: &[f32]) -> i64 {
         unsafe { ojas_dit_condition(self.0, rows.as_ptr(), rows.len()) }
     }
-    fn raw_step(&self, latent: &[f32], [frames, height, width]: [usize; 3], sigmas: &[f32], conditioning: i64, out: &mut [f32]) -> c_int {
+    fn raw_step(&self, latent: &[f32], shape: [usize; 3], sigmas: &[f32], conditioning: i64, out: &mut [f32]) -> c_int {
+        self.raw_step_beside(latent, shape, sigmas, conditioning, &[], out)
+    }
+    fn raw_step_beside(&self, latent: &[f32], [frames, height, width]: [usize; 3], sigmas: &[f32], conditioning: i64, references: &[OjasDitReference], out: &mut [f32]) -> c_int {
         let s = OjasDitStep {
             latent: latent.as_ptr(),
             latent_len: latent.len(),
@@ -56,7 +59,7 @@ impl Open {
             velocity: out.as_mut_ptr(),
             velocity_len: out.len(),
         };
-        unsafe { ojas_dit_step(self.0, &s) }
+        unsafe { ojas_dit_step_beside(self.0, &s, references.as_ptr(), references.len(), 1) }
     }
     fn step(&self, x: &Inputs) -> Vec<f32> {
         let mut out = vec![0.0; x.latent.len()];
@@ -144,6 +147,9 @@ fn a_header_is_enough_to_open_and_to_refuse_wrong_sizes() {
         assert_eq!(m.raw_step(latent, shape, sigmas, id, &mut out[..room]), -1, "{what}");
         assert!(last_error().contains(what), "{what}: {}", last_error());
     }
+    let picture = OjasDitReference { latent: latent.as_ptr(), latent_len: 8 * 4 * 6, height: 4, width: 6, at: [1, 0, 0], words_before: 0 };
+    assert_eq!(m.raw_step_beside(&latent, shape, &[0.5], id, &[picture], &mut out), -1);
+    assert!(last_error().contains("takes no reference pictures"), "{}", last_error());
     let (mut done, mut total) = (1, 1);
     assert_eq!(unsafe { ojas_dit_progress(m.0, &mut done, &mut total) }, 0);
     assert_eq!((done, total), (0, 0));
@@ -221,6 +227,21 @@ fn an_adapter_is_checked_against_the_header() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Released transformers and the adapters made for them, as `<model>=<adapter>:...`: every module
+/// of an adapter finds its weight. No device; the adapters are read, of the models the header.
+#[test]
+#[ignore = "needs released files (OJAS_DIT_PAIRS)"]
+fn released_adapters_fit_their_models() {
+    for pair in std::env::var("OJAS_DIT_PAIRS").expect("OJAS_DIT_PAIRS").split(':') {
+        let (model, lora) = pair.split_once('=').expect("<model>=<adapter>");
+        let m = Open::new(model);
+        let placed = unsafe { ojas_dit_check_lora(m.0, c(lora).as_ptr()) };
+        let modules = ojas_formats::safetensors::SafeIndex::open_file(lora).unwrap().names().filter(|n| n.ends_with(".lora_down.weight") || n.ends_with(".lora_A.weight")).count();
+        eprintln!("{lora}: {placed} of {modules} modules placed");
+        assert!(modules > 0 && placed == modules as i64, "{}", last_error());
+    }
+}
+
 struct Inputs {
     latent: Vec<f32>,
     shape: [usize; 3],
@@ -286,6 +307,37 @@ fn dit_steps_match_reference() {
         assert_eq!(m.info().1.loaded, 0);
         assert_eq!(m.step(&x), first, "{model}: another result after loading again");
     }
+}
+
+/// Two pictures of different sizes between the words of a caption, and what is refused of them.
+#[test]
+#[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
+fn dit_steps_with_references_match_reference() {
+    let Some(dir) = tiny() else { return };
+    let r = SafeTensors::open(&format!("{dir}/qwen/io.safetensors")).unwrap();
+    let f = |n: &str| r.f32(n).unwrap();
+    let (latent, sigma, want, size) = (f("edit.x"), f("edit.sigma"), f("edit.out"), r.shape("edit.x").unwrap());
+    let (pictures, slots) = ([f("edit.ref0"), f("edit.ref1")], f("edit.slots"));
+    let references = |slots: [usize; 2]| {
+        [0, 1].map(|i| {
+            let s = r.shape(&format!("edit.ref{i}")).unwrap();
+            OjasDitReference { latent: pictures[i].as_ptr(), latent_len: pictures[i].len(), height: s[1], width: s[2], at: [0; 3], words_before: slots[i] }
+        })
+    };
+    let m = Open::new(&format!("{dir}/qwen/weights.safetensors"));
+    let id = m.condition(&f("edit.context"));
+    let mut out = vec![0.0; want.len()];
+    let mut run = |references: &[OjasDitReference]| m.raw_step_beside(&latent, [1, size[1], size[2]], &sigma, id, references, &mut out);
+    assert_eq!(run(&references([68, 3])), -1);
+    assert!(last_error().contains("do not follow each other"), "{}", last_error());
+    let mut short = references([3, 68]);
+    short[1].latent_len -= 1;
+    assert_eq!(run(&short), -1);
+    assert!(last_error().contains("reference 1 has"), "{}", last_error());
+    assert_eq!(run(&references([slots[0] as usize, slots[1] as usize])), 0, "{}", last_error());
+    let e = rel_l2(&out, &want);
+    eprintln!("qwen/weights with two references: rel-L2 {e:.2e}");
+    assert!(e < 0.02, "{e}");
 }
 
 /// What an adapter changes, beside int8, fp8 and f16 weights, against the same adapter merged

@@ -24,6 +24,9 @@ use crate::{CuBuf, CudaGpu};
 const ACT_GELU_TANH: u32 = 1;
 /// Tokens the feed-forward takes at a time: its hidden rows are the step's largest buffer.
 const FFN_ROWS: usize = 8192;
+/// Tokens whose queries attend at a time: what a large clip needs beside its keys and values,
+/// and how long one kernel runs. 832x480 with 81 frames has 32760.
+const ATTN_ROWS: usize = 32768;
 
 enum Weight {
     F16(CuBuf),
@@ -82,6 +85,8 @@ pub struct Wan {
     pub config: WanConfig,
     /// Tokens the feed-forward takes at a time.
     pub ffn_rows: usize,
+    /// Tokens whose queries attend at a time.
+    pub attn_rows: usize,
     patch: Lin,
     text: [Lin; 2],
     time: [Lin; 2],
@@ -91,11 +96,58 @@ pub struct Wan {
     head_modulation: Vec<f32>,
 }
 
+/// Consecutive tokens worked on at a time, and where their rows of the modulation tables are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Run {
+    first: usize,
+    count: usize,
+    /// Byte offset of the first token's table row, and the tokens under each row.
+    table_at: u64,
+    per_row: usize,
+}
+
+impl Run {
+    /// Byte offset of the first token in f32 rows of `width`.
+    fn at(&self, width: usize) -> u64 {
+        (self.first * width * 4) as u64
+    }
+}
+
+/// `rows` tokens in runs of at most `limit`. Under several noise levels, `per_level` tokens
+/// each, a run is whole levels, so that its tokens line up with the tables.
+fn runs(rows: usize, per_level: usize, limit: usize, dim: usize) -> Vec<Run> {
+    let one = per_level >= rows;
+    let step = if one { limit.max(1) } else { (limit / per_level).max(1) * per_level };
+    (0..rows)
+        .step_by(step)
+        .map(|first| {
+            let count = step.min(rows - first);
+            Run { first, count, table_at: (first / per_level * dim * 4) as u64, per_row: if one { count } else { per_level } }
+        })
+        .collect()
+}
+
+/// The most device memory a step takes beside the weights, from the sizes of the buffers alive
+/// at the same time in the self-attention, the feed-forward and the output of the head.
+/// `rank` is that of the adapters beside the weights, 0 for none.
+pub fn step_bytes(c: &WanConfig, tokens: usize, words: usize, rank: usize, (attn_rows, ffn_rows): (usize, usize)) -> u64 {
+    let (dim, attn, ffn) = (c.dim, attn_rows.min(tokens), ffn_rows.min(tokens));
+    // the tokens, the rotary tables and the caption
+    let always = tokens * dim * 4 + tokens * HEAD * 4 + words * dim * 2;
+    let widened = |n: usize| n * dim * 2;
+    let keys = 2 * (tokens + 64) * dim * 2;
+    // keys made: f16 rows in and f32 rows out; queries attending: f32 in and out
+    let attention = keys + 2 * widened(dim) + attn * (8 * dim).max(6 * dim + 4 * rank);
+    // the hidden rows as f32 and as f16
+    let feed = 2 * widened(c.ffn) + ffn * (6 * c.ffn).max(2 * dim + 4 * c.ffn + 4 * rank);
+    let head = tokens * 6 * dim;
+    (always + attention.max(feed).max(head)) as u64
+}
+
 /// What every block of one step reads.
 struct Step {
     rows: usize,
-    /// Noise levels, and the tokens under each.
-    levels: usize,
+    /// The tokens under each noise level.
     per_level: usize,
     pe: (CuBuf, CuBuf),
     /// The embedded caption, f16.
@@ -238,10 +290,12 @@ impl<'a> LtxGpu<'a> {
     pub fn load_wan(&self, path: &str) -> Result<Wan> {
         let ix = SafeIndex::open_file(path)?;
         let config = WanConfig::read(&ix)?;
+        config.require(&ix)?;
         let lin = |p: &str| self.wan_lin(&ix, p, None);
         let patch_row = (config.in_dim * PATCH * PATCH).next_multiple_of(32);
         let model = Wan {
             ffn_rows: FFN_ROWS,
+            attn_rows: ATTN_ROWS,
             patch: self.wan_lin(&ix, "patch_embedding", Some(patch_row))?,
             text: [lin("text_embedding.0")?, lin("text_embedding.2")?],
             time: [lin("time_embedding.0")?, lin("time_embedding.2")?],
@@ -306,85 +360,102 @@ impl<'a> LtxGpu<'a> {
         self.k("dit_addcmul", &[x, (y, 0), (gate, table_at)], &[dim as u32, per_row as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])
     }
 
-    /// Attention of the rows `x` over the rows of `context`, both f16 and `dim` wide; with no
-    /// context, over `x` itself under the rotary tables. Each projection is made, normed and
-    /// narrowed before the next, so no more than one is held in f32 beside the queries.
-    fn wan_attention(&self, a: &Attn, x: CuBuf, rows: usize, context: Option<(&CuBuf, usize)>, pe: Option<&(CuBuf, CuBuf)>, heads: usize) -> Result<CuBuf> {
+    /// `x += gate * attention(norm(x) * (1 + scale) + shift)`, over the rows of `context`, f16 and
+    /// `dim` wide, or with none over `x` itself under the rotary tables. The tables have a row
+    /// for every `per_level` tokens. Keys and values are made of every token before `x` changes;
+    /// then `attn_rows` tokens at a time ask and are updated.
+    #[allow(clippy::too_many_arguments)]
+    fn wan_attend(&self, a: &Attn, x: &CuBuf, rows: usize, [scale, shift, gate]: [&CuBuf; 3], per_level: usize, context: Option<(&CuBuf, usize)>, pe: Option<&(CuBuf, CuBuf)>, heads: usize, attn_rows: usize) -> Result<()> {
         let dim = heads * HEAD;
-        let (source, keys) = context.unwrap_or((&x, rows));
-        let normed = |y: &CuBuf, w: &CuBuf, count: usize| -> Result<()> {
+        let runs = runs(rows, per_level, attn_rows, dim);
+        let modulated = |r: &Run| -> Result<CuBuf> {
+            let h = self.wan_norm((x, r.at(dim)), scale, shift, r.table_at, r.count, r.per_row, dim)?;
+            self.wan_half(&h, 0, r.count * dim)
+        };
+        // the tokens' norm, and their turn by their places
+        let normed = |y: &CuBuf, w: &CuBuf, first: usize, count: usize| -> Result<()> {
             self.k("rmsnorm_m", &[(y, 0), (w, 0), (y, 0)], &[dim as u32, EPS.to_bits()], [count as u32, 1, 1], [256, 1, 1])?;
             if let Some((cos, sin)) = pe {
-                let pairs = count * dim / 2;
-                self.k("dit_rope_pairs", &[(y, 0), (cos, 0), (sin, 0)], &[heads as u32, HEAD as u32, count as u32], [blocks(pairs, 256), 1, 1], [256, 1, 1])?;
+                let (pairs, at) = (count * dim / 2, (first * HEAD / 2 * 4) as u64);
+                self.k("dit_rope_pairs", &[(y, 0), (cos, at), (sin, at)], &[heads as u32, HEAD as u32, count as u32], [blocks(pairs, 256), 1, 1], [256, 1, 1])?;
             }
             Ok(())
         };
+        let keys = context.map_or(rows, |c| c.1);
         // K and V as f16, with the slack the tiled attention kernels read into
-        let held = |src: &CuBuf| -> Result<CuBuf> {
-            let t = keys * dim;
-            let dst = self.gpu.alloc_bytes((keys + 64) * dim * 2)?;
-            self.k("copy_f32_half", &[(src, 0), (&dst, 0)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])?;
-            Ok(dst)
+        let held = || self.gpu.alloc_bytes((keys + 64) * dim * 2);
+        let put = |src: &CuBuf, to: &CuBuf, first: usize, count: usize| -> Result<()> {
+            let t = count * dim;
+            self.k("copy_f32_half", &[(src, 0), (to, (first * dim * 2) as u64)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])
         };
-        let v = held(&self.wan_mm(source, keys, &a.v)?)?;
-        let k = {
-            let k = self.wan_mm(source, keys, &a.k)?;
-            normed(&k, &a.k_norm, keys)?;
-            held(&k)?
-        };
-        let q = self.wan_mm(&x, rows, &a.q)?;
-        normed(&q, &a.q_norm, rows)?;
-        drop(x);
-        let attended = self.alloc(rows * dim)?;
-        let (grid, block) = mma_bidir_launch(heads as u32, rows as u32);
-        let scale = 1.0 / (HEAD as f32).sqrt();
-        self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, scale.to_bits(), heads as u32, rows as u32], grid, block)?;
-        drop((q, k, v));
-        let narrow = self.wan_half(&attended, 0, rows * dim)?;
-        drop(attended);
-        self.wan_mm(&narrow, rows, &a.o)
+        let (v, k) = (held()?, held()?);
+        // the tokens as the projections read them, kept if one run is all of them
+        let mut whole = None;
+        {
+            let (to_v, to_k) = (self.wan_weights(&a.v)?, self.wan_weights(&a.k)?);
+            // each projection is narrowed before the next is made
+            let project = |source: &CuBuf, first: usize, count: usize| -> Result<()> {
+                put(&self.wan_product(source, count, &a.v, &to_v)?, &v, first, count)?;
+                let y = self.wan_product(source, count, &a.k, &to_k)?;
+                normed(&y, &a.k_norm, first, count)?;
+                put(&y, &k, first, count)
+            };
+            match context {
+                Some((words, count)) => project(words, 0, count)?,
+                None => {
+                    for r in &runs {
+                        let narrow = modulated(r)?;
+                        project(&narrow, r.first, r.count)?;
+                        whole = (runs.len() == 1).then_some(narrow);
+                    }
+                }
+            }
+        }
+        let (to_q, to_out) = (self.wan_weights(&a.q)?, self.wan_weights(&a.o)?);
+        for r in &runs {
+            let narrow = match whole.take() {
+                Some(h) => h,
+                None => modulated(r)?,
+            };
+            let q = self.wan_product(&narrow, r.count, &a.q, &to_q)?;
+            drop(narrow);
+            normed(&q, &a.q_norm, r.first, r.count)?;
+            let attended = self.alloc(r.count * dim)?;
+            let (grid, block) = mma_bidir_launch(heads as u32, r.count as u32);
+            let by = 1.0 / (HEAD as f32).sqrt();
+            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
+            drop(q);
+            let narrow = self.wan_half(&attended, 0, r.count * dim)?;
+            drop(attended);
+            let y = self.wan_product(&narrow, r.count, &a.o, &to_out)?;
+            self.wan_add((x, r.at(dim)), &y, gate, r.table_at, r.count, r.per_row, dim)?;
+        }
+        Ok(())
     }
 
     /// One block, updating `x` (`[rows, dim]`) in place.
-    fn wan_forward(&self, c: &WanConfig, b: &Block, x: &CuBuf, s: &Step, ffn_rows: usize) -> Result<()> {
+    fn wan_forward(&self, m: &Wan, b: &Block, x: &CuBuf, s: &Step) -> Result<()> {
+        let c = &m.config;
         let (dim, rows) = (c.dim, s.rows);
         let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = host::tables::<6>(&b.modulation, &s.given, dim, false);
         let (shift, scale, gate) = (self.f32(&shift)?, self.f32(&scale)?, self.f32(&gate)?);
-
-        let h = self.wan_norm((x, 0), &scale, &shift, 0, rows, s.per_level, dim)?;
-        let narrow = self.wan_half(&h, 0, rows * dim)?;
-        drop(h);
-        let y = self.wan_attention(&b.own, narrow, rows, None, Some(&s.pe), c.heads)?;
-        self.wan_add((x, 0), &y, &gate, 0, rows, s.per_level, dim)?;
-        drop(y);
-
+        self.wan_attend(&b.own, x, rows, [&scale, &shift, &gate], s.per_level, None, Some(&s.pe), c.heads, m.attn_rows)?;
         // the norm's weight and bias are one row for every token
-        let h = self.wan_norm((x, 0), &b.norm3.0, &b.norm3.1, 0, rows, rows, dim)?;
-        let narrow = self.wan_half(&h, 0, rows * dim)?;
-        drop(h);
-        let y = self.wan_attention(&b.text, narrow, rows, Some((&s.context, s.words)), None, c.heads)?;
-        self.wan_add((x, 0), &y, &s.ones, 0, rows, rows, dim)?;
-        drop(y);
+        self.wan_attend(&b.text, x, rows, [&b.norm3.0, &b.norm3.1, &s.ones], rows, Some((&s.context, s.words)), None, c.heads, m.attn_rows)?;
 
         let (ff_shift, ff_scale, ff_gate) = (self.f32(&ff_shift)?, self.f32(&ff_scale)?, self.f32(&ff_gate)?);
         let (up, down) = (self.wan_weights(&b.up)?, self.wan_weights(&b.down)?);
-        // a chunk under several noise levels is whole levels, so that the tables line up
-        let step = if s.levels == 1 { ffn_rows.max(1) } else { (ffn_rows / s.per_level).max(1) * s.per_level };
-        for first in (0..rows).step_by(step) {
-            let count = step.min(rows - first);
-            let level = if s.levels == 1 { 0 } else { first / s.per_level };
-            let per_row = if s.levels == 1 { count } else { s.per_level };
-            let (at, table_at) = ((first * dim * 4) as u64, (level * dim * 4) as u64);
-            let h = self.wan_norm((x, at), &ff_scale, &ff_shift, table_at, count, per_row, dim)?;
-            let narrow = self.wan_half(&h, 0, count * dim)?;
+        for r in runs(rows, s.per_level, m.ffn_rows, dim) {
+            let h = self.wan_norm((x, r.at(dim)), &ff_scale, &ff_shift, r.table_at, r.count, r.per_row, dim)?;
+            let narrow = self.wan_half(&h, 0, r.count * dim)?;
             drop(h);
-            let wide = self.wan_product(&narrow, count, &b.up, &up)?;
-            self.wan_gelu(&wide, count * c.ffn)?;
-            let narrow = self.wan_half(&wide, 0, count * c.ffn)?;
+            let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
+            drop(narrow);
+            self.wan_gelu(&wide, r.count * c.ffn)?;
+            let narrow = self.wan_half(&wide, 0, r.count * c.ffn)?;
             drop(wide);
-            let y = self.wan_product(&narrow, count, &b.down, &down)?;
-            self.wan_add((x, at), &y, &ff_gate, table_at, count, per_row, dim)?;
+            let y = self.wan_product(&narrow, r.count, &b.down, &down)?;
+            self.wan_add((x, r.at(dim)), &y, &ff_gate, r.table_at, r.count, r.per_row, dim)?;
         }
         Ok(())
     }
@@ -424,7 +495,6 @@ impl<'a> LtxGpu<'a> {
         let (cos, sin) = host::rope(frames, gh, gw);
         let s = Step {
             rows,
-            levels,
             per_level: rows / levels,
             pe: (self.f32(&cos)?, self.f32(&sin)?),
             context,
@@ -434,7 +504,7 @@ impl<'a> LtxGpu<'a> {
         };
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
-            self.wan_forward(c, b, &x, &s, m.ffn_rows)?;
+            self.wan_forward(m, b, &x, &s)?;
         }
 
         let [shift, scale] = host::tables::<2>(&m.head_modulation, &embedded, dim, true);
@@ -469,6 +539,32 @@ mod tests {
             let source = crate::kernels::family_source(family).expect("a family");
             let binary = crate::compile_cubin(source, "sm_86", std::slice::from_ref(&include)).unwrap();
             assert!(!binary.is_empty());
+        }
+    }
+
+    #[test]
+    fn runs_cover_the_tokens_and_keep_levels_whole() {
+        let run = |first, count, table_at, per_row| Run { first, count, table_at, per_row };
+        assert_eq!(runs(10, 10, 32, 8), [run(0, 10, 0, 10)]);
+        assert_eq!(runs(10, 10, 4, 8), [run(0, 4, 0, 4), run(4, 4, 0, 4), run(8, 2, 0, 2)]);
+        // three levels of 4 tokens: two levels at a time, then the last, whose row is the third
+        assert_eq!(runs(12, 4, 9, 8), [run(0, 8, 0, 4), run(8, 4, 2 * 8 * 4, 4)]);
+        assert_eq!(runs(12, 4, 1, 8).len(), 3);
+    }
+
+    /// The 14B experts beside a card of 24 GB; `--nocapture` prints the plan.
+    #[test]
+    fn a_14b_expert_and_its_step_fit_24_gb() {
+        let c = WanConfig { dim: 5120, heads: 40, layers: 40, ffn: 13824, in_dim: 16, out_dim: 16, text_dim: 4096, freq_dim: 256 };
+        let (file, rank) = (14_293_923_632u64, 64);
+        let lora = 40 * 2 * 64 * (8 * (5120 + 5120) + 2 * (5120 + 13824)) as u64;
+        for (what, tokens) in [("832x480x81", 21 * 30 * 52), ("1280x720x81", 21 * 45 * 80)] {
+            let step = step_bytes(&c, tokens, 512, rank, (ATTN_ROWS, FFN_ROWS));
+            let at_once = step_bytes(&c, tokens, 512, rank, (tokens, FFN_ROWS));
+            let gb = |b: u64| b as f64 / 1e9;
+            println!("{what}: {tokens} tokens, a step {:.2} GB ({:.2} with every query at once), weights {:.2}, LoRA {:.2}, in all {:.2}", gb(step), gb(at_once), gb(file), gb(lora), gb(step + file + lora));
+            // a card of 24 GiB less what the desktop, the context and the kernels take
+            assert!(step + file + lora < 22_500_000_000, "{what}");
         }
     }
 
@@ -512,12 +608,12 @@ mod tests {
             let (frames, height, width) = (shape[1], shape[2], shape[3]);
             let (latent, sigmas, caption, want) = (f("latent"), f("sigmas"), f("caption"), f("out"));
             let host_out = cpu.forward(&latent, frames, height, width, &sigmas, &caption).unwrap();
-            // the whole feed-forward at once, and in runs that split the clip
-            for ffn_rows in [FFN_ROWS, 32] {
-                model.ffn_rows = ffn_rows;
+            // all tokens at once, and in runs that split the clip
+            for (attn_rows, ffn_rows) in [(ATTN_ROWS, FFN_ROWS), (ATTN_ROWS, 32), (48, FFN_ROWS), (32, 32)] {
+                (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
                 let out = g.wan_step(&model, &latent, frames, height, width, &sigmas, &caption).unwrap();
                 let (a, b) = (rel_l2(&out, &host_out), rel_l2(&out, &want));
-                eprintln!("{tag}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference implementation");
+                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference implementation");
                 assert!(a < 0.02 && b < 0.02, "{a}, {b}");
             }
         }
@@ -568,11 +664,15 @@ mod tests {
         let c = &model.config;
         let latent: Vec<f32> = (0..c.in_dim * frames * height * width).map(|i| (i as f32 * 0.7).sin()).collect();
         let caption: Vec<f32> = (0..512 * c.text_dim).map(|i| (i as f32 * 0.3).cos() * 0.2).collect();
-        for _ in 0..3 {
+        let used = || g.gpu.mem_info().map(|(free, total)| (total - free) as f64 / 1e9).unwrap();
+        let (weights, tokens) = (used(), frames * height * width / 4);
+        eprintln!("{tokens} tokens; {weights:.2} GB in use before a step, whose buffers should take {:.2}", step_bytes(c, tokens, 512, 0, (model.attn_rows, model.ffn_rows)) as f64 / 1e9);
+        // the pool then keeps what a step had at its largest
+        g.gpu.keep_pool_memory().unwrap();
+        for _ in 0..std::env::var("OJAS_WAN_STEPS").map_or(3, |v| v.parse().unwrap()) {
             let t = std::time::Instant::now();
             let out = g.wan_step(&model, &latent, frames, height, width, &[0.9], &caption).unwrap();
-            let (free, total) = g.gpu.mem_info().unwrap();
-            eprintln!("step {:.2?}; {:.1} GB of {:.1} in use after it", t.elapsed(), (total - free) as f64 / 1e9, total as f64 / 1e9);
+            eprintln!("step {:.2?}; {:.2} GB for its buffers, {:.2} in use on the card", t.elapsed(), used() - weights, used());
             assert!(out.iter().all(|v| v.is_finite()));
         }
     }

@@ -495,6 +495,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_layout_is_checked_and_its_noise_levels_are_told_apart() {
+        let video = [0.0; 128 * 12];
+        let step = |layout| StepIn { video: &video, video_shape: [3, 2, 2], audio: &[], audio_shape: [128, 0, 1], sigma: 0.5, context: &[], fps: 24.0, first_frame: 1.0, layout };
+        assert_eq!(step(Layout::default()).shares(), (vec![1.0], None));
+        assert_eq!(step(Layout { shares: &[0.0, 1.0, 0.5], ..Default::default() }).shares(), (vec![0.0, 1.0, 0.5], None));
+        let mut mask = [1.0; 12];
+        mask[3] = 0.25;
+        mask[7] = 0.0;
+        let (levels, of) = step(Layout { shares: &mask, ..Default::default() }).shares();
+        assert_eq!((levels, of), (vec![0.0, 0.25, 1.0], Some(vec![2, 2, 2, 1, 2, 2, 2, 0, 2, 2, 2, 2])));
+
+        // more levels than are told apart are rounded, by half a step at most
+        let soft: Vec<f32> = (0..1000).map(|i| i as f32 / 999.0).collect();
+        let long = StepIn { video_shape: [2, 1, 500], ..step(Layout { shares: &soft, ..Default::default() }) };
+        let (levels, of) = long.shares();
+        assert_eq!(levels.len(), LEVELS + 1);
+        assert!(soft.iter().zip(of.unwrap()).all(|(s, l)| (s - levels[l as usize]).abs() <= 0.5 / LEVELS as f32 + 1e-6));
+
+        let refused = |layout| step(layout).check().unwrap_err().to_string();
+        assert!(refused(Layout { shares: &[1.0; 5], ..Default::default() }).contains("5 noise levels"));
+        assert!(refused(Layout { shares: &[1.0, 1.1, 1.0], ..Default::default() }).contains("0..=1"));
+        assert!(refused(Layout { guides: &[[0.0; 6]; 3], ..Default::default() }).contains("3 guide tokens"));
+        assert!(refused(Layout { guides: &[[0.0; 6]; 12], ..Default::default() }).contains("12 guide tokens"));
+        assert!(refused(Layout { stills: (2, 2), ..Default::default() }).contains("2 single pictures"));
+        let made = step(Layout { stills: (2, 1), ..Default::default() });
+        made.check().unwrap();
+        assert_eq!(made.marked(), [(0, 4), (8, 4)]);
+    }
+
     /// Against a reference dump directory (`OJAS_LTX_DUMP`) with `OJAS_LTX_GGUF`: the computed
     /// rotary tables, then the connectors, then one whole step (all blocks; minutes on a CPU).
     #[test]
@@ -506,7 +536,7 @@ mod tests {
         let open = |n: &str| SafeTensors::open(&format!("{dir}/{n}.safetensors")).unwrap();
         let b0 = open("dit0.block0");
         // 4 latent frames of 5 x 8 at 24 fps, 26 audio tokens (the dump's stage-1 shapes)
-        let pe = positions(&c, 4, 5, 8, 26, 24.0).unwrap();
+        let pe = positions(&c, 4, 5, 8, 26, 24.0, &[]).unwrap();
         for (name, t, per_head) in [("kw.v_pe.0", &pe.video, 64), ("kw.a_pe.0", &pe.audio, 32), ("kw.v_cross_pe.0", &pe.video_cross, 32), ("kw.a_cross_pe.0", &pe.audio_cross, 32)] {
             let sh = b0.shape(name).unwrap().to_vec();
             let r = RopeTable::from_matrices(&b0.f32(name).unwrap(), sh[1], sh[2], per_head);

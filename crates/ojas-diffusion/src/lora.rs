@@ -477,6 +477,16 @@ fn split_key(key: &str) -> Option<(&str, Part)> {
     SUFFIXES.iter().find_map(|(s, p)| key.strip_suffix(s).map(|prefix| (prefix, *p)))
 }
 
+/// The values of a small tensor that some files store as whole numbers or in double precision.
+fn numbers(idx: &SafeIndex, key: &str) -> Result<Vec<f32>> {
+    Ok(match idx.dtype(key)? {
+        "I64" => idx.read_raw(key)?.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().expect("8 bytes")) as f32).collect(),
+        "I32" => idx.read_raw(key)?.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().expect("4 bytes")) as f32).collect(),
+        "F64" => idx.read_raw(key)?.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().expect("8 bytes")) as f32).collect(),
+        _ => idx.read_f32(key)?,
+    })
+}
+
 /// Tensors of one module, by role, while a file is being read.
 #[derive(Default)]
 struct Pending {
@@ -518,10 +528,10 @@ impl LoraFile {
                 Part::Down => m.down = Some(load()?),
                 Part::Mid => m.mid = Some(load()?),
                 Part::Alpha => {
-                    m.alpha = Some(*idx.read_f32(key)?.first().ok_or_else(|| anyhow!("{key}: empty alpha"))?);
+                    m.alpha = Some(*numbers(&idx, key)?.first().ok_or_else(|| anyhow!("{key}: empty alpha"))?);
                 }
                 Part::Reshape => {
-                    m.reshape = Some(idx.read_f32(key)?.into_iter().map(|v| v as usize).collect());
+                    m.reshape = Some(numbers(&idx, key)?.into_iter().map(|v| v as usize).collect());
                 }
                 Part::Lokr(r) => {
                     m.lokr.insert(r, load()?);
@@ -872,6 +882,22 @@ mod tests {
         assert_eq!(r.missing, vec!["lora_unet_blocks_8_q".to_string()]);
         let err = r.require_all().unwrap_err().to_string();
         assert!(err.contains("lora_unet_blocks_8_q"), "{err}");
+    }
+
+    /// Some files store `alpha` as a whole number.
+    #[test]
+    fn alphas_of_any_type_scale_the_same() {
+        for (dtype, alpha) in [("I64", 8i64.to_le_bytes().to_vec()), ("I32", 8i32.to_le_bytes().to_vec()), ("F64", 8f64.to_le_bytes().to_vec()), ("F32", 8f32.to_le_bytes().to_vec())] {
+            let p = tmp(&format!("alpha_{dtype}.safetensors"));
+            let ones = |n: usize| [1.0f32; 4][..n].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let tensors = [("m.lora_up.weight", "F32", vec![2, 2], ones(4)), ("m.lora_down.weight", "F32", vec![2, 2], ones(4)), ("m.alpha", dtype, vec![], alpha)];
+            std::fs::write(&p, ojas_formats::safetensors::serialize(&tensors)).unwrap();
+            let f = LoraFile::open(&p).unwrap_or_else(|e| panic!("{dtype}: {e}"));
+            match &f.modules["m"].weight {
+                Some(Adapter::Lora(l)) => assert_eq!(l.alpha, Some(8.0), "{dtype}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]
