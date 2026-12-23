@@ -303,7 +303,7 @@ impl<'a> LtxGpu<'a> {
             Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q6K(w) => self.k("gemm_mm_q6k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             // the shared dispatch launches over `x` from its start: move the first buffer along
-            _ => gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| {
+            _ => gemm_rows(&l.w, (x, 0), y, m, 0, "", &|name, bufs, consts, grid, block| {
                 let mut bufs = bufs.to_vec();
                 bufs[0].1 += at;
                 self.k(name, &bufs, consts, grid, block)

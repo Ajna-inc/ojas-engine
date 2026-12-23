@@ -225,31 +225,6 @@ fn follow(side: &CudaStream, nodes: &[Node]) -> Result<()> {
     Ok(())
 }
 
-/// The next launch on `s`, a stream being recorded, may start once every block of the launch before
-/// it has let it (`LET_NEXT_START`) or ended. False, with nothing changed, unless the stream
-/// follows one launch and nothing else.
-fn overlap(s: &CudaStream) -> Result<bool> {
-    use cudarc::driver::sys::*;
-    let nodes = follows(s)?;
-    let [Node(last)] = nodes[..] else { return Ok(false) };
-    let mut kind = CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
-    // SAFETY: a node of the recording `s` takes part in.
-    let rc = unsafe { cuGraphNodeGetType(last, &mut kind) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuGraphNodeGetType: {rc:?}");
-    if kind != CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL { return Ok(false); }
-    let edge = CUgraphEdgeData {
-        from_port: 1, // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
-        to_port: 0,
-        type_: CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8,
-        reserved: [0; 5],
-    };
-    const SET: u32 = 1;
-    // SAFETY: as above; both arrays hold one element and are copied.
-    let rc = unsafe { cuStreamUpdateCaptureDependencies_v2(s.cu_stream(), &mut { last }, &edge, 1, SET) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuStreamUpdateCaptureDependencies_v2: {rc:?}");
-    Ok(true)
-}
-
 /// What a recording with branches knows: for each launch its regions, stream and the event
 /// that follows it, so a later launch that touches the same bytes waits for it.
 struct BranchRec {
@@ -522,11 +497,6 @@ impl Libcuda {
             let f = module
                 .load_function(name)
                 .with_context(|| format!("family '{family}' compiled but entry '{name}' missing"))?;
-            let shared = crate::kernels::shared_at_launch(name);
-            if shared > 0 {
-                use cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
-                f.set_attribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, shared as i32).map_err(|e| anyhow!("set_attribute({name}): {e:?}"))?;
-            }
             funcs.insert(name.to_string(), f);
         }
         self.modules.lock().unwrap().insert(format!("family:{family}"), module);
@@ -773,15 +743,6 @@ impl CudaGpu {
         }
     }
 
-    /// Whether this is a consumer Blackwell card under libcuda.
-    pub(crate) fn is_blackwell(&self) -> bool {
-        match &self.imp {
-            Imp::Cuda(c) => c.arch == "sm_120",
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => false,
-        }
-    }
-
     /// Whether steps of every width should be recorded and the next weight read ahead beside the
     /// small kernels (`OJAS_STEP_GRAPHS=0/1` decides otherwise): on Blackwell, whose single
     /// launches take whole multiples of two microseconds and whose L2 holds tens of MB.
@@ -819,21 +780,6 @@ impl CudaGpu {
         let guard = c.branch.lock().unwrap();
         if let Some(b) = guard.as_ref() { follow(&b.side[0], &follows(&b.main)?)?; }
         r.map(|()| true)
-    }
-
-    /// While recording: let the next launch start before the one it follows has ended. Its kernel
-    /// must run `WAIT_FOR_LAST` ([`crate::kernels::OVERLAP`]) on every path before it reads what an
-    /// earlier launch wrote and before it writes anything, or results are wrong; and the kernel
-    /// before it should run `LET_NEXT_START`. Returns false, and the launch is an ordinary one,
-    /// outside a recording, before sm_90, or where the launch follows anything but one kernel.
-    pub fn overlap_next(&self) -> Result<bool> {
-        let c = match &self.imp {
-            Imp::Cuda(c) => c,
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => return Ok(false),
-        };
-        if c.arch.strip_prefix("sm_").and_then(|a| a.parse::<u32>().ok()).map_or(true, |a| a < 90) { return Ok(false); }
-        overlap(&c.cur())
     }
 
     /// Zero `len` bytes of `buf` from byte offset `off`, in stream order.
@@ -1135,10 +1081,10 @@ impl CudaGpu {
         match &self.imp {
             Imp::Cuda(c) => {
                 let f = c.func(name)?;
-                c.launch(&f, bufs, consts, grid, block, crate::kernels::shared_at_launch(name))
+                c.launch(&f, bufs, consts, grid, block, 0)
             }
             #[cfg(target_os = "linux")]
-            Imp::Own(g) => g.dispatch(name, &own_args(bufs)?, consts, grid, block, crate::kernels::shared_at_launch(name)),
+            Imp::Own(g) => g.dispatch(name, &own_args(bufs)?, consts, grid, block, 0),
         }
     }
 }

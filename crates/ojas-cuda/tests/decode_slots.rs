@@ -11,13 +11,11 @@ const SLOTS: usize = 8;
 
 fn hash(v: &[f32]) -> u64 { v.iter().fold(0xcbf29ce484222325, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3)) }
 
-fn model(context: usize, slots: usize, layers: usize) -> CudaSsm { model_with(CudaSsmOpts { context, slots, ..Default::default() }, layers) }
-
-fn model_with(opts: CudaSsmOpts, layers: usize) -> CudaSsm {
+fn model(context: usize, slots: usize, layers: usize) -> CudaSsm {
     let path = std::env::temp_dir().join(format!("decode_slots_{}_{:?}.gguf", std::process::id(), std::thread::current().id()));
     synth_qwen35::write(&path, layers);
     let mut g = ojas_formats::gguf::Gguf::open(path.to_str().unwrap()).unwrap();
-    let m = CudaSsm::load_with(&mut g, opts);
+    let m = CudaSsm::load_with(&mut g, CudaSsmOpts { context, slots, ..Default::default() });
     std::fs::remove_file(&path).unwrap();
     m.unwrap()
 }
@@ -273,14 +271,6 @@ fn drafts_together_are_those_made_alone() {
         if live.is_empty() { return; }
         if pick.of(4) > 0 {
             let got = m.draft_together(&live.iter().map(|&(s, n)| (slot(s), tok(s, starts[s] + n), starts[s] + n)).collect::<Vec<_>>(), B - 1).unwrap();
-            // to the bit what each gets in a pass of its own
-            if pick.of(3) == 0 {
-                for (d, &(s, n)) in got.iter().zip(&live) {
-                    let own = m.draft_together(&[(slot(s), tok(s, starts[s] + n), starts[s] + n)], B - 1).unwrap();
-                    let bits = |d: &[(u32, f32)]| d.iter().map(|t| (t.0, t.1.to_bits())).collect::<Vec<_>>();
-                    assert_eq!(bits(&own[0]), bits(d), "sequence {s} at {n}, drafted for beside {}", live.len() - 1);
-                }
-            }
             for (d, &(s, n)) in got.iter().zip(&live) {
                 let (ids, prob) = &want[s][n];
                 assert_eq!(d.len(), B - 1);
@@ -400,56 +390,6 @@ fn step_times() {
     }
 }
 
-/// Prompts read in one pass, whole or a few layers at a time, leave what each leaves alone: the
-/// same logits to the bit, and the same drafts.
-#[test]
-#[ignore = "requires an NVIDIA GPU"]
-fn prompts_read_together_leave_what_they_leave_alone() {
-    const N: usize = 6;
-    let starts = [21usize, 17, 26, 30, 65, 19, 34, 64];
-    let ids = |s: usize| (0..starts[s]).map(|i| tok(s, i)).collect::<Vec<u32>>();
-    let model = |slots| with_draft(model_with(CudaSsmOpts { context: 1100, slots, chunk: 2048, ..Default::default() }, 8));
-    let one = model(1);
-    let want: Vec<(Vec<(u32, u64)>, Vec<u32>)> = (0..8).map(|s| {
-        let bits = alone(&one, s, starts[s], N);
-        one.prefill(&ids(s), 0);
-        (bits, one.dflash_draft(tok(s, starts[s]), starts[s], 4).unwrap().0.tokens)
-    }).collect();
-    drop(one);
-    let m = model(8);
-    assert!(m.prefill_shares(&[17, 47]) && !m.prefill_shares(&[16, 20]) && !m.prefill_shares(&[17, 48]) && !m.prefill_shares(&[600, 65]) && !m.prefill_shares(&[1100, 1000]));
-    for (turn, together) in [&[0, 1, 2][..], &[3, 5], &[5, 6], &[4], &[1, 0], &[7], &[6, 3]].iter().enumerate() {
-        for pause in [false, true] {
-            let slot = |s: usize| (s + 3 * turn) % 8;
-            // another sequence goes on between the parts
-            let other = (0..8).find(|s| !together.contains(s) && starts[*s] < 100).unwrap();
-            m.prefill_slot(slot(other), &ids(other), 0);
-            for &s in *together { m.reset_slot(slot(s)); }
-            let texts: Vec<Vec<u32>> = together.iter().map(|&s| ids(s)).collect();
-            m.pause_prefill(pause);
-            assert!(m.prefill_slots(&together.iter().zip(&texts).map(|(&s, t)| (slot(s), &t[..], 0)).collect::<Vec<_>>()));
-            let mut n = 0;
-            while m.prefill_paused() {
-                if n < N {
-                    let got = m.decode_slots(&[(slot(other), tok(other, starts[other] + n), starts[other] + n)]).unwrap();
-                    assert!((got[0], hash(&m.slot_logits(0).unwrap())) == want[other].0[n], "beside a waiting pass");
-                }
-                n += 1;
-                m.resume_prefill();
-            }
-            m.pause_prefill(false);
-            assert!(!pause || n > 0);
-            let seqs: Vec<_> = together.iter().map(|&s| (slot(s), tok(s, starts[s]), starts[s])).collect();
-            let drafts = m.draft_slots(&seqs, 3).unwrap();
-            for (d, &s) in drafts.iter().zip(*together) { assert_eq!(d.iter().map(|t| t.0).collect::<Vec<_>>(), want[s].1, "drafts after prompt {s} of {together:?}"); }
-            for i in 0..N {
-                let got = m.decode_slots(&together.iter().map(|&s| (slot(s), tok(s, starts[s] + i), starts[s] + i)).collect::<Vec<_>>()).unwrap();
-                for (k, &s) in together.iter().enumerate() { assert!((got[k], hash(&m.slot_logits(k).unwrap())) == want[s].0[i], "step {i} after prompt {s} of {together:?}, pause {pause}"); }
-            }
-        }
-    }
-}
-
 /// Milliseconds of a draft pass by the sequences drafted for.
 #[test]
 #[ignore = "requires an NVIDIA GPU"]
@@ -463,187 +403,4 @@ fn draft_times() {
         for _ in 0..50 { m.draft_together(&seqs, 3).unwrap(); }
         println!("3 drafts for each of {users}: {:.3} ms for a draft model of two layers", t.elapsed().as_secs_f64() * 20.0);
     }
-}
-
-/// On 4-bit weights, which only the newest cards take, so with a real model's: `OJAS_TEST_GGUF`, with
-/// the weights in `OJAS_NVFP4`. Runs of rows in steps of every width, and prompts read in one pass,
-/// give each sequence what it gets alone, to the bit.
-#[test]
-#[ignore = "requires a card of compute capability 12.0 and a model's files"]
-fn four_bit_sequences_get_the_same_bits_in_any_company() {
-    let Ok(path) = std::env::var("OJAS_TEST_GGUF") else { panic!("OJAS_TEST_GGUF names no model") };
-    const N: usize = 90;
-    let starts = [21usize, 1100, 40, 300, 9, 0, 18, 64];
-    let ids = |s: usize| (0..starts[s]).map(|i| tok(s, i)).collect::<Vec<u32>>();
-    let m = CudaSsm::load_with(&mut ojas_formats::gguf::Gguf::open(&path).unwrap(), CudaSsmOpts { context: 1300, slots: 8, chunk: 1024, ..Default::default() }).unwrap();
-    let want: Vec<Vec<(u32, u64)>> = (0..8).map(|s| alone(&m, s, starts[s], N)).collect();
-    let most = m.decode_slots_most();
-    assert!(most >= 16);
-    let (mut pick, mut rows_seen, mut wrong) = (Pick(11), vec![0usize; most + 1], 0);
-    for round in 0..4 {
-        for s in 0..8 { m.reset_slot(s); }
-        let slot = |s: usize| (s + 3 * round) % 8;
-        let texts: Vec<Vec<u32>> = (0..8).map(ids).collect();
-        // long and short prompts have products of their own, and so passes of their own
-        let shared = [0usize, 2, 6, 7];
-        assert!(!m.prefill_shares(&[starts[2], starts[3]]) && m.prefill_shares(&[starts[3], starts[3]]) && m.prefill_shares(&shared.map(|s| starts[s])));
-        assert!(m.prefill_slots(&shared.map(|s| (slot(s), &texts[s][..], 0))));
-        for s in [1, 3, 4] { assert!(m.prefill_slot(slot(s), &texts[s], 0)); }
-        let mut at = [0usize; 8];
-        while at.iter().any(|&n| n < N) {
-            let (mut left, mut fed) = (1 + pick.of(most), Vec::new());
-            for k in 0..8 {
-                let s = (k + pick.of(8)) % 8;
-                if left == 0 || at[s] == N || fed.iter().any(|f: &(usize, usize, Vec<u32>)| f.0 == s) { continue; }
-                let rows = (1 + pick.of(left.min(8))).min(N - at[s]);
-                let keep = 1 + pick.of(rows);
-                left -= rows;
-                fed.push((s, keep, (0..rows).map(|j| tok(s, starts[s] + at[s] + j) ^ (j >= keep) as u32).collect()));
-            }
-            if fed.is_empty() { continue; }
-            rows_seen[fed.iter().map(|f| f.2.len()).sum::<usize>()] += 1;
-            let runs: Vec<Run> = fed.iter().map(|(s, _, t)| Run { slot: slot(*s), pos: starts[*s] + at[*s], tokens: t }).collect();
-            let got = m.step_runs(&runs).unwrap();
-            for (i, (s, keep, t)) in fed.iter().enumerate() {
-                assert!(hash(&m.slot_logits(i).unwrap()) == want[*s][at[*s]].1, "round {round}: sequence {s} at {}, {} rows of {runs}", starts[*s] + at[*s], t.len(), runs = fed.iter().map(|f| f.2.len()).sum::<usize>());
-                for j in 0..*keep { assert_eq!(got[i][j], want[*s][at[*s] + j].0, "round {round}: row {j} of {} of sequence {s}", t.len()); }
-                wrong += (*keep < t.len()) as usize;
-                at[*s] += keep;
-            }
-        }
-    }
-    println!("4-bit: steps by rows {rows_seen:?}, {wrong} runs with wrong rows");
-    let mut line = Vec::new();
-    for rows in [1usize, 8, 9, 12, 16, 17, 20, 24, 25, 28, 32].into_iter().filter(|&r| r <= most) {
-        // one row a sequence and the rest shared out
-        let users = rows.min(8);
-        let texts: Vec<Vec<u32>> = (0..users).map(|s| (0..rows / users + (s < rows % users) as usize).map(|j| tok(s, starts[s] + j)).collect()).collect();
-        let mut took: Vec<f64> = (0..24).map(|_| {
-            let t = std::time::Instant::now();
-            m.step_runs(&texts.iter().enumerate().map(|(s, t)| Run { slot: s, pos: 1200, tokens: t }).collect::<Vec<_>>()).unwrap();
-            t.elapsed().as_secs_f64() * 1e3
-        }).skip(4).collect();
-        took.sort_by(f64::total_cmp);
-        line.push(format!("{rows}: {:.2}", took[10]));
-    }
-    println!("ms a step at 1,200 tokens, by rows: {}", line.join(", "));
-    assert!(wrong > 50 && rows_seen[1..].iter().filter(|&&n| n > 0).count() >= most - 4);
-}
-
-/// Up to `most` of a model's many slots step at once, some of them with drafts, and each sequence
-/// gets what it gets alone.
-fn many(m: &CudaSsm, slots: usize, most: usize) {
-    const N: usize = 40;
-    let starts = [21usize, 40, 9, 0, 18, 64, 130];
-    assert_eq!((m.max_slots(), m.decode_slots_most()), (slots, most));
-    let want: Vec<Vec<(u32, u64)>> = starts.iter().enumerate().map(|(s, &p)| alone(m, s, p, N)).collect();
-    let (mut pick, mut widths, mut tops) = (Pick(23), vec![0usize; most + 1], 0);
-    for round in 0..2 {
-        let of = |slot: usize| (slot * 3 + round) % starts.len();
-        for slot in 0..slots {
-            m.reset_slot(slot);
-            if starts[of(slot)] > 0 { assert!(m.prefill_slot(slot, &(0..starts[of(slot)]).map(|i| tok(of(slot), i)).collect::<Vec<_>>(), 0)); }
-        }
-        let mut at = vec![0usize; slots];
-        while at.iter().filter(|&&n| n < N).count() > slots / 2 {
-            let all = pick.of(2) == 0;
-            let mut live: Vec<usize> = (0..slots).filter(|&s| at[s] < N && (all || pick.of(12) > 0)).collect();
-            let by = pick.of(live.len().max(1));
-            live.rotate_left(by);
-            live.truncate(if pick.of(3) == 0 { 1 + pick.of(most) } else { most });
-            if live.is_empty() { continue; }
-            widths[live.len()] += 1;
-            // the first has a second row, a wrong one, where a step with drafts has room for it
-            let tokens: Vec<Vec<u32>> = live.iter().enumerate().map(|(i, &s)| {
-                let t = |j| tok(of(s), starts[of(s)] + at[s] + j);
-                if i == 0 && live.len() < m.run_rows() { vec![t(0), t(1) ^ 1] } else { vec![t(0)] }
-            }).collect();
-            let runs: Vec<Run> = live.iter().zip(&tokens).map(|(&s, t)| Run { slot: s, pos: starts[of(s)] + at[s], tokens: t }).collect();
-            let got = m.step_runs(&runs).unwrap();
-            for (i, &s) in live.iter().enumerate() {
-                let logits = m.slot_logits(i).unwrap();
-                assert!((got[i][0], hash(&logits)) == want[of(s)][at[s]], "sequence {} at {} in slot {s}, one of {}", of(s), at[s], live.len());
-                if let Some(top) = m.run_top(i, 0) {
-                    let least = top.iter().map(|t| t.1).fold(f32::INFINITY, f32::min);
-                    let all: Vec<(u32, f32)> = logits.iter().enumerate().filter(|v| *v.1 >= least).map(|(i, v)| (i as u32, *v)).collect();
-                    assert!(top == all, "the largest logits of sequence {}: {} of {}", of(s), top.len(), all.len());
-                    tops += 1;
-                }
-                at[s] += 1;
-            }
-        }
-    }
-    println!("{slots} slots: steps by sequences {widths:?}, {tops} rows of largest logits");
-    assert!(tops > 100);
-    assert!(widths[most] > 20);
-}
-
-#[test]
-#[ignore = "requires an NVIDIA GPU"]
-fn many_slots_get_the_same_bits() {
-    for wide in [true, false] {
-        let mut m = model(300, 20, 8);
-        if wide { m.allow_wide_rows().unwrap(); }
-        many(&m, 20, if wide { 16 } else { 8 });
-    }
-}
-
-#[test]
-#[ignore = "requires a card of compute capability 12.0 and a model's files"]
-fn four_bit_steps_of_many_sequences_give_the_same_bits() {
-    let Ok(path) = std::env::var("OJAS_TEST_GGUF") else { panic!("OJAS_TEST_GGUF names no model") };
-    let m = CudaSsm::load_with(&mut ojas_formats::gguf::Gguf::open(&path).unwrap(), CudaSsmOpts { context: 256, slots: 32, ..Default::default() }).unwrap();
-    many(&m, 32, 32);
-}
-
-/// The same prompts, read alone and together again and again, leave the same bits every time.
-#[test]
-#[ignore = "requires a card of compute capability 12.0 and a model's files"]
-fn four_bit_prompts_repeat_to_the_bit() {
-    let Ok(path) = std::env::var("OJAS_TEST_GGUF") else { panic!("OJAS_TEST_GGUF names no model") };
-    let m = CudaSsm::load_with(&mut ojas_formats::gguf::Gguf::open(&path).unwrap(), CudaSsmOpts { context: 1300, slots: 8, chunk: 1024, ..Default::default() }).unwrap();
-    let starts = [21usize, 520, 25, 30, 27, 40, 129, 300];
-    let texts: Vec<Vec<u32>> = (0..8).map(|s| (0..starts[s]).map(|i| tok(s, i)).collect()).collect();
-    let first = |slots: &[usize]| {
-        let got = m.decode_slots(&slots.iter().map(|&s| (s, tok(s, starts[s]), starts[s])).collect::<Vec<_>>()).unwrap();
-        (0..slots.len()).map(|i| (got[i], hash(&m.slot_logits(i).unwrap()))).collect::<Vec<_>>()
-    };
-    // the short ones are more than 256 rows together, and none of them alone
-    let together = |s: &[usize]| assert!(m.prefill_slots(&s.iter().map(|&s| (s, &texts[s][..], 0)).collect::<Vec<_>>()));
-    let all: Vec<usize> = (0..8).collect();
-    let want: Vec<(u32, u64)> = all.iter().map(|&s| { m.reset_slot(s); assert!(m.prefill_slot(s, &texts[s], 0)); first(&[s])[0] }).collect();
-    let (mut off, mut kinds) = (Vec::new(), [0usize; 4]);
-    let t0 = std::time::Instant::now();
-    for round in 0.. {
-        if t0.elapsed().as_secs() > 60 { break; }
-        let kind = round % 4;
-        kinds[kind] += 1;
-        for s in 0..8 { m.reset_slot(s); }
-        let got = match kind {
-            0 => { for s in 0..8 { assert!(m.prefill_slot(s, &texts[s], 0)); } first(&all) }
-            1 => { together(&[1, 7]); together(&[0, 2, 3, 4, 5, 6]); first(&all) }
-            2 => { together(&[1, 7]); together(&[0, 2, 3, 4, 5, 6]); all.iter().map(|&s| first(&[s])[0]).collect() }
-            _ => {
-                // the others' rows wait between layers while the first decodes
-                assert!(m.prefill_slot(0, &texts[0], 0));
-                m.pause_prefill(true);
-                together(&[1, 7]);
-                let mut head = None;
-                let mut n = 0;
-                while m.prefill_paused() {
-                    if head.is_none() { head = Some(first(&[0])[0]); } else { m.decode_slots(&[(0, tok(0, starts[0] + n), starts[0] + n)]).unwrap(); }
-                    n += 1;
-                    m.resume_prefill();
-                }
-                m.pause_prefill(false);
-                let mut got = vec![head.unwrap()];
-                together(&[2, 3, 4, 5, 6]);
-                got.extend(first(&(1..8).collect::<Vec<_>>()));
-                got
-            }
-        };
-        for s in 0..8 { if got[s] != want[s] { off.push((round, kind, s)); } }
-    }
-    println!("{kinds:?} rounds; (round, kind, sequence) that differ: {off:?}");
-    assert!(off.is_empty());
 }

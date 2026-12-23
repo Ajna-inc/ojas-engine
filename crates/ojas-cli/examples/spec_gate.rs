@@ -7,6 +7,7 @@
 //! spec_gate MODEL.gguf [--draft DFLASH.gguf] -n 128 [-c CONTEXT] [-r REPS] [--probe] [--raw] [--show] [--depths 1,3,7] PROMPT.txt...
 //! ```
 //! `--raw` feeds the prompt text as it is, without the chat template (as a completion server does).
+//! `--probe` times single steps after each prompt first.
 //! `--once` runs plain decoding once a prompt instead of checking it against itself; `--show` prints the text.
 //! `OJAS_CUDA_PROFILE=1` adds the kernels' times (and slows everything).
 //! Needs `--features cuda` and a card; run under the GPU lock. The reference and the speculative
@@ -76,9 +77,10 @@ fn main() -> anyhow::Result<()> {
     let framed = |t: &str| if raw { t.to_string() } else { ojas_tokenize::chat_template(&arch, t) };
     let mut all_same = true;
     if do_probe {
-        if let Some(p) = prompts.first() {
+        for p in &prompts {
             let text = std::fs::read_to_string(p)?;
             let ids: Vec<u32> = bpe.encode(&framed(&text)).into_iter().map(|v| v as u32).collect();
+            println!("probe at {} tokens", ids.len());
             probe(&m, &ids);
         }
     }
@@ -86,15 +88,21 @@ fn main() -> anyhow::Result<()> {
         let text = std::fs::read_to_string(p)?;
         let ids: Vec<u32> = bpe.encode(&framed(&text)).into_iter().map(|v| v as u32).collect();
         // how far plain decoding reproduces itself over a prefill of its own
-        let own = || -> anyhow::Result<Vec<u32>> {
+        let own = || -> anyhow::Result<(Vec<u32>, f64, f64)> {
+            let t0 = std::time::Instant::now();
             m.prefill(&ids[..ids.len() - 1], 0);
             m.save_state()?;
-            Ok(plain(&m, &ids, n, eos))
+            m.gpu().sync()?;
+            let read = t0.elapsed().as_secs_f64();
+            let t0 = std::time::Instant::now();
+            let out = plain(&m, &ids, n, eos);
+            Ok((out, read, t0.elapsed().as_secs_f64()))
         };
-        let t_own = std::time::Instant::now();
-        let first = own()?;
-        let own_rate = first.len() as f64 / t_own.elapsed().as_secs_f64();
-        let again = if once { first.clone() } else { own()? };
+        // the prompt's own time stays out of plain decoding's rate
+        let (first, read, spent) = own()?;
+        let own_rate = first.len() as f64 / spent;
+        println!("  prompt: {} tokens read in {:.3} s, {:.0} tok/s", ids.len() - 1, read, (ids.len() - 1) as f64 / read);
+        let again = if once { first.clone() } else { own()?.0 };
         if let Some(at) = first.iter().zip(&again).position(|(a, b)| a != b) {
             println!("  note: plain decoding after a second prefill differs from the first at token {at} (no speculation involved)");
         }
@@ -134,8 +142,8 @@ fn main() -> anyhow::Result<()> {
             m.profile_report("plain decoding and the checks before");
             let (v0, m0, l0) = (m.verify_stats(), m.mtp_stats(), m.dflash_looked());
             let t1 = std::time::Instant::now();
-            // the rate's clock starts when the prompt's state is in place, as llama-server's
-            // starts after the prompt; the rate with that restore is printed next to it
+            // the rate's clock starts when the prompt's state is in place, as a server's
+            // decode rate starts after the prompt; the rate with that restore is printed next to it
             let mut t_in = t1;
             let got = core.generate_with(&ids, n, None, &mut |_, _| t_in = std::time::Instant::now(), &mut |_| true);
             let spent = t_in.elapsed().as_secs_f64();
@@ -165,6 +173,8 @@ fn main() -> anyhow::Result<()> {
             std::path::Path::new(p).file_name().unwrap().to_string_lossy(), reference.len(),
             if same { "IDENTICAL" } else { "DIFFERENT" }, med(tp.clone()), med(ts.clone()), med(ts) / med(tp));
     }
+    let (free, total) = m.gpu().mem_info()?;
+    println!("{} MiB of {} free at the end", free >> 20, total >> 20);
     println!("{}", if all_same { "ALL IDENTICAL" } else { "MISMATCH" });
     std::process::exit(if all_same { 0 } else { 1 });
 }
@@ -206,7 +216,7 @@ fn probe(m: &ojas_cuda::CudaSsm, ids: &[u32]) {
     let t1 = time(&|| { m.decode_id(tok, pos).unwrap(); });
     println!("probe: plain step {t1:.2} ms");
     let _ = time(&|| { m.decode_id(tok, pos).unwrap(); });
-    for rows in [2usize, 3, 4, 6, 8, 9, 12, 16] {
+    for rows in [2usize, 3, 4, 6, 8, 12, 16] {
         if m.verify_ids(&vec![tok; rows], pos).is_err() { break; }
         let toks = vec![tok; rows];
         m.profile_report("discard");

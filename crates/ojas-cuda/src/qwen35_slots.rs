@@ -14,25 +14,10 @@
 use super::*;
 use kernels::slots::LINE;
 
-/// Rows that every kind of weight takes in a step.
+/// Most sequences of a step.
 pub(super) const MOST: usize = crate::pq::GEMV_ROWS;
-/// Room for the rows of a step. Block-quantised weights take up to [`MOST`], or 16 where wide ones are
-/// allowed ([`CudaSsm::allow_wide_rows`]); 4-bit ones take [`four_bit_rows`].
-const ROWS: usize = STEP_ROWS;
-
-/// Slots of a model at most.
-pub const MOST_SLOTS: usize = 32;
-
-/// Rows of a step with drafts for `users` sequences on 4-bit weights. Wider steps have not paid for eight: on
-/// one RTX 5090 with eight busy sequences, 16 rows gave 12.7 tokens in 16.9 ms of draft and verify, 24
-/// gave 14.7 in 20.4 and 32 gave 15.7 in 21.8, for the likeliest drafts are in the first sixteen and
-/// the others take a second pass of the draft model. Twelve sequences made 746 tokens a second with 16
-/// rows and 833 with 24, sixteen made 773, 837 and 893 with 16, 24 and 32. `OJAS_SLOT_ROWS` sets it for a measurement.
-fn four_bit_rows(users: usize) -> usize {
-    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let set = N.get_or_init(|| std::env::var("OJAS_SLOT_ROWS").ok().and_then(|v| v.parse().ok()));
-    set.unwrap_or(match users { 0..=8 => 16, 9..=12 => 24, _ => 32 }).clamp(MOST, ROWS)
-}
+/// Most rows of a step where wide ones are allowed ([`CudaSsm::allow_wide_rows`]), else [`MOST`].
+const ROWS: usize = crate::pq::WIDE_ROWS;
 
 /// Consecutive tokens of the sequence in `slot`, the first at `pos`.
 pub struct Run<'a> { pub slot: usize, pub pos: usize, pub tokens: &'a [u32] }
@@ -55,32 +40,16 @@ pub(super) struct Multi {
     kept: RefCell<Vec<Option<Kept>>>,
     room: RefCell<Vec<Option<CuBuf>>>,
     on: std::cell::Cell<bool>,
-    /// The first row that each entry of the last step had, and how many rows it was.
+    /// The first row that each entry of the last step had.
     rows: RefCell<Vec<usize>>,
-    all: std::cell::Cell<usize>,
-    /// Room for the largest logits of each row (`spec_top_rows`), and those of the last step once asked for.
-    top: CuBuf,
-    tops: RefCell<Option<Vec<u32>>>,
     /// Seconds of the last step, and of a layer of a prompt chunk for a row.
     step_s: std::cell::Cell<f64>,
     layer_s: std::cell::Cell<f64>,
 }
 
-/// A chunk of one prompt or several that waits before layer `next`. Its rows are in `st.x`, their
-/// positions in `st.mpos`, `st.ctl` and `st.ctls`: a step of several sequences uses none of them.
-pub(super) struct Paused { pub parts: Vec<Part>, pub m: usize, pub mode: u32, pub next: usize, pub ids: Option<Vec<u32>> }
-
-/// The rows of a chunk that are `slot`'s, from cache row `base` on.
-pub(super) struct Part { pub rows: std::ops::Range<usize>, pub slot: usize, pub base: usize }
-
-/// Most logits of a row that a sampler is given, and how many it is given at least where they are as few:
-/// the 256 it chooses among by default and the 64 that a repetition penalty may push down.
-const TOP: usize = 1024;
-const TOP_WANT: usize = 320;
-
-/// Time of a waiting prompt's part, in steps of the sequences that decode: a user who waits for a first
-/// word gains more than those reading lose, whose words still come faster than they are read.
-const PROMPT_SHARE: f64 = 3.0;
+/// A prompt chunk that waits before layer `next`. Its rows are in `st.x`, their positions in
+/// `st.mpos` and `st.ctl`: a step of several sequences uses none of them.
+pub(super) struct Paused { pub slot: usize, pub base: usize, pub m: usize, pub mode: u32, pub next: usize, pub ids: Option<Vec<u32>> }
 
 /// Layers a chunk goes through at a time before anything is measured.
 const FIRST_LAYERS: usize = 4;
@@ -105,9 +74,9 @@ impl CudaSsm {
     /// What steps of several sequences need, if this model has slots for them and every layer has
     /// the kernels of a few rows.
     pub(super) fn load_multi(&mut self) -> Result<Option<Multi>> {
-        let planar = |w: &Lin| w.planar();
-        let fits = (2..=MOST_SLOTS).contains(&self.opts.slots) && self.ksplit.is_none() && self.hd == 256 && self.kv_elem() == 2 && self.n_rot == 64
-            && self.n_head / self.n_kv <= 6 && self.head.as_ref().is_some_and(|h| matches!(h.w, Repr::Pq(_))) && self.keeps(MOST)
+        let planar = |w: &Lin| matches!(w.w, Repr::Pq(_));
+        let fits = (2..=MOST).contains(&self.opts.slots) && self.ksplit.is_none() && self.hd == 256 && self.kv_elem() == 2 && self.n_rot == 64
+            && self.n_head / self.n_kv <= 6 && self.head.as_ref().is_some_and(planar) && self.keeps(MOST)
             && self.layers.iter().all(|ly| planar(&ly.gate_up) && planar(&ly.down) && match &ly.mixer {
                 Mixer::Ssm { win, wout, .. } => planar(win) && planar(wout),
                 Mixer::Attn { wqkv, wo, .. } => planar(wqkv) && planar(wo),
@@ -126,9 +95,6 @@ impl CudaSsm {
             room: RefCell::new(self.kept_room(0)?),
             on: Default::default(),
             rows: Default::default(),
-            all: Default::default(),
-            top: words(ROWS * (1 + 2 * TOP))?,
-            tops: Default::default(),
             step_s: Default::default(),
             layer_s: Default::default(),
         }))
@@ -182,15 +148,16 @@ impl CudaSsm {
         let mu = self.multi.as_ref().context("a chunk waits in a model without slots")?;
         let t0 = std::time::Instant::now();
         let (all, cost) = (self.layers.len(), mu.layer_s.get() * p.m as f64);
-        let n = if !self.pause.get() { all } else if cost > 0.0 { ((PROMPT_SHARE * mu.step_s.get() / cost) as usize).max(1) } else { FIRST_LAYERS };
+        let n = if !self.pause.get() { all } else if cost > 0.0 { ((mu.step_s.get() / cost) as usize).max(1) } else { FIRST_LAYERS };
         let to = (p.next + n).min(all);
-        let before = self.cur_slot.replace(p.parts[0].slot);
+        let before = self.cur_slot.replace(p.slot);
         self.span.set(Some((p.next, to)));
-        let r = self.run_layers(st, p.m, p.mode, false, &Self::segs(st, &p.parts), &mut |_| Ok(()));
+        let one = [Seg { rows: 0..p.m, slot: p.slot, base: p.base, ctl: (&st.ctl, 0) }];
+        let r = self.run_layers(st, p.m, p.mode, false, &one, &mut |_| Ok(()));
         self.cur_slot.set(before);
         r?;
         if to == all {
-            self.chunk_read(st, &p.parts, p.m, p.ids.as_deref())?;
+            if p.slot == 0 { self.mtp_capture(st, p.base, p.m, p.ids.as_deref())?; } else { self.follow_chunk(st, p.slot, p.base, p.m)?; }
         }
         self.gpu.sync()?;
         let s = t0.elapsed().as_secs_f64();
@@ -199,85 +166,6 @@ impl CudaSsm {
         self.timing.borrow_mut().prefill_s += s;
         p.next = to;
         if to < all { *self.paused.borrow_mut() = Some(p); }
-        Ok(())
-    }
-
-    /// The segments of a chunk's parts. A chunk of one prompt has its control words in `st.ctl`.
-    fn segs<'a>(st: &'a State, parts: &[Part]) -> Vec<Seg<'a>> {
-        parts.iter().enumerate().map(|(i, p)| Seg { rows: p.rows.clone(), slot: p.slot, base: p.base, ctl: if parts.len() == 1 { (&st.ctl, 0) } else { (&st.ctls, 16 * i as u64) } }).collect()
-    }
-
-    /// A chunk has been through every layer: the draft model takes what it left.
-    fn chunk_read(&self, st: &State, parts: &[Part], m: usize, ids: Option<&[u32]>) -> Result<()> {
-        if let Some(ids) = ids { for p in parts.iter().filter(|p| p.slot > 0) { self.note_text(p.slot, p.base, &ids[p.rows.clone()]); } }
-        match parts {
-            [p] if p.slot == 0 => self.mtp_capture(st, p.base, m, ids),
-            [p] => self.follow_chunk(st, p.slot, p.base, m),
-            _ => {
-                if let Some(p) = parts.iter().find(|p| p.slot == 0) { self.dflash_note(p.base, p.rows.len(), ids.map(|ids| &ids[p.rows.clone()])); }
-                self.follow_parts(st, &parts.iter().map(|p| (p.rows.clone(), p.slot, p.base)).collect::<Vec<_>>())
-            }
-        }
-    }
-
-    /// Whether chunks of these many rows, of a prompt each, get the bits in one pass that each gets
-    /// alone: whether every product adds its parts in the same order for all rows together as for
-    /// each chunk's. Chunks of up to [`GDN_ROWS`] or [`crate::pq::WIDE_ROWS`] have other kernels altogether.
-    pub(super) fn shares_pass(&self, chunks: &[usize]) -> bool {
-        let m: usize = chunks.iter().sum();
-        self.multi.is_some() && self.fast && m <= self.opts.chunk && chunks.len() <= self.opts.slots && chunks.iter().all(|&c| c > GDN_ROWS.max(crate::pq::WIDE_ROWS))
-            && self.layers.iter().all(|ly| {
-                let mixer = match &ly.mixer { Mixer::Ssm { win, wout, .. } => [win, wout], Mixer::Attn { wqkv, wo, .. } => [wqkv, wo] };
-                mixer.into_iter().chain([&ly.gate_up, &ly.down]).all(|w| match &w.w {
-                    Repr::Pq(g) => { let all = crate::pq::orders(g, m); chunks.iter().all(|&c| crate::pq::orders(g, c) == all) }
-                    // one form for long chunks and one for the others: the pass takes that of its chunks
-                    Repr::Nv4(_) => chunks.iter().all(|&c| crate::nv4::long(c) == crate::nv4::long(chunks[0])),
-                    _ => false,
-                })
-            })
-    }
-
-    /// Read a chunk of each `(slot, tokens, position)` in one pass, which may pause as a chunk of one does.
-    pub(super) fn read_together(&self, jobs: &[(usize, &[u32], usize)]) -> Result<()> {
-        let m: usize = jobs.iter().map(|j| j.1.len()).sum();
-        let sizes: Vec<usize> = jobs.iter().map(|j| j.1.len()).collect();
-        ensure!(self.shares_pass(&sizes), "chunks of {sizes:?} rows do not share a pass");
-        for (i, j) in jobs.iter().enumerate() {
-            ensure!(j.0 < self.opts.slots && j.2 + j.1.len() <= self.opts.context && j.1.iter().all(|&t| (t as usize) < self.vocab), "slot {}, {} rows at {} are out of range", j.0, j.1.len(), j.2);
-            ensure!(jobs[..i].iter().all(|k| k.0 != j.0), "slot {} twice in a pass", j.0);
-        }
-        self.finish_paused()?;
-        let t0 = std::time::Instant::now();
-        for &(slot, _, base) in jobs {
-            if slot == 0 {
-                self.settle(base)?;
-                self.follow_tip(base);
-            } else {
-                self.settle_slot(&mut self.st.borrow_mut(), slot, base)?;
-            }
-        }
-        self.follow_release()?;
-        let (mut parts, mut at) = (Vec::new(), 0);
-        for &(slot, t, base) in jobs { parts.push(Part { rows: at..at + t.len(), slot, base }); at += t.len(); }
-        let ids: Vec<u32> = jobs.iter().flat_map(|j| j.1.iter().copied()).collect();
-        {
-            let st = &mut *self.st.borrow_mut();
-            let pos: Vec<u32> = parts.iter().flat_map(|p| (p.base..p.base + p.rows.len()).flat_map(|p| [p as u32, p as u32, p as u32, 0])).collect();
-            let ctls: Vec<u32> = parts.iter().flat_map(|p| [p.base as u32, (p.base + p.rows.len()) as u32, p.slot as u32, p.rows.start as u32]).collect();
-            self.gpu.write_bytes(&mut st.mpos, 0, &u32s_bytes(&pos))?;
-            self.gpu.write_bytes(&mut st.ctls, 0, &u32s_bytes(&ctls))?;
-            if parts.len() == 1 { self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&ctls))?; }
-            self.gpu.write_bytes(&mut st.ids, 0, &u32s_bytes(&ids))?;
-            self.embed(st, m)?;
-        }
-        let st = &*self.st.borrow();
-        if self.pause.get() { return self.run_paused(st, Paused { parts, m, mode: 0, next: 0, ids: Some(ids) }); }
-        self.run_layers(st, m, 0, false, &Self::segs(st, &parts), &mut |_| Ok(()))?;
-        self.chunk_read(st, &parts, m, Some(&ids))?;
-        self.gpu.sync()?;
-        let mut tm = self.timing.borrow_mut();
-        tm.prefill_s += t0.elapsed().as_secs_f64();
-        tm.prefill_rows += m;
         Ok(())
     }
 
@@ -297,12 +185,7 @@ impl CudaSsm {
 
     /// The sequence in `slot` is gone, and with it the chunk of it that waits.
     pub(super) fn drop_paused(&self, slot: usize) {
-        let mine = |p: &Paused| p.parts.iter().any(|q| q.slot == slot);
-        if self.paused.borrow().as_ref().is_some_and(|p| p.parts.len() > 1 && mine(p)) {
-            // the others' rows go on: to the end, since this slot's are used by nothing after
-            self.finish_paused().expect("CUDA qwen35 prefill");
-        }
-        self.paused.borrow_mut().take_if(|p| mine(p));
+        self.paused.borrow_mut().take_if(|p| p.slot == slot);
     }
 
     /// Feed `(slot, token, position)` of each sequence and return the token its logits put first.
@@ -311,26 +194,17 @@ impl CudaSsm {
         Ok(self.step_runs(&runs)?.into_iter().map(|p| p[0]).collect())
     }
 
-    /// The rows a step with drafts for a few sequences has.
-    pub fn run_rows(&self) -> usize { self.run_rows_for(1) }
-
-    /// The rows a step with drafts for `users` sequences should have.
-    pub(super) fn run_rows_for(&self, users: usize) -> usize {
-        if self.multi.is_none() { return 0; }
-        if self.four_bit { four_bit_rows(users) } else if self.wide.get() { crate::pq::WIDE_ROWS } else { MOST }
-    }
-
-    /// The sequences that one step without drafts may have.
-    pub(super) fn plain_rows(&self) -> usize { if self.four_bit { ROWS } else { self.run_rows() } }
+    /// The rows a step of several sequences may have.
+    pub fn run_rows(&self) -> usize { if self.multi.is_some() { self.few_rows().min(ROWS) } else { 0 } }
 
     /// Feed each run's tokens and return, for every row, the token its logits put first. Rows of a
     /// run after its first may turn out wrong: the sequence then goes on at the first wrong one's position.
     pub fn step_runs(&self, runs: &[Run]) -> Result<Vec<Vec<u32>>> {
         let mu = self.multi.as_ref().context("no slots to step")?;
         let m: usize = runs.iter().map(|r| r.tokens.len()).sum();
-        ensure!(!runs.is_empty() && m <= self.plain_rows(), "{m} rows in a step, room for {}", self.plain_rows());
+        ensure!(!runs.is_empty() && m <= self.run_rows(), "{m} rows in a step, room for {}", self.run_rows());
         for (i, r) in runs.iter().enumerate() {
-            ensure!(r.slot < self.opts.slots && (1..=kernels::step::KEPT_ROWS).contains(&r.tokens.len()) && r.tokens.iter().all(|&t| (t as usize) < self.vocab) && r.pos + r.tokens.len() <= self.opts.context,
+            ensure!(r.slot < self.opts.slots && !r.tokens.is_empty() && r.tokens.iter().all(|&t| (t as usize) < self.vocab) && r.pos + r.tokens.len() <= self.opts.context,
                 "slot {}, {:?} at {} is out of range", r.slot, r.tokens, r.pos);
             ensure!(runs[..i].iter().all(|s| s.slot != r.slot), "slot {} twice in a step", r.slot);
         }
@@ -338,7 +212,6 @@ impl CudaSsm {
         let mut order: Vec<usize> = (0..runs.len()).collect();
         order.sort_by_key(|&i| runs[i].slot);
         let fed: Vec<&Run> = order.iter().map(|&i| &runs[i]).collect();
-        for r in &fed { self.note_text(r.slot, r.pos, r.tokens); }
         self.follow_runs(&fed.iter().map(|r| (r.slot, r.pos, r.tokens.len())).collect::<Vec<_>>())?;
         if fed.iter().any(|r| r.tokens.len() > 1) && mu.room.borrow().iter().flatten().any(|b| b.len() <= 4) {
             let room = self.kept_room(self.opts.slots)?;
@@ -356,8 +229,6 @@ impl CudaSsm {
         for &i in &order { rows[i] = row; row += runs[i].tokens.len(); }
         let out = runs.iter().zip(&rows).map(|(r, &at)| picks[at..at + r.tokens.len()].to_vec()).collect();
         *mu.rows.borrow_mut() = rows;
-        mu.all.set(m);
-        *mu.tops.borrow_mut() = None;
         let mut tm = self.timing.borrow_mut();
         mu.step_s.set(t0.elapsed().as_secs_f64());
         tm.decode_s += mu.step_s.get();
@@ -420,21 +291,15 @@ impl CudaSsm {
         mu.on.set(false);
         r?;
         self.rmsnorm(&st.x, 0, &self.output_norm, &st.h, 0, m)?;
-        let Some(Lin { w: Repr::Pq(head), .. }) = &self.head else { bail!("no block-quantised head") };
-        // the head has a form of few rows of its own, whose bits do not depend on their number either
-        for at in (0..m).step_by(st.act.few_rows()) {
-            let n = (m - at).min(st.act.few_rows());
-            crate::pq::matmul(head, (&st.h, (4 * at * self.d) as u64), &st.act, (&mu.logits, (4 * at * self.vocab) as u64), n, self.vocab, false, crate::pq::PqPrec::Int16,
-                &|name, bufs, consts, grid, block| self.k(name, bufs, consts, grid, block))?;
-        }
+        self.mm(st, (&st.h, 0), self.head.as_ref().context("no head")?, &mu.logits, m, false)?;
         self.k("spec_argmax_rows", &[(&mu.logits, 0), (&mu.picks, 0)], &[self.vocab as u32, self.vocab as u32], [m as u32, 1, 1], [1024, 1, 1])
     }
 
     /// The recurrence of layer `l` over a run of rows a sequence, its output quantised in `st.act`.
-    pub(super) fn gdn_slots(&self, st: &State, l: usize, (dt, a, conv_w, norm): (&CuBuf, &CuBuf, &CuBuf, &CuBuf), four_bit: bool, m: usize) -> Result<()> {
+    pub(super) fn gdn_slots(&self, st: &State, l: usize, (dt, a, conv_w, norm): (&CuBuf, &CuBuf, &CuBuf, &CuBuf), m: usize) -> Result<()> {
         let mu = self.multi.as_ref().context("no slots to step")?;
         let (conv_bytes, ssm_bytes, _) = self.slot_bytes();
-        self.k(if four_bit { "nv4_gdn_step_slots" } else { "gdn_step_slots" }, &[(&st.comb, 0), (st.ssm[l].as_ref().unwrap(), 0), (st.conv[l].as_ref().unwrap(), 0), (conv_w, 0), (dt, 0), (a, 0), (norm, 0),
+        self.k("gdn_step_slots", &[(&st.comb, 0), (st.ssm[l].as_ref().unwrap(), 0), (st.conv[l].as_ref().unwrap(), 0), (conv_w, 0), (dt, 0), (a, 0), (norm, 0),
                                    (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0), (mu.room.borrow()[l].as_ref().unwrap(), 0)],
                &[self.h_k as u32, self.h_v as u32, (conv_bytes / 4) as u32, (ssm_bytes / 4) as u32, self.eps.to_bits()],
                [self.h_v as u32, m as u32, 1], [1024, 1, 1])
@@ -442,43 +307,20 @@ impl CudaSsm {
 
     /// The attention of a run of rows a sequence, its gated output quantised in `st.act`. The card works out
     /// how each row's keys are split.
-    pub(super) fn attn_slots(&self, st: &State, (q_norm, k_norm): (&CuBuf, &CuBuf), (kc, vc): (&CuBuf, &CuBuf), four_bit: bool, m: usize) -> Result<()> {
+    pub(super) fn attn_slots(&self, st: &State, (q_norm, k_norm): (&CuBuf, &CuBuf), (kc, vc): (&CuBuf, &CuBuf), m: usize) -> Result<()> {
         let mu = self.multi.as_ref().context("no slots to step")?;
-        self.k(if four_bit { "nv4_attn_slots" } else { "q35_attn_slots_h" }, &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, 0), (vc, 0), (&st.po, 0), (&st.pml, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0),
+        self.k("q35_attn_slots_h", &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, 0), (vc, 0), (&st.po, 0), (&st.pml, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0),
                                      (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
                &[self.n_head as u32, self.n_kv as u32, (self.slot_bytes().2 / self.kv_elem()) as u32, 0, self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
                [m as u32, self.n_kv as u32, self.max_split as u32], [(32 * self.n_head / self.n_kv) as u32, 1, 1])
     }
 
-    /// The largest logits of row `j` of entry `i` of the last step of several sequences, with their
-    /// tokens in order; all others are smaller. The rows of a step are searched together.
-    pub(super) fn row_top(&self, i: usize, j: usize) -> Result<Option<Vec<(u32, f32)>>> {
+    /// The logits of the first row of entry `i` of the last step of several sequences.
+    pub(super) fn row_logits(&self, i: usize) -> Result<Option<Vec<f32>>> {
         let Some(mu) = &self.multi else { return Ok(None) };
-        let Some(row) = mu.rows.borrow().get(i).map(|r| r + j).filter(|&r| r < mu.all.get()) else { return Ok(None) };
-        let (m, wide) = (mu.all.get(), 1 + 2 * TOP);
-        let mut tops = mu.tops.borrow_mut();
-        if tops.is_none() {
-            self.k("spec_top_rows", &[(&mu.logits, 0), (&mu.picks, 0), (&mu.top, 0)], &[self.vocab as u32, self.vocab as u32, TOP_WANT as u32, TOP as u32], [m as u32, 1, 1], [1024, 1, 1])?;
-            let mut b = vec![0u8; 4 * m * wide];
-            self.gpu.read_bytes(&mu.top, 0, &mut b)?;
-            *tops = Some(b.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect());
-        }
-        let w = &tops.as_ref().unwrap()[row * wide..][..wide];
-        let n = w[0] as usize;
-        if n == 0 || n > TOP { return Ok(None); }
-        let mut out: Vec<(u32, f32)> = (0..n).map(|i| (w[1 + i], f32::from_bits(w[1 + TOP + i]))).collect();
-        out.sort_unstable_by_key(|v| v.0);
-        Ok(Some(out))
-    }
-
-    /// The logits of row `j` of entry `i` of the last step of several sequences.
-    pub(super) fn row_logits(&self, i: usize, j: usize) -> Result<Option<Vec<f32>>> {
-        let Some(mu) = &self.multi else { return Ok(None) };
-        let Some(&row) = mu.rows.borrow().get(i).filter(|&&r| r + j < ROWS) else { return Ok(None) };
-        // a megabyte for each sampled token: read where it is used, without a copy
-        let mut v = vec![0f32; self.vocab];
-        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), 4 * v.len()) };
-        self.gpu.read_bytes(&mu.logits, (row + j) * self.vocab * 4, bytes)?;
-        Ok(Some(v))
+        let Some(&row) = mu.rows.borrow().get(i) else { return Ok(None) };
+        let mut b = vec![0u8; self.vocab * 4];
+        self.gpu.read_bytes(&mu.logits, row * self.vocab * 4, &mut b)?;
+        Ok(Some(bytes_f32(&b)))
     }
 }
