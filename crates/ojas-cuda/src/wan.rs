@@ -278,7 +278,7 @@ impl<'a> LtxGpu<'a> {
     fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
         crate::conv::matmul_half(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k)?;
-        self.lora_add_half(&l.lora, x, &y, rows)?;
+        self.lora_add_half(&l.lora, x, (&y, l.n), l.k, rows)?;
         Ok(y)
     }
 

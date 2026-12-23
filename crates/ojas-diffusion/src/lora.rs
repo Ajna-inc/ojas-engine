@@ -5,7 +5,8 @@
 //! `weight_adapter` package: for a weight `W [n][k]`, strength `s`,
 //! `W' = W + s * alpha/rank * delta`, where `delta` is `up * down` (LoRA), a Kronecker product
 //! (LoKr) or a Hadamard product of two low-rank products (LoHa). A missing `alpha` means a
-//! scale of 1. DoRA, GLoRA, OFT and BOFT files are refused with [`LoraUnsupported`].
+//! scale of 1. DoRA (`dora_scale` beside any of the first three) is read here and applied by
+//! `crate::update`. GLoRA, OFT and BOFT files are refused with [`LoraUnsupported`].
 //!
 //! Everything here is f32 on the CPU. A device kernel is checked against these functions, and
 //! the golden files under `tests/data` were produced by `tools/lora/reference.py` from the
@@ -397,6 +398,8 @@ pub struct Module {
     pub weight: Option<Adapter>,
     /// `.diff_b`: a difference added to the bias.
     pub bias_diff: Option<Tensor>,
+    /// `.dora_scale`: the magnitudes of the updated weight's rows `[n, 1]` or columns `[1, k]`.
+    pub dora: Option<Tensor>,
 }
 
 /// A parsed adapter file: modules by the key prefix the file uses (the key without its
@@ -487,6 +490,7 @@ struct Pending {
     diff: Option<Tensor>,
     diff_b: Option<Tensor>,
     set: Option<Tensor>,
+    dora: Option<Tensor>,
 }
 
 impl LoraFile {
@@ -508,7 +512,7 @@ impl LoraFile {
             let load = || -> Result<Tensor> { Tensor::new(idx.shape(key)?.to_vec(), idx.read_f32(key)?) };
             let m = pending.entry(prefix.to_string()).or_default();
             match part {
-                Part::Dora => return Err(LoraUnsupported(format!("dora ({key})")).into()),
+                Part::Dora => m.dora = Some(load()?),
                 Part::Refused => return Err(LoraUnsupported(format!("glora, oft or boft ({key})")).into()),
                 Part::Up => m.up = Some(load()?),
                 Part::Down => m.down = Some(load()?),
@@ -569,10 +573,13 @@ impl LoraFile {
             } else {
                 p.diff.take().map(Adapter::Diff)
             };
+            if p.dora.is_some() && !matches!(weight, Some(Adapter::Lora(_) | Adapter::Lokr(_) | Adapter::Loha(_))) {
+                bail!("{prefix}: a dora_scale without a LoRA, LoKr or LoHa beside it");
+            }
             if weight.is_none() && p.diff_b.is_none() {
                 continue; // only an alpha or a reshape: nothing to apply
             }
-            modules.insert(prefix, Module { weight, bias_diff: p.diff_b.take() });
+            modules.insert(prefix, Module { weight, bias_diff: p.diff_b.take(), dora: p.dora.take() });
         }
         Ok(LoraFile { modules, unused })
     }
@@ -581,7 +588,7 @@ impl LoraFile {
     /// (`blocks.3.attn.q.weight`). A module prefix matches when it equals the weight name
     /// without `.weight`, after dropping a leading `diffusion_model.`, `transformer.`,
     /// `base_model.model.` or `unet.`, or in the kohya spelling `lora_unet_` /
-    /// `lora_transformer_` followed by the name with dots written as underscores.
+    /// `lora_transformer_` / `lycoris_` followed by the name with dots written as underscores.
     pub fn resolve<'a>(&'a self, weights: &[&str]) -> Resolved<'a> {
         let known: HashSet<&str> = weights.iter().copied().collect();
         let mut kohya: HashMap<String, &str> = HashMap::new();
@@ -589,6 +596,8 @@ impl LoraFile {
             if let Some(stem) = w.strip_suffix(".weight") {
                 let flat = stem.replace('.', "_");
                 kohya.insert(format!("lora_unet_{flat}"), w);
+                kohya.insert(format!("lora_unet__{flat}"), w);
+                kohya.insert(format!("lycoris_{flat}"), w);
                 kohya.insert(format!("lora_transformer_{flat}"), w);
             }
         }
@@ -867,7 +876,7 @@ mod tests {
 
     #[test]
     fn refused_kinds_name_the_key() {
-        for (key, what) in [("blocks.0.q.dora_scale", "dora"), ("blocks.0.q.oft_blocks", "oft"), ("blocks.0.q.a1.weight", "glora")] {
+        for (key, what) in [("blocks.0.q.oft_blocks", "oft"), ("blocks.0.q.a1.weight", "glora")] {
             let p = tmp("refused.safetensors");
             write_st(&p, &[("blocks.0.q.lora_up.weight", vec![2, 1], vec![1.0, 1.0]), ("blocks.0.q.lora_down.weight", vec![1, 2], vec![1.0, 1.0]), (key, vec![2], vec![1.0, 1.0])]);
             let e = LoraFile::open(&p).unwrap_err();

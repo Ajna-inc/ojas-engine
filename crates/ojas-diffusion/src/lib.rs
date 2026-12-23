@@ -15,6 +15,7 @@ pub mod mmdit;
 pub mod placing;
 pub mod qwen_image;
 pub mod textenc;
+pub mod update;
 pub mod vae;
 pub mod wan;
 pub mod zimage;

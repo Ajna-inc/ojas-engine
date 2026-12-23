@@ -6,15 +6,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
+use ojas_diffusion::convrot::Matrix;
 use ojas_diffusion::mmdit::Reference;
-use ojas_diffusion::placing::{split_attention, Alias, Placed, Sites};
+use ojas_diffusion::placing::{self, Alias, Placed, Sites};
+use ojas_diffusion::update::Base;
 use ojas_diffusion::qwen_image::{Picture, Step};
 use ojas_diffusion::wan::WanConfig;
 use ojas_diffusion::{flux2, krea2, qwen_image, zimage as zhost};
 use ojas_formats::gguf::Gguf;
 use ojas_formats::safetensors::SafeIndex;
 
-use crate::adapt::{self, Part};
+use crate::adapt::{self, Attached, Part, Small};
 use crate::flux2::{Flux2, Flux2Text};
 use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
@@ -104,13 +106,14 @@ impl Kind {
         Kind::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// Weights that are applied on the host, where nothing adds an adapter to them.
-    fn on_host(self, weight: &str) -> bool {
+    /// The other names adapter files have for a model's weights.
+    fn names(self, sites: &Sites) -> Vec<Alias> {
         match self {
-            Kind::ZImage => weight.starts_with("t_embedder.") || weight == "final_layer.adaLN_modulation.1",
-            Kind::Krea2 => weight == "txtfusion.projector",
-            Kind::QwenImage21 => weight.starts_with("time_text_embed.") || weight == "modulation.1" || weight == "norm_out.linear",
-            Kind::Flux2 | Kind::Wan => false,
+            Kind::ZImage => placing::zimage_names(sites),
+            Kind::Flux2 => placing::flux2_names(sites),
+            Kind::Krea2 => placing::krea2_names(sites),
+            Kind::QwenImage21 => placing::qwen_image_names(sites),
+            Kind::Wan => vec![],
         }
     }
 }
@@ -176,13 +179,28 @@ impl Info {
         for name in ix.names() {
             let Some(weight) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".weight")) else { continue };
             let shape = ix.shape(name)?;
-            if shape.len() >= 2 && !kind.on_host(weight) {
+            if shape.len() >= 2 {
                 sites.insert(weight.to_string(), (shape[0], shape[1..].iter().product()));
             }
         }
-        let aliases = if kind == Kind::ZImage { split_attention(&sites) } else { vec![] };
+        let aliases = kind.names(&sites);
         let bytes = std::fs::metadata(path)?.len();
         Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21), bytes, sites, aliases })
+    }
+
+    /// The weight `name` of the file as float32, and its bias. `open` keeps the file open.
+    fn weight(&self, open: &mut Option<Gguf>, name: &str) -> Result<Base> {
+        if self.kind == Kind::Wan {
+            let ix = SafeIndex::open_file(&self.path)?;
+            let bias = format!("{name}.bias");
+            let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
+            return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
+        }
+        if open.is_none() {
+            *open = Some(Gguf::open_safetensors(&self.path, self.prefix)?);
+        }
+        let mut m = Matrix::load(open.as_mut().expect("just opened"), name)?;
+        Ok(Base { bias: m.bias.take(), values: m.dense() })
     }
 
     /// Whether a step with these sizes can be run; says what is wrong with them otherwise.
@@ -255,6 +273,16 @@ impl Model {
             Model::Wan(m) => m.parts(),
         }
     }
+
+    /// The weights that are not among the parts.
+    fn small(&mut self) -> Vec<Small<'_>> {
+        match self {
+            Model::ZImage(m) => m.small(),
+            Model::Krea2(m) => m.small(),
+            Model::QwenImage21(m) => m.small(),
+            Model::Flux2(_) | Model::Wan(_) => vec![],
+        }
+    }
 }
 
 /// What is made of a caption once for all steps.
@@ -269,6 +297,7 @@ pub struct Dit<'a> {
     model: Model,
     info: Info,
     ready: Vec<(u64, Ready)>,
+    attached: Attached,
 }
 
 impl<'a> Dit<'a> {
@@ -284,7 +313,7 @@ impl<'a> Dit<'a> {
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
-        Ok(Dit { gpu: g, model, info: info.clone(), ready: Vec::new() })
+        Ok(Dit { gpu: g, model, info: info.clone(), ready: Vec::new(), attached: Attached::default() })
     }
 
     /// The adapters beside the weights, each with its strength, in place of those before. After
@@ -293,17 +322,29 @@ impl<'a> Dit<'a> {
         self.gpu.sync()?;
         // the captions went through adapted weights
         self.ready.clear();
-        let done = adapt::attach(&self.gpu, self.model.parts(), adapters);
+        adapt::clear(self.model.parts());
+        adapt::restore(&self.gpu, self.model.small(), &mut self.attached)?;
+        let done = self.attach(adapters);
         if done.is_err() {
             adapt::clear(self.model.parts());
+            adapt::restore(&self.gpu, self.model.small(), &mut self.attached)?;
         }
         done
     }
 
-    /// Other strengths for the adapters that are there.
-    pub fn set_strengths(&mut self, strengths: &[f32]) -> Result<()> {
+    fn attach(&mut self, adapters: &[(Vec<Placed>, f32)]) -> Result<()> {
+        let info = &self.info;
+        let mut file = None;
+        let mut base = |name: &str| info.weight(&mut file, name);
+        adapt::attach_small(&self.gpu, self.model.small(), adapters, &mut self.attached, &mut base)?;
+        adapt::attach(&self.gpu, self.model.parts(), adapters, &mut self.attached, &mut base)
+    }
+
+    /// Other strengths for the adapters that are there; `false` if [`Self::set_adapters`] is
+    /// needed for that.
+    pub fn set_strengths(&mut self, strengths: &[f32]) -> Result<bool> {
         self.ready.clear();
-        adapt::restrength(&self.gpu, self.model.parts(), strengths)
+        Ok(adapt::restrength(&self.gpu, self.model.parts(), &self.attached, strengths)? && adapt::mix_small(&self.gpu, self.model.small(), &self.attached, strengths)?)
     }
 
     /// The velocity of a latent: `[out channels][frames][height][width]`.

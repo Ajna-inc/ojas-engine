@@ -9,7 +9,7 @@ use ojas_diffusion::zimage::{self as host, padded, TOKEN};
 use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::mma_bidir_launch;
-use crate::adapt::Part;
+use crate::adapt::{Held, Part, Small};
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
 use crate::CuBuf;
@@ -60,8 +60,13 @@ pub struct ZImage {
 }
 
 impl ZImage {
-    /// The matrices held on the device by their weight's name in the file; the noise level's
-    /// are applied on the host and are not among them.
+    /// The noise level's matrices, which are applied on the host.
+    pub(crate) fn small(&mut self) -> Vec<Small<'_>> {
+        let [a, b] = &mut self.time;
+        [("t_embedder.mlp.0", a), ("t_embedder.mlp.2", b), ("final_layer.adaLN_modulation.1", &mut self.final_modulation)].map(|(name, l)| Small { name, held: Held::Host(&mut l.w) }).into()
+    }
+
+    /// The matrices held on the device by their weight's name in the file.
     pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
         let mut out: Vec<Part> = Vec::new();
         out.push(Part::new("cap_embedder.1", &mut self.caption));

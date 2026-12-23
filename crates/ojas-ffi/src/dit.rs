@@ -240,11 +240,11 @@ impl OjasDit {
         let same_files = held.len() == wanted.len() && held.iter().zip(&wanted).all(|(a, b)| a.path == b.path && a.stamp == b.stamp);
         let before = std::mem::take(&mut *held);
         let done = (|| match worker.as_ref() {
-            Some(w) if same_files => {
-                let strengths: Vec<f32> = wanted.iter().map(|a| a.strength).collect();
-                w.call(move |dit| dit.set_strengths(&strengths))
-            }
             Some(w) => {
+                let strengths: Vec<f32> = wanted.iter().map(|a| a.strength).collect();
+                if same_files && w.call(move |dit| dit.set_strengths(&strengths))? {
+                    return Ok(());
+                }
                 let placed = place_all(&self.info, &wanted)?;
                 w.call(move |dit| dit.set_adapters(&placed))
             }

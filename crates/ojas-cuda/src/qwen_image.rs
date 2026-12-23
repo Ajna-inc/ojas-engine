@@ -47,8 +47,14 @@ impl QwenImage {
         self.config
     }
 
-    /// The matrices held on the device by their weight's name in the file; the noise level's
-    /// are applied on the host and are not among them.
+    /// The noise level's matrices, which are applied on the host.
+    pub(crate) fn small(&mut self) -> Vec<adapt::Small<'_>> {
+        let [a, b] = &mut self.time;
+        let all = [("time_text_embed.timestep_embedder.linear_1", a), ("time_text_embed.timestep_embedder.linear_2", b), ("modulation.1", &mut self.modulation), ("norm_out.linear", &mut self.norm_out)];
+        all.map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).into()
+    }
+
+    /// The matrices held on the device by their weight's name in the file.
     pub(crate) fn parts(&mut self) -> Vec<adapt::Part<'_>> {
         let mut out: Vec<adapt::Part> = Vec::new();
         for (name, l) in ["txt_in.in_layer", "txt_in.out_layer"].into_iter().zip(&mut self.text_in) {

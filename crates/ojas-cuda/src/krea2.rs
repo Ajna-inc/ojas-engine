@@ -9,7 +9,7 @@ use ojas_diffusion::ltx::embed::timestep_embedding;
 use ojas_diffusion::mmdit::{grid_positions, Reference};
 use ojas_formats::gguf::Gguf;
 
-use crate::adapt::Part;
+use crate::adapt::{Held, Part, Small};
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::mmdit::Groups;
 use crate::qwen35::blocks;
@@ -66,7 +66,12 @@ impl Core {
 }
 
 impl Krea2 {
-    /// Every matrix by its weight's name in the file, but the 12-wide layer mixer.
+    /// The 12-wide mixer of the text encoder's layers.
+    pub(crate) fn small(&mut self) -> Vec<Small<'_>> {
+        vec![Small { name: "txtfusion.projector", held: Held::Device(&mut self.projector) }]
+    }
+
+    /// Every matrix by its weight's name in the file, but that mixer.
     pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
         let mut out: Vec<Part> = Vec::new();
         out.push(Part::new("first", &mut self.first));

@@ -96,6 +96,19 @@ impl Matrix {
 }
 
 impl Matrix {
+    /// The weight as float32, turned back if it is int8.
+    pub fn dense(self) -> Vec<f32> {
+        match self.weights {
+            Weights::Float(w) => w,
+            Weights::Int8 { codes, scale } => {
+                let mut w: Vec<f32> = codes.chunks_exact(self.k).zip(scale).flat_map(|(row, s)| row.iter().map(move |&c| f32::from(c as i8) * s)).collect();
+                // the turn is its own inverse
+                w.chunks_exact_mut(RUN).for_each(turn);
+                w
+            }
+        }
+    }
+
     /// Add `strength * delta` (`[n][k]`, in the weight's own layout) into the weight. An int8
     /// weight takes the same turn as its rows, is dequantised, summed and quantised again with
     /// a new scale per row, so the base weight's own rounding is paid a second time and an
@@ -186,6 +199,13 @@ mod tests {
             scale.push(s);
         }
         Matrix { weights: Weights::Int8 { codes, scale }, bias: None, n, k }
+    }
+
+    #[test]
+    fn an_int8_matrix_turned_back() {
+        let w = rnd(2 * 512, 5);
+        let back = int8_from(&w, 2, 512).dense();
+        assert!(w.iter().zip(&back).all(|(a, b)| (a - b).abs() < 0.02));
     }
 
     #[test]

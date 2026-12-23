@@ -223,14 +223,14 @@ impl<'a> LtxGpu<'a> {
                         int8 = Some(self.rows_int8((x, 0), m, k)?);
                     }
                     self.mm_int8(int8.as_ref().expect("just made"), l, y, m)?;
-                    self.lora_add(&l.lora, (x, 0), y, m)?;
+                    self.lora_add(&l.lora, (x, 0), (y, l.w.n), k, m)?;
                 }
                 Repr::Q4L { .. } | Repr::Q5K(_) | Repr::Q6K(_) if through_half(m, k) => {
                     if half.is_none() {
                         half = Some(self.rows_half((x, 0), m, k)?);
                     }
                     self.mm_half(half.as_ref().expect("just made"), &l.w, l.bias.as_ref(), y, m)?;
-                    self.lora_add(&l.lora, (x, 0), y, m)?;
+                    self.lora_add(&l.lora, (x, 0), (y, l.w.n), k, m)?;
                 }
                 _ => self.mm(x, l, y, m)?,
             }
@@ -264,7 +264,7 @@ impl<'a> LtxGpu<'a> {
     /// [`Self::mm`] with `x` starting at a byte offset into its buffer.
     pub(crate) fn mm_at(&self, x: (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
         self.mm_base(x, l, y, m)?;
-        self.lora_add(&l.lora, x, y, m)
+        self.lora_add(&l.lora, x, (y, l.w.n), l.w.k, m)
     }
 
     fn mm_base(&self, (x, at): (&CuBuf, u64), l: &GpuLin, y: &CuBuf, m: usize) -> Result<()> {
@@ -360,7 +360,7 @@ impl<'a> LtxGpu<'a> {
         let y = self.alloc(rows * l.n)?;
         let tiles = rows.div_ceil(4) * (l.n / 4);
         self.k("dit_dense_f32", &[(x, 0), (&l.w, 0), (&l.bias, 0), (&y, 0)], &[rows as u32, l.k as u32, l.n as u32], [tiles.div_ceil(256) as u32, 1, 1], [256, 1, 1])?;
-        self.lora_add(&l.lora, (x, 0), &y, rows)?;
+        self.lora_add(&l.lora, (x, 0), (&y, l.n), l.k, rows)?;
         Ok(y)
     }
 
