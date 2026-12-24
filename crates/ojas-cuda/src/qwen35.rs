@@ -1634,7 +1634,10 @@ impl CudaSsm {
         }
         let one = [Seg { rows: 0..m, slot, base, ctl: (&st.ctl, 0) }];
         self.run_layers(st, m, mode, false, &one, &mut |_l| if t_hidden { read_rows(&st.x, &mut hid) } else { Ok(()) })?;
-        if slot == 0 { self.mtp_capture(st, base, m, ids)?; } else { self.follow_chunk(st, slot, base, m)?; }
+        if slot == 0 { self.mtp_capture(st, base, m, ids)?; } else {
+            if let Some(ids) = ids { self.note_text(slot, base, ids); }
+            self.follow_chunk(st, slot, base, m)?;
+        }
 
         // final norm + head for the rows that need it (the last row, and traced rows)
         let head_row = |r: usize| -> Result<()> {

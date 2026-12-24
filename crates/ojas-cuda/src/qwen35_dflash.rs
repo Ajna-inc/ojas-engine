@@ -27,6 +27,12 @@ const SYNC_ROWS: usize = 128;
 /// Tokens the head of a block's draft covers while the text keeps to them: of 65536, this and all
 /// 248320 the fastest over five prompts.
 const HEAD_TOKENS: usize = 131072;
+/// And the last ones of the vocabulary, which hold the marks that end a turn or a thought: every
+/// answer has some.
+const HEAD_LAST: usize = 512;
+/// A token outside the short head cuts a draft, which costs more than that head saves in this many
+/// tokens of text, and a rare word likely comes again: so long after one the head covers all.
+const HEAD_AGAIN: usize = 256;
 /// Most sums a short product of a block is made of ([`crate::pq::parts_for`]).
 const PARTS: usize = crate::pq::MOST_PARTS;
 
@@ -59,9 +65,8 @@ pub(in super::super) struct Dflash {
     z: CuBuf,
     score: CuBuf,
     tab: RefCell<CuBuf>,
-    /// tokens the draft head covers, and the decayed share of the text beyond them
+    /// first tokens the short draft head covers, beside the last [`HEAD_LAST`]; all: there is none
     short: usize,
-    wide: std::cell::Cell<f64>,
     synced: std::cell::Cell<usize>,
     depth: std::cell::Cell<Option<usize>>,
     /// rows of a block, the current token's included; `None` lets the plan choose
@@ -164,12 +169,22 @@ impl Dflash {
             e: alloc(PARTS * 16 * 4 * d / c.group)?, y: alloc(PARTS * 16 * d)?,
             top: [(alloc(16 * 16 * m.vocab.div_ceil(2048))?, alloc(16 * 16 * m.vocab.div_ceil(2048))?), (alloc(16 * 16)?, alloc(16 * 16)?)],
             z: alloc(16 * c.rank)?, score: alloc(16 * 16)?, tab: RefCell::new(alloc(at::WORDS)?),
-            short: head_tokens().unwrap_or(HEAD_TOKENS).min(m.vocab), wide: Default::default(), synced: Default::default(),
+            short: Some(head_tokens().unwrap_or(HEAD_TOKENS)).filter(|n| n.saturating_add(HEAD_LAST) < m.vocab).unwrap_or(m.vocab), synced: Default::default(),
             depth: std::cell::Cell::new(None), block: Default::default(), plan: RefCell::new(Plan::default()), looked: Default::default(), toks: RefCell::new(vec![0; m.opts.context]),
             stats: Default::default(),
             joint: if m.multi.is_some() { Some(joint::Joint::new(m, c.taps.len())?) } else { None },
             cfg: c,
         })
+    }
+}
+
+impl Dflash {
+    /// Whether the short head has no column for token `t` of a vocabulary of `vocab`.
+    fn outside(&self, t: u32, vocab: usize) -> bool { (self.short..vocab.saturating_sub(HEAD_LAST)).contains(&(t as usize)) }
+
+    /// Whether the short head will do for what follows `text`.
+    fn short_does(&self, text: &[u32], vocab: usize) -> bool {
+        self.short < vocab && !text[text.len().saturating_sub(HEAD_AGAIN)..].iter().any(|&t| self.outside(t, vocab))
     }
 }
 
@@ -224,7 +239,7 @@ impl CudaSsm {
         let Some(df) = &self.dflash else { return };
         df.synced.set(df.synced.get().min(base));
         let toks = &mut df.toks.borrow_mut()[base..base + m];
-        match ids { Some(ids) => toks.copy_from_slice(ids), None => toks.fill(u32::MAX) }
+        match ids { Some(ids) => { toks.copy_from_slice(ids); self.note_text(0, base, ids); } None => toks.fill(u32::MAX) }
     }
 
     /// Bring the draft context up to `upto` when more rows wait than a step takes along. The ring
@@ -362,6 +377,30 @@ impl CudaSsm {
         add_norm(last, &df.out_norm, false)
     }
 
+    /// Columns of a draft's logits.
+    fn head_cols(&self, df: &Dflash, short: bool) -> usize { if short { df.short + HEAD_LAST } else { self.vocab } }
+
+    /// The head over the `m` quantised rows of `st.act`, all of it or the short one.
+    fn dflash_head(&self, df: &Dflash, st: &State, y: (&CuBuf, u64), m: usize, short: bool) -> Result<()> {
+        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+        let head = match &self.head { Some(Lin { w: Repr::Pq(g), .. }) if g.len() == 1 => &g[0], _ => bail!("the draft model needs a block-quantised LM head") };
+        let cols = self.head_cols(df, short);
+        if !short { return crate::pq::matmul_few_some_rows(head, &st.act, y, m, 0..cols, cols, &launch); }
+        crate::pq::matmul_few_some_rows(head, &st.act, y, m, 0..df.short, cols, &launch)?;
+        crate::pq::matmul_few_some_rows(head, &st.act, (y.0, y.1 + 4 * df.short as u64), m, self.vocab - HEAD_LAST..self.vocab, cols, &launch)
+    }
+
+    /// The candidates of `n` rows of such logits, to `top[1]`.
+    fn dflash_candidates(&self, df: &Dflash, logits: &CuBuf, n: usize, short: bool) -> Result<()> {
+        let (cols, k, nu) = (self.head_cols(df, short), df.cfg.top_k, n as u32);
+        let (pieces, near) = (cols.div_ceil(2048), if short { df.short } else { cols });
+        let left = (pieces * k) as u32;
+        ensure!(left <= 2048, "a vocabulary of {cols} is too large for the candidate search");
+        let [a, b] = &df.top;
+        self.k("dflash_top", &[(logits, 0), (&a.1, 0), (&a.0, 0), (&a.1, 0)], &[cols as u32, cols as u32, k as u32, 0, near as u32, (self.vocab - cols) as u32], [pieces as u32, nu, 1], [256, 1, 1])?;
+        self.k("dflash_top", &[(&a.0, 0), (&a.1, 0), (&b.0, 0), (&b.1, 0)], &[left, left, k as u32, 1, 0, 0], [1, nu, 1], [256, 1, 1])
+    }
+
     /// Candidates and the path through them for rows `1..m` of `st.h`: the drafts go behind the
     /// current token in the table, their confidences to `PROB`.
     fn dflash_pick(&self, df: &Dflash, st: &State, m: usize, common: bool) -> Result<()> {
@@ -370,9 +409,7 @@ impl CudaSsm {
         let logits = &snap.as_ref().context("no verify buffers")?.logits;
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
         let quant = |act: &PqAct, r0: usize, rows: usize| self.k("pq_quant2", &[(&st.h, (r0 * d * 4) as u64), (&act.hi, 0), (&act.lo, 0), (&act.meta, 0)], &[(rows * d) as u32], [blocks(rows * d / 32, 256), 1, 1], [256, 1, 1]);
-        let short = if common { df.short } else { self.vocab };
-        let head = match &self.head { Some(Lin { w: Repr::Pq(g), .. }) if g.len() == 1 => &g[0], _ => bail!("the draft model needs a block-quantised LM head") };
-        let (mut done, mut cols) = (0, short);
+        let (mut done, cols) = (0, self.head_cols(df, common));
         while done < n {
             let rows = (n - done).min(WIDE_ROWS);
             quant(&st.act, 1 + done, rows)?;
@@ -380,19 +417,15 @@ impl CudaSsm {
                 // the same rows, already quantised
                 if let Repr::Pq(g) = &df.sel_hidden.w { crate::pq::matmul_act(g, &st.act, (&df.z, 0), rows, c.rank, false, PqPrec::Int16, &launch)?; }
             }
-            cols = crate::pq::matmul_few_first_rows(head, &st.act, (logits, (done * short * 4) as u64), rows, short, &launch)?;
+            self.dflash_head(df, st, (logits, (done * cols * 4) as u64), rows, common)?;
             done += rows;
         }
         if n > WIDE_ROWS || !matches!(df.sel_hidden.w, Repr::Pq(_)) {
             self.k("spec_copy_f32", &[(&df.y, 0), (&st.h, (d * 4) as u64)], &[(n * d) as u32], [blocks(n * d, 256), 1, 1], [256, 1, 1])?;
             self.mm(st, (&df.y, 0), &df.sel_hidden, &df.z, n, false)?;
         }
-        let (nu, k, pieces) = (n as u32, c.top_k as u32, cols.div_ceil(2048));
-        let [a, b] = &df.top;
-        self.k("dflash_top", &[(logits, 0), (&a.1, 0), (&a.0, 0), (&a.1, 0)], &[cols as u32, cols as u32, k, 0], [pieces as u32, nu, 1], [256, 1, 1])?;
-        let left = (pieces * c.top_k) as u32;
-        ensure!(left <= 2048, "a vocabulary of {cols} is too large for the candidate search");
-        self.k("dflash_top", &[(&a.0, 0), (&a.1, 0), (&b.0, 0), (&b.1, 0)], &[left, left, k, 1], [1, nu, 1], [256, 1, 1])?;
+        self.dflash_candidates(df, logits, n, common)?;
+        let (nu, k, b) = (n as u32, c.top_k as u32, &df.top[1]);
         let tab = df.tab.borrow();
         self.k("dflash_select", &[(&b.0, 0), (&b.1, 0), (&df.z, 0), (&df.sel_prev, 0), (&df.sel_next, 0), (&tab, 4 * at::IDS as u64), (&tab, 4 * at::PROB as u64), (&df.score, 0)],
                &[nu, k], [1, 1, 1], [256, 1, 1])
@@ -415,7 +448,7 @@ impl CudaSsm {
             self.step(Step::Context { rows }, &|rec| self.dflash_context(df, st, 0, first, rows, rec))?;
         }
         df.synced.set(pos);
-        let common = df.wide.get() < WIDE_MOST;
+        let common = !df.outside(cur, self.vocab) && df.short_does(&df.toks.borrow()[..pos], self.vocab);
         let launch = |rec| self.dflash_block(df, st, pos, m, rec).and_then(|_| self.dflash_pick(df, st, m, common));
         // past the window the caches' start moves with the position, which a recording cannot follow
         if low > 0 { launch(false) } else { self.step(Step::Block { rows: m, short: common }, &launch) }
@@ -518,7 +551,6 @@ impl CudaSsm {
             s.right[j] += (j < right) as u64;
         }
         ids.truncate(right + 1);
-        for &t in &ids { df.wide.set(0.98 * df.wide.get() + 0.02 * (t as usize >= df.short) as u32 as f64); }
         Ok(ids)
     }
 }

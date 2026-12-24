@@ -167,6 +167,11 @@ fn main() -> anyhow::Result<()> {
             }
         }
         all_same &= same;
+        if show {
+            let far: Vec<String> = reference.iter().enumerate().filter(|(_, &t)| t >= 131072)
+                .map(|(i, &t)| format!("{i}:{t} {:?}", String::from_utf8_lossy(&bpe.decode_bytes(t as usize)))).collect();
+            println!("  tokens from 131072 on: {} of {}: {}", far.len(), reference.len(), far.join(", "));
+        }
         if show { println!("  text: {:?}", String::from_utf8_lossy(&reference.iter().flat_map(|&t| bpe.decode_bytes(t as usize)).collect::<Vec<u8>>())); }
         let med = |mut v: Vec<f64>| { v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] };
         println!("{} | {} tokens | {} | plain {:.2} tok/s | spec {:.2} tok/s | ratio {:.3}",

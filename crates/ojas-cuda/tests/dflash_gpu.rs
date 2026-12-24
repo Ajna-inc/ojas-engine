@@ -102,9 +102,9 @@ fn draft_kernels_match_plain_loops() {
     let pieces = n.div_ceil(2048);
     let (av, ai) = (t.f(&vec![0.0; rows * pieces * 16]), t.u(&vec![0; rows * pieces * 16]));
     let (bv, bi) = (t.f(&vec![0.0; 48]), t.u(&vec![0; 48]));
-    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0], [pieces as u32, 3, 1], 256);
+    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0, n as u32, 0], [pieces as u32, 3, 1], 256);
     let left = (pieces * 16) as u32;
-    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&bv, 0), (&bi, 0)], &[left, left, 16, 1], [1, 3, 1], 256);
+    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&bv, 0), (&bi, 0)], &[left, left, 16, 1, 0, 0], [1, 3, 1], 256);
     let mut cands = Vec::new();
     for r in 0..rows {
         let mut by: Vec<u32> = (0..n as u32).collect();
@@ -112,6 +112,11 @@ fn draft_kernels_match_plain_loops() {
         cands.push(by[..16].to_vec());
     }
     assert_eq!(t.ru(&bi, 48), cands.concat());
+    // columns that stand for tokens further on: the short head's last ones
+    let (fv, fi) = (t.f(&vec![0.0; 48]), t.u(&vec![0; 48]));
+    t.k("dflash_top", &[(&t.f(&l), 0), (&ai, 0), (&av, 0), (&ai, 0)], &[n as u32, n as u32, 16, 0, 60000, 1000], [pieces as u32, 3, 1], 256);
+    t.k("dflash_top", &[(&av, 0), (&ai, 0), (&fv, 0), (&fi, 0)], &[left, left, 16, 1, 0, 0], [1, 3, 1], 256);
+    assert_eq!(t.ru(&fi, 48), cands.concat().iter().map(|&c| if c < 60000 { c } else { c + 1000 }).collect::<Vec<_>>());
     let vals: Vec<f32> = cands.iter().enumerate().flat_map(|(r, c)| c.iter().map(|&i| l[r * n + i as usize]).collect::<Vec<_>>()).collect();
     assert_eq!(t.rf(&bv, 48), vals);
     let (z, prev, next) = (rnd(rows * 256, 12), half(&rnd(n * 256, 13)), half(&rnd(n * 256, 14)));

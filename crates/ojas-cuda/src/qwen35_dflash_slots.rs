@@ -26,6 +26,8 @@ pub(super) struct Joint {
     lines: RefCell<CuBuf>,
     /// the blocks' ids, and behind them the confidences
     ids: RefCell<CuBuf>,
+    /// where each slot's text has tokens outside the short head
+    outside: RefCell<Vec<Vec<usize>>>,
     /// context rows of each slot; slot 0's are `Dflash::synced`
     synced: RefCell<Vec<usize>>,
     /// zeros: the rows of a pass of several prompts are kept in its order, not by position
@@ -41,7 +43,7 @@ impl Joint {
         Ok(Joint {
             ring: words(m.opts.slots * RING * taps * m.d)?, rows: words(TAKE * taps * m.d)?, which: RefCell::new(words(TAKE)?),
             lines: RefCell::new(words(TAKE.max(WIDE_ROWS) * LINE)?), ids: RefCell::new(words(2 * WIDE_ROWS)?),
-            synced: RefCell::new(vec![0; m.opts.slots]), first: m.gpu.upload_bytes(&[0u8; 8])?, short: Default::default(), tip: Default::default(),
+            outside: RefCell::new(vec![Vec::new(); m.opts.slots]), synced: RefCell::new(vec![0; m.opts.slots]), first: m.gpu.upload_bytes(&[0u8; 8])?, short: Default::default(), tip: Default::default(),
         })
     }
 }
@@ -63,6 +65,14 @@ impl CudaSsm {
 
     /// Slot 0's sequence stands before `pos`.
     pub(in super::super::super) fn follow_tip(&self, pos: usize) { if let Some((_, j)) = self.joint() { j.tip.set(pos); } }
+
+    /// `ids` are fed to `slot` from `base` on; what it had there is no longer its text.
+    pub(in super::super::super) fn note_text(&self, slot: usize, base: usize, ids: &[u32]) {
+        let Some((df, j)) = self.joint() else { return };
+        let at = &mut j.outside.borrow_mut()[slot];
+        at.retain(|&i| i < base);
+        at.extend((base..).zip(ids).filter(|(_, &t)| df.outside(t, self.vocab)).map(|(i, _)| i));
+    }
 
     /// Another sequence is about to use the long ring.
     pub(in super::super::super) fn follow_release(&self) -> Result<()> {
@@ -206,7 +216,9 @@ impl CudaSsm {
         self.gpu.write_bytes(&mut *j.lines.borrow_mut(), 0, &u32s_bytes(&lines))?;
         // at least two: an answer in one split would still have to be merged, and an empty one counts nothing
         let split = KEYS.max(keys_per_split(keys, self.max_split));
-        let (splits, short) = (keys.div_ceil(split).max(2), df.wide.get() < WIDE_MOST);
+        let outside = j.outside.borrow();
+        let short = df.short < self.vocab && seqs.iter().all(|&(slot, token, pos)| !df.outside(token, self.vocab) && outside[slot].iter().all(|&i| i >= pos || i + HEAD_AGAIN < pos));
+        let splits = keys.div_ceil(split).max(2);
         self.step(Step::Blocks { users, run, splits, split, short }, &|_| self.blocks_body(df, j, st, (users, run), (splits, split), short))?;
         let ids = j.ids.borrow();
         let mut out = vec![0u8; 8 * WIDE_ROWS];
@@ -235,17 +247,12 @@ impl CudaSsm {
         let snap = self.snap.borrow();
         let logits = &snap.as_ref().context("no verify buffers")?.logits;
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
-        let head = match &self.head { Some(Lin { w: Repr::Pq(g), .. }) if g.len() == 1 => &g[0], _ => bail!("the draft model needs a block-quantised LM head") };
         self.k("pq_quant2", &[(&st.h, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[(m * d) as u32], [blocks(m * d / 32, 256), 1, 1], [256, 1, 1])?;
         let Repr::Pq(sel) = &df.sel_hidden.w else { bail!("the draft model's weights have to be block-quantised") };
         crate::pq::matmul_act(sel, &st.act, (&df.z, 0), m, c.rank, false, PqPrec::Int16, &launch)?;
-        let cols = crate::pq::matmul_few_first_rows(head, &st.act, (logits, 0), m, if short { df.short } else { self.vocab }, &launch)?;
-        let (k, pieces) = (c.top_k as u32, cols.div_ceil(2048));
-        let left = (pieces * c.top_k) as u32;
-        ensure!(left <= 2048, "a vocabulary of {cols} is too large for the candidate search");
-        let [a, b] = &df.top;
-        self.k("dflash_top", &[(logits, 0), (&a.1, 0), (&a.0, 0), (&a.1, 0)], &[cols as u32, cols as u32, k, 0], [pieces as u32, mu, 1], [256, 1, 1])?;
-        self.k("dflash_top", &[(&a.0, 0), (&a.1, 0), (&b.0, 0), (&b.1, 0)], &[left, left, k, 1], [1, mu, 1], [256, 1, 1])?;
+        self.dflash_head(df, st, (logits, 0), m, short)?;
+        self.dflash_candidates(df, logits, m, short)?;
+        let (k, b) = (c.top_k as u32, &df.top[1]);
         self.k("dflash_select_slots", &[(&b.0, 0), (&b.1, 0), (&df.z, 0), (&df.sel_prev, 0), (&df.sel_next, 0), (&ids, 0), (&ids, 4 * WIDE_ROWS as u64), (&df.score, 0)],
                &[run as u32, k], [users as u32, 1, 1], [256, 1, 1])
     }

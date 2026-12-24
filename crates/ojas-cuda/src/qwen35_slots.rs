@@ -209,6 +209,7 @@ impl CudaSsm {
 
     /// A chunk has been through every layer: the draft model takes what it left.
     fn chunk_read(&self, st: &State, parts: &[Part], m: usize, ids: Option<&[u32]>) -> Result<()> {
+        if let Some(ids) = ids { for p in parts.iter().filter(|p| p.slot > 0) { self.note_text(p.slot, p.base, &ids[p.rows.clone()]); } }
         match parts {
             [p] if p.slot == 0 => self.mtp_capture(st, p.base, m, ids),
             [p] => self.follow_chunk(st, p.slot, p.base, m),
@@ -337,6 +338,7 @@ impl CudaSsm {
         let mut order: Vec<usize> = (0..runs.len()).collect();
         order.sort_by_key(|&i| runs[i].slot);
         let fed: Vec<&Run> = order.iter().map(|&i| &runs[i]).collect();
+        for r in &fed { self.note_text(r.slot, r.pos, r.tokens); }
         self.follow_runs(&fed.iter().map(|r| (r.slot, r.pos, r.tokens.len())).collect::<Vec<_>>())?;
         if fed.iter().any(|r| r.tokens.len() > 1) && mu.room.borrow().iter().flatten().any(|b| b.len() <= 4) {
             let room = self.kept_room(self.opts.slots)?;

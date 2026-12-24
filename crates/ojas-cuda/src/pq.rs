@@ -478,15 +478,15 @@ pub fn matmul_first_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), rows: usize
            &[g.k as u32, rows as u32, 1, g.n as u32, 0], grid.0, grid.1)
 }
 
-/// `y[m, ..rows] = act[m] . w[..rows, :]` for up to [`PqAct::few_rows`] rows of activations, `y`'s rows being
-/// `rows` apart; returns `rows`, at most the weight's.
-pub fn matmul_few_first_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), m: usize, rows: usize, launch: &crate::qwen35::Launch) -> Result<usize> {
+/// `y[m, ..of.len()] = act[m] . w[of, :]` for up to [`PqAct::few_rows`] rows of activations, `y`'s
+/// rows being `ldy` apart.
+pub fn matmul_few_some_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), m: usize, of: std::ops::Range<usize>, ldy: usize, launch: &crate::qwen35::Launch) -> Result<()> {
     ensure!((1..=act.few_rows()).contains(&m), "{m} rows of activations, at most {}", act.few_rows());
-    let (rows, w) = (rows.min(g.n), g.off.map(|o| (&g.buf, o as u64)));
-    let form = act.form(m, g.k, &[(g.fmt, rows)]);
+    ensure!(of.end <= g.n && of.len() <= ldy, "rows {of:?} of a weight of {}, {ldy} apart", g.n);
+    let r = g.rows(of.start, of.len());
+    let (w, form) = (r.off.map(|o| (r.buf, o as u64)), act.form(m, g.k, &[(g.fmt, r.n)]));
     launch(&format!("{}_{}", form.name, g.fmt.tag()), &[(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], y],
-           &[g.k as u32, rows as u32, m as u32, rows as u32, 0], [blocks(rows, form.rows(g.fmt)), 1, 1], [form.threads as u32, 1, 1])?;
-    Ok(rows)
+           &[g.k as u32, r.n as u32, m as u32, ldy as u32, 0], [blocks(r.n, form.rows(g.fmt)), 1, 1], [form.threads as u32, 1, 1])
 }
 
 pub const MOST_PARTS: usize = 4;

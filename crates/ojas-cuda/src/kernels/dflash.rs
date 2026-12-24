@@ -7,7 +7,7 @@
 //! | `dflash_tap`    | x, ring, ctl                              | d, M, tap, taps, ring rows                    | 1-D over M * d |
 //! | `dflash_heads`  | src, w, ctl, dst(f32), cache(half)        | M, width, col, heads, hd, theta, eps, flags | `[ceil(M * heads / 4)]`, 128 |
 //! | `dflash_conv`   | x, e, base, y                             | d, group, M, side, accum                      | 1-D over M * d |
-//! | `dflash_top`    | logits, ids, val, idx                     | N, ldn, k, given                              | `[ceil(N / 2048), M]`, 256 |
+//! | `dflash_top`    | logits, ids, val, idx                     | N, ldn, k, given, near, jump                  | `[ceil(N / 2048), M]`, 256 |
 //! | `dflash_*_slots` | the same for rows of several sequences, `dflash_attn_slots` their attention | | |
 //! | `dflash_gather` | ring, at, out                             | wide, M                                       | 1-D over M * wide |
 //! | `dflash_select` | val, idx, z, prev, next, ids, prob, score | M, k                                          | `[1]`, 256 |
@@ -280,9 +280,10 @@ extern "C" __global__ void dflash_merge_quant(const float* po, const float* pml,
 
 // The k largest of a piece of 2048 values, largest first (the lower index among equals), to
 // val/idx[row * pieces + piece][k]. `given`: the values' indices are in ids, else their columns:
-// a second launch over the first one's answers gives the k largest of the row.
+// a second launch over the first one's answers gives the k largest of the row. Columns from `near`
+// on stand for tokens `jump` further.
 extern "C" __global__ void dflash_top(const float* logits, const unsigned* ids, float* val, unsigned* idx,
-    unsigned N, unsigned ldn, unsigned k, unsigned given) {
+    unsigned N, unsigned ldn, unsigned k, unsigned given, unsigned near, unsigned jump) {
     __shared__ float sv[8]; __shared__ unsigned si[8];
     const unsigned tid = threadIdx.x, row = blockIdx.y, first = blockIdx.x * 2048u;
     float v[8]; unsigned id[8];
@@ -291,7 +292,7 @@ extern "C" __global__ void dflash_top(const float* logits, const unsigned* ids, 
         const unsigned c = first + tid + 256u * i;
         const size_t at = (size_t)row * ldn + c;
         v[i] = c < N ? logits[at] : -3.4e38f;
-        id[i] = c < N ? (given ? ids[at] : c) : 0xffffffffu;
+        id[i] = c < N ? (given ? ids[at] : c < near ? c : c + jump) : 0xffffffffu;
     }
     const size_t out = ((size_t)row * gridDim.x + blockIdx.x) * k;
     for (unsigned r = 0; r < k; r++) {
