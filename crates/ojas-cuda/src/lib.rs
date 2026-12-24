@@ -56,5 +56,5 @@ pub use device::{CuBuf, CuEnc, CuPipeline, CudaGpu, DeviceProps, GpuEvent, Kerne
 pub use expert_cache::{ExpertCache, GatherStats};
 pub use inkling2::{CudaInkling, SparseOptions};
 pub use kv_store::{KvOptions, KvSpill, KvType};
-pub use qwen35::{CudaSsm, CudaSsmOpts, CudaVit, GemmMode, VitAttn};
+pub use qwen35::{CudaSsm, CudaSsmOpts, MOST_SLOTS, CudaVit, GemmMode, VitAttn};
 pub use speech::CudaSpeechEncoder;

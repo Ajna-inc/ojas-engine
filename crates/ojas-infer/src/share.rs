@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 /// Most rows of a step that a cost is known for.
-const ROWS: usize = 16;
+const ROWS: usize = 32;
 
 /// What drafts of each confidence were worth, and what steps of each width take.
 pub(crate) struct Share {
@@ -23,7 +23,7 @@ pub(crate) struct Share {
 
 impl Default for Share {
     fn default() -> Share {
-        Share { seen: Default::default(), step: Default::default(), scale: [2.0, 2.0], draft: Default::default(), made: Default::default(), since: 0 }
+        Share { seen: Default::default(), step: [[0.0; 2]; ROWS + 1], scale: [2.0, 2.0], draft: [[0.0; 2]; ROWS + 1], made: [[0.0; 2]; ROWS + 1], since: 0 }
     }
 }
 
@@ -60,17 +60,20 @@ impl Share {
     }
 
     /// Rows of a sequence's block, its own token's included: the more there are, the shorter, so that
-    /// one pass drafts for all. A second pass costs more than the choice among more drafts brings.
-    pub fn block(users: usize) -> usize { (ROWS / users.max(1)).clamp(2, 8) }
+    /// one step takes all of them. A second pass costs more than the choice among more drafts brings.
+    pub fn block(users: usize, room: usize) -> usize { (room / users.max(1)).clamp(2, 8) }
 
-    /// Whether drafts for `users` sequences are worth making.
-    pub fn pays(&self, users: usize) -> bool {
+    /// Whether drafts for `users` sequences are worth making, where a step takes `each` of them.
+    pub fn pays_in(&self, users: usize, each: usize) -> bool {
         let [tokens, seconds] = self.made[users.min(ROWS)];
-        let plain = users as f64 / self.step_s(users);
+        let plain = each as f64 / self.step_s(each);
         // a few steps imagined beside the first ones, which say little
-        let prior = 4.0 * (self.step_s(users) + self.draft_s(users));
+        let prior = 4.0 * (self.step_s(each) + self.draft_s(users));
         self.since >= Self::RETRY || tokens + 1.2 * plain * prior > 1.02 * plain * (seconds + prior)
     }
+
+    #[cfg(test)]
+    fn pays(&self, users: usize) -> bool { self.pays_in(users, users) }
 
     pub fn plain(&mut self) { self.since += 1; }
 
@@ -210,6 +213,7 @@ mod tests {
         assert!(s.pays(4));
         for _ in 0..40 { s.drafted(4, ms(3), ms(13), 9); }
         assert!(s.pays(4));
-        assert_eq!([1, 2, 3, 4, 8].map(Share::block), [8, 8, 5, 4, 2]);
+        assert_eq!([1, 2, 3, 4, 8].map(|n| Share::block(n, 16)), [8, 8, 5, 4, 2]);
+        assert_eq!([1, 4, 8].map(|n| Share::block(n, 24)), [8, 6, 3]);
     }
 }

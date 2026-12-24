@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 /// Rows up to which a matmul takes the form whose bits do not depend on the row count.
 pub const FEW_ROWS: usize = 16;
+/// The most rows that form has kernels for: [`matmul_few`] takes it up to the number it is given.
+pub const MOST_ROWS: usize = 32;
 /// Rows of W or tokens that lie together.
 const LINES: usize = 64;
 /// Rows of W, and tokens, in a prefill tile.
@@ -232,8 +234,16 @@ pub fn half_out(m: usize) -> bool { m > FEW_ROWS && std::env::var("OJAS_NVFP4_OU
 
 /// `out[m] = before[m, :] . W`, in f16 if `half`, which needs N > K, no `accum` and more than [`FEW_ROWS`] rows.
 #[allow(clippy::too_many_arguments)]
-pub fn matmul(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), usize), m: usize, accum: bool, half: bool, launch: &Launch) -> Result<()> {
-    let (k, mu, gs, few) = (w.k as u32, m as u32, w.input_scale.to_bits(), m <= FEW_ROWS);
+pub fn matmul(w: &Nv4, before: Before, room: &Room, y: ((&CuBuf, u64), usize), m: usize, accum: bool, half: bool, launch: &Launch) -> Result<()> {
+    matmul_few(w, before, room, y, m, accum, half, FEW_ROWS, long(m), launch)
+}
+
+/// [`matmul`] with up to `most` rows in the form whose bits do not depend on the row count, and more in
+/// the form for `long` chunks or the other one, whose sums differ in their last bits.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_few(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), usize), m: usize, accum: bool, half: bool, most: usize, long: bool, launch: &Launch) -> Result<()> {
+    ensure!(most <= MOST_ROWS, "{most} rows with exact activations");
+    let (k, mu, gs, few) = (w.k as u32, m as u32, w.input_scale.to_bits(), m <= most);
     let rows = m.next_multiple_of(TILE);
     ensure!(if few { m * w.k * 2 <= room.codes.len() } else { rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len() },
         "{m} rows of {k} activations do not fit their buffers");
@@ -266,13 +276,15 @@ pub fn matmul(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64), us
         let (name, grid, block) = match m {
             0..=4 => ("nv4_few8", blocks(w.n, 16), 32 * s as u32),
             5..=8 => ("nv4_ring8", units.div_ceil(per) as u32, 288),
-            _ => ("nv4_ring16", units.div_ceil(per) as u32, 288),
+            9..=16 => ("nv4_ring16", units.div_ceil(per) as u32, 288),
+            17..=24 => ("nv4_ring24", units.div_ceil(per) as u32, 288),
+            _ => ("nv4_ring32", units.div_ceil(per) as u32, 288),
         };
         return launch(name, &[&weight[..], &[to, y, (&w.sums, 0)]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32, s as u32, per as u32],
             [grid, 1, 1], [block, 1, 1]);
     }
     // tiles of 256 tokens read the weights half as often
-    let (name, tokens, threads) = match (half, m > 2 * TILE) {
+    let (name, tokens, threads) = match (half, long) {
         (true, _) => ("nv4_gemm_wide_h", 2 * TILE, 32 * 17),
         (_, true) => ("nv4_gemm_256", 2 * TILE, 384),
         _ => ("nv4_gemm", TILE, 32 * 17),
@@ -291,12 +303,12 @@ fn gemm_256(w: &Nv4, room: &Room, y: [(&CuBuf, u64); 3], cuts: [usize; 2], ldy: 
         [(blocks(w.n, TILE) * blocks(m, 2 * TILE)).min(RING_BLOCKS as u32), 1, 1], [384, 1, 1])
 }
 
-/// Whether [`matmul_cut`] takes `m` rows.
-pub fn cuts(m: usize) -> bool { m > 2 * TILE }
+/// Whether a chunk of `m` rows takes the products for long ones, [`matmul_cut`] among them.
+pub fn long(m: usize) -> bool { m > 2 * TILE }
 
 /// `rmsnorm(x) * norm . W` in three parts of `widths`, each with its rows next to each other: the parts of a joined weight.
 pub fn matmul_cut(w: &Nv4, norm: (&CuBuf, &CuBuf, f32), room: &Room, y: [(&CuBuf, u64); 3], widths: [usize; 3], m: usize, launch: &Launch) -> Result<()> {
-    ensure!(cuts(m) && widths.iter().sum::<usize>() == w.n, "{m} rows in parts of {widths:?} of {}", w.n);
+    ensure!(widths.iter().sum::<usize>() == w.n, "{m} rows in parts of {widths:?} of {}", w.n);
     round_norm(w, norm, room, m, launch)?;
     gemm_256(w, room, y, [widths[0], widths[0] + widths[1]], widths[0], m, false, launch)
 }

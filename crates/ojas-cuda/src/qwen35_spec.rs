@@ -66,6 +66,8 @@ enum Step {
     Context { rows: usize },
     /// a draft model's block of `rows`, with the head over the common tokens or over all
     Block { rows: usize, short: bool },
+    /// blocks of `run` rows for `users` sequences, their keys in so many splits of `split`
+    Blocks { users: usize, run: usize, splits: usize, split: usize, short: bool },
 }
 
 /// Which small kernels run before a matmul, and so how much of its weight can be read meanwhile.
@@ -169,14 +171,17 @@ impl CudaSsm {
     /// verify, when every row was accepted, or when `pos` rewinds to the verify's own start
     /// (a new sequence: the state is reset by the caller).
     pub(super) fn settle(&self, pos: usize) -> Result<()> {
-        self.settle_in(&mut self.st.borrow_mut(), pos)
+        let st = &mut self.st.borrow_mut();
+        self.settle_slot(st, 0, pos)?;
+        self.settle_in(st, pos)
     }
 
     /// Whether it is known which of the rows fed so far count.
-    pub(super) fn settled(&self) -> bool { self.pending.get().is_none() && !self.kept.get().is_some_and(|k| k.open) }
+    pub(super) fn settled(&self) -> bool { !self.slot_open(0) && self.pending.get().is_none() && !self.kept.get().is_some_and(|k| k.open) }
 
     /// Every kept row counts: write them into the state.
     pub(super) fn settle_all(&self, st: &mut State) -> Result<()> {
+        self.settle_slot(st, 0, usize::MAX)?;
         let Some(k) = self.kept.get() else { return Ok(()) };
         self.settle_in(st, k.base + k.rows)
     }
@@ -185,6 +190,7 @@ impl CudaSsm {
     /// `gdn_step_keep` how many of the kept rows count, whether they go into the state, and
     /// whether the taps are still in the state's place. `verify`: some of the rows may be taken back.
     pub(super) fn feed(&self, st: &mut State, pos: usize, m: usize, verify: bool) -> Result<[u32; 8]> {
+        self.settle_slot(st, 0, pos)?;
         let mut ctl = [pos as u32, (pos + m) as u32, 0, 0, 0, 0, 1, 0];
         if !self.keeps(m) {
             self.settle_in(st, pos)?;
@@ -200,7 +206,7 @@ impl CudaSsm {
         Ok(ctl)
     }
 
-    fn settle_in(&self, st: &mut State, pos: usize) -> Result<()> {
+    pub(super) fn settle_in(&self, st: &mut State, pos: usize) -> Result<()> {
         if let Some(k) = self.kept.take() {
             let count = pos.saturating_sub(k.base).min(k.rows);
             self.gpu.write_bytes(&mut st.ctl, 0, &u32s_bytes(&[0, 0, 0, 0, count as u32, 0, 0, 0]))?;
@@ -273,6 +279,9 @@ impl CudaSsm {
         ensure!(m <= self.most_rows() && m <= self.opts.chunk, "verify_ids: {m} rows, at most {}", self.most_rows());
         ensure!(base + m <= self.opts.context, "verify rows {base}..{} exceed the CUDA context of {}", base + m, self.opts.context);
         ensure!(tokens.iter().all(|&t| (t as usize) < self.vocab), "verify_ids: a token id is outside the vocabulary");
+        self.finish_paused()?;
+        self.follow_alone(base)?;
+        self.follow_tip(base);
         self.ensure_snaps()?;
         let t0 = std::time::Instant::now();
         let out = {
@@ -498,16 +507,16 @@ impl Pace {
 }
 
 /// The token that followed the longest earlier occurrence of the last tokens of `text`, the
-/// latest among equals, and the length of the match (3 to 16 tokens).
+/// latest among equals, and the length of the match (3 to 16 tokens). A match that went on in
+/// different ways, like the number of a list's next line, counts as one of 3.
 fn look_up(text: &[u32]) -> Option<(u32, usize)> {
     let (n, last) = (text.len(), *text.last()?);
-    let mut best = (0, 2);
+    let (mut best, mut split) = ((0, 2), false);
     for i in (0..n - 1).rev().filter(|&i| text[i] == last) {
         let len = (1..=i.min(15)).take_while(|&k| text[i - k] == text[n - 1 - k]).count() + 1;
-        if len > best.1 { best = (i + 1, len); }
-        if len == 16 { break; }
+        if len > best.1 { (best, split) = ((i + 1, len), false); } else if len == best.1 && len > 2 { split |= text[i + 1] != text[best.0]; }
     }
-    (best.1 > 2).then(|| (text[best.0], best.1))
+    (best.1 > 2).then(|| (text[best.0], if split { 3 } else { best.1 }))
 }
 
 #[cfg(test)]
@@ -584,6 +593,10 @@ mod pace_tests {
         assert_eq!(look_up(&[1, 2, 3, 4, 6, 1, 2, 3, 5, 1, 2, 3]), Some((5, 3)));
         assert_eq!(look_up(&[2, 3, 9, 2, 3]), None);
         assert_eq!(look_up(&[4]), None);
+        // the lines of a list: their text is sure, their numbers are not
+        let list: Vec<u32> = (0..4).flat_map(|i| [50 + i].into_iter().chain(1..=20)).collect();
+        assert_eq!(look_up(&list), Some((53, 3)));
+        assert_eq!(look_up(&list[..70]), Some((7, 6)));
     }
 }
 
@@ -709,6 +722,7 @@ impl CudaSsm {
     /// `st.x`, their hidden rows after the output norm. Call right after the layers ran.
     pub(super) fn mtp_capture(&self, st: &State, base: usize, m: usize, ids: Option<&[u32]>) -> Result<()> {
         self.mtp_note_rows(base, m, ids);
+        self.follow_tip(base + m);
         self.dflash_catch_up(st, base + m, crate::pq::GEMV_ROWS)?;
         self.mtp_store_hidden(st, base, m)
     }

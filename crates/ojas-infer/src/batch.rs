@@ -102,18 +102,19 @@ struct Running {
 /// Whether drafted steps of a request pay: their count, the tokens they gave, and the plain
 /// steps since the last of them.
 #[derive(Default)]
-struct Drafts { steps: u32, tokens: f64, since: u32 }
+struct Drafts { steps: u32, tokens: f64, since: u32, tries: u32 }
 
 impl Drafts {
     /// Steps imagined beside the first few, which say little about the text.
     const PRIOR: f64 = 8.0;
-    /// Plain steps after which drafts that did not pay are tried again.
-    const RETRY: u32 = 64;
+    /// Plain steps after which drafts that did not pay are tried again: few at first, since an answer
+    /// often begins with what cannot be guessed, then twice as many each time, up to 64.
+    fn wait(&self) -> u32 { 8 << self.tries.min(3) }
 
     /// `cost`: what a drafted step takes at most, in plain steps.
     fn pay(&self, cost: f64) -> bool {
         let steps = self.steps as f64;
-        self.steps < 4 || self.since >= Self::RETRY || self.tokens + Self::PRIOR * 1.2 * cost > 1.05 * cost * (steps + Self::PRIOR)
+        self.steps < 4 || self.since >= self.wait() || self.tokens + Self::PRIOR * 1.2 * cost > 1.05 * cost * (steps + Self::PRIOR)
     }
 
     fn note(&mut self, tokens: usize) {
@@ -121,6 +122,8 @@ impl Drafts {
         if self.steps >= 64 { self.steps /= 2; self.tokens /= 2.0; }
         self.steps += 1;
         self.tokens += tokens as f64;
+        // a try after a pause: one that lands starts the count again
+        if self.since > 1 { self.tries = if tokens > 2 { 0 } else { self.tries + 1 }; }
         self.since = 0;
     }
 }
@@ -134,6 +137,14 @@ impl Running {
     fn picks_on_host(&self) -> bool {
         self.picker.sampled() || !self.req.banned.is_empty() || self.req.processor.is_some()
     }
+
+    /// Whether any token may come next: a draft model's guesses then have a fair chance.
+    fn picks_freely(&self) -> bool { self.req.banned.is_empty() && self.req.processor.is_none() }
+}
+
+/// `slots` in as few passes of up to `most` as take them, of about the same size.
+fn even(slots: &[usize], most: usize) -> std::slice::Chunks<'_, usize> {
+    slots.chunks(slots.len().div_ceil(slots.len().div_ceil(most.max(1)).max(1)).max(1))
 }
 
 pub struct Batch<'m, M: Model + ?Sized> {
@@ -144,8 +155,8 @@ pub struct Batch<'m, M: Model + ?Sized> {
     /// The slot whose prompt the next prefill step serves, rotated so two long
     /// prompts progress together.
     prompt_turn: usize,
-    /// The slot whose chunk waits inside the model, and where that chunk ends.
-    paused: Option<(usize, usize)>,
+    /// The slots whose chunks wait inside the model, and where each one's ends.
+    paused: Vec<(usize, usize)>,
     share: Share,
     counts: Counts,
     /// When the last step ended, if it left requests.
@@ -156,7 +167,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     pub fn new(model: &'m M, max_wait: Duration) -> Self {
         Batch {
             model, slots: (0..model.max_slots()).map(|_| None).collect(), waiting: VecDeque::new(), max_wait,
-            prompt_turn: 0, paused: None, share: Share::default(), counts: Counts::default(), left: None,
+            prompt_turn: 0, paused: Vec::new(), share: Share::default(), counts: Counts::default(), left: None,
         }
     }
 
@@ -263,33 +274,57 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         let n = self.slots.len();
         let model = self.model;
         let decoding = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
-        if let Some((slot, end)) = self.paused {
+        if !self.paused.is_empty() {
             model.pause_prefill(decoding);
             model.resume_prefill();
             model.pause_prefill(false);
-            if !model.prefill_paused() { self.chunk_done(slot, end, true, sink); }
+            if !model.prefill_paused() { for (slot, end) in std::mem::take(&mut self.paused) { self.chunk_done(slot, end, true, sink); } }
             return;
         }
-        let Some(slot) = (0..n).map(|k| (self.prompt_turn + k) % n)
-            .find(|&s| matches!(self.slots[s].as_ref().map(|r| &r.phase), Some(Phase::Prompt(_))))
-        else { return };
-        self.prompt_turn = (slot + 1) % n;
+        // rows done and left of the prompt in a slot
+        let left = |s: usize| match self.slots[s].as_ref() {
+            Some(r) => match r.phase { Phase::Prompt(done) => Some((done, r.req.prompt.len() - 1 - done)), _ => None },
+            None => None,
+        };
+        let Some(mut slot) = (0..n).map(|k| (self.prompt_turn + k) % n).find(|&s| left(s).is_some()) else { return };
         let step = if decoding { model.prefill_between() } else { model.prefill_step() }.max(1);
-        let r = self.slots[slot].as_mut().unwrap();
-        let Phase::Prompt(done) = r.phase else { unreachable!() };
-        let total = r.req.prompt.len() - 1;
-        let end = (done + step).min(total);
-        let chunk = &r.req.prompt[done..end];
+        // a long prompt begins after the one that has begun: by turns both would end when the last does
+        if let Some((0, rows)) = left(slot).filter(|l| l.1 > step) {
+            if let Some(begun) = (0..n).filter(|&s| left(s).is_some_and(|l| l.0 > 0 && l.1 <= rows)).min_by_key(|&s| left(s)) { slot = begun; }
+        }
+        self.prompt_turn = (slot + 1) % n;
+        let next = |s: usize| {
+            let r = self.slots[s].as_ref()?;
+            let Phase::Prompt(done) = r.phase else { return None };
+            Some((s, done, (done + step).min(r.req.prompt.len() - 1)))
+        };
+        let mut chunks = vec![next(slot).unwrap()];
+        // the prompts after it come along where the model reads them together as it does alone
+        let plain = |s: usize| self.slots[s].as_ref().is_some_and(|r| r.req.images.is_none());
+        if plain(slot) {
+            let mut rows = vec![chunks[0].2 - chunks[0].1];
+            for c in (1..n).filter_map(|k| next((slot + k) % n)).filter(|c| plain(c.0)) {
+                rows.push(c.2 - c.1);
+                if model.prefill_shares(&rows) { chunks.push(c); } else { rows.pop(); }
+            }
+        }
         let mut taken = true;
         model.pause_prefill(decoding);
-        model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, r.req.images.as_ref(), chunk, done));
+        if let [(slot, done, end)] = chunks[..] {
+            let r = self.slots[slot].as_ref().unwrap();
+            let chunk = &r.req.prompt[done..end];
+            model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, r.req.images.as_ref(), chunk, done));
+        } else {
+            let jobs: Vec<(usize, &[u32], usize)> = chunks.iter().map(|&(s, done, end)| (s, &self.slots[s].as_ref().unwrap().req.prompt[done..end], done)).collect();
+            taken = model.prefill_slots(&jobs);
+        }
         model.pause_prefill(false);
-        if taken && model.prefill_paused() { self.paused = Some((slot, end)); } else { self.chunk_done(slot, end, taken, sink); }
+        let ends: Vec<(usize, usize)> = chunks.iter().map(|c| (c.0, c.2)).collect();
+        if taken && model.prefill_paused() { self.paused = ends; } else { for (slot, end) in ends { self.chunk_done(slot, end, taken, sink); } }
     }
 
     /// Slot `slot`'s prompt is processed up to `end`, unless the model did not take the chunk.
     fn chunk_done(&mut self, slot: usize, end: usize, taken: bool, sink: &mut Sink<'_>) {
-        self.paused = None;
         let r = self.slots[slot].as_mut().unwrap();
         let total = r.req.prompt.len() - 1;
         r.phase = if end == total { Phase::Decode } else { Phase::Prompt(end) };
@@ -310,6 +345,11 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             .collect();
         if slots.is_empty() { return; }
         if self.drafted_step(sink) || self.shared_drafts(&slots, sink) { return; }
+        for part in even(&slots, self.model.decode_slots_most()) { self.plain_step(part, sink); }
+    }
+
+    /// Decode one token for each of `slots`, which one pass takes.
+    fn plain_step(&mut self, slots: &[usize], sink: &mut Sink<'_>) {
         let steps: Vec<(usize, u32, usize)> = slots.iter()
             .map(|&s| self.slots[s].as_ref().map(|r| (s, r.cur, r.pos)).unwrap())
             .collect();
@@ -322,7 +362,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             let outcome = match (&ids, faulted) {
                 (_, true) => Err(FinishReason::Fault),
                 (None, _) => Err(FinishReason::Refused),
-                (Some(ids), _) => self.choose(slot, i, ids[i]),
+                (Some(ids), _) => self.choose(slot, i, 0, ids[i]),
             };
             match outcome {
                 Ok(t) => self.emit(slot, t, sink),
@@ -373,27 +413,32 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     /// all in one pass, or in two where the slots alone fill one.
     fn shared_drafts(&mut self, slots: &[usize], sink: &mut Sink<'_>) -> bool {
         let model = self.model;
-        let room = model.verify_slots_rows();
-        // a request alone in slot 0 has had its choice
-        let alone = slots == [0] && self.slots.iter().flatten().count() == 1 && model.drafts_beside_slots();
+        let room = model.verify_rows_for(slots.len());
+        // a step that all of them fill has no rows for drafts
+        if slots.len() >= room && slots.len() <= model.decode_slots_most() { return false; }
+        // a request alone in slot 0 has had its choice, unless its tokens are sampled
+        let alone = slots == [0] && self.slots.iter().flatten().count() == 1 && model.drafts_beside_slots() && !self.slots[0].as_ref().unwrap().picker.sampled();
         if room < 2 || alone || crate::spec_disabled() { return false; }
+        let parts: Vec<&[usize]> = even(slots, room).collect();
+        let (each, sampled) = (parts[0].len(), model.runs_have_logits());
+        let block = Share::block(each, room);
         let seqs: Vec<(usize, u32, usize)> = slots.iter().filter_map(|&s| {
             let r = self.slots[s].as_ref().unwrap();
             let left = (r.req.max_tokens - r.out.len()).min(model.context_capacity().saturating_sub(r.pos));
-            (!r.picks_on_host() && left >= Share::block(slots.len())).then_some((s, r.cur, r.pos))
+            ((!r.picks_on_host() || sampled && r.picks_freely()) && left >= block).then_some((s, r.cur, r.pos))
         }).collect();
         if seqs.is_empty() { return false; }
-        if !self.share.pays(seqs.len()) {
+        if !self.share.pays_in(seqs.len(), seqs.len().min(each)) {
             self.share.plain();
             return false;
         }
         let t0 = Instant::now();
-        let Some(made) = model.draft_slots(&seqs, Share::block(slots.len()) - 1) else { return false };
+        let Some(made) = model.draft_slots(&seqs, block - 1) else { return false };
         let draft = t0.elapsed();
         self.counts.draft += draft;
         self.counts.drafted += 1;
         let (mut kept, mut took) = (0, Duration::ZERO);
-        for part in slots.chunks(room) {
+        for part in parts {
             let drafts: Vec<&[(u32, f32)]> = part.iter().map(|s| seqs.iter().position(|q| q.0 == *s).map_or(&[][..], |i| &made[i][..])).collect();
             let sure: Vec<Vec<f32>> = drafts.iter().map(|d| d.iter().map(|t| t.1).collect()).collect();
             let take = self.share.choose(&sure, room);
@@ -412,18 +457,23 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
                     self.finish(*slot, if faulted { FinishReason::Fault } else { FinishReason::Refused }, sink);
                     continue;
                 };
-                let right = fed[1..].iter().zip(&ids[i]).take_while(|(a, b)| a == b).count();
+                // each row's token is chosen as in a step of its own, as long as the row was fed the one before
+                let (mut right, mut going) = (0, true);
+                for (j, &t) in ids[i].iter().enumerate() {
+                    match self.choose(*slot, i, j, t) {
+                        Ok(t) => {
+                            going = fed.get(j + 1) == Some(&t);
+                            right += going as usize;
+                            taken += 1;
+                            self.emit(*slot, t, sink);
+                        }
+                        Err(finish) => self.finish(*slot, finish, sink),
+                    }
+                    if !going || self.slots[*slot].is_none() { break; }
+                }
                 self.share.verified(&sure[i][..fed.len() - 1], right);
                 self.counts.drafts += fed.len() as u64 - 1;
                 self.counts.right += right as u64;
-                taken += right + 1;
-                for (j, &t) in ids[i][..=right].iter().enumerate() {
-                    match if j == 0 { self.choose(*slot, i, t) } else { Ok(t) } {
-                        Ok(t) => self.emit(*slot, t, sink),
-                        Err(finish) => self.finish(*slot, finish, sink),
-                    }
-                    if self.slots[*slot].is_none() { break; }
-                }
             }
             self.share.stepped(rows, step);
             self.count(rows, taken, step);
@@ -434,12 +484,15 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         true
     }
 
-    /// Slot `slot`'s next token: entry `i` of the last decode step, `argmax` its
+    /// Slot `slot`'s next token: row `j` of entry `i` of the last decode step, `argmax` its
     /// device argmax.
-    fn choose(&mut self, slot: usize, i: usize, argmax: u32) -> Result<u32, FinishReason> {
+    fn choose(&mut self, slot: usize, i: usize, j: usize, argmax: u32) -> Result<u32, FinishReason> {
         let r = self.slots[slot].as_mut().unwrap();
         if !r.picks_on_host() { return Ok(argmax); }
-        let mut logits = self.model.slot_logits(i).ok_or(FinishReason::NoLogits)?;
+        if r.picks_freely() {
+            if let Some(t) = self.model.run_top(i, j).and_then(|top| r.picker.pick_top(top)) { return Ok(t); }
+        }
+        let mut logits = if j == 0 { self.model.slot_logits(i) } else { self.model.run_logits(i, j) }.ok_or(FinishReason::NoLogits)?;
         r.picker.pick(&mut logits, &r.req.banned, r.req.processor.as_deref_mut()).ok_or(FinishReason::NoAllowedToken)
     }
 
@@ -498,6 +551,15 @@ mod tests {
         drafts: usize,
         /// Rows of a step that verifies runs of several slots; 0 = none.
         verify: usize,
+        /// Whether its rows all have logits, each row's argmax, and the states a slot's last run
+        /// left after every row: which counts is known by where the slot goes on.
+        sampled: bool,
+        every: RefCell<Vec<Vec<u32>>>,
+        open: RefCell<HashMap<usize, (usize, Vec<u64>)>>,
+        /// Sequences a plain step takes.
+        most: usize,
+        /// Rows of a pass that several prompts share; 0 = none.
+        share: usize,
         /// Calls a chunk takes where it may pause; 0 = chunks do not pause.
         parts: usize,
         pause: Cell<bool>,
@@ -507,10 +569,15 @@ mod tests {
     impl Mock {
         fn new(slots: usize) -> Self {
             Mock { slots, step: 256, cur: Cell::new(0), state: RefCell::new(vec![0; slots]), cached: HashMap::new(),
-                   calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()), drafts: 0, verify: 0,
+                   calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()), drafts: 0, verify: 0, share: 0,
+                   sampled: false, every: Default::default(), open: Default::default(), most: usize::MAX,
                    parts: 0, pause: Cell::new(false), left: Cell::new(0) }
         }
         fn next(state: u64) -> u32 { (state * 7 % 61) as u32 }
+        fn settle(&self, s: usize, pos: usize) {
+            if let Some((base, after)) = self.open.borrow_mut().remove(&s) { self.state.borrow_mut()[s] = after[pos - base - 1]; }
+        }
+        fn logits(top: u32) -> Vec<f32> { (0..VOCAB as u32).map(|t| if t == top { 2.0 } else { (t % 7) as f32 * 0.2 }).collect() }
     }
 
     impl Model for Mock {
@@ -520,6 +587,7 @@ mod tests {
         fn prefill_step(&self) -> usize { self.step }
         fn prefill(&self, tokens: &[u32], base: usize) {
             let s = self.cur.get();
+            self.open.borrow_mut().remove(&s);
             if base == 0 { self.state.borrow_mut()[s] = 0; }
             self.state.borrow_mut()[s] += tokens.iter().map(|&t| t as u64).sum::<u64>();
             self.calls.borrow_mut().push(format!("prefill {s} {base}+{}", tokens.len()));
@@ -544,6 +612,8 @@ mod tests {
         fn reuse_prefix_len(&self, _: &[u32]) -> usize { 0 }
         fn cached_prefix_len(&self, tokens: &[u32]) -> usize { self.cached.get(&tokens.len()).copied().unwrap_or(0) }
         fn decode_slots(&self, steps: &[(usize, u32, usize)]) -> Option<Vec<u32>> {
+            assert!(steps.len() <= self.most);
+            for s in steps { self.settle(s.0, s.2); }
             self.calls.borrow_mut().push(format!("decode {}", steps.len()));
             let mut state = self.state.borrow_mut();
             let ids: Vec<u32> = steps.iter().map(|&(s, t, _)| {
@@ -553,8 +623,25 @@ mod tests {
             *self.last.borrow_mut() = ids.clone();
             Some(ids)
         }
+        fn prefill_shares(&self, chunks: &[usize]) -> bool {
+            let m: usize = chunks.iter().sum();
+            m <= self.share && chunks.iter().all(|&c| c > 16 && (c <= 64) == (m <= 64))
+        }
+        fn prefill_slots(&self, jobs: &[(usize, &[u32], usize)]) -> bool {
+            assert!(jobs.len() > 1 && self.prefill_shares(&jobs.iter().map(|j| j.1.len()).collect::<Vec<_>>()));
+            for (s, tokens, base) in jobs {
+                self.open.borrow_mut().remove(s);
+                if *base == 0 { self.state.borrow_mut()[*s] = 0; }
+                self.state.borrow_mut()[*s] += tokens.iter().map(|&t| t as u64).sum::<u64>();
+            }
+            self.calls.borrow_mut().push(format!("together {:?}", jobs.iter().map(|j| (j.0, j.2, j.1.len())).collect::<Vec<_>>()));
+            assert_eq!(self.left.get(), 0, "a chunk begins while another waits");
+            if self.pause.get() { self.left.set(self.parts); }
+            true
+        }
         fn verify_slots_rows(&self) -> usize { self.verify }
         fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> {
+            for s in seqs { self.settle(s.0, s.2); }
             self.calls.borrow_mut().push(format!("draft {}x{most}", seqs.len()));
             Some(seqs.iter().map(|&(s, cur, pos)| {
                 let (mut state, mut t) = (self.state.borrow()[s], cur);
@@ -570,19 +657,17 @@ mod tests {
         fn verify_slots(&self, runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> {
             let rows: usize = runs.iter().map(|r| r.1.len()).sum();
             assert!(rows <= self.verify);
+            for r in runs { self.settle(r.0, r.2); }
             self.calls.borrow_mut().push(format!("verify {} of {rows}", runs.len()));
             let mut state = self.state.borrow_mut();
-            let got: Vec<Vec<u32>> = runs.iter().map(|&(s, fed, _)| {
-                let (mut sum, mut going) = (state[s], true);
-                fed.iter().enumerate().map(|(j, &t)| {
-                    sum += t as u64;
-                    let next = Self::next(sum);
-                    // the rows up to the first wrong draft count
-                    if going { state[s] = sum; }
-                    going &= fed.get(j + 1) == Some(&next);
-                    next
-                }).collect()
+            let got: Vec<Vec<u32>> = runs.iter().map(|&(s, fed, pos)| {
+                let after: Vec<u64> = fed.iter().scan(state[s], |sum, &t| { *sum += t as u64; Some(*sum) }).collect();
+                state[s] = after[0];
+                let next = after.iter().map(|&a| Self::next(a)).collect();
+                self.open.borrow_mut().insert(s, (pos, after));
+                next
             }).collect();
+            *self.every.borrow_mut() = got.clone();
             *self.last.borrow_mut() = got.iter().map(|g| g[0]).collect();
             Some(got)
         }
@@ -598,9 +683,11 @@ mod tests {
         /// Logits that depend on the entry's own state: a peak at its argmax over a
         /// spread wide enough for sampling to stray from it.
         fn slot_logits(&self, i: usize) -> Option<Vec<f32>> {
-            let top = *self.last.borrow().get(i)?;
-            Some((0..VOCAB as u32).map(|t| if t == top { 2.0 } else { (t % 7) as f32 * 0.2 }).collect())
+            Some(Self::logits(*self.last.borrow().get(i)?))
         }
+        fn runs_have_logits(&self) -> bool { self.sampled }
+        fn run_logits(&self, i: usize, j: usize) -> Option<Vec<f32>> { Some(Self::logits(*self.every.borrow().get(i)?.get(j)?)) }
+        fn decode_slots_most(&self) -> usize { self.most }
     }
 
     fn request(prompt: Vec<u32>, max_tokens: usize) -> Request {
@@ -722,9 +809,9 @@ mod tests {
             let r = request(prompts()[i % 4].clone(), [30, 57, 9, 1, 40][i % 5]);
             if i == 2 { Request { opts: Some(SampleOpts { temperature: 0.8, seed: 4, ..Default::default() }), ..r } } else { r }
         }).collect::<Vec<_>>();
-        for (slots, verify) in [(4, 16), (8, 16), (8, 8), (6, 4), (3, 8)] {
+        for (slots, verify, most, sampled) in [(4, 16, 99, false), (8, 16, 99, false), (8, 8, 99, true), (6, 4, 99, false), (3, 8, 99, true), (4, 16, 99, true), (11, 8, 8, true), (11, 4, 4, true)] {
             let plain = run(&Mock::new(slots), reqs(11));
-            let model = Mock { verify, ..Mock::new(slots) };
+            let model = Mock { verify, most, sampled, ..Mock::new(slots) };
             let mut batch = Batch::new(&model, Duration::from_secs(3600));
             for (id, r) in reqs(11).into_iter().enumerate() { batch.submit(id as u64, r); }
             let (mut done, mut tokens) = (HashMap::new(), 0);
@@ -734,6 +821,41 @@ mod tests {
             for id in 0..11 { assert_eq!(done[&id].tokens, plain[&id].tokens, "request {id}, {slots} slots, {verify} rows"); }
             let c = batch.counts();
             assert!(c.drafted > 0 && c.right > 0 && c.right < c.drafts && c.tokens >= tokens && c.rows >= c.tokens && c.admitted == 11, "{c}");
+        }
+    }
+
+    #[test]
+    fn drafts_that_miss_at_first_are_tried_again_soon_and_then_seldom() {
+        let mut d = Drafts::default();
+        let mut tried = Vec::new();
+        for step in 0..300 {
+            if d.pay(1.5) { d.note(1); tried.push(step); } else { d.since += 1; }
+        }
+        assert_eq!(tried, [0, 1, 2, 3, 12, 29, 62, 127, 192, 257]);
+        // two that land after a pause bring them back
+        let mut d = Drafts::default();
+        for _ in 0..4 { d.note(1); }
+        assert!(!d.pay(1.5));
+        d.since = 8;
+        assert!(d.pay(1.5));
+        d.note(5);
+        assert!(d.pay(1.5));
+    }
+
+    /// Prompts of a kind are read in one pass, as far as its rows go, and answered as when each is
+    /// read alone; a pass waits inside the model like the chunk of one.
+    #[test]
+    fn prompts_of_a_kind_are_read_together() {
+        let reqs = || [30usize, 700, 21, 27, 5, 300, 41, 20].iter().enumerate().map(|(i, &n)| request((0..n as u32).map(|t| t * 7 % 31 + i as u32 + 1).collect(), 12 + i)).collect::<Vec<_>>();
+        let alone = run(&Mock::new(8), reqs());
+        for parts in [0, 3] {
+            let model = Mock { share: 512, step: 512, parts, ..Mock::new(8) };
+            let got = run(&model, reqs());
+            for id in 0..8 { assert_eq!(got[&id].tokens, alone[&id].tokens, "request {id}"); }
+            let calls = model.calls.borrow();
+            // 29, 20 of the short ones fill 64 rows with none to spare for the next, 26
+            assert!(calls.iter().any(|c| c == "together [(0, 0, 29), (2, 0, 20)]"), "{calls:?}");
+            assert!(calls.iter().any(|c| c == if parts > 0 { "together [(5, 0, 299), (1, 512, 187)]" } else { "together [(1, 0, 256), (5, 0, 256)]" }), "{calls:?}");
         }
     }
 

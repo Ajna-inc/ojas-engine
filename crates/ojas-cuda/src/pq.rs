@@ -330,6 +330,28 @@ pub enum PqPrec {
 /// weights for all rows together), whose bits do not depend on the row count (`pq_few`).
 pub const GEMV_ROWS: usize = 8;
 
+/// The kernel that each run of a weight's rows takes in a GEMM of `m` rows of 8-bit activations, as
+/// `(end, order)`: products whose answers are the same here add their parts in the same order, so
+/// a row of them has the same bits. Tiles of 64 and of 128 tokens add alike; two blocks an SM, the
+/// gated form's too, add in an order of their own.
+pub(crate) fn orders(groups: &[PqGroup], m: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for g in groups.iter().flat_map(|g| g.rounds(m)) {
+        let ns = parts_of_k(m, g.n, groups[0].k);
+        let kind = if ns > 1 { ns } else if !narrow_tiles(g.n, m) && two_up(&g, m, false) { TWO_UP } else { 1 };
+        match out.last_mut() { Some(l) if l.1 == kind => l.0 += g.n, l => { let from = l.map_or(0, |l| l.0); out.push((from + g.n, kind)) } }
+    }
+    out
+}
+
+const TWO_UP: usize = 1000;
+
+/// The parts of K that a GEMM of `m` rows runs side by side.
+fn parts_of_k(m: usize, n: usize, k: usize) -> usize { if m <= 64 { splits(m, n, k) } else if n <= 128 { (k / 512).clamp(1, 8) } else { 1 } }
+
+/// Whether it goes in tiles of 64 tokens, which go round where those of 128 leave SMs idle.
+fn narrow_tiles(n: usize, m: usize) -> bool { m <= 64 || blocks(n, 128) * blocks(m, 128) <= SMS }
+
 /// The same with [`PqAct::wide`]: `pq_wide` takes the rows past [`GEMV_ROWS`].
 pub const WIDE_ROWS: usize = 16;
 
@@ -571,16 +593,13 @@ pub fn matmul_act(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, l
         let p = if two { "w" } else { "" };
         // K in parts that run side by side, where one part a tile leaves SMs idle: each writes its
         // own sums, which are added after, in their order, so a product is the same every time
-        let ns = if m <= 64 { splits(m, g.n, k) } else if g.n <= 128 { (k / 512).clamp(1, 8) } else { 1 };
+        let ns = parts_of_k(m, g.n, k);
         if ns > 1 && ns * m * g.n * 4 <= act.part.len() {
             *bufs.last_mut().unwrap() = (&act.part, 0);
             launch(&format!("pq_gemm64p{p}_{t}"), &bufs, &c(false), [blocks(m, 64), blocks(g.n, 128), ns as u32], [256, 1, 1])?;
             launch("pq_sum_parts", &[(&act.part, 0), out], &[g.n as u32, m as u32, ldy as u32, accum as u32, ns as u32], [blocks(m * g.n, 256), 1, 1], [256, 1, 1])?;
         } else {
-            let bm = if m <= 64 { 64 } else { 128 };
-            // tiles of 64 tokens go round where those of 128 leave SMs idle
-            let tiles = blocks(g.n, 128) * blocks(m, 128);
-            let bm = if tiles <= SMS { 64 } else { bm };
+            let bm = if narrow_tiles(g.n, m) { 64 } else { 128 };
             let (name, threads) = if bm == 128 && two_up(&g, m, two) { (format!("pq_gemm128t{p}_{t}"), 128) } else { (format!("pq_gemm{bm}{p}_{t}"), 256) };
             launch(&name, &bufs, &c(accum), [blocks(m, bm), blocks(g.n, 128), 1], [threads, 1, 1])?;
         }

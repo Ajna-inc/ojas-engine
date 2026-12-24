@@ -111,18 +111,59 @@ fn penalize(logits: &mut [f32], recent: &[u32], penalty: f32) {
     }
 }
 
+/// Indices, in order, that hold the `k` largest of `logits` among them, and few others: a vocabulary
+/// has hundreds of thousands. The `k`-th largest of the maxima of disjoint sets is at most that of all.
+fn maybe_largest(logits: &[f32], k: usize) -> Vec<usize> {
+    const LANES: usize = 8;
+    const BLOCK: usize = 8 * LANES;
+    if logits.len() < 4 * BLOCK * k.max(1) { return (0..logits.len()).collect(); }
+    let mut tops = Vec::with_capacity(logits.len() / LANES);
+    for block in logits.chunks(BLOCK) {
+        let mut m = [f32::NEG_INFINITY; LANES];
+        for row in block.chunks_exact(LANES) { for i in 0..LANES { if row[i] > m[i] { m[i] = row[i]; } } }
+        for (a, &v) in m.iter_mut().zip(block.chunks_exact(LANES).remainder()) { if v > *a { *a = v; } }
+        tops.extend(m);
+    }
+    let least = *tops.clone().select_nth_unstable_by(k - 1, |a, b| b.total_cmp(a)).1;
+    let mut out = Vec::with_capacity(8 * k);
+    for (b, m) in tops.chunks(LANES).enumerate() {
+        if m.iter().all(|&v| v < least) { continue; }
+        out.extend((b * BLOCK..((b + 1) * BLOCK).min(logits.len())).filter(|&i| logits[i] >= least));
+    }
+    out
+}
+
 /// Temperature → repetition penalty → top-p nucleus sample over `logits`.
 fn sample_logits(logits: &mut [f32], recent: &[u32], o: &SampleOpts, rng: &mut Rng) -> usize {
     penalize(logits, recent, o.repeat_penalty);
-    let inv_t = 1.0 / o.temperature.max(1e-4);
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
     // partial top-256 selection is plenty for nucleus sampling
-    let k = if o.top_k > 0 { o.top_k.min(idx.len()) } else { 256.min(idx.len()) };
-    idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b].total_cmp(&logits[a]));
-    idx.truncate(k);
-    idx.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]));
-    let mx = logits[idx[0]];
-    let mut probs: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) * inv_t).exp()).collect();
+    let k = if o.top_k > 0 { o.top_k.min(logits.len()) } else { 256.min(logits.len()) };
+    let of: Vec<(u32, f32)> = maybe_largest(logits, k).into_iter().map(|i| (i as u32, logits[i])).collect();
+    draw(of, k, o, rng) as usize
+}
+
+/// [`sample_logits`] from a vocabulary's largest logits alone, or `None` where they may not be enough:
+/// all others are smaller, and the penalty only pushes logits down, so the `k` largest after it are
+/// among the given ones if as many of these are still no smaller than the least of them was.
+fn sample_top(mut top: Vec<(u32, f32)>, recent: &[u32], o: &SampleOpts, rng: &mut Rng) -> Option<u32> {
+    let k = if o.top_k > 0 { o.top_k } else { 256 };
+    let least = top.iter().map(|t| t.1).fold(f32::INFINITY, f32::min);
+    if o.repeat_penalty > 1.0 {
+        for t in top.iter_mut().filter(|t| recent.contains(&t.0)) { t.1 = if t.1 > 0.0 { t.1 / o.repeat_penalty } else { t.1 * o.repeat_penalty }; }
+    }
+    (top.iter().filter(|t| t.1 >= least).count() >= k).then(|| draw(top, k, o, rng))
+}
+
+/// A token of the `k` largest logits of `of`, by temperature and nucleus.
+fn draw(mut of: Vec<(u32, f32)>, k: usize, o: &SampleOpts, rng: &mut Rng) -> u32 {
+    let inv_t = 1.0 / o.temperature.max(1e-4);
+    // equal logits in the order of their tokens, wherever they came from
+    let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    of.select_nth_unstable_by(k - 1, order);
+    of.truncate(k);
+    of.sort_unstable_by(order);
+    let mx = of[0].1;
+    let mut probs: Vec<f32> = of.iter().map(|t| ((t.1 - mx) * inv_t).exp()).collect();
     let sum: f32 = probs.iter().sum();
     for p in probs.iter_mut() { *p /= sum; }
     let mut mass = 0.0;
@@ -135,9 +176,9 @@ fn sample_logits(logits: &mut [f32], recent: &[u32], o: &SampleOpts, rng: &mut R
     let mut r = rng.next_f32() * total;
     for i in 0..keep {
         r -= probs[i];
-        if r <= 0.0 { return idx[i]; }
+        if r <= 0.0 { return of[i].0; }
     }
-    idx[keep - 1]
+    of[keep - 1].0
 }
 
 /// Pick a token from `logits` among those `allows` accepts: the best-ranked allowed
@@ -205,6 +246,13 @@ impl Picker {
 
     /// Whether the next token is sampled rather than the argmax.
     pub(crate) fn sampled(&self) -> bool { self.opts.as_ref().is_some_and(|o| o.temperature > 0.0) }
+
+    /// The next token from a row's largest logits, the one [`pick`](Self::pick) gives without
+    /// constraints from all of them, or `None` where that takes the others too.
+    pub(crate) fn pick_top(&mut self, top: Vec<(u32, f32)>) -> Option<u32> {
+        let o = self.opts.as_ref().filter(|o| o.temperature > 0.0)?;
+        sample_top(top, &self.recent, o, &mut self.rng)
+    }
 
     /// The next token from `logits`, or `None` when the constraints allow none.
     pub(crate) fn pick(&mut self, logits: &mut [f32], banned: &[u32],
@@ -1099,5 +1147,52 @@ mod context_tests {
         let core=EngineCore::new(Bounded::default());
         assert!(core.generate_with(&[],usize::MAX,None,&mut |_,_| {},&mut |_| true).is_empty());
         assert!(core.model.calls.borrow().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod largest_tests {
+    use super::{maybe_largest, Rng};
+
+    #[test]
+    fn the_largest_logits_are_all_found_among_few() {
+        let mut rng = Rng(77);
+        for (n, k) in [(248_320, 40), (248_320, 256), (100_003, 1), (3000, 5), (500, 256), (9, 3)] {
+            for flat in [false, true] {
+                // `flat`: few different values, so many are equal
+                let v: Vec<f32> = (0..n).map(|_| { let x = rng.next_f32() * 30.0 - 15.0; if flat { x.round() } else { x } }).collect();
+                let got = maybe_largest(&v, k);
+                let mut all: Vec<usize> = (0..n).collect();
+                all.sort_by(|&a, &b| v[b].total_cmp(&v[a]));
+                assert!(got.windows(2).all(|w| w[0] < w[1]));
+                let least = v[all[k - 1]];
+                assert!((0..n).filter(|&i| v[i] >= least).all(|i| got.binary_search(&i).is_ok()), "{n} {k}");
+                assert!(flat || n < 256 * k || got.len() < 4 * k + 64, "{} for {k} of {n}", got.len());
+            }
+        }
+    }
+
+    #[test]
+    fn the_largest_logits_alone_give_the_same_samples() {
+        use super::{sample_logits, sample_top, SampleOpts};
+        let mut rng = Rng(9);
+        let (mut enough, mut short) = (0, 0);
+        for case in 0..400 {
+            let n = 20_000;
+            let v: Vec<f32> = (0..n).map(|_| { let x = rng.next_f32() * 24.0 - 14.0; if case % 3 == 0 { (x * 4.0).round() / 4.0 } else { x } }).collect();
+            let mut all: Vec<f32> = v.clone();
+            all.sort_by(|a, b| b.total_cmp(a));
+            let least = all[330 + case];
+            let top: Vec<(u32, f32)> = (0..n).filter(|&i| v[i] >= least).map(|i| (i as u32, v[i])).collect();
+            // tokens that the penalty meets are often the largest
+            let recent: Vec<u32> = (0..64).map(|i| top[(i * 37 + case) % top.len()].0).collect();
+            let o = SampleOpts { temperature: 0.9, top_p: 0.95, top_k: [0, 40, 400][case % 3], repeat_penalty: [1.0, 1.3][case % 2], repeat_window: 64, seed: 1 };
+            let (mut a, mut b) = (Rng(case as u64 | 1), Rng(case as u64 | 1));
+            match sample_top(top, &recent, &o, &mut a) {
+                Some(t) => { assert_eq!(t as usize, sample_logits(&mut v.clone(), &recent, &o, &mut b), "case {case}"); enough += 1; }
+                None => { assert_eq!(a.0, b.0); short += 1; }
+            }
+        }
+        assert!(enough > 200 && short > 10, "{enough} {short}");
     }
 }

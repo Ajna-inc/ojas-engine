@@ -11,7 +11,7 @@ use super::*;
 /// Rows of a slot's short ring.
 const RING: usize = 64;
 /// Rows taken into the contexts at a time, of all slots together.
-const TAKE: usize = 64;
+const TAKE: usize = SYNC_ROWS;
 /// Words of a row's line, and keys of a split.
 const LINE: usize = 8;
 const KEYS: usize = 256;
@@ -28,6 +28,8 @@ pub(super) struct Joint {
     ids: RefCell<CuBuf>,
     /// context rows of each slot; slot 0's are `Dflash::synced`
     synced: RefCell<Vec<usize>>,
+    /// zeros: the rows of a pass of several prompts are kept in its order, not by position
+    first: CuBuf,
     /// whether slot 0's waiting rows are in its short ring, and where it goes on
     short: std::cell::Cell<bool>,
     tip: std::cell::Cell<usize>,
@@ -39,7 +41,7 @@ impl Joint {
         Ok(Joint {
             ring: words(m.opts.slots * RING * taps * m.d)?, rows: words(TAKE * taps * m.d)?, which: RefCell::new(words(TAKE)?),
             lines: RefCell::new(words(TAKE.max(WIDE_ROWS) * LINE)?), ids: RefCell::new(words(2 * WIDE_ROWS)?),
-            synced: RefCell::new(vec![0; m.opts.slots]), short: Default::default(), tip: Default::default(),
+            synced: RefCell::new(vec![0; m.opts.slots]), first: m.gpu.upload_bytes(&[0u8; 8])?, short: Default::default(), tip: Default::default(),
         })
     }
 }
@@ -75,9 +77,27 @@ impl CudaSsm {
         for at in (0..m).step_by(SYNC_ROWS) {
             let (first, n) = (base + at, (m - at).min(SYNC_ROWS));
             self.gpu.write_bytes(&mut *df.tab.borrow_mut(), 4 * at::CTX, &u32s_bytes(&[first as u32, first as u32]))?;
-            self.dflash_context(df, st, slot, first, n)?;
+            self.dflash_context(df, st, slot, first, n, false)?;
         }
         Self::set_synced(df, j, slot, base + m);
+        Ok(())
+    }
+
+    /// The rows of a pass of several prompts, left by layer `l`, go to the long ring in their order.
+    pub(in super::super::super) fn tap_parts(&self, st: &State, l: usize, m: usize) -> Result<()> {
+        match self.joint() { Some((_, j)) => self.dflash_tap(st, l, m, (&j.first, 0)), None => Ok(()) }
+    }
+
+    /// The rows of such a pass, `(rows, slot, position)`, are taken into their slots' contexts.
+    pub(in super::super::super) fn follow_parts(&self, st: &State, parts: &[(std::ops::Range<usize>, usize, usize)]) -> Result<()> {
+        let Some((df, j)) = self.joint() else { return Ok(()) };
+        let wide = (df.cfg.taps.len() * self.d * 4) as u64;
+        let all: Vec<(usize, usize)> = parts.iter().flat_map(|(rows, slot, base)| (0..rows.len()).map(move |i| (*slot, base + i))).collect();
+        for (i, part) in all.chunks(TAKE).enumerate() { self.take(df, j, st, (&df.ring, (i * TAKE) as u64 * wide), part)?; }
+        for (rows, slot, base) in parts {
+            Self::set_synced(df, j, *slot, base + rows.len());
+            if *slot == 0 { j.tip.set(base + rows.len()); }
+        }
         Ok(())
     }
 
@@ -105,28 +125,35 @@ impl CudaSsm {
     /// Take what waits in the short rings of each `(slot, position)` before that position into its context.
     fn take_rows(&self, seqs: &[(usize, usize)]) -> Result<()> {
         let Some((df, j)) = self.joint() else { return Ok(()) };
-        let (c, d, st) = (&df.cfg, self.d, &*self.st.borrow());
-        let wide = c.taps.len() * d;
+        let (c, st) = (&df.cfg, &*self.st.borrow());
+        let wide = c.taps.len() * self.d;
         let waiting: Vec<(usize, usize)> = seqs.iter().flat_map(|&(slot, pos)| (Self::synced(df, j, slot).max(pos.saturating_sub(RING))..pos).map(move |p| (slot, p))).collect();
         for part in waiting.chunks(TAKE) {
             let m = part.len();
             let which: Vec<u32> = part.iter().map(|&(slot, p)| (slot * RING + p % RING) as u32).collect();
-            let lines: Vec<u32> = part.iter().flat_map(|&(slot, p)| [p as u32, p as u32, slot as u32, 0, 0, 0, 0, 0]).collect();
             self.gpu.write_bytes(&mut *j.which.borrow_mut(), 0, &u32s_bytes(&which))?;
-            self.gpu.write_bytes(&mut *j.lines.borrow_mut(), 0, &u32s_bytes(&lines))?;
             self.k("dflash_gather", &[(&j.ring, 0), (&j.which.borrow(), 0), (&j.rows, 0)], &[wide as u32, m as u32], [blocks(m * wide, 256).min(2048), 1, 1], [256, 1, 1])?;
-            let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
-            crate::pq::matmul(&df.fc, (&j.rows, 0), &st.act, (&st.h, 0), m, d, false, PqPrec::Int16, &launch)?;
-            self.k("rmsnorm_m", &[(&st.h, 0), (&df.ctx_norm, 0), (&st.tmp, 0)], &[d as u32, c.eps.to_bits()], [m as u32, 1, 1], [256, 1, 1])?;
-            self.mm(st, (&st.tmp, 0), &df.kv, &st.comb, m, false)?;
-            for (l, ly) in df.layers.iter().enumerate() {
-                let (k, v) = df.kv_cols[l];
-                self.heads_slots(st, df, j, &ly.k_norm, &df.kc[l], m, df.kv.n, k, c.kv_heads, 3)?;
-                self.heads_slots(st, df, j, &ly.k_norm, &df.vc[l], m, df.kv.n, v, c.kv_heads, 2)?;
-            }
+            self.take(df, j, st, (&j.rows, 0), part)?;
         }
         for &(slot, pos) in seqs { Self::set_synced(df, j, slot, pos); }
         df.stats.borrow_mut().sync_rows += waiting.len() as u64;
+        Ok(())
+    }
+
+    /// Keys and values of the context rows `(slot, position)`, from their tapped rows at `from`.
+    fn take(&self, df: &Dflash, j: &Joint, st: &State, from: (&CuBuf, u64), rows: &[(usize, usize)]) -> Result<()> {
+        let (c, d, m) = (&df.cfg, self.d, rows.len());
+        let lines: Vec<u32> = rows.iter().flat_map(|&(slot, p)| [p as u32, p as u32, slot as u32, 0, 0, 0, 0, 0]).collect();
+        self.gpu.write_bytes(&mut *j.lines.borrow_mut(), 0, &u32s_bytes(&lines))?;
+        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+        crate::pq::matmul(&df.fc, from, &st.act, (&st.h, 0), m, d, false, PqPrec::Int16, &launch)?;
+        self.k("rmsnorm_m", &[(&st.h, 0), (&df.ctx_norm, 0), (&st.tmp, 0)], &[d as u32, c.eps.to_bits()], [m as u32, 1, 1], [256, 1, 1])?;
+        self.mm(st, (&st.tmp, 0), &df.kv, &st.comb, m, false)?;
+        for (l, ly) in df.layers.iter().enumerate() {
+            let (k, v) = df.kv_cols[l];
+            self.heads_slots(st, df, j, &ly.k_norm, &df.kc[l], m, df.kv.n, k, c.kv_heads, 3)?;
+            self.heads_slots(st, df, j, &ly.k_norm, &df.vc[l], m, df.kv.n, v, c.kv_heads, 2)?;
+        }
         Ok(())
     }
 
@@ -163,9 +190,8 @@ impl CudaSsm {
 
     /// A block of `run` rows for each of `seqs`, in one pass.
     fn draft_blocks(&self, df: &Dflash, j: &Joint, seqs: &[(usize, u32, usize)], run: usize) -> Result<Vec<Vec<(u32, f32)>>> {
-        let (c, d, st) = (&df.cfg, self.d, &*self.st.borrow());
-        let (users, m, w) = (seqs.len(), seqs.len() * run, c.kv_heads * c.head_dim);
-        let mu = m as u32;
+        let (c, st) = (&df.cfg, &*self.st.borrow());
+        let (users, m) = (seqs.len(), seqs.len() * run);
         let mut ids = vec![c.mask; m];
         let mut lines = vec![0u32; m * LINE];
         let mut keys = 0;
@@ -178,53 +204,42 @@ impl CudaSsm {
         }
         self.gpu.write_bytes(&mut *j.ids.borrow_mut(), 0, &u32s_bytes(&ids))?;
         self.gpu.write_bytes(&mut *j.lines.borrow_mut(), 0, &u32s_bytes(&lines))?;
-        let ids = j.ids.borrow();
+        // at least two: an answer in one split would still have to be merged, and an empty one counts nothing
         let split = KEYS.max(keys_per_split(keys, self.max_split));
-        let splits = keys.div_ceil(split) as u32;
-        let norm = |w: &CuBuf, out: &CuBuf| self.k("rmsnorm_m", &[(&st.x, 0), (w, 0), (out, 0)], &[d as u32, c.eps.to_bits()], [mu, 1, 1], [256, 1, 1]);
-        let conv = |x: &CuBuf, base: &CuBuf, y: &CuBuf, side: u32| {
-            self.k("dflash_conv_slots", &[(x, 0), (&df.e, 0), (base, 0), (y, 0)], &[d as u32, c.group as u32, mu, side, side, run as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])
-        };
-        self.embed_ids(st, (&ids, 0), m)?;
-        for (l, ly) in df.layers.iter().enumerate() {
-            norm(&ly.attn_norm, &st.h)?;
-            self.mm(st, (&st.h, 0), &ly.attn_proj, &df.e, m, false)?;
-            conv(&st.h, &ly.attn_base, &df.y, 0)?;
-            self.mm(st, (&df.y, 0), &ly.qkv, &st.comb, m, false)?;
-            let q = c.heads * c.head_dim;
-            self.heads_slots(st, df, j, &ly.q_norm, &df.kc[l], m, ly.qkv.n, 0, c.heads, 1)?;
-            self.heads_slots(st, df, j, &ly.k_norm, &df.kc[l], m, ly.qkv.n, q, c.kv_heads, 3)?;
-            self.heads_slots(st, df, j, &ly.k_norm, &df.vc[l], m, ly.qkv.n, q + w, c.kv_heads, 2)?;
-            self.k("dflash_attn_slots", &[(&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0), (&st.po, 0), (&st.pml, 0), (&j.lines.borrow(), 0)],
+        let (splits, short) = (keys.div_ceil(split).max(2), df.wide.get() < WIDE_MOST);
+        self.step(Step::Blocks { users, run, splits, split, short }, &|_| self.blocks_body(df, j, st, (users, run), (splits, split), short))?;
+        let ids = j.ids.borrow();
+        let mut out = vec![0u8; 8 * WIDE_ROWS];
+        self.gpu.read_bytes(&ids, 0, &mut out)?;
+        let v = bytes_u32(&out);
+        Ok((0..users).map(|u| (0..run - 1).map(|i| (v[u * run + 1 + i], f32::from_bits(v[WIDE_ROWS + u * run + i]))).collect()).collect())
+    }
+
+    /// The launches of [`CudaSsm::draft_blocks`]: what differs from one call to the next is in the
+    /// lines and ids. No product's bits depend on how many blocks there are.
+    fn blocks_body(&self, df: &Dflash, j: &Joint, st: &State, (users, run): (usize, usize), (splits, split): (usize, usize), short: bool) -> Result<()> {
+        let (c, d, m) = (&df.cfg, self.d, users * run);
+        let (mu, w) = (m as u32, c.kv_heads * c.head_dim);
+        let (ids, lines) = (j.ids.borrow(), j.lines.borrow());
+        self.dflash_layers(df, st, (&ids, 0), m, run, true, &|l, ly| {
+            self.k("dflash_qkv_slots", &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), (&lines, 0), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
+                   &[mu, ly.qkv.n as u32, c.heads as u32, c.kv_heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits(), self.opts.context as u32],
+                   [blocks(m * (c.heads + 2 * c.kv_heads), 4), 1, 1], [128, 1, 1])?;
+            self.k("dflash_attn_slots", &[(&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0), (&st.po, 0), (&st.pml, 0), (&lines, 0)],
                    &[c.heads as u32, (c.heads / c.kv_heads) as u32, w as u32, self.opts.context as u32, split as u32, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
-                   [mu, c.heads as u32, splits], [256, 1, 1])?;
-            self.k("q35_attn_merge", &[(&st.po, 0), (&st.pml, 0), (&st.comb, st.at.att)], &[c.head_dim as u32, c.heads as u32, mu, splits], [(m * c.heads) as u32, 1, 1], [128, 1, 1])?;
-            self.mm(st, (&st.comb, st.at.att), &ly.wo, &df.y, m, false)?;
-            conv(&df.y, &ly.attn_base, &st.x, 1)?;
-            norm(&ly.ffn_norm, &st.h)?;
-            self.mm(st, (&st.h, 0), &ly.ffn_proj, &df.e, m, false)?;
-            conv(&st.h, &ly.ffn_base, &df.y, 0)?;
-            self.mm(st, (&df.y, 0), &ly.gate_up, &st.comb, m, false)?;
-            if let Some((g, name)) = self.fused(&ly.down, m, "swiglu") {
-                self.k(&name, &[(&st.comb, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[c.ffn as u32, mu], [blocks(m * c.ffn / 32, 256), 1, 1], [256, 1, 1])?;
-                self.mm_act(st, g, &ly.down, &df.y, m, false)?;
-            } else {
-                self.k("q35_swiglu_rows", &[(&st.comb, 0), (&st.comb, st.at.g)], &[c.ffn as u32, mu], [blocks(m * c.ffn, 256), 1, 1], [256, 1, 1])?;
-                self.mm(st, (&st.comb, st.at.g), &ly.down, &df.y, m, false)?;
-            }
-            conv(&df.y, &ly.ffn_base, &st.x, 1)?;
-        }
-        norm(&df.out_norm, &st.h)?;
+                   [mu, c.heads as u32, splits as u32], [256, 1, 1])?;
+            Ok(splits)
+        })?;
 
         // candidates of every row, the blocks' first ones among them, and each block's path through its own
         let snap = self.snap.borrow();
         let logits = &snap.as_ref().context("no verify buffers")?.logits;
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
         let head = match &self.head { Some(Lin { w: Repr::Pq(g), .. }) if g.len() == 1 => &g[0], _ => bail!("the draft model needs a block-quantised LM head") };
-        self.mm(st, (&st.h, 0), &df.sel_hidden, &df.z, m, false)?;
         self.k("pq_quant2", &[(&st.h, 0), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)], &[(m * d) as u32], [blocks(m * d / 32, 256), 1, 1], [256, 1, 1])?;
-        let short = if df.wide.get() < WIDE_MOST { df.short } else { self.vocab };
-        let cols = crate::pq::matmul_few_first_rows(head, &st.act, (logits, 0), m, short, &launch)?;
+        let Repr::Pq(sel) = &df.sel_hidden.w else { bail!("the draft model's weights have to be block-quantised") };
+        crate::pq::matmul_act(sel, &st.act, (&df.z, 0), m, c.rank, false, PqPrec::Int16, &launch)?;
+        let cols = crate::pq::matmul_few_first_rows(head, &st.act, (logits, 0), m, if short { df.short } else { self.vocab }, &launch)?;
         let (k, pieces) = (c.top_k as u32, cols.div_ceil(2048));
         let left = (pieces * c.top_k) as u32;
         ensure!(left <= 2048, "a vocabulary of {cols} is too large for the candidate search");
@@ -232,10 +247,6 @@ impl CudaSsm {
         self.k("dflash_top", &[(logits, 0), (&a.1, 0), (&a.0, 0), (&a.1, 0)], &[cols as u32, cols as u32, k, 0], [pieces as u32, mu, 1], [256, 1, 1])?;
         self.k("dflash_top", &[(&a.0, 0), (&a.1, 0), (&b.0, 0), (&b.1, 0)], &[left, left, k, 1], [1, mu, 1], [256, 1, 1])?;
         self.k("dflash_select_slots", &[(&b.0, 0), (&b.1, 0), (&df.z, 0), (&df.sel_prev, 0), (&df.sel_next, 0), (&ids, 0), (&ids, 4 * WIDE_ROWS as u64), (&df.score, 0)],
-               &[run as u32, k], [users as u32, 1, 1], [256, 1, 1])?;
-        let mut out = vec![0u8; 8 * WIDE_ROWS];
-        self.gpu.read_bytes(&ids, 0, &mut out)?;
-        let v = bytes_u32(&out);
-        Ok((0..users).map(|u| (0..run - 1).map(|i| (v[u * run + 1 + i], f32::from_bits(v[WIDE_ROWS + u * run + i]))).collect()).collect())
+               &[run as u32, k], [users as u32, 1, 1], [256, 1, 1])
     }
 }

@@ -340,9 +340,48 @@ pub trait Model {
         if s == 0 { f(); }
         s == 0
     }
+    /// Sequences one [`Model::decode_slots`] takes: more go in several.
+    fn decode_slots_most(&self) -> usize { usize::MAX }
     /// The logits of entry `i` of the last [`Model::decode_slots`] step, for a caller
     /// that samples or constrains a slot's next token instead of taking its argmax.
     fn slot_logits(&self, _i: usize) -> Option<Vec<f32>> { None }
+    /// Most prompt rows to process at once while other slots decode. A model that can stop
+    /// inside a chunk ([`Model::pause_prefill`]) takes its own step here too, so a prompt is cut
+    /// the same way whatever else is running.
+    fn prefill_between(&self) -> usize { self.prefill_step().min(256) }
+    /// From here on a prefill may return before its chunk is done, leaving the rest to
+    /// [`Model::resume_prefill`]; [`Model::decode_slots`] may run in between.
+    fn pause_prefill(&self, _on: bool) {}
+    /// Whether prompt chunks of these many rows, a slot's each, may be read in one pass and leave
+    /// what each leaves when it is read alone.
+    fn prefill_shares(&self, _chunks: &[usize]) -> bool { false }
+    /// Read a chunk of each `(slot, tokens, position)` in one pass; false when it did not run.
+    fn prefill_slots(&self, _jobs: &[(usize, &[u32], usize)]) -> bool { false }
+    /// Whether a chunk is waiting to be resumed.
+    fn prefill_paused(&self) -> bool { false }
+    /// Go on with the waiting chunk: to its end, or to the next pause while pauses are on.
+    fn resume_prefill(&self) {}
+    /// Whether slot 0 may change between [`Model::mtp_step_committed`] and
+    /// [`Model::decode_slots`] at any token, both giving the same tokens: a request that is
+    /// alone, in slot 0, is then decoded with drafts.
+    fn drafts_beside_slots(&self) -> bool { false }
+    /// Rows one [`Model::verify_slots`] takes; 0 where sequences cannot verify drafts together.
+    fn verify_slots_rows(&self) -> usize { 0 }
+    /// The rows it should have for so many sequences.
+    fn verify_rows_for(&self, _users: usize) -> usize { self.verify_slots_rows() }
+    /// Feed each `(slot, tokens, position)` its run of tokens in one pass and return the argmax of
+    /// every row. A run's tokens after the first are drafts: the sequence goes on, by any call, at the
+    /// position after those that were right. [`Model::slot_logits`] gives a run's first row.
+    fn verify_slots(&self, _runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> { None }
+    /// Whether [`Model::run_logits`] has every row, so that sampled sequences can be drafted for.
+    fn runs_have_logits(&self) -> bool { false }
+    /// The largest logits of row `j` of entry `i` of the last [`Model::decode_slots`] or
+    /// [`Model::verify_slots`], tokens in order, all others being smaller: enough for most samplers.
+    fn run_top(&self, _i: usize, _j: usize) -> Option<Vec<(u32, f32)>> { None }
+    /// The logits of row `j` of run `i` of the last [`Model::verify_slots`].
+    fn run_logits(&self, i: usize, j: usize) -> Option<Vec<f32>> { if j == 0 { self.slot_logits(i) } else { None } }
+    /// Up to `most` drafts of what follows each `(slot, token, position)`, with their confidences.
+    fn draft_slots(&self, _seqs: &[(usize, u32, usize)], _most: usize) -> Option<Vec<Vec<(u32, f32)>>> { None }
     /// Leading tokens of `tokens` the prompt-prefix cache could restore now, without
     /// changing anything: how a scheduler ranks waiting requests.
     fn cached_prefix_len(&self, _tokens: &[u32]) -> usize { 0 }
@@ -422,6 +461,21 @@ impl<T: Model + ?Sized> Model for Box<T> {
     fn reset_slot(&self, s: usize) { (**self).reset_slot(s) }
     fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool { (**self).with_slot(s, f) }
     fn slot_logits(&self, i: usize) -> Option<Vec<f32>> { (**self).slot_logits(i) }
+    fn decode_slots_most(&self) -> usize { (**self).decode_slots_most() }
+    fn runs_have_logits(&self) -> bool { (**self).runs_have_logits() }
+    fn run_top(&self, i: usize, j: usize) -> Option<Vec<(u32, f32)>> { (**self).run_top(i, j) }
+    fn run_logits(&self, i: usize, j: usize) -> Option<Vec<f32>> { (**self).run_logits(i, j) }
+    fn drafts_beside_slots(&self) -> bool { (**self).drafts_beside_slots() }
+    fn verify_slots_rows(&self) -> usize { (**self).verify_slots_rows() }
+    fn verify_rows_for(&self, users: usize) -> usize { (**self).verify_rows_for(users) }
+    fn verify_slots(&self, runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> { (**self).verify_slots(runs) }
+    fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> { (**self).draft_slots(seqs, most) }
+    fn prefill_between(&self) -> usize { (**self).prefill_between() }
+    fn pause_prefill(&self, on: bool) { (**self).pause_prefill(on) }
+    fn prefill_shares(&self, chunks: &[usize]) -> bool { (**self).prefill_shares(chunks) }
+    fn prefill_slots(&self, jobs: &[(usize, &[u32], usize)]) -> bool { (**self).prefill_slots(jobs) }
+    fn prefill_paused(&self) -> bool { (**self).prefill_paused() }
+    fn resume_prefill(&self) { (**self).resume_prefill() }
     fn cached_prefix_len(&self, tokens: &[u32]) -> usize { (**self).cached_prefix_len(tokens) }
     fn prefill_slot(&self, s: usize, tokens: &[u32], base_pos: usize) -> bool {
         (**self).prefill_slot(s, tokens, base_pos)
@@ -490,6 +544,21 @@ impl<T: Model + ?Sized> Model for &T {
     fn reset_slot(&self, s: usize) { (**self).reset_slot(s) }
     fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool { (**self).with_slot(s, f) }
     fn slot_logits(&self, i: usize) -> Option<Vec<f32>> { (**self).slot_logits(i) }
+    fn decode_slots_most(&self) -> usize { (**self).decode_slots_most() }
+    fn runs_have_logits(&self) -> bool { (**self).runs_have_logits() }
+    fn run_top(&self, i: usize, j: usize) -> Option<Vec<(u32, f32)>> { (**self).run_top(i, j) }
+    fn run_logits(&self, i: usize, j: usize) -> Option<Vec<f32>> { (**self).run_logits(i, j) }
+    fn drafts_beside_slots(&self) -> bool { (**self).drafts_beside_slots() }
+    fn verify_slots_rows(&self) -> usize { (**self).verify_slots_rows() }
+    fn verify_rows_for(&self, users: usize) -> usize { (**self).verify_rows_for(users) }
+    fn verify_slots(&self, runs: &[(usize, &[u32], usize)]) -> Option<Vec<Vec<u32>>> { (**self).verify_slots(runs) }
+    fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> { (**self).draft_slots(seqs, most) }
+    fn prefill_between(&self) -> usize { (**self).prefill_between() }
+    fn pause_prefill(&self, on: bool) { (**self).pause_prefill(on) }
+    fn prefill_shares(&self, chunks: &[usize]) -> bool { (**self).prefill_shares(chunks) }
+    fn prefill_slots(&self, jobs: &[(usize, &[u32], usize)]) -> bool { (**self).prefill_slots(jobs) }
+    fn prefill_paused(&self) -> bool { (**self).prefill_paused() }
+    fn resume_prefill(&self) { (**self).resume_prefill() }
     fn cached_prefix_len(&self, tokens: &[u32]) -> usize { (**self).cached_prefix_len(tokens) }
     fn prefill_slot(&self, s: usize, tokens: &[u32], base_pos: usize) -> bool {
         (**self).prefill_slot(s, tokens, base_pos)

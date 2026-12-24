@@ -160,14 +160,14 @@ fn joined_draft_kernels_match_the_single_ones() {
     let to = [(&got.hi, 0), (&got.lo, 0), (&got.meta, 0)];
     conv(&y1, &xa, 1);
     t.k("rmsnorm_m", &[(&xa, 0), (&w, 0), (&ha, 0)], &[du, eps], [mu, 1, 1], 256);
-    t.k("dflash_norm", &[(&xb, 0), (&yb, 0), (&eb, 0), (&base, 0), (&w, 0), (&hb, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 2, 4, eps, 1], [mu, 1, 1], 320);
+    t.k("dflash_norm", &[(&xb, 0), (&yb, 0), (&eb, 0), (&base, 0), (&w, 0), (&hb, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 2, 4, eps, 1, mu], [mu, 1, 1], 320);
     near(&t.rf(&xb, m * d), &t.rf(&xa, m * d), 1e-4, "x with the taps");
     near(&t.rf(&hb, m * d), &t.rf(&ha, m * d), 1e-5, "the norm");
     near(&values(&got, m * d), &values(&quant(&ha, m * d), m * d), 2e-4, "the norm, quantised");
     // the taps before a product
     let c = t.f(&vec![0.0; m * d]);
     conv(&ha, &c, 0);
-    t.k("dflash_conv_quant", &[(&ha, 0), (&eb, 0), (&base, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 4], [(m * d).div_ceil(1024) as u32, 1, 1], 256);
+    t.k("dflash_conv_quant", &[(&ha, 0), (&eb, 0), (&base, 0), to[0], to[1], to[2]], &[du, grp as u32, mu, 4, mu], [(m * d).div_ceil(1024) as u32, 1, 1], 256);
     near(&values(&got, m * d), &values(&quant(&c, m * d), m * d), 1e-3, "the taps, quantised");
     // heads: 16 | 4 | 4 of 128
     let (src, qw, kw, ctl) = (t.f(&rnd(m * 3072, 6)), t.f(&rnd(128, 7)), t.f(&rnd(128, 8)), t.u(&[1000, 3]));

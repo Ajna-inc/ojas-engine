@@ -13,10 +13,10 @@
 //!   codes and scales, with the tensor's static input scale, or as f16.
 //! - `nv4_gemm*`: many rows, both sides NVFP4, scales applied in the tensor unit; `nv4_gemm_glu` takes a gated
 //!   feed-forward's first weight and leaves the activations of its second.
-//! - `nv4_few8`, `nv4_ring8`, `nv4_ring16`: a few, up to 8 or 16 rows, activations in f16, weights exact in f16. A row's result has the
+//! - `nv4_few8`, `nv4_ring8` to `nv4_ring32`: a few, up to 8, 16, 24 or 32 rows, activations in f16, weights exact in f16. A row's result has the
 //!   same bits however many run together.
 /// The `step` kernels that end in a matmul's activations, leaving them as f16 for them.
-pub const STEP_NAMES: &[&str] = &["nv4_gdn_step", "nv4_gdn_step_keep", "nv4_attn_step"];
+pub const STEP_NAMES: &[&str] = &["nv4_gdn_step", "nv4_gdn_step_keep", "nv4_attn_step", "nv4_gdn_step_slots", "nv4_attn_slots"];
 
 /// Their source is that of `kernels::step` with other stores.
 pub fn step_body() -> String {
@@ -33,7 +33,10 @@ pub fn step_body() -> String {
                  ("void __launch_bounds__(1024) gdn_step_keep(", "void __launch_bounds__(1024) nv4_gdn_step_keep("),
                  ("void __launch_bounds__(768) q35_attn_step_h(", "void __launch_bounds__(768) nv4_attn_step(")];
     let body = named.iter().fold(body, |b, (from, to)| { assert_eq!(b.matches(from).count(), 1, "{from}"); b.replace(from, to) });
-    format!("{}\n{STORES}\n{body}", step::shared())
+    // two bytes a value where the quantised rows have one in each of two planes
+    let slots = [("gdn_step_slots(", "nv4_gdn_step_slots("), ("q35_attn_slots_h(", "nv4_attn_slots("), ("hi + r * nz,", "hi + r * nz * 2,"), ("hi + r0 * qdim,", "hi + r0 * qdim * 2,")]
+        .iter().fold(super::slots::BODY.to_string(), |b, (from, to)| { assert_eq!(b.matches(from).count(), 1, "{from}"); b.replace(from, to) });
+    format!("{}\n{STORES}\n{body}\n{slots}", step::shared())
 }
 
 const STORES: &str = r#"
@@ -52,17 +55,17 @@ __device__ __forceinline__ void nv_store_two(float v0, float v1, long long b, si
 pub const NAMES: &[&str] = &[
     "nv4_plain_half", "nv4_norm_half", "nv4_swiglu_half", "nv4_gate_half", "nv4_gated_norm_half",
     "nv4_plain_quant", "nv4_norm_quant", "nv4_swiglu_quant", "nv4_gate_quant", "nv4_gated_norm_quant",
-    "nv4_gemm", "nv4_gemm_wide", "nv4_gemm_wide_h", "nv4_gemm_256", "nv4_gemm_glu", "nv4_swiglu_quant_h", "nv4_few8", "nv4_ring8", "nv4_ring16",
+    "nv4_gemm", "nv4_gemm_wide", "nv4_gemm_wide_h", "nv4_gemm_256", "nv4_gemm_glu", "nv4_swiglu_quant_h", "nv4_few8", "nv4_ring8", "nv4_ring16", "nv4_ring24", "nv4_ring32",
 ];
 
 /// Dynamic shared memory of `nv4_gemm` and `nv4_gemm_wide`: buffers x groups of 64 lines x (slices + one of scales) x 1 KB.
 pub const GEMM_SHARED: [u32; 2] = [2 * 4 * 9 * 1024, 3 * 6 * 5 * 1024];
-/// Dynamic shared memory of `nv4_ring8` and `nv4_ring16`: two pieces of weights with their activations.
-pub const RING_SHARED: [u32; 2] = [2 * (128 * 144 + 4096), 2 * (128 * 144 + 8192)];
+/// Dynamic shared memory of `nv4_ring8`, 16, 24 and 32: two pieces of weights with their activations.
+pub const RING_SHARED: [u32; 4] = [2 * (128 * 144 + 4096), 2 * (128 * 144 + 8192), 2 * (128 * 144 + 12288), 2 * (128 * 144 + 16384)];
 /// Blocks of `nv4_ring*` at most, one for each SM of the largest card.
 pub const RING_BLOCKS: usize = 170;
 /// Bytes of sums the ring's blocks leave for each other, for as many blocks and up to `n` weight rows.
-pub const fn ring_sums(n: usize) -> usize { RING_BLOCKS * 2 * 8 * 64 * 16 + n.div_ceil(128) * 8 * 4 }
+pub const fn ring_sums(n: usize) -> usize { RING_BLOCKS * 2 * 8 * 128 * 16 + n.div_ceil(128) * 8 * 4 }
 
 pub const BODY: &str = r#"
 #define NV_GL 64
@@ -620,7 +623,7 @@ __device__ __forceinline__ void nv_ring(const unsigned char* W, const unsigned c
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, q = lane & 3, me = blockIdx.x;
     const int steps = K / 256, units = (N + 127) / 128 * S, c0 = me * per, c1 = min(units, c0 + per);
     const int f0 = c0 / S, last = (c1 - 1) / S;
-    unsigned* const count = (unsigned*)(P + NV_RING_BLOCKS * 2 * WP * 64);
+    unsigned* const count = (unsigned*)(P + NV_RING_BLOCKS * 2 * WP * 128);
     if (!threadIdx.x) for (int i = 0; i < 2; i++) { nv_bar_init(full + i, 1); nv_bar_init(empty + i, WP); }
     __syncthreads();
     int tile = f0, st = (c0 - f0 * S) * steps / S;
@@ -659,7 +662,7 @@ __device__ __forceinline__ void nv_ring(const unsigned char* W, const unsigned c
         #pragma unroll
         for (int k = 0; k < 4 * MT; k++) if (tok(k) < M && row(t, k) < N) nv_put(y + (size_t)tok(k) * ldy + row(t, k), e.old[k], v[k], e.scale[(k >> 1) & 1], accum);
     };
-    auto slot = [&](int b, bool second) { return P + ((size_t)(b * 2 + second) * WP + warp) * 64 + lane; };
+    auto slot = [&](int b, bool second) { return P + ((size_t)(b * 2 + second) * WP + warp) * 128 + lane; };
     End now, next, first;
     ask(now, tile);
     if (tile < last) ask(next, tile + 1); else next = now;
@@ -750,4 +753,6 @@ extern "C" __global__ void __launch_bounds__(32 * 9, 1) NAME(const unsigned char
         int K, int N, int M, int ldy, int accum, int S, int per) { nv_ring<MT>(W, SW, rowScale, x, y, P, K, N, M, ldy, accum, S, per); }
 NV_RING(nv4_ring8, 1)
 NV_RING(nv4_ring16, 2)
+NV_RING(nv4_ring24, 3)
+NV_RING(nv4_ring32, 4)
 "#;

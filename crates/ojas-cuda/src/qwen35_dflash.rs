@@ -13,6 +13,8 @@
 use super::*;
 use crate::pq::{PqAct, PqGroup, PqPrec, GEMV_ROWS, WIDE_ROWS};
 use ojas_cpu::cpu_dflash::DflashCfg;
+#[path = "qwen35_dflash_slots.rs"]
+mod joint;
 
 /// Most rows of a block and of its verify (`OJAS_DFLASH_ROWS`, 2 to 16). The model was trained on
 /// blocks of 8, but its guesses carry on well past them.
@@ -70,6 +72,8 @@ pub(in super::super) struct Dflash {
     /// the text fed so far, for n-gram drafts
     toks: RefCell<Vec<u32>>,
     stats: RefCell<MtpStats>,
+    /// what following several slots takes, where the target steps them together
+    joint: Option<joint::Joint>,
 }
 
 /// Words of the device table: the block's ids (the drafts land behind the current token), the
@@ -106,7 +110,7 @@ impl Dflash {
         ensure!(c.head_dim == 128 && c.heads / c.kv_heads == 4 && c.rank == 256 && c.top_k <= 16 && (2..=16).contains(&c.block),
             "the draft kernels are built for heads of 128, four to a key head, and a selector of rank 256: {c:?}");
         let (d, w, chunk) = (c.d, c.kv_heads * c.head_dim, m.opts.chunk);
-        ensure!(m.opts.slots == 1 && m.opts.gemm != GemmMode::Exact, "a draft model needs a single-sequence decoder");
+        ensure!((m.opts.slots == 1 || m.multi.is_some()) && m.opts.gemm != GemmMode::Exact, "a draft model needs a decoder of one sequence, or one that steps several together");
         ensure!(chunk >= SYNC_ROWS && c.taps.len() * d * SYNC_ROWS <= m.st.borrow().act.hi.len(), "prefill chunks of {chunk} rows leave no room for the draft context");
         // `comb` holds a layer's projections, the context rows' of all layers at once, in front of `q`
         let room = m.st.borrow().at.q as usize / 4;
@@ -143,7 +147,7 @@ impl Dflash {
         let kv = lin(g, &names)?;
         let fc = PqGroup::load(gpu, g, &["fc.weight".into()])?.context("the draft model's weights have to be Q4_K_M, Q8_0 or another block format")?;
         let alloc = |n: usize| gpu.alloc_bytes(4 * n);
-        let kvs = |_| gpu.alloc_bytes(m.opts.context * w * 2);
+        let kvs = |_| gpu.alloc_bytes(m.opts.slots * m.opts.context * w * 2);
         // a chunk, and what waits before it is taken in
         let ring_rows = 512usize.max(chunk + 256);
         let table = |g: &mut Gguf, n: &str| -> Result<CuBuf> {
@@ -162,7 +166,9 @@ impl Dflash {
             z: alloc(16 * c.rank)?, score: alloc(16 * 16)?, tab: RefCell::new(alloc(at::WORDS)?),
             short: head_tokens().unwrap_or(HEAD_TOKENS).min(m.vocab), wide: Default::default(), synced: Default::default(),
             depth: std::cell::Cell::new(None), block: Default::default(), plan: RefCell::new(Plan::default()), looked: Default::default(), toks: RefCell::new(vec![0; m.opts.context]),
-            stats: Default::default(), cfg: c,
+            stats: Default::default(),
+            joint: if m.multi.is_some() { Some(joint::Joint::new(m, c.taps.len())?) } else { None },
+            cfg: c,
         })
     }
 }
@@ -214,7 +220,7 @@ impl CudaSsm {
     }
 
     /// Rows `base..base + m` are being fed (again).
-    pub(super) fn dflash_note(&self, base: usize, m: usize, ids: Option<&[u32]>) {
+    pub(in super::super) fn dflash_note(&self, base: usize, m: usize, ids: Option<&[u32]>) {
         let Some(df) = &self.dflash else { return };
         df.synced.set(df.synced.get().min(base));
         let toks = &mut df.toks.borrow_mut()[base..base + m];
@@ -231,16 +237,16 @@ impl CudaSsm {
             let first = df.synced.get();
             let m = (upto - first).min(SYNC_ROWS);
             self.gpu.write_bytes(&mut *df.tab.borrow_mut(), 4 * at::CTX, &u32s_bytes(&[first as u32, first as u32]))?;
-            self.dflash_context(df, st, first, m, false)?;
+            self.dflash_context(df, st, 0, first, m, false)?;
             df.synced.set(first + m);
             df.stats.borrow_mut().sync_rows += m as u64;
         }
         Ok(())
     }
 
-    /// Keys and values of the context rows `first..first + m`, from their tapped rows. Their
+    /// Keys and values of `slot`'s context rows `first..first + m`, from their tapped rows. Their
     /// position is in the table already, and `recorded` launches take it from there alone.
-    fn dflash_context(&self, df: &Dflash, st: &State, first: usize, m: usize, recorded: bool) -> Result<()> {
+    fn dflash_context(&self, df: &Dflash, st: &State, slot: usize, first: usize, m: usize, recorded: bool) -> Result<()> {
         let c = &df.cfg;
         let (d, wide) = (self.d, c.taps.len() * self.d);
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
@@ -261,18 +267,19 @@ impl CudaSsm {
         self.k("rmsnorm_m", &[(&st.h, 0), (&df.ctx_norm, 0), (&st.tmp, 0)], &[d as u32, c.eps.to_bits()], [m as u32, 1, 1], [256, 1, 1])?;
         self.mm(st, (&st.tmp, 0), &df.kv, &st.comb, m, false)?;
         let tab = df.tab.borrow();
+        let own = (slot * self.opts.context * c.kv_heads * c.head_dim * 2) as u64;
         for (l, ly) in df.layers.iter().enumerate() {
             let (k, v) = df.kv_cols[l];
-            self.dflash_heads(st, df, &ly.k_norm, (&tab, 4 * at::CTX as u64), &df.kc[l], m, df.kv.n, k, c.kv_heads, 3)?;
-            self.dflash_heads(st, df, &ly.k_norm, (&tab, 4 * at::CTX as u64), &df.vc[l], m, df.kv.n, v, c.kv_heads, 2)?;
+            self.dflash_heads(st, df, &ly.k_norm, (&tab, 4 * at::CTX as u64), (&df.kc[l], own), m, df.kv.n, k, c.kv_heads, 3)?;
+            self.dflash_heads(st, df, &ly.k_norm, (&tab, 4 * at::CTX as u64), (&df.vc[l], own), m, df.kv.n, v, c.kv_heads, 2)?;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn dflash_heads(&self, st: &State, df: &Dflash, w: &CuBuf, ctl: (&CuBuf, u64), cache: &CuBuf, m: usize, width: usize, col: usize, heads: usize, flags: u32) -> Result<()> {
+    fn dflash_heads(&self, st: &State, df: &Dflash, w: &CuBuf, ctl: (&CuBuf, u64), cache: (&CuBuf, u64), m: usize, width: usize, col: usize, heads: usize, flags: u32) -> Result<()> {
         let c = &df.cfg;
-        self.k("dflash_heads", &[(&st.comb, 0), (w, 0), ctl, (&st.comb, st.at.q), (cache, 0)],
+        self.k("dflash_heads", &[(&st.comb, 0), (w, 0), ctl, (&st.comb, st.at.q), cache],
                &[m as u32, width as u32, col as u32, heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits(), flags],
                [blocks(m * heads, 4), 1, 1], [128, 1, 1])
     }
@@ -281,38 +288,14 @@ impl CudaSsm {
     /// output, normed, in `st.h`. `recorded`: at any position that sees the text from its start.
     fn dflash_block(&self, df: &Dflash, st: &State, pos: usize, m: usize, recorded: bool) -> Result<()> {
         let c = &df.cfg;
-        let (d, mu, w) = (self.d, m as u32, c.kv_heads * c.head_dim);
+        let (mu, w) = (m as u32, c.kv_heads * c.head_dim);
         let tab = df.tab.borrow();
         let word = |i: usize| (&*tab, 4 * i as u64);
         // keys further back than the window are left out by moving the caches' start
         let low = (pos + 1).saturating_sub(c.window);
         let total = pos + m - low;
-        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
-        let act = [(&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)];
-        // a product of the activations in `st.act`: short ones as sums over parts of K, which fill the card
-        let product = |w: &Lin, y: &CuBuf| -> Result<usize> {
-            let Repr::Pq(g) = &w.w else { bail!("the draft model's weights have to be block-quantised") };
-            let parts = if let ([g], true) = (&g[..], m > GEMV_ROWS) { crate::pq::parts_for(g, &st.act) } else { 1 };
-            if parts > 1 { crate::pq::matmul_parts(&g[0], &st.act, (y, 0), m, parts, &launch)?; } else { self.mm_act(st, g, w, y, m, false)?; }
-            Ok(parts)
-        };
-        // what the last product adds to `st.x` through its two taps, then the norm; `e` still holds the taps
-        let add_norm = |last: Option<(&CuBuf, usize, usize)>, w: &CuBuf, quant: bool| {
-            let (base, yp, ep) = last.unwrap_or((&df.out_norm, 0, 1));
-            self.k("dflash_norm", &[(&st.x, 0), (&df.y, 0), (&df.e, 0), (base, 0), (w, 0), (&st.h, 0), act[0], act[1], act[2]],
-                   &[d as u32, c.group as u32, mu, yp as u32, ep as u32, c.eps.to_bits(), quant as u32], [mu, 1, 1], [blocks(d, 256) * 32, 1, 1])
-        };
-        let conv = |base: &CuBuf, ep: usize| {
-            self.k("dflash_conv_quant", &[(&st.h, 0), (&df.e, 0), (base, 0), act[0], act[1], act[2]], &[d as u32, c.group as u32, mu, ep as u32], [blocks(m * d / 4, 256), 1, 1], [256, 1, 1])
-        };
-        self.embed_ids(st, word(at::IDS), m)?;
-        let mut last = None;
-        for (l, ly) in df.layers.iter().enumerate() {
-            add_norm(last, &ly.attn_norm, true)?;
-            let ep = product(&ly.attn_proj, &df.e)?;
-            conv(&ly.attn_base, ep)?;
-            self.mm_act(st, ly.qkv.pq()?, &ly.qkv, &st.comb, m, false)?;
-            let (q, all) = (c.heads * c.head_dim, c.heads + 2 * c.kv_heads);
+        self.dflash_layers(df, st, word(at::IDS), m, m, m > GEMV_ROWS, &|l, ly| {
+            let all = c.heads + 2 * c.kv_heads;
             self.k("dflash_qkv", &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), word(at::POS), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
                    &[mu, ly.qkv.n as u32, c.heads as u32, c.kv_heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits()], [blocks(m * all, 4), 1, 1], [128, 1, 1])?;
             let keys = keys_per_split(total, self.max_split);
@@ -324,9 +307,47 @@ impl CudaSsm {
             self.k(name, &[(&st.comb, st.at.q), (&df.kc[l], off), (&df.vc[l], off), (&st.comb, st.at.att), (&st.po, 0), (&st.pml, 0), word(at::ATTN)],
                    &[w as u32, mu, group, c.heads as u32, keys as u32, 0, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
                    grid, block)?;
+            Ok(nsplit)
+        })
+    }
+
+    /// The draft layers over the `m` rows of blocks of `run` rows with these ids: their output,
+    /// normed, in `st.h`. `short`: products over few columns are taken as sums over parts of K,
+    /// which fill the card and give other low bits. `attend` launches a layer's attention from the
+    /// projections in `st.comb` and says in how many splits its answer is, one leaving it at `st.at.att`.
+    fn dflash_layers(&self, df: &Dflash, st: &State, ids: (&CuBuf, u64), m: usize, run: usize, short: bool, attend: &dyn Fn(usize, &DraftLayer) -> Result<usize>) -> Result<()> {
+        let c = &df.cfg;
+        let (d, mu, run) = (self.d, m as u32, run as u32);
+        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+        let act = [(&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)];
+        // a product of the activations in `st.act`
+        let product = |w: &Lin, y: &CuBuf| -> Result<usize> {
+            let Repr::Pq(g) = &w.w else { bail!("the draft model's weights have to be block-quantised") };
+            let parts = if let ([g], true) = (&g[..], short) { crate::pq::parts_for(g, &st.act) } else { 1 };
+            if parts > 1 { crate::pq::matmul_parts(&g[0], &st.act, (y, 0), m, parts, &launch)?; } else { self.mm_act(st, g, w, y, m, false)?; }
+            Ok(parts)
+        };
+        // what the last product adds to `st.x` through its two taps, then the norm; `e` still holds the taps
+        let add_norm = |last: Option<(&CuBuf, usize, usize)>, w: &CuBuf, quant: bool| {
+            let (base, yp, ep) = last.unwrap_or((&df.out_norm, 0, 1));
+            self.k("dflash_norm", &[(&st.x, 0), (&df.y, 0), (&df.e, 0), (base, 0), (w, 0), (&st.h, 0), act[0], act[1], act[2]],
+                   &[d as u32, c.group as u32, mu, yp as u32, ep as u32, c.eps.to_bits(), quant as u32, run], [mu, 1, 1], [blocks(d, 256) * 32, 1, 1])
+        };
+        let conv = |base: &CuBuf, ep: usize| {
+            self.k("dflash_conv_quant", &[(&st.h, 0), (&df.e, 0), (base, 0), act[0], act[1], act[2]], &[d as u32, c.group as u32, mu, ep as u32, run], [blocks(m * d / 4, 256), 1, 1], [256, 1, 1])
+        };
+        self.embed_ids(st, ids, m)?;
+        let mut last = None;
+        for (l, ly) in df.layers.iter().enumerate() {
+            add_norm(last, &ly.attn_norm, true)?;
+            let ep = product(&ly.attn_proj, &df.e)?;
+            conv(&ly.attn_base, ep)?;
+            self.mm_act(st, ly.qkv.pq()?, &ly.qkv, &st.comb, m, false)?;
+            let nsplit = attend(l, ly)?;
             if nsplit > 1 {
                 self.k("dflash_merge_quant", &[(&st.po, 0), (&st.pml, 0), act[0], act[1], act[2]], &[c.heads as u32, mu, nsplit as u32], [blocks(m * c.heads, 8), 1, 1], [256, 1, 1])?;
             } else {
+                let q = c.heads * c.head_dim;
                 self.k("pq_quant2", &[(&st.comb, st.at.att), act[0], act[1], act[2]], &[(m * q) as u32], [blocks(m * q / 32, 256), 1, 1], [256, 1, 1])?;
             }
             let yp = product(&ly.wo, &df.y)?;
@@ -391,7 +412,7 @@ impl CudaSsm {
         self.gpu.write_bytes(&mut *df.tab.borrow_mut(), 0, &u32s_bytes(&tab))?;
         if pos > first {
             let rows = pos - first;
-            self.step(Step::Context { rows }, &|rec| self.dflash_context(df, st, first, rows, rec))?;
+            self.step(Step::Context { rows }, &|rec| self.dflash_context(df, st, 0, first, rows, rec))?;
         }
         df.synced.set(pos);
         let common = df.wide.get() < WIDE_MOST;
@@ -459,6 +480,8 @@ impl CudaSsm {
 
     /// One drafted step from `cur` at `pos`; what [`CudaSsm::mtp_step`] does with a draft model.
     pub(super) fn dflash_step(&self, df: &Dflash, cur: u32, pos: usize) -> Result<Vec<u32>> {
+        self.finish_paused()?;
+        self.follow_alone(pos)?;
         let t0 = std::time::Instant::now();
         let room = self.opts.context - pos;
         let block = df.block.get().unwrap_or_else(|| df.plan.borrow().block()).min(max_rows()).min(room);
@@ -480,6 +503,7 @@ impl CudaSsm {
         let mut ids = self.verify_rows(&rows, pos)?;
         let verify_s = t0.elapsed().as_secs_f64() - draft_s;
         let right = drafts.iter().zip(&ids).take_while(|(a, b)| a == b).count();
+        self.follow_tip(pos + right + 1);
         let mut s = df.stats.borrow_mut();
         if s.steps > 0 && !fresh { df.plan.borrow_mut().note(block, &from, right, draft_s, verify_s); }
         s.steps += 1;
