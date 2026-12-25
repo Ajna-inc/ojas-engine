@@ -14,7 +14,6 @@ use ojas_diffusion::flux1::{self as host, Config, AXES, NORM_EPS, PATCH, QK_EPS,
 use ojas_diffusion::ltx::embed::timestep_embedding;
 use ojas_formats::safetensors::SafeIndex;
 
-use crate::adapt::{Adapted, Beside, Part};
 use crate::ltx::LtxGpu;
 use crate::qwen35::blocks;
 use crate::CuBuf;
@@ -34,17 +33,6 @@ struct Lin {
     k: usize,
     /// The product keeps its sums in f32.
     exact: bool,
-    /// Adapters beside the weight (see `crate::adapt`).
-    lora: Vec<Beside>,
-}
-
-impl Adapted for Lin {
-    fn slots(&mut self) -> &mut Vec<Beside> {
-        &mut self.lora
-    }
-    fn size(&self) -> (usize, usize, usize) {
-        (self.n, self.k, self.k)
-    }
 }
 
 struct Stream {
@@ -79,39 +67,6 @@ pub struct Flux1 {
     final_linear: Lin,
 }
 
-impl Flux1 {
-    /// Every matrix by its weight's name in the file.
-    pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
-        let mut out: Vec<Part> = vec![Part::new("img_in", &mut self.img_in), Part::new("txt_in", &mut self.txt_in)];
-        for (name, l) in ["time_in.in_layer", "time_in.out_layer"].into_iter().zip(&mut self.time) {
-            out.push(Part::new(name, l));
-        }
-        if let Some(g) = &mut self.guidance {
-            for (name, l) in ["guidance_in.in_layer", "guidance_in.out_layer"].into_iter().zip(g) {
-                out.push(Part::new(name, l));
-            }
-        }
-        for (name, l) in ["vector_in.in_layer", "vector_in.out_layer"].into_iter().zip(&mut self.vector) {
-            out.push(Part::new(name, l));
-        }
-        for (i, pair) in self.double.iter_mut().enumerate() {
-            for (s, b) in ["img", "txt"].into_iter().zip(pair) {
-                for (part, l) in [("mod.lin", &mut b.modulation), ("attn.qkv", &mut b.qkv), ("attn.proj", &mut b.proj), ("mlp.0", &mut b.up), ("mlp.2", &mut b.down)] {
-                    out.push(Part::new(format!("double_blocks.{i}.{s}_{part}"), l));
-                }
-            }
-        }
-        for (i, b) in self.single.iter_mut().enumerate() {
-            for (part, l) in [("modulation.lin", &mut b.modulation), ("linear1", &mut b.linear1), ("linear2", &mut b.linear2)] {
-                out.push(Part::new(format!("single_blocks.{i}.{part}"), l));
-            }
-        }
-        out.push(Part::new("final_layer.adaLN_modulation.1", &mut self.final_mod));
-        out.push(Part::new("final_layer.linear", &mut self.final_linear));
-        out
-    }
-}
-
 /// A caption ready for the blocks: it does not depend on the noise level.
 pub struct Flux1Text {
     rows: CuBuf,
@@ -130,7 +85,7 @@ impl LtxGpu<'_> {
         };
         let bias = host::read(ix, &format!("{stem}.bias"))?;
         ensure!(bias.len() == n, "{stem}.bias holds {} values for {n} rows", bias.len());
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k, exact: exact || crate::conv::exact_sums(), lora: vec![] })
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, exact: exact || crate::conv::exact_sums() })
     }
 
     /// A transformer from its safetensors file.
@@ -200,7 +155,6 @@ impl LtxGpu<'_> {
         };
         let y = self.alloc(rows * n)?;
         crate::conv::matmul_half_summed(self.gpu, &xh, w, &y, Some(&l.bias), rows, n, k, l.exact)?;
-        self.lora_add(&l.lora, (x, 0), (&y, n), k, rows)?;
         Ok(y)
     }
 

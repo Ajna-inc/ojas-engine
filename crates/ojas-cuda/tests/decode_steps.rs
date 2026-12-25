@@ -12,14 +12,12 @@ fn bits(v: &[f32]) -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() }
 /// FNV of the bits, to compare builds.
 fn hash(v: &[Vec<f32>]) -> u64 { v.iter().flatten().fold(0xcbf29ce484222325, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x100000001b3)) }
 
-fn model() -> CudaSsm { model_of(1024) }
-
-fn model_of(context: usize) -> CudaSsm {
+fn model() -> CudaSsm {
     std::env::set_var("OJAS_SPEC_CUDA", "1");       // one-row steps then use the batch's matmuls
     let path = std::env::temp_dir().join(format!("decode_steps_{}_{:?}.gguf", std::process::id(), std::thread::current().id()));
     synth_qwen35::write(&path, 8);
     let mut g = ojas_formats::gguf::Gguf::open(path.to_str().unwrap()).unwrap();
-    let m = CudaSsm::load_with(&mut g, CudaSsmOpts { context, ..Default::default() });
+    let m = CudaSsm::load_with(&mut g, CudaSsmOpts { context: 1024, ..Default::default() });
     std::fs::remove_file(&path).unwrap();
     m.unwrap()
 }
@@ -72,9 +70,6 @@ fn any_order_of_steps_gives_the_same_bits() { any_order(&model(), 8) }
 #[ignore = "requires an NVIDIA GPU"]
 fn wide_verifies_give_the_same_bits() {
     let mut m = model();
-    // a verify before that: nothing recorded for it may serve the ones after
-    m.prefill(&[1, 2, 3], 0);
-    m.verify_ids(&[4, 5, 6, 7], 3).unwrap();
     m.allow_wide_rows().unwrap();
     any_order(&m, 16)
 }
@@ -144,35 +139,4 @@ fn any_order(m: &CudaSsm, most: usize) {
         bits(&m.last_logits().unwrap())
     };
     assert!(run(false) == run(true), "a chunk after a verify");
-}
-
-/// Attention splits a row's keys by how many there are, and the split shows in the last bits. Around
-/// the place where the splits double (2,048 keys) verifies still give the bits of single steps, and
-/// neither depends on the context reserved.
-#[test]
-#[ignore = "requires an NVIDIA GPU"]
-fn a_split_boundary_and_the_reserved_context_leave_the_bits() {
-    let ids: Vec<u32> = (0..2080).map(|i| (i * 1103 + 7) % VOCAB).collect();
-    let mut seen: Vec<Vec<Vec<u32>>> = Vec::new();
-    for context in [2100usize, 4096, 16384] {
-        let mut m = model_of(context);
-        m.allow_wide_rows().unwrap();
-        let start = 2030;
-        m.prefill(&ids[..start], 0);
-        let (mut next, mut plain) = (Vec::new(), Vec::new());
-        for i in start..start + 40 { next.push(m.decode_id(ids[i], i).unwrap()); plain.push(bits(&m.last_logits().unwrap())); }
-        for rows in 2..=16 {
-            m.prefill(&ids[..start], 0);
-            let mut at = start;
-            while at + rows < start + 40 {
-                assert_eq!(m.verify_ids(&ids[at..at + rows], at).unwrap(), next[at - start..at - start + rows], "context {context}: {rows} rows at {at}");
-                at += rows;
-                m.decode_id(ids[at], at).unwrap();
-                assert!(bits(&m.last_logits().unwrap()) == plain[at - start], "context {context}: the step at {at} after {rows} rows");
-                at += 1;
-            }
-        }
-        seen.push(plain);
-    }
-    assert!(seen[0] == seen[1] && seen[1] == seen[2], "the reserved context changes the logits");
 }

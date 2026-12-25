@@ -1,11 +1,10 @@
 //! The encoders' forward passes on the CPU, in f32, operation for operation what the
 //! device runs. Slow: it is the reference, and for tiny models.
 
-use anyhow::{ensure, Result};
+use anyhow::Result;
 
 use super::weights::Weights;
-use super::{arrange, relative_bias, rotary, rotary_mrope, weigh, Prompt, Target, EPS, T5_EOS};
-pub use super::{mrope_positions, token_tags, Picture, MROPE_SECTIONS};
+use super::{arrange, empty_ids, relative_bias, rotary, weigh_for, Prompt, Target, EPS};
 
 fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
     let d = w.len();
@@ -72,22 +71,11 @@ fn add(x: &mut [f32], y: &[f32]) {
 
 /// The tapped states of a Qwen stack over `p`, `[tokens][d]` each.
 pub fn qwen(w: &Weights, target: Target, p: &Prompt) -> Result<Vec<Vec<f32>>> {
-    qwen_with(w, target, &p.ids, p.real, &[])
-}
-
-/// [`qwen`] over `ids` with pictures in their places: the rows of each replace the embeddings of its
-/// span, the positions are the three-axis ones ([`mrope_positions`]) and its DeepStack rows are added
-/// to the first layers' outputs.
-pub fn qwen_with(w: &Weights, target: Target, ids: &[u32], real: usize, pictures: &[Picture]) -> Result<Vec<Vec<f32>>> {
     let s = w.shape;
     let taps = target.taps(s.layers)?;
-    let n = ids.len();
-    let (cos, sin) = if pictures.is_empty() { rotary(n, s.hd, target.rope_theta()) } else { rotary_mrope(&mrope_positions(pictures, n), s.hd, target.rope_theta(), MROPE_SECTIONS) };
-    let mut x = w.embed(ids)?;
-    for pic in pictures {
-        ensure!(pic.index + pic.size() <= n && pic.rows.len() == pic.size() * s.d, "a picture of {} rows at {} in {n} tokens", pic.size(), pic.index);
-        x[pic.index * s.d..(pic.index + pic.size()) * s.d].copy_from_slice(&pic.rows);
-    }
+    let n = p.ids.len();
+    let (cos, sin) = rotary(n, s.hd, target.rope_theta());
+    let mut x = w.embed(&p.ids)?;
     let mut states = Vec::new();
     for i in 0..s.layers {
         if taps.contains(&i) {
@@ -104,19 +92,13 @@ pub fn qwen_with(w: &Weights, target: Target, ids: &[u32], real: usize, pictures
         rotate(&mut k, &cos, &sin, s.kv_heads, s.hd);
         let scale = 1.0 / (s.hd as f32).sqrt();
         q.iter_mut().for_each(|v| *v *= scale);
-        let a = attention(&q, &k, &v, None, n, s.heads, s.kv_heads, s.hd, real, true);
+        let a = attention(&q, &k, &v, None, n, s.heads, s.kv_heads, s.hd, p.real, true);
         add(&mut x, &mm(&a, &linear("o")?, s.heads * s.hd));
         let h = rms(&x, &w.floats(&before_ff)?);
         let gate = mm(&h, &linear("gate")?, s.d);
         let up = mm(&h, &linear("up")?, s.d);
         let hidden: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
         add(&mut x, &mm(&hidden, &linear("down")?, s.ffn));
-        // DeepStack: the tower's features join the stream at the pictures' rows
-        for pic in pictures {
-            if let Some(f) = pic.deepstack.get(i) {
-                add(&mut x[pic.index * s.d..(pic.index + pic.size()) * s.d], f);
-            }
-        }
     }
     if taps.contains(&s.layers) {
         states.push(x);
@@ -152,60 +134,8 @@ pub fn encode(w: &Weights, target: Target, p: &Prompt) -> Result<Vec<f32>> {
     let states = if w.umt5 { vec![umt5(w, &p.ids)?] } else { qwen(w, target, p)? };
     let mut out = arrange(p, &states, d);
     if let Some(weights) = &p.weights {
-        let empty = umt5(w, &[T5_EOS])?;
-        weigh(&mut out, weights, &empty);
+        let empty = umt5(w, &empty_ids(target, p).0)?;
+        weigh_for(target, &mut out, weights, &empty, d);
     }
     Ok(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::rel_l2;
-    use ojas_formats::safetensors::SafeIndex;
-
-    /// The tokens and pictures of a case of `tools/minimax/vision_reference.py`: ids with the placeholders
-    /// of every picture's rows, and the pictures made from what the tower gave in the dump.
-    pub(crate) fn case(io: &SafeIndex, cases: &serde_json::Value, name: &str, d: usize) -> (Vec<u32>, Vec<Picture>) {
-        let c = &cases[name];
-        let mut ids = Vec::new();
-        let mut pictures = Vec::new();
-        for id in c["ids"].as_array().unwrap() {
-            let id = id.as_i64().unwrap();
-            if id >= 0 {
-                ids.push(id as u32);
-                continue;
-            }
-            let i = pictures.len();
-            let g: Vec<usize> = c["pictures"][i]["grid"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
-            let key = |s: &str| format!("{name}.pic{i}.{s}");
-            let rows = io.read_f32(&key("merged")).unwrap();
-            let deepstack = (0..3).map(|j| io.read_f32(&key(&format!("deepstack{j}"))).unwrap()).collect();
-            let size = rows.len() / d;
-            pictures.push(Picture { index: ids.len(), rows, grid: [g[0], g[1], g[2]], deepstack });
-            ids.extend(std::iter::repeat(crate::textenc::PAD).take(size));
-        }
-        (ids, pictures)
-    }
-
-    #[test]
-    fn pictures_in_a_prompt_match_reference() {
-        let Ok(dir) = std::env::var("OJAS_MINIMAX_VISION_REF") else { return };
-        let w = Weights::open(&format!("{dir}/weights.safetensors")).unwrap();
-        let io = SafeIndex::open_file(format!("{dir}/io.safetensors")).unwrap();
-        let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap()).unwrap();
-        for name in ["fl2va", "ref2va"] {
-            let (ids, pictures) = case(&io, &cases, name, w.shape.d);
-            let states = qwen_with(&w, Target::MiniMaxH3, &ids, ids.len(), &pictures).unwrap();
-            let want = io.read_f32(&format!("{name}.out")).unwrap();
-            let e = rel_l2(&states[0], &want);
-            println!("MiniMax encoder with pictures, {name} ({} tokens): rel-L2 {e:.2e}", ids.len());
-            assert!(e < 1e-4, "{e}");
-            let tags: Vec<f32> = token_tags(ids.len(), &pictures).iter().map(|&t| f32::from(t)).collect();
-            assert_eq!(tags, io.read_f32(&format!("{name}.tags")).unwrap(), "{name}: tags");
-            // pictures change what the text after them says: the same ids without the pictures differ
-            let plain = qwen_with(&w, Target::MiniMaxH3, &ids, ids.len(), &[]).unwrap();
-            assert!(rel_l2(&plain[0], &want) > 1e-2);
-        }
-    }
 }

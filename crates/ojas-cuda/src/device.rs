@@ -197,59 +197,6 @@ struct Libcuda {
     branch: Mutex<Option<BranchRec>>,
 }
 
-/// A node of the graph being recorded.
-#[derive(Clone, Copy)]
-struct Node(cudarc::driver::sys::CUgraphNode);
-// SAFETY: a handle; the recording that holds it is used by one thread at a time.
-unsafe impl Send for Node {}
-
-/// What the next launch on a stream being recorded would follow.
-fn follows(main: &CudaStream) -> Result<Vec<Node>> {
-    use cudarc::driver::sys::*;
-    let (mut status, mut id, mut graph) = (CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE, 0, std::ptr::null_mut());
-    let (mut deps, mut n) = (std::ptr::null(), 0usize);
-    // SAFETY: the stream lives; the list belongs to its recording and is copied before use.
-    let rc = unsafe { cuStreamGetCaptureInfo_v2(main.cu_stream(), &mut status, &mut id, &mut graph, &mut deps, &mut n) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuStreamGetCaptureInfo: {rc:?}");
-    Ok(if n == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(deps, n) }.iter().map(|&n| Node(n)).collect() })
-}
-
-/// The next launch on `side`, a stream being recorded, follows `nodes` and nothing else.
-fn follow(side: &CudaStream, nodes: &[Node]) -> Result<()> {
-    use cudarc::driver::sys::*;
-    let mut deps: Vec<CUgraphNode> = nodes.iter().map(|n| n.0).collect();
-    const SET: u32 = 1;
-    // SAFETY: the nodes are of the recording `side` takes part in.
-    let rc = unsafe { cuStreamUpdateCaptureDependencies(side.cu_stream(), deps.as_mut_ptr(), deps.len(), SET) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuStreamUpdateCaptureDependencies: {rc:?}");
-    Ok(())
-}
-
-/// The next launch on `s`, a stream being recorded, may start once every block of the launch before
-/// it has let it (`LET_NEXT_START`) or ended. False, with nothing changed, unless the stream
-/// follows one launch and nothing else.
-fn overlap(s: &CudaStream) -> Result<bool> {
-    use cudarc::driver::sys::*;
-    let nodes = follows(s)?;
-    let [Node(last)] = nodes[..] else { return Ok(false) };
-    let mut kind = CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
-    // SAFETY: a node of the recording `s` takes part in.
-    let rc = unsafe { cuGraphNodeGetType(last, &mut kind) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuGraphNodeGetType: {rc:?}");
-    if kind != CUgraphNodeType::CU_GRAPH_NODE_TYPE_KERNEL { return Ok(false); }
-    let edge = CUgraphEdgeData {
-        from_port: 1, // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
-        to_port: 0,
-        type_: CUgraphDependencyType::CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8,
-        reserved: [0; 5],
-    };
-    const SET: u32 = 1;
-    // SAFETY: as above; both arrays hold one element and are copied.
-    let rc = unsafe { cuStreamUpdateCaptureDependencies_v2(s.cu_stream(), &mut { last }, &edge, 1, SET) };
-    ensure!(rc == CUresult::CUDA_SUCCESS, "cuStreamUpdateCaptureDependencies_v2: {rc:?}");
-    Ok(true)
-}
-
 /// What a recording with branches knows: for each launch its regions, stream and the event
 /// that follows it, so a later launch that touches the same bytes waits for it.
 struct BranchRec {
@@ -433,8 +380,7 @@ impl Libcuda {
                 use cudarc::driver::sys::CUdevice_attribute::*;
                 let cc = |a| ctx.attribute(a).map_err(|e| anyhow!("cuda attribute: {e:?}"));
                 let (major, minor) = (cc(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?, cc(CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?);
-                // Blackwell's FP4 tensor forms exist only for the exact chip
-                if (major, minor) == (12, 0) { "sm_120a" } else { Box::leak(format!("sm_{major}{minor}").into_boxed_str()) }
+                Box::leak(format!("sm_{major}{minor}").into_boxed_str())
             }
         };
         Ok(Libcuda { ctx, stream, modules: Mutex::new(HashMap::new()), funcs: Mutex::new(HashMap::new()), arch, include_paths: include_paths(), ordinal,
@@ -769,69 +715,6 @@ impl CudaGpu {
         }
     }
 
-    /// Whether this is a consumer Blackwell card under libcuda.
-    pub(crate) fn is_blackwell(&self) -> bool {
-        match &self.imp {
-            Imp::Cuda(c) => c.arch.starts_with("sm_120"),
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => false,
-        }
-    }
-
-    /// Whether steps of every width should be recorded and the next weight read ahead beside the
-    /// small kernels (`OJAS_STEP_GRAPHS=0/1` decides otherwise): on Blackwell, whose single
-    /// launches take whole multiples of two microseconds and whose L2 holds tens of MB.
-    pub fn records_steps(&self) -> bool {
-        match &self.imp {
-            Imp::Cuda(c) => std::env::var("OJAS_STEP_GRAPHS").map_or(c.arch.starts_with("sm_120"), |v| v != "0"),
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => false,
-        }
-    }
-
-    /// While recording: launch what `f` does after the launches so far and beside those that
-    /// follow, which do not wait for it. Returns false, without calling `f`, where a recording has
-    /// one stream or has been told what its launches touch. Only for reads whose results nobody uses.
-    pub fn beside(&self, f: &mut dyn FnMut() -> Result<()>) -> Result<bool> {
-        let c = match &self.imp {
-            Imp::Cuda(c) => c,
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => return Ok(false),
-        };
-        {
-            let mut guard = c.branch.lock().unwrap();
-            let Some(b) = guard.as_mut() else { return Ok(false) };
-            if b.side.is_empty() || !b.steps.is_empty() { return Ok(false); }
-            if !b.joined[0] {
-                b.side[0].wait(&b.fork).map_err(|e| anyhow!("cuda stream wait: {e:?}"))?;
-                b.joined[0] = true;
-            }
-            follow(&b.side[0], &follows(&b.main)?)?;
-        }
-        c.active.store(1, AtomicOrdering::Relaxed);
-        let r = f();
-        c.active.store(0, AtomicOrdering::Relaxed);
-        // the side stream forgets the launch: neither the next one nor the end waits for it
-        let guard = c.branch.lock().unwrap();
-        if let Some(b) = guard.as_ref() { follow(&b.side[0], &follows(&b.main)?)?; }
-        r.map(|()| true)
-    }
-
-    /// While recording: let the next launch start before the one it follows has ended. Its kernel
-    /// must run `WAIT_FOR_LAST` ([`crate::kernels::OVERLAP`]) on every path before it reads what an
-    /// earlier launch wrote and before it writes anything, or results are wrong; and the kernel
-    /// before it should run `LET_NEXT_START`. Returns false, and the launch is an ordinary one,
-    /// outside a recording, before sm_90, or where the launch follows anything but one kernel.
-    pub fn overlap_next(&self) -> Result<bool> {
-        let c = match &self.imp {
-            Imp::Cuda(c) => c,
-            #[cfg(target_os = "linux")]
-            Imp::Own(_) => return Ok(false),
-        };
-        if c.arch.strip_prefix("sm_").and_then(|a| a.parse::<u32>().ok()).map_or(true, |a| a < 90) { return Ok(false); }
-        overlap(&c.cur())
-    }
-
     /// Zero `len` bytes of `buf` from byte offset `off`, in stream order.
     pub fn zero_bytes(&self, buf: &CuBuf, off: usize, len: usize) -> Result<()> {
         if len == 0 { return Ok(()); }
@@ -1128,10 +1011,6 @@ impl CudaGpu {
     }
 
     fn dispatch_named(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
-        let shared = crate::kernels::dynamic_shared(name);
-        if shared > 0 {
-            return self.dispatch_dyn_shared(name, bufs, consts, grid, block, shared);
-        }
         match &self.imp {
             Imp::Cuda(c) => {
                 let f = c.func(name)?;

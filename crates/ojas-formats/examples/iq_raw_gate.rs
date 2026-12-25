@@ -1,6 +1,6 @@
 //! Dequantize random blocks and dump them, for diffing against gguf-py.
 //!
-//! The IQ2/IQ3 formats cannot be produced by the usual quantizer without an
+//! The IQ2/IQ3 formats cannot be produced by `llama-quantize` without an
 //! importance matrix, which needs a working reference inference build, so this
 //! takes the other route.
 //!

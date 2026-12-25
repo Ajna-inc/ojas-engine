@@ -1,6 +1,6 @@
 //! Deterministic synthetic quant blocks, for testing dequantizers without a model.
 //!
-//! Most IQ types cannot be produced by the usual quantizer without an importance
+//! Most IQ types cannot be produced by `llama-quantize` without an importance
 //! matrix, so there is no easy way to obtain a real tensor of (say) IQ2_XXS to
 //! test against. Random blocks solve that, and are the better input regardless:
 //! every bit pattern is a legal block for these formats — grid indices are

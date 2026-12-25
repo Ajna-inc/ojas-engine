@@ -98,8 +98,6 @@ pub struct Model {
     img_in: Lin,
     txt_in: Lin,
     time: [Lin; 2],
-    /// FLUX.2 dev's guidance embedding, added to the noise level's when a guidance is given.
-    guidance: Option<[Lin; 2]>,
     double_mod: [Lin; 2],
     single_mod: Lin,
     double: Vec<[Stream; 2]>,
@@ -149,7 +147,6 @@ impl Model {
             img_in: Lin::load(g, "img_in")?,
             txt_in: Lin::load(g, "txt_in")?,
             time: [Lin::load(g, "time_in.in_layer")?, Lin::load(g, "time_in.out_layer")?],
-            guidance: if g.tensors.contains_key("guidance_in.in_layer.weight") { Some([Lin::load(g, "guidance_in.in_layer")?, Lin::load(g, "guidance_in.out_layer")?]) } else { None },
             double_mod: [Lin::load(g, "double_stream_modulation_img.lin")?, Lin::load(g, "double_stream_modulation_txt.lin")?],
             single_mod: Lin::load(g, "single_stream_modulation.lin")?,
             double,
@@ -162,11 +159,6 @@ impl Model {
     /// The velocity of `latent_in` (`[channels][height][width]`) at noise level `sigma`, for
     /// the text encoder's states `[tokens][context]` (the reference implementation pads them to 512 tokens).
     pub fn step(&self, latent_in: &[f32], height: usize, width: usize, sigma: f32, context: &[f32]) -> Result<Vec<f32>> {
-        self.step_guided(latent_in, height, width, sigma, None, context)
-    }
-
-    /// [`Self::step`] with the guidance value of the distilled-guidance models (FLUX.2 dev).
-    pub fn step_guided(&self, latent_in: &[f32], height: usize, width: usize, sigma: f32, guidance: Option<f32>, context: &[f32]) -> Result<Vec<f32>> {
         let c = &self.config;
         ensure!(latent_in.len() == c.channels * height * width && !latent_in.is_empty(), "a latent of {} values is not {}x{height}x{width}", latent_in.len(), c.channels);
         ensure!(!context.is_empty() && context.len() % c.context == 0, "the caption is not {} wide", c.context);
@@ -176,11 +168,6 @@ impl Model {
         let mut h = self.time[0].apply(&timestep_embedding(sigma * 1000.0, TIME));
         silu(&mut h);
         let mut vec = self.time[1].apply(&h);
-        if let (Some([a, b]), Some(guidance)) = (&self.guidance, guidance) {
-            let mut h = a.apply(&timestep_embedding(guidance * 1000.0, TIME));
-            silu(&mut h);
-            vec.iter_mut().zip(b.apply(&h)).for_each(|(v, g)| *v += g);
-        }
         silu(&mut vec);
         // shift, scale, gate, twice over for a double block
         let img_mod = self.double_mod[0].apply(&vec);

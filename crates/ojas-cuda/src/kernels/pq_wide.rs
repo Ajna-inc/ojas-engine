@@ -18,24 +18,22 @@ template <int F> struct PqChains { static constexpr int N = (F == PQ_4K || F == 
 // `T` threads take NR rows of W by 8 * CG rows of X. A warp multiplies 16 rows of W by CW of their
 // chains: two by eight rows of X, one by sixteen, so that a thread's eight sums and the bytes on
 // their way to it fit in the 64 registers that 1024 threads leave each other.
-template <int F, int CG, int T, int CW = 2 / CG> struct PqWideMem {
-    static constexpr int NB = PqChains<F>::N, NR = T * CW / (2 * NB), ST = NB * 8 + 4;
+template <int F, int CG, int T> struct PqWideMem {
+    static constexpr int NB = PqChains<F>::N, CW = 2 / CG, NR = T * CW / (2 * NB), ST = NB * 8 + 4;
     unsigned W[NR * ST], X[2][8 * CG * ST];
     float2 Ws[NB][NR], Xs[NB][8 * CG];
 };
 
 // Block `blk` of the launch over the weight `w`.
-template <int F, int CG, int T, int CW>
-__device__ __forceinline__ void pq_wide(PqWideMem<F, CG, T, CW>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
-    const PqW& w, float* y, int K, int N, int M, int ldy, int accum, const int parts = 1) {
+template <int F, int CG, int T>
+__device__ __forceinline__ void pq_wide(PqWideMem<F, CG, T>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
+    const PqW& w, float* y, int K, int N, int M, int ldy, int accum) {
     // a step: NR rows of W, NB 32-blocks of each, a thread fetches at most one. PARTS warps share a row.
-    constexpr int NB = PqChains<F>::N, NR = PqWideMem<F, CG, T, CW>::NR, KS = NB * 32, RG = NR / 16, PARTS = NB / CW, WST = PqWideMem<F, CG, T, CW>::ST, XST = WST;
+    constexpr int NB = PqChains<F>::N, CW = 2 / CG, NR = PqWideMem<F, CG, T>::NR, KS = NB * 32, RG = NR / 16, PARTS = NB / CW, WST = PqWideMem<F, CG, T>::ST, XST = WST;
     constexpr int XR = T / (2 * NB), SETS = 8 * CG > XR ? 8 * CG / XR : 1;   // rows of X the threads take, and how often
     auto& sW = sm.W; auto& sX = sm.X; auto& sWs = sm.Ws; auto& sXs = sm.Xs;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, j2 = 2 * (lane & 3);
     const int n0 = blk * NR, nb = K >> 5;
-    // of the K columns this launch's block sums those from k0 on: rows stay `row` and `nb * parts` blocks apart
-    const int nw = parts == 1 ? nb : nb * parts, row = parts == 1 ? K : K * parts;
     const int rg = (warp % RG) * 16, part = warp / RG;
     // the thread's block of W, and of X: 16 bytes of one plane
     const int wr = tid / NB, wb = tid % NB;
@@ -45,14 +43,14 @@ __device__ __forceinline__ void pq_wide(PqWideMem<F, CG, T, CW>& sm, const int b
     // a thread takes one block's half of both planes of X, of SETS rows
     auto fetch = [&](int k) {
         // K may end inside a step: the blocks past it multiply zeros
-        if (wr < NR) wf.fetch(w, (long long)min(n0 + wr, N - 1) * nw + min((k >> 5) + wb, nb - 1));
+        if (wr < NR) wf.fetch(w, (long long)min(n0 + wr, N - 1) * nb + min((k >> 5) + wb, nb - 1));
         #pragma unroll
         for (int s = 0; s < SETS; s++) {
             const int m = xm + XR * s;
             if (m < M && (k >> 5) + xb < nb) {
-                const long long at = (long long)m * row + k + 32 * xb + 16 * xp;
+                const long long at = (long long)m * K + k + 32 * xb + 16 * xp;
                 xh[s] = __ldg((const uint4*)(hi + at)); xl[s] = __ldg((const uint4*)(lo + at));
-                if (xp == 0) { const float* f = pq_factors(meta, (long long)m * nw + (k >> 5) + xb); mf[s] = make_float2(__ldg(f), __ldg(f + 8)); }
+                if (xp == 0) { const float* f = pq_factors(meta, (long long)m * nb + (k >> 5) + xb); mf[s] = make_float2(__ldg(f), __ldg(f + 8)); }
             } else {
                 xh[s] = xl[s] = make_uint4(0u, 0u, 0u, 0u); mf[s] = make_float2(0.f, 0.f);
             }
@@ -176,23 +174,6 @@ PQ_WIDE(pq_wide16_q6k, PQ_6K, 2, 512)
 PQ_WIDE(pq_wide16_iq4xs, PQ_XS, 2, 512)
 PQ_WIDE(pq_wide16_iq4nl, PQ_NL, 2, 512)
 PQ_WIDE(pq_wide16_q80, PQ_80, 2, 512)
-// The columns of W in blockIdx.y parts, each 256 or a multiple of it: y[z * M + m][n] is part z's
-// sum, for a reader that adds them. More blocks where N is too short to fill the card.
-#define PQ_WIDE_PARTS(NAME, F) \
-extern "C" __global__ void __launch_bounds__(512, 2) NAME(PQ_FEW_ARGS) { \
-    __shared__ __align__(16) PqWideMem<F, 2, 512> sm; \
-    const int z = blockIdx.y, parts = gridDim.y, k = K / parts; \
-    const long long b = (long long)z * (k >> 5), s = b >> 3; \
-    const PqW w = {nib + b * (F == PQ_80 ? 32 : 16), ext + b * (F == PQ_6K ? 8 : 4), \
-                   hdr + (F == PQ_4K || F == PQ_5K ? s * 16 : F == PQ_XS ? s * 8 : b * 2), dd + s * 2}; \
-    pq_wide<F, 2, 512>(sm, blockIdx.x, hi + z * k, lo + z * k, (const float2*)pq_factors(meta, b), w, y + (long long)z * M * ldy, k, N, M, ldy, 0, parts); \
-}
-PQ_WIDE_PARTS(pq_wide16_parts_q4k, PQ_4K)
-PQ_WIDE_PARTS(pq_wide16_parts_q5k, PQ_5K)
-PQ_WIDE_PARTS(pq_wide16_parts_q6k, PQ_6K)
-PQ_WIDE_PARTS(pq_wide16_parts_iq4xs, PQ_XS)
-PQ_WIDE_PARTS(pq_wide16_parts_iq4nl, PQ_NL)
-PQ_WIDE_PARTS(pq_wide16_parts_q80, PQ_80)
 PQ_WIDE(pq_wide16l_q4k, PQ_4K, 2, 1024)
 PQ_WIDE(pq_wide16l_q5k, PQ_5K, 2, 1024)
 PQ_WIDE(pq_wide16l_q6k, PQ_6K, 2, 1024)
@@ -229,50 +210,9 @@ extern "C" __global__ void __launch_bounds__(T, 1024 / T) NAME( \
 }
 PQ_WIDE_GROUPS(pq_wide16_groups, 512)
 PQ_WIDE_GROUPS(pq_wide16l_groups, 1024)
-
-// Twice the rows of weights again, 128, for the formats of eight chains: a warp has two chains of
-// its rows. The tiles need more than a kernel may have statically: pq_wide::TALL_BYTES at launch.
-#define PQ_TALL_BYTES 53248
-extern __shared__ __align__(16) char pq_tall_mem[];
-template <int F> struct PqTall { static constexpr int CW = PqChains<F>::N == 8 ? 2 : 1; typedef PqWideMem<F, 2, 1024, CW> Mem; };
-#define PQ_TALL_RUN(F, B, N) pq_wide<F, 2, 1024, PqTall<F>::CW>(*(PqTall<F>::Mem*)pq_tall_mem, B, hi, lo, meta, w, y, K, N, M, ldy, accum)
-#define PQ_TALL(NAME, F) \
-extern "C" __global__ void __launch_bounds__(1024, 1) NAME(PQ_FEW_ARGS) { \
-    const PqW w = {nib, ext, hdr, dd}; \
-    PQ_TALL_RUN(F, blockIdx.x, N); \
-}
-PQ_TALL(pq_tall16_q4k, PQ_4K)
-PQ_TALL(pq_tall16_iq4xs, PQ_XS)
-PQ_TALL(pq_tall16_iq4nl, PQ_NL)
-// as pq_wide16l_groups; formats of sixteen chains keep its tiles
-extern "C" __global__ void __launch_bounds__(1024, 1) pq_tall16_groups(
-    const signed char* hi, const signed char* lo, const float2* meta, float* y,
-    const unsigned char* nib0, const unsigned char* ext0, const unsigned char* hdr0, const unsigned char* dd0,
-    const unsigned char* nib1, const unsigned char* ext1, const unsigned char* hdr1, const unsigned char* dd1,
-    const unsigned char* nib2, const unsigned char* ext2, const unsigned char* hdr2, const unsigned char* dd2,
-    int K, int M, int ldy, int accum, int f0, int c0, int n0, int f1, int c1, int n1, int f2, int c2, int n2) {
-    auto blocks = [](int f, int n) {
-        const int nr = (f == PQ_4K || f == PQ_XS || f == PQ_NL) ? PqTall<PQ_4K>::Mem::NR : PqTall<PQ_80>::Mem::NR;
-        return (n + nr - 1) / nr;
-    };
-    int b = blockIdx.x, f = f0, c = c0, n = n0;
-    PqW w = {nib0, ext0, hdr0, dd0};
-    const int b0 = blocks(f0, n0), b1 = blocks(f1, n1);
-    if (b >= b0 + b1) { b -= b0 + b1; f = f2; c = c2; n = n2; w = {nib2, ext2, hdr2, dd2}; }
-    else if (b >= b0) { b -= b0; f = f1; c = c1; n = n1; w = {nib1, ext1, hdr1, dd1}; }
-    y += c;
-    #define PQ_TALL_GROUP(F) case F: PQ_TALL_RUN(F, b, n); break;
-    switch (f) { PQ_TALL_GROUP(PQ_4K) PQ_TALL_GROUP(PQ_5K) PQ_TALL_GROUP(PQ_6K) PQ_TALL_GROUP(PQ_XS) PQ_TALL_GROUP(PQ_NL) PQ_TALL_GROUP(PQ_80) }
-}
-static_assert(sizeof(PqTall<PQ_4K>::Mem) <= PQ_TALL_BYTES && sizeof(PqTall<PQ_80>::Mem) <= PQ_TALL_BYTES, "TALL_BYTES is too small");
 "#;
-
-/// Shared memory a block of the `pq_tall16` kernels is launched with; `PQ_TALL_BYTES` in the text.
-pub const TALL_BYTES: u32 = 53248;
 
 pub const NAMES: &[&str] = &[
     "pq_wide16_q4k", "pq_wide16_q5k", "pq_wide16_q6k", "pq_wide16_iq4xs", "pq_wide16_iq4nl", "pq_wide16_q80", "pq_wide16_groups",
     "pq_wide16l_q4k", "pq_wide16l_q5k", "pq_wide16l_q6k", "pq_wide16l_iq4xs", "pq_wide16l_iq4nl", "pq_wide16l_q80", "pq_wide16l_groups",
-    "pq_wide16_parts_q4k", "pq_wide16_parts_q5k", "pq_wide16_parts_q6k", "pq_wide16_parts_iq4xs", "pq_wide16_parts_iq4nl", "pq_wide16_parts_q80",
-    "pq_tall16_q4k", "pq_tall16_iq4xs", "pq_tall16_iq4nl", "pq_tall16_groups",
 ];

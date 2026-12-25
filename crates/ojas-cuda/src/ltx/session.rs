@@ -38,7 +38,6 @@ fn lin_buffers<'a>(l: &'a mut Lin, out: &mut Vec<&'a mut CuBuf>) {
         Repr::S8 { w, scale } => out.extend([w, scale]),
         Repr::Q4L { w4, qa, qb } => out.extend([w4, qa, qb]),
         Repr::Pq(parts) => parts.iter_mut().for_each(|p| out.push(&mut p.buf)),
-        Repr::Nv4(w) => out.extend(w.buffers()),
         Repr::Multi(parts) => parts.iter_mut().for_each(|p| lin_buffers(p, out)),
     }
 }

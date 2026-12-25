@@ -165,6 +165,9 @@ struct Inputs {
     /// Latent, height and width, place, rows of the caption before it.
     pictures: Vec<(Vec<f32>, [usize; 2], [u32; 3], usize)>,
     clean: bool,
+    /// FLUX.1: the pooled caption vector and the guidance scale, from `ojas_dit_set_extra`.
+    pooled: Vec<f32>,
+    guidance: Option<f32>,
 }
 
 impl Inputs {
@@ -175,7 +178,7 @@ impl Inputs {
             .map(|(latent, [height, width], at, words_before)| Beside { picture: Reference { latent, height: *height, width: *width, at: *at }, words_before: *words_before })
             .collect();
         let [frames, height, width] = self.size;
-        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, references: &references, clean: self.clean })
+        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, pooled: &self.pooled, guidance: self.guidance, references: &references, clean: self.clean })
     }
 }
 
@@ -184,6 +187,8 @@ pub struct OjasDit {
     device: usize,
     watch: Arc<Watch>,
     captions: Mutex<Captions>,
+    /// The pooled vector and guidance scale of the next steps (FLUX.1).
+    extra: Mutex<(Vec<f32>, Option<f32>)>,
     /// What the next step runs with; those of a loaded model are the same.
     adapters: Mutex<Vec<Adapter>>,
     worker: Mutex<Option<Worker>>,
@@ -212,6 +217,7 @@ impl OjasDit {
             device,
             watch: Arc::default(),
             captions: Mutex::default(),
+            extra: Mutex::default(),
             adapters: Mutex::default(),
             worker: Mutex::default(),
             loaded: AtomicBool::new(false),
@@ -281,6 +287,8 @@ pub struct OjasDitInfo {
     pub video: c_int,
     pub loaded: c_int,
     pub weight_bytes: u64,
+    pub pooled_width: usize,
+    pub guided: c_int,
 }
 
 #[repr(C)]
@@ -365,6 +373,8 @@ pub unsafe extern "C" fn ojas_dit_info(p: *const OjasDit, out: *mut OjasDitInfo)
             video: c_int::from(i.video),
             loaded: c_int::from(h.loaded.load(Ordering::SeqCst)),
             weight_bytes: i.bytes,
+            pooled_width: i.pooled,
+            guided: c_int::from(i.guided),
         });
         Ok(0)
     })
@@ -410,6 +420,21 @@ pub unsafe extern "C" fn ojas_dit_condition(p: *const OjasDit, context: *const f
 }
 
 /// # Safety
+/// `p` is an open handle and `pooled` holds `len` values (or `len` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_set_extra(p: *const OjasDit, pooled: *const f32, len: usize, guidance: f32, has_guidance: c_int) -> c_int {
+    guard(-1, || {
+        let h = handle(p)?;
+        ensure!(len == 0 || !pooled.is_null(), "a null array");
+        ensure!(len == h.info.pooled, "{}: a pooled vector of {len} values, {} wanted", h.info.kind.name(), h.info.pooled);
+        ensure!(has_guidance == 0 || h.info.guided, "{} has no guidance embedding: it takes no guidance scale", h.info.kind.name());
+        ensure!(has_guidance == 0 || guidance.is_finite(), "a guidance scale of {guidance}");
+        *lock(&h.extra) = (copy(pooled, len)?, (has_guidance != 0).then_some(guidance));
+        Ok(0)
+    })
+}
+
+/// # Safety
 /// `p` is an open handle and `step`'s arrays hold as much as it says.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_dit_step(p: *const OjasDit, step: *const OjasDitStep) -> c_int {
@@ -435,7 +460,8 @@ pub unsafe extern "C" fn ojas_dit_step_beside(p: *const OjasDit, step: *const Oj
             let r = &*references.add(i);
             pictures.push((copy(r.latent, r.latent_len)?, [r.height, r.width], r.at, r.words_before));
         }
-        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0 };
+        let (pooled, guidance) = lock(&h.extra).clone();
+        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0, pooled, guidance };
         inputs.with(|x| h.info.check(x))?;
         // `check` has multiplied these out against the latent's length
         let want = h.info.out_channels * frames * height * width;
