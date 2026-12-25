@@ -97,20 +97,35 @@ fn silu(x: &mut [f32]) {
 
 impl LtxGpu<'_> {
     /// The matrix `<name>.weight` and its bias from a file whose tensors may be fp8.
-    fn qi_lin(&self, f: &Named, name: &str, exact: bool) -> Result<Lin> {
+    pub(crate) fn qi_lin(&self, f: &Named, name: &str, exact: bool) -> Result<Lin> {
+        self.qi_lin_rows(f, name, None, exact)
+    }
+
+    /// Some rows of the matrix `<name>.weight` (a fused projection's third, say) and their bias.
+    /// The weight may have trailing dimensions (a convolution's), read as one.
+    pub(crate) fn qi_lin_rows(&self, f: &Named, name: &str, rows: Option<std::ops::Range<usize>>, exact: bool) -> Result<Lin> {
         let wname = f.name(&format!("{name}.weight"));
         let shape = f.ix.shape(&wname)?.to_vec();
-        ensure!(shape.len() == 2, "{wname} is {shape:?}");
-        let (n, k) = (shape[0], shape[1]);
+        ensure!(shape.len() >= 2, "{wname} is {shape:?}");
+        let (all, k) = (shape[0], shape[1..].iter().product::<usize>());
+        let rows = rows.unwrap_or(0..all);
+        ensure!(rows.end <= all, "{wname}: rows {rows:?} of {all}");
+        let n = rows.len();
         ensure!(n % 4 == 0 && k % 32 == 0, "{wname} is {n}x{k}");
-        let w = match f.ix.dtype(&wname)? {
-            "F8_E4M3" => Weight::E4m3 { bytes: self.gpu.upload_bytes(&f.ix.read_raw(&wname)?)?, scale: ojas_diffusion::wan::weight_scale(f.ix, &f.name(name))? },
-            "F16" => Weight::F16(self.gpu.upload_bytes(&f.ix.read_raw(&wname)?)?),
-            _ => Weight::F16(self.gpu.upload_bytes(&f.ix.read_f32(&wname)?.into_iter().flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect::<Vec<u8>>())?),
+        let dtype = f.ix.dtype(&wname)?.to_string();
+        let size = if dtype == "F8_E4M3" { 1 } else { ojas_formats::safetensors::dtype_size(&dtype).context("a weight of an unknown type")? };
+        let raw = f.ix.read_raw(&wname)?;
+        let raw = &raw[rows.start * k * size..rows.end * k * size];
+        let w = match dtype.as_str() {
+            "F8_E4M3" => Weight::E4m3 { bytes: self.gpu.upload_bytes(raw)?, scale: ojas_diffusion::wan::weight_scale(f.ix, &f.name(name))? },
+            "F16" => Weight::F16(self.gpu.upload_bytes(raw)?),
+            "BF16" => Weight::F16(self.gpu.upload_bytes(&raw.chunks_exact(2).flat_map(|c| half::f16::from_f32(f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).to_le_bytes()).collect::<Vec<u8>>())?),
+            "F32" => Weight::F16(self.gpu.upload_bytes(&raw.chunks_exact(4).flat_map(|c| half::f16::from_f32(f32::from_le_bytes([c[0], c[1], c[2], c[3]])).to_le_bytes()).collect::<Vec<u8>>())?),
+            t => anyhow::bail!("{wname}: weights of type {t}"),
         };
-        let bias = if f.has(&format!("{name}.bias")) { f.f32(&format!("{name}.bias"))? } else { vec![0.0; n] };
-        ensure!(bias.len() == n, "{name}.bias holds {} values for {n} rows", bias.len());
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact, lora: vec![] })
+        let bias = if f.has(&format!("{name}.bias")) { f.f32(&format!("{name}.bias"))?[rows.clone()].to_vec() } else { vec![0.0; n] };
+        // OJAS_GEMM_EXACT=1 keeps every product's sums in f32
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact: exact || crate::conv::exact_sums(), lora: vec![] })
     }
 
     fn qi_stream(&self, f: &Named, p: &str, who: [&str; 6], modulation: &str, mlp: &str) -> Result<Stream> {
@@ -161,14 +176,14 @@ impl LtxGpu<'_> {
     }
 
     /// `x` (f32, `rows` of `l.k`) through `l`.
-    fn qi_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+    pub(crate) fn qi_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
         let half = self.wan_half(x, 0, rows * l.k)?;
         self.wan_mm(&half, rows, l)
     }
 
     /// LayerNorm of the rows of `x`, modulated by `modulation`'s row `row` (`scale` and `shift` are
     /// parts 1 and 0 of 6 in `first`'s half).
-    fn qi_norm(&self, x: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<CuBuf> {
+    pub(crate) fn qi_norm(&self, x: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<CuBuf> {
         let rows: usize = runs.iter().map(|r| r.1).sum();
         let out = self.alloc(rows * d)?;
         for &(first, count, row) in runs {
@@ -179,7 +194,7 @@ impl LtxGpu<'_> {
     }
 
     /// `x += y * gate` with part `part` of the modulation.
-    fn qi_gate(&self, x: &CuBuf, y: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<()> {
+    pub(crate) fn qi_gate(&self, x: &CuBuf, y: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<()> {
         for &(first, count, row) in runs {
             let (at, total) = ((first * d * 4) as u64, count * d);
             let table = ((row * 6 + part) * d * 4) as u64;
@@ -189,9 +204,8 @@ impl LtxGpu<'_> {
     }
 
     /// `x += gate * ff(norm(x))` over runs of at most [`FF_ROWS`].
-    fn qi_ff(&self, s: &Stream, x: &CuBuf, c: &Config, runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
-        let d = c.dim;
-        let (up, down) = (self.wan_weights(&s.up)?, self.wan_weights(&s.down)?);
+    pub(crate) fn qi_ff(&self, (s_up, s_down): (&Lin, &Lin), x: &CuBuf, (d, hidden): (usize, usize), runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
+        let (up, down) = (self.wan_weights(s_up)?, self.wan_weights(s_down)?);
         for &(first, count, row) in runs {
             for from in (0..count).step_by(FF_ROWS) {
                 let n = FF_ROWS.min(count - from);
@@ -203,11 +217,11 @@ impl LtxGpu<'_> {
                 self.k("dit_norm_adaln", &[(x, at), (modulation, table(4)), (modulation, table(3)), (&normed, 0)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
                 let h = self.wan_half(&normed, 0, n * d)?;
                 drop(normed);
-                let wide = self.wan_product(&h, n, &s.up, &up)?;
-                self.wan_gelu(&wide, n * c.hidden)?;
-                let wide_half = self.wan_half(&wide, 0, n * c.hidden)?;
+                let wide = self.wan_product(&h, n, s_up, &up)?;
+                self.wan_gelu(&wide, n * hidden)?;
+                let wide_half = self.wan_half(&wide, 0, n * hidden)?;
                 drop(wide);
-                let y = self.wan_product(&wide_half, n, &s.down, &down)?;
+                let y = self.wan_product(&wide_half, n, s_down, &down)?;
                 self.k("dit_addcmul", &[(x, at), (&y, 0), (modulation, table(5))], &[d as u32, n as u32, (n * d) as u32], [blocks(n * d, 256), 1, 1], [256, 1, 1])?;
                 let _ = part;
             }
@@ -267,8 +281,8 @@ impl LtxGpu<'_> {
         self.qi_gate(txt, &y, d, &txt_runs, &txt_mod, 2)?;
         drop((out_img, out_txt, y));
 
-        self.qi_ff(&b.img, img, c, &f.runs, &img_mod)?;
-        self.qi_ff(&b.txt, txt, c, &txt_runs, &txt_mod)
+        self.qi_ff((&b.img.up, &b.img.down), img, (d, c.hidden), &f.runs, &img_mod)?;
+        self.qi_ff((&b.txt.up, &b.txt.down), txt, (d, c.hidden), &txt_runs, &txt_mod)
     }
 
     /// The velocity of the target latent at a noise level, `[channels][height][width]`.
@@ -387,6 +401,33 @@ mod tests {
             let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             eprintln!("step {:.3} s", t.elapsed().as_secs_f64());
+        }
+    }
+
+    /// A released file's pass against the reference implementation's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
+    /// `OJAS_QWEN_IMAGE1_DUMP` (the directory). `OJAS_QWEN_IMAGE1_EXACT=1` keeps every product's sums in f32.
+    /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_real --nocapture`
+    #[test]
+    #[ignore]
+    fn qwen_image_v1_real() {
+        let (Ok(file), Ok(dir)) = (std::env::var("OJAS_QWEN_IMAGE1_FILE"), std::env::var("OJAS_QWEN_IMAGE1_DUMP")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let t = std::time::Instant::now();
+        let model = ltx.load_qwen_image_v1(&file).unwrap();
+        eprintln!("loaded in {:.1?}", t.elapsed());
+        let st = SafeTensors::open(&format!("{dir}/qwen_image_dump.safetensors")).unwrap();
+        let get = |n: &str| st.f32(&format!("0.{n}")).unwrap();
+        let s = st.shape("0.latent").unwrap().to_vec();
+        let (x, context) = (get("latent"), get("context"));
+        let refs: Vec<_> = (0..).map(|i| format!("ref{i}")).take_while(|n| st.shape(&format!("0.{n}")).is_ok()).map(|n| get(&n)).collect();
+        let references: Vec<Picture> = refs.iter().enumerate().map(|(i, l)| Picture { latent: l, height: s[1], width: s[2], at: [i as i32 + 1, 0, 0] }).collect();
+        let step = Step { target: Picture { latent: &x, height: s[1], width: s[2], at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &references, zero_references: false };
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
+            let e = ojas_diffusion::rel_l2(&out, &get("out"));
+            eprintln!("step {:.3} s, rel-L2 {e:.4} against the reference implementation", t.elapsed().as_secs_f64());
         }
     }
 }

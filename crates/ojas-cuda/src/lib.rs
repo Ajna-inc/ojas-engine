@@ -43,6 +43,7 @@ pub mod pq;
 pub mod qwen35;
 pub mod qwen_image;
 pub mod qwen_image_v1;
+pub mod sd3;
 pub mod read_ahead;
 pub mod spec;
 pub mod speech;
