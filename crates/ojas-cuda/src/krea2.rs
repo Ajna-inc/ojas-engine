@@ -118,6 +118,15 @@ struct Over<'a> {
     groups: Option<&'a Groups>,
 }
 
+/// A block's six modulation rows for a noise level's `shared` ones: its own added in, the norms'
+/// weights folded into the two scales, in the order `krea_block` reads them.
+fn block_modulation(core: &Core, own: &[f32], shared: &[f32]) -> Vec<f32> {
+    let d = core.pre_norm.len();
+    let sum: Vec<f32> = shared.iter().zip(own).map(|(a, b)| a + b).collect();
+    let row = |i: usize| &sum[i * d..(i + 1) * d];
+    [folded(&core.pre_norm, row(0)), row(1).to_vec(), row(2).to_vec(), folded(&core.post_norm, row(3)), row(4).to_vec(), row(5).to_vec()].concat()
+}
+
 impl LtxGpu<'_> {
     fn krea_core(&self, g: &mut Gguf, p: &str) -> Result<Core> {
         Ok(Core {
@@ -203,20 +212,28 @@ impl LtxGpu<'_> {
         self.mmdit_mm((&a, 0), &b.ff_down, rows)
     }
 
-    /// One block on `x` in place. `runs` are consecutive rows and their modulation, `[pre
-    /// scale, shift, gate, post scale, shift, gate]`, each a row; the text adapter has none.
-    fn krea_block(&self, b: &Core, x: &CuBuf, runs: &[(usize, Option<&[f32]>)], over: Over) -> Result<()> {
+    /// One block on `x` in place. `runs` are consecutive rows and their modulation: where six
+    /// rows are on the device, `[pre scale (with the norm's weight folded in), shift, gate, post
+    /// scale (folded), shift, gate]`, starting at a value of a buffer (see [`block_modulation`]);
+    /// the text adapter has none.
+    fn krea_block(&self, b: &Core, x: &CuBuf, runs: &[(usize, Option<(&CuBuf, usize)>)], over: Over) -> Result<()> {
         let d = b.pre_norm.len();
         let rows = runs.iter().map(|(n, _)| n).sum();
-        let (zero, one) = (vec![0.0; d], vec![1.0; d]);
-        let part = |m: Option<&'_ [f32]>, i: usize, none: &[f32]| m.map_or(none, |m| &m[i * d..(i + 1) * d]).to_vec();
         let normed = |w: &[f32], scale: usize| -> Result<CuBuf> {
             let out = self.alloc(rows * d)?;
             let mut first = 0;
             for &(n, m) in runs {
-                let (scale, shift) = (self.f32(&folded(w, &part(m, scale, &zero)))?, self.f32(&part(m, scale + 1, &zero))?);
                 let at = (first * d * 4) as u64;
-                self.k("dit_rms_adaln", &[(x, at), (&scale, 0), (&shift, 0), (&out, at)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                match m {
+                    Some((buf, base)) => {
+                        let part = |i: usize| (buf, ((base + i * d) * 4) as u64);
+                        self.k("dit_rms_adaln", &[(x, at), part(scale), part(scale + 1), (&out, at)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                    }
+                    None => {
+                        let (scale, shift) = (self.f32(&folded(w, &vec![0.0; d]))?, self.f32(&vec![0.0; d])?);
+                        self.k("dit_rms_adaln", &[(x, at), (&scale, 0), (&shift, 0), (&out, at)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                    }
+                }
                 first += n;
             }
             Ok(out)
@@ -225,7 +242,10 @@ impl LtxGpu<'_> {
             let mut first = 0;
             for &(n, m) in runs {
                 let (at, total) = ((first * d * 4) as u64, n * d);
-                self.k("dit_addcmul", &[(x, at), (y, at), (&self.f32(&part(m, gate, &one))?, 0)], &[d as u32, n as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+                match m {
+                    Some((buf, base)) => self.k("dit_addcmul", &[(x, at), (y, at), (buf, ((base + gate * d) * 4) as u64)], &[d as u32, n as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?,
+                    None => self.k("dit_addcmul", &[(x, at), (y, at), (&self.f32(&vec![1.0; d])?, 0)], &[d as u32, n as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?,
+                }
                 first += n;
             }
             Ok(())
@@ -309,13 +329,21 @@ impl LtxGpu<'_> {
         let (cos, sin) = c.rope(&positions);
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
         let over = Over { heads: c.heads, kv_heads: c.kv_heads, head: c.head, pe: Some(&pe), groups: None };
+        // every block's modulation, made on the host and sent once: the blocks read parts of it
+        let runs = 1 + usize::from(zero.is_some());
+        let mut every = Vec::with_capacity(m.blocks.len() * runs * 6 * d);
+        for b in &m.blocks {
+            for shared in std::iter::once(&shared).chain(zero.as_ref()) {
+                every.extend(block_modulation(&b.core, &b.modulation, shared));
+            }
+        }
+        let every = self.f32(&every)?;
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
-            let own = |shared: &[f32]| -> Vec<f32> { shared.iter().zip(&b.modulation).map(|(a, b)| a + b).collect() };
-            let now = own(&shared);
-            match zero.as_deref().map(own) {
-                Some(zero) => self.krea_block(&b.core, &x, &[(words + target, Some(&now)), (beside, Some(&zero))], over)?,
-                None => self.krea_block(&b.core, &x, &[(rows, Some(&now))], over)?,
+            let at = |run: usize| Some((&every, (i * runs + run) * 6 * d));
+            match &zero {
+                Some(_) => self.krea_block(&b.core, &x, &[(words + target, at(0)), (beside, at(1))], over)?,
+                None => self.krea_block(&b.core, &x, &[(rows, at(0))], over)?,
             }
         }
 

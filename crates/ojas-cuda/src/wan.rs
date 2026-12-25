@@ -11,7 +11,6 @@
 //! a 24 GB card holds one: [`WanSlot`] drops the one before loading the other.
 
 use anyhow::{ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::wan::{self as host, WanConfig, EPS, HEAD, PATCH};
 use ojas_formats::safetensors::SafeIndex;
 
@@ -22,6 +21,14 @@ use crate::qwen35::blocks;
 use crate::{CuBuf, CudaGpu};
 
 const ACT_GELU_TANH: u32 = 1;
+/// GELU with tanh in the numbering of the convolution kernels' epilogue.
+const CNN_GELU_TANH: u32 = 14;
+
+/// The feed-forward's first product activates and narrows its result itself, unless
+/// `OJAS_FUSED_ACT=0`.
+fn fused_act() -> bool {
+    std::env::var("OJAS_FUSED_ACT").map_or(true, |v| v != "0")
+}
 /// Tokens the feed-forward takes at a time: its hidden rows are the step's largest buffer.
 const FFN_ROWS: usize = 8192;
 /// Tokens whose queries attend at a time: what a large clip needs beside its keys and values,
@@ -234,7 +241,7 @@ impl Wan {
 impl<'a> LtxGpu<'a> {
     /// [`LtxGpu::new`] with the Wan kernels compiled as well.
     pub fn for_wan(gpu: &'a mut CudaGpu) -> Result<Self> {
-        gpu.ensure_family("wan").context("compiling CUDA family wan")?;
+        gpu.ensure_families(&["wan"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
         LtxGpu::new(gpu)
     }
 
@@ -341,7 +348,7 @@ impl<'a> LtxGpu<'a> {
     /// `y[rows, n] = x . Wᵀ + bias`, `x` f16, `w` the weight from [`Self::wan_weights`].
     pub(crate) fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
-        crate::conv::matmul_half_summed(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k, l.exact)?;
+        self.profile.span(self.gpu, &format!("gemm_half {rows}x{}x{}", l.k, l.n), || crate::conv::matmul_half_summed(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k, l.exact))?;
         self.lora_add_half(&l.lora, x, (&y, l.n), l.k, rows)?;
         Ok(y)
     }
@@ -433,7 +440,7 @@ impl<'a> LtxGpu<'a> {
             let attended = self.alloc(r.count * dim)?;
             let (grid, block) = mma_bidir_launch(heads as u32, r.count as u32);
             let by = 1.0 / (HEAD as f32).sqrt();
-            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
+            self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
             drop(q);
             let narrow = self.wan_half(&attended, 0, r.count * dim)?;
             drop(attended);
@@ -459,11 +466,19 @@ impl<'a> LtxGpu<'a> {
             let h = self.wan_norm((x, r.at(dim)), &ff_scale, &ff_shift, r.table_at, r.count, r.per_row, dim)?;
             let narrow = self.wan_half(&h, 0, r.count * dim)?;
             drop(h);
-            let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
-            drop(narrow);
-            self.wan_gelu(&wide, r.count * c.ffn)?;
-            let narrow = self.wan_half(&wide, 0, r.count * c.ffn)?;
-            drop(wide);
+            let narrow = if b.up.lora.is_empty() && fused_act() {
+                // the product's own pass turns the sums into the f16 the next one reads
+                let wide = self.alloc((r.count * c.ffn).div_ceil(2))?;
+                self.profile.span(self.gpu, &format!("gemm_half_gelu {}x{}x{}", r.count, b.up.k, b.up.n), || crate::conv::matmul_half_act16(self.gpu, &narrow, &up, &wide, Some(&b.up.bias), r.count, b.up.n, b.up.k, CNN_GELU_TANH))?;
+                wide
+            } else {
+                let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
+                drop(narrow);
+                self.wan_gelu(&wide, r.count * c.ffn)?;
+                let narrow = self.wan_half(&wide, 0, r.count * c.ffn)?;
+                drop(wide);
+                narrow
+            };
             let y = self.wan_product(&narrow, r.count, &b.down, &down)?;
             self.wan_add((x, r.at(dim)), &y, &ff_gate, r.table_at, r.count, r.per_row, dim)?;
         }

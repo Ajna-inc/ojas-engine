@@ -3,7 +3,6 @@
 //! attentions the tensor-core kernel of half-precision batches (`kernels::attn_bidir`).
 
 use anyhow::{ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::source::Values;
 use ojas_diffusion::unet::{AttnDef, Backend, LinDef};
 use ojas_diffusion::vae::Shape;
@@ -69,9 +68,7 @@ fn spread(w: &[u8], k: usize, to_n: usize, to_k: usize, at: impl Fn(usize, usize
 impl<'a> CudaVae<'a> {
     /// The device with the UNet's kernels beside the autoencoders'.
     pub fn with_unet(gpu: &'a mut CudaGpu) -> Result<Self> {
-        for family in ["cnn", "vae", "unet", "attn_bidir"] {
-            gpu.ensure_family(family).with_context(|| format!("compiling CUDA family {family}"))?;
-        }
+        gpu.ensure_families(&["cnn", "vae", "unet", "attn_bidir"])?;
         Self::for_unet(gpu)
     }
 

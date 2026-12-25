@@ -1,6 +1,7 @@
 //! surya-2 page gate: every page in the fixture directory through the CUDA runner and through
 //! the CPU oracle (exact F16), with line-level agreement between the two and against the
-//! llama.cpp CUDA reference text (`<pages>/ref_llamacpp/<page>.txt`).
+//! CUDA reference text of another engine (`<pages>/ref_*/<page>.txt`, the first such directory
+//! by name).
 //!
 //! ```text
 //! SP=~/.local/lib/python3.10/site-packages/nvidia
@@ -289,6 +290,14 @@ fn args() -> Result<Args> {
     Ok(a)
 }
 
+/// The reference texts: the first `ref_*` directory by name under the fixture directory.
+fn reference_dir(pages: &Path) -> PathBuf {
+    let dirs = std::fs::read_dir(pages).into_iter().flatten().flatten().map(|e| e.path());
+    dirs.filter(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("ref_")))
+        .min()
+        .unwrap_or_else(|| pages.join("ref_engine"))
+}
+
 fn page_list(a: &Args) -> Result<Vec<String>> {
     if !a.only.is_empty() {
         return Ok(a.only.clone());
@@ -345,6 +354,7 @@ fn main() -> Result<()> {
                       match &a.cpu_from { Some(d) => format!("from {}", d.display()), None => format!("cap {} tokens", a.cpu_max) });
     eprintln!("surya page gate | {cfg}");
 
+    let ref_dir = reference_dir(&a.pages);
     let mut rows = Vec::new();
     for name in &pages {
         let path = a.pages.join(name);

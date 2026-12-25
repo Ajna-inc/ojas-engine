@@ -13,7 +13,7 @@
 //!                               compared with OUT when it exists
 //!   acc=TOKENS.json,FILE        the fast mode and FILE, a --save-all-logits file of the same chunks,
 //!                               both against the split mode, chunk by chunk (any number of them)
-//!   klbase=FILE                 the `llama-perplexity --save-all-logits` file against the last kl= rows
+//!   klbase=FILE                 a reference engine's `--save-all-logits` file against the last kl= rows
 //! ```
 //! REF.json: `[{"prompt": [ids], "tokens": [ids], "top": [[[id, logprob], ..], ..]}]`.
 use anyhow::{bail, ensure, Context, Result};
@@ -33,7 +33,7 @@ fn log_softmax(v: &[f32]) -> Vec<f32> {
     v.iter().map(|x| (*x as f64 - z) as f32).collect()
 }
 
-/// The log-probabilities of `v` as `llama-perplexity --save-all-logits` keeps them.
+/// The log-probabilities of `v` as a `--save-all-logits` file keeps them.
 fn stored(v: &[f32]) -> Vec<f32> {
     let (mx, mn) = v.iter().fold((f32::MIN, f32::MAX), |(a, b), x| (a.max(*x), b.min(*x)));
     let mn = mn.max(mx - 16.0);

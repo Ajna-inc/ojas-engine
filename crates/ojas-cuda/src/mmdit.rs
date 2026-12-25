@@ -43,7 +43,7 @@ impl LtxGpu<'_> {
             Repr::F16(w) if m >= LARGE_M && k % 32 == 0 => {
                 let rows = self.gpu.alloc_uninit((m * k).div_ceil(2))?;
                 self.k("copy_f32_half", &[(x, at), (&rows, 0)], &[(m * k) as u32], [blocks(m * k, 256), 1, 1], [256, 1, 1])?;
-                crate::conv::matmul_half(self.gpu, &rows, w, &y, l.bias.as_ref(), m, n, k)?;
+                self.profile.span(self.gpu, &format!("gemm_half {m}x{k}x{n}"), || crate::conv::matmul_half(self.gpu, &rows, w, &y, l.bias.as_ref(), m, n, k))?;
                 self.lora_add(&l.lora, (x, at), (&y, n), k, m)?;
             }
             Repr::F16(w) => {
@@ -126,7 +126,7 @@ impl LtxGpu<'_> {
         match groups {
             None => {
                 let (grid, block) = mma_bidir_launch(heads as u32, rows as u32);
-                self.k(&format!("attention_m_mma_bidir_{head}"), &[(q, 0), (&kh, 0), (&vh, 0), (&out, 0)], &consts, grid, block)?;
+                self.k(&crate::kernels::attn_bidir::bidir_entry(head), &[(q, 0), (&kh, 0), (&vh, 0), (&out, 0)], &consts, grid, block)?;
             }
             Some(g) => self.k(&format!("attention_m_mma_span_{head}"), &[(q, 0), (&kh, 0), (&vh, 0), (&out, 0), (&g.tiles, 0), (&g.span, 0)], &consts, [g.count as u32, heads as u32, 1], [128, 1, 1])?,
         }

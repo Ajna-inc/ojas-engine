@@ -4,6 +4,38 @@ pub const BODY: &str = r#"
 // out[r] = index of the largest of logits[r * ld .. r * ld + n), the lowest index among equals
 // (the plain single-row argmax's rule, so verify and plain decode break ties the same way).
 // One block per row, any power-of-two block size up to 1024.
+// A row's largest values, for a sampler on the host: those of the first bins below its largest value (picks[row]'s)
+// that hold `want`, if no more than `cap`; every value left out is smaller than all of them. out: the count, then
+// `cap` indices and `cap` values, in no order. A block a row.
+extern "C" __global__ void spec_top_rows(const float* logits, const unsigned* picks, unsigned* out, int n, int ld, int want, int cap) {
+    __shared__ unsigned bins[256], last, count;
+    const float* row = logits + (long long)blockIdx.x * ld;
+    unsigned* o = out + (size_t)blockIdx.x * (1 + 2 * cap);
+    const float top = row[picks[blockIdx.x]];
+    const int lid = threadIdx.x, ts = blockDim.x;
+    if (lid < 256) bins[lid] = 0;
+    __syncthreads();
+    for (int i = lid; i < n; i += ts) {
+        const float b = (top - row[i]) * 8.f;
+        if (b < 256.f) atomicAdd(&bins[(int)b], 1u);
+    }
+    __syncthreads();
+    if (lid == 0) {
+        unsigned sum = 0, b = 0, keep = 0;
+        for (; b < 256 && sum + bins[b] <= (unsigned)cap; b++) { sum += bins[b]; keep = b + 1; if (sum >= (unsigned)want) break; }
+        last = keep; count = 0;
+    }
+    __syncthreads();
+    const float end = (float)last;
+    for (int i = lid; i < n; i += ts) {
+        const float v = row[i];
+        if ((top - v) * 8.f >= end || !(v <= top)) continue;
+        const unsigned at = atomicAdd(&count, 1u);
+        if (at < (unsigned)cap) { o[1 + at] = (unsigned)i; ((float*)o)[1 + cap + at] = v; }
+    }
+    __syncthreads();
+    if (lid == 0) o[0] = count;
+}
 extern "C" __global__ void spec_argmax_rows(const float* logits, unsigned int* out, int n, int ld) {
     __shared__ float vals[1024];
     __shared__ unsigned int idxs[1024];
@@ -76,4 +108,4 @@ extern "C" __global__ void spec_store_row(const float* x, float* hist, const uns
 }
 "#;
 
-pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_argmax_p", "spec_copy_f32", "spec_cat2", "spec_store_row"];
+pub const NAMES: &[&str] = &["spec_argmax_rows", "spec_top_rows", "spec_argmax_p", "spec_copy_f32", "spec_cat2", "spec_store_row"];

@@ -84,3 +84,48 @@ pub fn write(path: &std::path::Path, layers: usize) {
     f.write_all(&o).unwrap();
     f.write_all(&data).unwrap();
 }
+
+/// Write a draft model of two layers for a target of `write`'s, which reads its layers `taps`.
+pub fn write_draft(path: &std::path::Path, taps: &[u32]) {
+    const Q: usize = 4096;
+    const KV: usize = 1024;
+    const F: usize = 8192;
+    const GROUP: usize = 64;
+    let wave = |n: usize, mid: f32, by: f32| (0..n).flat_map(|i| (mid + by * ((i * 7919 % 2003) as f32 / 1001.0 - 1.0)).to_le_bytes()).collect::<Vec<u8>>();
+    let half = |n: usize, m: usize| (0..n).flat_map(|i| half::f16::from_f32(0.3 * ((i * m % 2003) as f32 / 1001.0 - 1.0)).to_le_bytes()).collect::<Vec<u8>>();
+    let mut all: Vec<(String, Vec<usize>, u32, Vec<u8>)> = Vec::new();
+    let w = |name: String, ty: u32, n: usize, k: usize| (name, vec![k, n], ty, weights(ty, n * k));
+    all.push(w("fc.weight".into(), 12, D, taps.len() * D));
+    all.push(w("selector_hidden.weight".into(), 12, 256, D));
+    all.push(("selector_predecessor.weight".into(), vec![256, VOCAB], 1, half(256 * VOCAB, 7907)));
+    all.push(("selector_successor.weight".into(), vec![256, VOCAB], 1, half(256 * VOCAB, 6007)));
+    for n in ["enc.output_norm.weight", "output_norm.weight"] { all.push((n.into(), vec![D], 0, wave(D, 1.0, 0.2))); }
+    for l in 0..2 {
+        for (n, ty, rows, k) in [("attn_q", 12, Q, D), ("attn_k", 12, KV, D), ("attn_v", 13, KV, D), ("attn_output", 12, D, Q), ("ffn_gate", 12, F, D), ("ffn_up", 12, F, D), ("ffn_down", 12, D, F),
+                              ("attn_conv_proj", 8, 4 * D / GROUP, D), ("ffn_conv_proj", 8, 4 * D / GROUP, D)] { all.push(w(format!("blk.{l}.{n}.weight"), ty, rows, k)); }
+        for (n, len) in [("attn_norm.weight", D), ("ffn_norm.weight", D), ("attn_q_norm.weight", 128), ("attn_k_norm.weight", 128)] { all.push((format!("blk.{l}.{n}"), vec![len], 0, wave(len, 1.0, 0.3))); }
+        for n in ["attn_conv_base", "ffn_conv_base"] { all.push((format!("blk.{l}.{n}"), vec![D, 4], 0, wave(4 * D, 0.5, 0.4))); }
+    }
+    let ints: [(&str, u32); 14] = [("conv_kernel_size", 2), ("embedding_length", D as u32), ("block_count", 2), ("attention.head_count", 32), ("attention.head_count_kv", 8), ("attention.key_length", 128),
+        ("feed_forward_length", F as u32), ("block_size", 16), ("conv_group_size", GROUP as u32), ("selector_rank", 256), ("selector_top_k", 8), ("attention.sliding_window", 1024), ("context_length", 4096), ("target_layer_count", 0)];
+    let mut o: Vec<u8> = b"GGUF".to_vec();
+    o.extend(3u32.to_le_bytes());
+    o.extend((all.len() as u64).to_le_bytes());
+    o.extend((ints.len() as u64 + 3).to_le_bytes());
+    text(&mut o, "general.architecture"); o.extend(8u32.to_le_bytes()); text(&mut o, "dflash");
+    for (k, v) in ints { text(&mut o, &format!("dflash.{k}")); o.extend(4u32.to_le_bytes()); o.extend(v.to_le_bytes()); }
+    text(&mut o, "tokenizer.ggml.mask_token_id"); o.extend(4u32.to_le_bytes()); o.extend(5u32.to_le_bytes());
+    text(&mut o, "dflash.target_layers"); o.extend(9u32.to_le_bytes()); o.extend(4u32.to_le_bytes()); o.extend((taps.len() as u64).to_le_bytes());
+    for t in taps { o.extend(t.to_le_bytes()); }
+    let mut off = 0usize;
+    for (name, dims, ty, bytes) in &all {
+        text(&mut o, name);
+        o.extend((dims.len() as u32).to_le_bytes());
+        for d in dims { o.extend((*d as u64).to_le_bytes()); }
+        o.extend(ty.to_le_bytes());
+        o.extend((off as u64).to_le_bytes());
+        off = (off + bytes.len()).next_multiple_of(32);
+    }
+    for (.., bytes) in &all { o.resize(o.len().next_multiple_of(32), 0); o.extend(bytes); }
+    std::fs::write(path, o).unwrap();
+}

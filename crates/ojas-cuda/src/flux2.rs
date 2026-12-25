@@ -2,6 +2,8 @@
 //! picture apart and attend over both, then single blocks over the two joined. BF16 weights
 //! are held in f16. `ojas_diffusion::flux2` is the CPU reference, operation for operation.
 
+use std::cell::RefCell;
+
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::flux2::{self as host, Config, NORM_EPS, QK_EPS, TIME};
 use ojas_diffusion::ltx::embed::timestep_embedding;
@@ -11,7 +13,7 @@ use ojas_formats::gguf::Gguf;
 use crate::adapt::Part;
 use crate::ltx::{Dense, GpuLin, LtxGpu};
 use crate::qwen35::blocks;
-use crate::CuBuf;
+use crate::{CuBuf, Recorded};
 
 /// One stream of a double block.
 struct Stream {
@@ -44,11 +46,76 @@ pub struct Flux2 {
     single: Vec<Single>,
     final_mod: GpuLin,
     final_linear: Dense,
+    /// The step recorded for the sizes the last steps had; see [`StepGraph`].
+    graph: RefCell<Option<StepGraph>>,
+}
+
+/// A step's launches recorded once and replayed: what changes from step to step (the noise
+/// level, the picture's tokens, the caption's rows) is written into buffers the recording reads,
+/// so a replay is one launch where the step was some hundreds. The first step of a size runs
+/// as it always does, the second is recorded and replayed, the rest are replayed. The matrices
+/// are the recording's: whatever changes them (adapters) drops it.
+struct StepGraph {
+    /// What the recording depends on besides the buffers: the places of the rows.
+    positions: Vec<[u32; 4]>,
+    words: usize,
+    /// Whether the reference pictures are modulated as at noise level zero.
+    zero: bool,
+    /// The rows of the caption, the noise level embedded (and at zero), the tokens, the
+    /// rotary tables and the output of the step.
+    text: CuBuf,
+    emb: CuBuf,
+    emb0: CuBuf,
+    tokens: CuBuf,
+    pe: (CuBuf, CuBuf),
+    out: CuBuf,
+    /// A step of this size has run as it always does, so the kernels are compiled.
+    seen: bool,
+    tokens_len: usize,
+    recorded: Option<Recorded>,
+}
+
+impl StepGraph {
+    fn tokens_len(&self) -> usize {
+        self.tokens_len
+    }
+}
+
+/// Steps replayed from a recording unless `OJAS_DIT_GRAPH=0`; the recording cannot time the
+/// kernels one by one, so `OJAS_CUDA_PROFILE` turns it off.
+fn graphs_on() -> bool {
+    std::env::var("OJAS_DIT_GRAPH").map_or(true, |v| v != "0") && std::env::var_os("OJAS_CUDA_PROFILE").is_none()
+}
+
+fn bytes(v: &[f32]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+/// What a step's launches depend on besides the buffers they read.
+struct Shape {
+    words: usize,
+    target: usize,
+    beside: usize,
+    /// Reference pictures are modulated as at noise level zero.
+    zero: bool,
 }
 
 impl Flux2 {
+    /// Whether an adapter is beside any of the matrices. Its products take scratch space and
+    /// launches of their own: a step with adapters runs as it always does.
+    fn adapted(&self) -> bool {
+        let lins = [&self.txt_in, &self.time[0], &self.time[1], &self.double_mod[0], &self.double_mod[1], &self.single_mod, &self.final_mod];
+        lins.iter().any(|l| !l.lora.is_empty())
+            || !self.img_in.lora.is_empty()
+            || !self.final_linear.lora.is_empty()
+            || self.double.iter().flatten().any(|b| [&b.qkv, &b.proj, &b.up, &b.down].iter().any(|l| !l.lora.is_empty()))
+            || self.single.iter().any(|b| !b.linear1.lora.is_empty() || !b.linear2.lora.is_empty())
+    }
+
     /// Every matrix by its weight's name in the file.
     pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
+        // the matrices are about to change: a recording of the step is of the old ones
+        self.graph.get_mut().take();
         let mut out: Vec<Part> = Vec::new();
         out.push(Part::new("img_in", &mut self.img_in));
         out.push(Part::new("txt_in", &mut self.txt_in));
@@ -89,7 +156,7 @@ pub struct Flux2Text {
 
 /// Consecutive rows and the modulation they take: reference pictures may have that of a clean
 /// picture while the rest has the noise level's.
-type Runs<'a> = &'a [(usize, &'a [f32])];
+type Runs<'a> = &'a [(usize, &'a CuBuf)];
 
 impl LtxGpu<'_> {
     /// Everything the model needs, from its safetensors file opened with
@@ -137,6 +204,7 @@ impl LtxGpu<'_> {
             single,
             final_mod: self.lin(g, "final_layer.adaLN_modulation.1")?,
             final_linear: self.mmdit_dense(g, "final_layer.linear")?,
+            graph: RefCell::new(None),
         };
         self.sync()?;
         Ok(model)
@@ -158,9 +226,9 @@ impl LtxGpu<'_> {
         let out = self.alloc(runs.iter().map(|(n, _)| n).sum::<usize>() * d)?;
         let mut first = 0;
         for &(rows, m) in runs {
-            let part = |i: usize| self.f32(&m[i * d..(i + 1) * d]);
+            let part = |i: usize| (m, (i * d * 4) as u64);
             let (from, to) = (((at + first * d) * 4) as u64, (first * d * 4) as u64);
-            self.k("dit_norm_adaln", &[(x, from), (&part(scale)?, 0), (&part(shift)?, 0), (&out, to)], &[d as u32, rows as u32, NORM_EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
+            self.k("dit_norm_adaln", &[(x, from), part(scale), part(shift), (&out, to)], &[d as u32, rows as u32, NORM_EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
             first += rows;
         }
         Ok(out)
@@ -171,7 +239,7 @@ impl LtxGpu<'_> {
         let mut first = 0;
         for &(rows, m) in runs {
             let (at, total) = ((first * d * 4) as u64, rows * d);
-            self.k("dit_addcmul", &[(x, at), (y, at), (&self.f32(&m[gate * d..(gate + 1) * d])?, 0)], &[d as u32, rows as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+            self.k("dit_addcmul", &[(x, at), (y, at), (m, (gate * d * 4) as u64)], &[d as u32, rows as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
             first += rows;
         }
         Ok(())
@@ -257,42 +325,7 @@ impl LtxGpu<'_> {
         }
         let (d, target, words) = (c.hidden, height * width, text.words);
         let beside: usize = references.iter().map(|r| r.height * r.width).sum();
-        let (images, rows) = (target + beside, words + target + beside);
-
-        // silu of the embedded noise level, which every modulation is made from
-        let silu = |v: CuBuf| -> Result<CuBuf> {
-            self.k("dit_add_silu", &[(&v, 0), (&v, 0), (&v, 0)], &[0, d as u32], [blocks(d, 256), 1, 1], [256, 1, 1])?;
-            Ok(v)
-        };
-        let condition = |sigma: f32| -> Result<CuBuf> {
-            let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
-            let h = silu(self.mmdit_mm((&embedded, 0), &f.time[0], 1)?)?;
-            let out = self.mmdit_mm((&h, 0), &f.time[1], 1)?;
-            // the guidance's embedding goes in before the silu
-            if let (Some([a, b]), Some(guidance)) = (&f.guidance, guidance) {
-                let g = self.f32(&timestep_embedding(guidance * 1000.0, TIME))?;
-                let h = silu(self.mmdit_mm((&g, 0), a, 1)?)?;
-                let y = self.mmdit_mm((&h, 0), b, 1)?;
-                let sum = self.f32(&self.download(&out, d)?.iter().zip(self.download(&y, d)?).map(|(a, b)| a + b).collect::<Vec<f32>>())?;
-                return silu(sum);
-            }
-            silu(out)
-        };
-        let modulation = |condition: &CuBuf, l: &GpuLin| -> Result<Vec<f32>> { self.download(&self.mmdit_mm((condition, 0), l, 1)?, l.w.n) };
-        let now = condition(sigma)?;
-        let (img_mod, txt_mod) = (modulation(&now, &f.double_mod[0])?, modulation(&now, &f.double_mod[1])?);
-        let single_mod = modulation(&now, &f.single_mod)?;
-        let last = modulation(&now, &f.final_mod)?;
-        let zero = if clean && beside > 0 {
-            let zero = condition(0.0)?;
-            Some((modulation(&zero, &f.double_mod[0])?, modulation(&zero, &f.single_mod)?))
-        } else {
-            None
-        };
-        let (img_runs, single_runs) = match &zero {
-            Some((img, single)) => (vec![(target, &img_mod[..]), (beside, &img[..])], vec![(words + target, &single_mod[..]), (beside, &single[..])]),
-            None => (vec![(images, &img_mod[..])], vec![(rows, &single_mod[..])]),
-        };
+        let shape = Shape { words, target, beside, zero: clean && beside > 0 };
 
         let mut tokens = host::tokens(latent, c.channels);
         let mut positions = [host::text_positions(words), host::picture_positions(height, width)].concat();
@@ -300,27 +333,134 @@ impl LtxGpu<'_> {
             tokens.extend(host::tokens(r.latent, c.channels));
             positions.extend(grid_positions(r.height, r.width, r.at).map(|[i, y, x]| [i, y, x, 0]));
         }
-        let img = self.dense(&self.f32(&tokens)?, &f.img_in, images)?;
+        let emb = timestep_embedding(sigma * 1000.0, TIME);
+        let emb0 = if shape.zero { timestep_embedding(0.0, TIME) } else { emb.clone() };
+        let out_width = f.final_linear.n;
+
+        // the guidance's embedding (FLUX.2 dev); such a step is not recorded
+        let guide = match (&f.guidance, guidance) {
+            (Some(_), Some(g)) => Some(self.f32(&timestep_embedding(g * 1000.0, TIME))?),
+            _ => None,
+        };
+        if !graphs_on() || f.adapted() || guide.is_some() {
+            let (emb, emb0, tokens) = (self.f32(&emb)?, self.f32(&emb0)?, self.f32(&tokens)?);
+            let (cos, sin) = c.rope(&positions);
+            let pe = (self.f32(&cos)?, self.f32(&sin)?);
+            let out = self.alloc(target * out_width)?;
+            self.flux2_body(f, &shape, &text.rows, (&emb, &emb0), guide.as_ref(), &tokens, &pe, &out, true)?;
+            return Ok(host::latent(&self.download(&out, target * out_width)?, out_width));
+        }
+
+        let mut slot = f.graph.borrow_mut();
+        let fits = |g: &StepGraph| g.words == words && g.zero == shape.zero && g.positions == positions && g.tokens_len() == tokens.len();
+        if !slot.as_ref().is_some_and(fits) {
+            let (cos, sin) = c.rope(&positions);
+            *slot = Some(StepGraph {
+                positions: positions.clone(),
+                words,
+                zero: shape.zero,
+                text: self.alloc(words * d)?,
+                emb: self.f32(&emb)?,
+                emb0: self.f32(&emb0)?,
+                tokens: self.f32(&tokens)?,
+                pe: (self.f32(&cos)?, self.f32(&sin)?),
+                out: self.alloc(target * out_width)?,
+                seen: false,
+                tokens_len: tokens.len(),
+                recorded: None,
+            });
+        }
+        let g = slot.as_mut().expect("just made");
+        self.gpu.write_bytes(&mut g.emb, 0, &bytes(&emb))?;
+        self.gpu.write_bytes(&mut g.emb0, 0, &bytes(&emb0))?;
+        self.gpu.write_bytes(&mut g.tokens, 0, &bytes(&tokens))?;
+        self.mmdit_copy((&text.rows, 0, d), (&g.text, 0, d), d, words)?;
+        match &g.recorded {
+            Some(r) => self.gpu.replay(r)?,
+            None if g.seen => {
+                let g = &*g;
+                let made = self.gpu.capture(&mut |_| self.flux2_body(f, &shape, &g.text, (&g.emb, &g.emb0), None, &g.tokens, &g.pe, &g.out, false))?;
+                let Some(r) = made else { anyhow::bail!("recording the step made no graph") };
+                self.gpu.replay(&r)?;
+                slot.as_mut().expect("there").recorded = Some(r);
+            }
+            None => {
+                self.flux2_body(f, &shape, &g.text, (&g.emb, &g.emb0), None, &g.tokens, &g.pe, &g.out, true)?;
+                g.seen = true;
+            }
+        }
+        let g = slot.as_ref().expect("there");
+        Ok(host::latent(&self.download(&g.out, target * out_width)?, out_width))
+    }
+
+    /// The step's launches from the caption's rows to `out` (`[target][out width]`), reading the
+    /// noise level only through `emb` (and `emb0`, the zero's, for clean references), the
+    /// picture only through `tokens`. Nothing in it waits for the device when `tick` is false,
+    /// so it can be recorded.
+    #[allow(clippy::too_many_arguments)]
+    fn flux2_body(&self, f: &Flux2, s: &Shape, text: &CuBuf, (emb, emb0): (&CuBuf, &CuBuf), guide: Option<&CuBuf>, tokens: &CuBuf, pe: &(CuBuf, CuBuf), out: &CuBuf, tick: bool) -> Result<()> {
+        let c = &f.config;
+        let (d, target, words, beside) = (c.hidden, s.target, s.words, s.beside);
+        let (images, rows) = (target + beside, words + target + beside);
+
+        // silu of the embedded noise level, which every modulation is made from
+        let silu = |v: CuBuf| -> Result<CuBuf> {
+            self.k("dit_add_silu", &[(&v, 0), (&v, 0), (&v, 0)], &[0, d as u32], [blocks(d, 256), 1, 1], [256, 1, 1])?;
+            Ok(v)
+        };
+        let condition = |embedded: &CuBuf| -> Result<CuBuf> {
+            let h = silu(self.mmdit_mm((embedded, 0), &f.time[0], 1)?)?;
+            let out = self.mmdit_mm((&h, 0), &f.time[1], 1)?;
+            // the guidance's embedding goes in before the silu (never while a step is recorded)
+            if let (Some([a, b]), Some(g)) = (&f.guidance, guide) {
+                let h = silu(self.mmdit_mm((g, 0), a, 1)?)?;
+                let y = self.mmdit_mm((&h, 0), b, 1)?;
+                let sum = self.download(&out, d)?.iter().zip(self.download(&y, d)?).map(|(a, b)| a + b).collect::<Vec<f32>>();
+                return silu(self.f32(&sum)?);
+            }
+            silu(out)
+        };
+        // the modulations stay on the device: every block reads parts of them
+        let modulation = |condition: &CuBuf, l: &GpuLin| -> Result<CuBuf> { self.mmdit_mm((condition, 0), l, 1) };
+        let now = condition(emb)?;
+        let (img_mod, txt_mod) = (modulation(&now, &f.double_mod[0])?, modulation(&now, &f.double_mod[1])?);
+        let single_mod = modulation(&now, &f.single_mod)?;
+        let last = modulation(&now, &f.final_mod)?;
+        let zero = if s.zero {
+            let zero = condition(emb0)?;
+            Some((modulation(&zero, &f.double_mod[0])?, modulation(&zero, &f.single_mod)?))
+        } else {
+            None
+        };
+        let (img_runs, single_runs) = match &zero {
+            Some((img, single)) => (vec![(target, &img_mod), (beside, img)], vec![(words + target, &single_mod), (beside, single)]),
+            None => (vec![(images, &img_mod)], vec![(rows, &single_mod)]),
+        };
+
+        let img = self.dense(tokens, &f.img_in, images)?;
         let txt = self.alloc(words * d)?;
-        self.mmdit_copy((&text.rows, 0, d), (&txt, 0, d), d, words)?;
-        let (cos, sin) = c.rope(&positions);
-        let pe = (self.f32(&cos)?, self.f32(&sin)?);
+        self.mmdit_copy((text, 0, d), (&txt, 0, d), d, words)?;
 
         let blocks = f.double.len() + f.single.len();
         for (i, block) in f.double.iter().enumerate() {
-            self.tick(i, blocks)?;
-            self.flux2_double(c, block, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), &pe)?;
+            if tick {
+                self.tick(i, blocks)?;
+            }
+            self.flux2_double(c, block, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), pe)?;
         }
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
         self.mmdit_copy((&img, 0, d), (&x, words * d, d), d, images)?;
         for (i, block) in f.single.iter().enumerate() {
-            self.tick(f.double.len() + i, blocks)?;
-            self.flux2_single(c, block, &x, &single_runs, &pe)?;
+            if tick {
+                self.tick(f.double.len() + i, blocks)?;
+            }
+            self.flux2_single(c, block, &x, &single_runs, pe)?;
         }
 
         let normed = self.flux2_norm(&x, words * d, &[(target, &last)], [0, 1], d)?;
-        let out = self.download(&self.dense(&normed, &f.final_linear, target)?, target * f.final_linear.n)?;
-        Ok(host::latent(&out, f.final_linear.n))
+        let velocity = self.dense(&normed, &f.final_linear, target)?;
+        let n = f.final_linear.n;
+        self.mmdit_copy((&velocity, 0, n), (out, 0, n), n, target)
     }
 }

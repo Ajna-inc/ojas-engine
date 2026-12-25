@@ -246,6 +246,7 @@ pub struct PqAct {
     /// Up to [`WIDE_ROWS`] rows are one pass whose bits do not depend on their number (past
     /// [`GEMV_ROWS`] with the `pq_wide` kernels, which have to be loaded).
     pub wide: std::cell::Cell<bool>,
+    blackwell: bool,
     /// A form to take instead of the chosen one, for tests.
     #[doc(hidden)]
     pub force: std::cell::Cell<Option<Form>>,
@@ -254,20 +255,38 @@ pub struct PqAct {
 /// A form of the matmul of two rows or more: the kernel's name for one format and for several, a
 /// block's threads, and its rows of weights times their chains.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Form { name: &'static str, groups: &'static str, threads: usize, per: usize }
-pub const FEW: Form = Form { name: "pq_few", groups: "pq_few_groups", threads: 256, per: 256 };
+pub struct Form { name: &'static str, groups: &'static str, threads: usize, per: usize, tall: bool }
+pub const FEW: Form = Form { name: "pq_few", groups: "pq_few_groups", threads: 256, per: 256, tall: false };
 /// Weights in sixteen chains only, or in groups.
-pub const FEW_WIDE: Form = Form { name: "pq_few_wide", groups: "pq_few_groups_wide", threads: 512, per: 512 };
+pub const FEW_WIDE: Form = Form { name: "pq_few_wide", groups: "pq_few_groups_wide", threads: 512, per: 512, tall: false };
+/// [`FEW`] that asks the L2 for its weights early; weights in eight chains only.
+pub const FEW_AHEAD: Form = Form { name: "pq_few_ahead", groups: "pq_few_groups", threads: 256, per: 256, tall: false };
 /// Up to [`WIDE_ROWS`] rows, the others up to [`GEMV_ROWS`].
-pub const WIDE16: Form = Form { name: "pq_wide16", groups: "pq_wide16_groups", threads: 512, per: 256 };
+pub const WIDE16: Form = Form { name: "pq_wide16", groups: "pq_wide16_groups", threads: 512, per: 256, tall: false };
 /// The same in blocks of twice the rows of weights, which read the activations half as often.
-pub const WIDE16L: Form = Form { name: "pq_wide16l", groups: "pq_wide16l_groups", threads: 1024, per: 512 };
+pub const WIDE16L: Form = Form { name: "pq_wide16l", groups: "pq_wide16l_groups", threads: 1024, per: 512, tall: false };
+
+/// [`WIDE16L`] with twice the rows of weights in eight chains.
+pub const TALL16: Form = Form { name: "pq_tall16", groups: "pq_tall16_groups", threads: 1024, per: 512, tall: true };
 
 impl Form {
+    /// Rows of weights in format `f` a block takes.
+    fn rows(&self, f: PqFmt) -> usize { self.per / f.chains() * if self.tall && f.chains() == 8 { 2 } else { 1 } }
+
     /// The form for `m` rows of activations by these weights, together in one launch: the one place
     /// to tune for a card. The wide tile, measured: ahead for few outputs, and from five rows for
     /// many; behind between, where its large blocks do not divide evenly over the card.
-    fn of(m: usize, parts: &[(PqFmt, usize)]) -> Form {
+    /// `blackwell`: measured on a card of 170 SMs with 512 bits of GDDR7.
+    fn of(m: usize, k: usize, parts: &[(PqFmt, usize)], blackwell: bool) -> Form {
+        if blackwell {
+            if m > GEMV_ROWS {
+                if parts.iter().filter(|p| p.0.chains() == 8).map(|p| p.1).sum::<usize>() >= 16384 { return TALL16; }
+                // fewer reads of the activations, unless so few blocks that SMs stand idle
+                let gains = |&(f, n): &(PqFmt, usize)| f.chains() == 16 || n > 5120;
+                return if parts.iter().any(gains) { WIDE16L } else { WIDE16 };
+            }
+            if let [(f, n)] = parts { if f.chains() == 8 && k > 8192 && *n <= 8192 { return FEW_AHEAD; } }
+        }
         if m > GEMV_ROWS {
             // sixteen chains leave a block few rows of weights to share its activations between
             let gains = |&(f, n): &(PqFmt, usize)| f.chains() == 16 && (n > 8192 || parts.len() == 1 && n <= 5120);
@@ -282,11 +301,17 @@ impl Form {
 impl PqAct {
     /// Room for `values` activations.
     pub fn alloc(gpu: &CudaGpu, values: usize) -> Result<PqAct> {
-        let v = values.next_multiple_of(256);
-        Ok(PqAct { hi: gpu.alloc_bytes(v)?, lo: gpu.alloc_bytes(v)?, meta: gpu.alloc_bytes(v / 4)?, part: gpu.alloc_bytes((v / 4).max(PARTS))?, wide: Default::default(), force: Default::default() })
+        Self::alloc_parts(gpu, values, values)
     }
 
-    fn form(&self, m: usize, parts: &[(PqFmt, usize)]) -> Form { self.force.get().unwrap_or_else(|| Form::of(m, parts)) }
+    /// The same, with the room for partial sums that goes with `sums` activations: how a product is
+    /// cut, and so its bits, follows from that room.
+    pub fn alloc_parts(gpu: &CudaGpu, values: usize, sums: usize) -> Result<PqAct> {
+        let v = values.next_multiple_of(256);
+        Ok(PqAct { hi: gpu.alloc_bytes(v)?, lo: gpu.alloc_bytes(v)?, meta: gpu.alloc_bytes(v / 4)?, part: gpu.alloc_bytes((sums.next_multiple_of(256) / 4).max(PARTS))?, blackwell: gpu.is_blackwell(), wide: Default::default(), force: Default::default() })
+    }
+
+    fn form(&self, m: usize, k: usize, parts: &[(PqFmt, usize)]) -> Form { self.force.get().unwrap_or_else(|| Form::of(m, k, parts, self.blackwell)) }
 
     /// Rows up to which a matmul of these activations is one pass whose bits do not depend on the row count.
     pub fn few_rows(&self) -> usize { if self.wide.get() { WIDE_ROWS } else { GEMV_ROWS } }
@@ -304,6 +329,28 @@ pub enum PqPrec {
 /// Rows up to which a matmul takes the GEMV form (16-bit activations, one pass over the
 /// weights for all rows together), whose bits do not depend on the row count (`pq_few`).
 pub const GEMV_ROWS: usize = 8;
+
+/// The kernel that each run of a weight's rows takes in a GEMM of `m` rows of 8-bit activations, as
+/// `(end, order)`: products whose answers are the same here add their parts in the same order, so
+/// a row of them has the same bits. Tiles of 64 and of 128 tokens add alike; two blocks an SM, the
+/// gated form's too, add in an order of their own.
+pub(crate) fn orders(groups: &[PqGroup], m: usize) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    for g in groups.iter().flat_map(|g| g.rounds(m)) {
+        let ns = parts_of_k(m, g.n, groups[0].k);
+        let kind = if ns > 1 { ns } else if !narrow_tiles(g.n, m) && two_up(&g, m, false) { TWO_UP } else { 1 };
+        match out.last_mut() { Some(l) if l.1 == kind => l.0 += g.n, l => { let from = l.map_or(0, |l| l.0); out.push((from + g.n, kind)) } }
+    }
+    out
+}
+
+const TWO_UP: usize = 1000;
+
+/// The parts of K that a GEMM of `m` rows runs side by side.
+fn parts_of_k(m: usize, n: usize, k: usize) -> usize { if m <= 64 { splits(m, n, k) } else if n <= 128 { (k / 512).clamp(1, 8) } else { 1 } }
+
+/// Whether it goes in tiles of 64 tokens, which go round where those of 128 leave SMs idle.
+fn narrow_tiles(n: usize, m: usize) -> bool { m <= 64 || blocks(n, 128) * blocks(m, 128) <= SMS }
 
 /// The same with [`PqAct::wide`]: `pq_wide` takes the rows past [`GEMV_ROWS`].
 pub const WIDE_ROWS: usize = 16;
@@ -431,15 +478,33 @@ pub fn matmul_first_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), rows: usize
            &[g.k as u32, rows as u32, 1, g.n as u32, 0], grid.0, grid.1)
 }
 
-/// `y[m, ..rows] = act[m] . w[..rows, :]` for up to [`PqAct::few_rows`] rows of activations, `y`'s rows being
-/// `rows` apart; returns `rows`, at most the weight's.
-pub fn matmul_few_first_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), m: usize, rows: usize, launch: &crate::qwen35::Launch) -> Result<usize> {
+/// `y[m, ..of.len()] = act[m] . w[of, :]` for up to [`PqAct::few_rows`] rows of activations, `y`'s
+/// rows being `ldy` apart.
+pub fn matmul_few_some_rows(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), m: usize, of: std::ops::Range<usize>, ldy: usize, launch: &crate::qwen35::Launch) -> Result<()> {
     ensure!((1..=act.few_rows()).contains(&m), "{m} rows of activations, at most {}", act.few_rows());
-    let (rows, w) = (rows.min(g.n), g.off.map(|o| (&g.buf, o as u64)));
-    let form = act.form(m, &[(g.fmt, rows)]);
+    ensure!(of.end <= g.n && of.len() <= ldy, "rows {of:?} of a weight of {}, {ldy} apart", g.n);
+    let r = g.rows(of.start, of.len());
+    let (w, form) = (r.off.map(|o| (r.buf, o as u64)), act.form(m, g.k, &[(g.fmt, r.n)]));
     launch(&format!("{}_{}", form.name, g.fmt.tag()), &[(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], y],
-           &[g.k as u32, rows as u32, m as u32, rows as u32, 0], [blocks(rows, form.per / g.fmt.chains()), 1, 1], [form.threads as u32, 1, 1])?;
-    Ok(rows)
+           &[g.k as u32, r.n as u32, m as u32, ldy as u32, 0], [blocks(r.n, form.rows(g.fmt)), 1, 1], [form.threads as u32, 1, 1])
+}
+
+pub const MOST_PARTS: usize = 4;
+
+/// The parts of K with which a short product has about two blocks an SM.
+pub fn parts_for(g: &PqGroup, act: &PqAct) -> usize {
+    let most = if act.blackwell { 340 } else { 2 * SMS as usize };
+    [MOST_PARTS, 2].into_iter().find(|p| g.k.is_multiple_of(256 * p) && p * blocks(g.n, WIDE16.rows(g.fmt)) as usize <= most).unwrap_or(1)
+}
+
+/// The product of a few rows with one weight as `parts` sums over the columns of `y`, each
+/// `[m][n]`, one behind the other, for a reader that adds them: more blocks than [`matmul_act`]
+/// has for a short `n`. Other low bits than its, so only for what nothing is compared with.
+pub fn matmul_parts(g: &PqGroup, act: &PqAct, y: (&CuBuf, u64), m: usize, parts: usize, launch: &crate::qwen35::Launch) -> Result<()> {
+    ensure!(m <= WIDE_ROWS && (g.k / parts).is_multiple_of(256) && g.k.is_multiple_of(parts), "{m} rows of {} in {parts} parts", g.k);
+    let w = g.off.map(|o| (&g.buf, o as u64));
+    launch(&format!("pq_wide16_parts_{}", g.fmt.tag()), &[(&act.hi, 0), (&act.lo, 0), (&act.meta, 0), w[0], w[1], w[2], w[3], y],
+           &[g.k as u32, g.n as u32, m as u32, g.n as u32, 0], [blocks(g.n, WIDE16.rows(g.fmt)), parts as u32, 1], [512, 1, 1])
 }
 
 /// The launch of `pq_line` over `n` rows of `k` weights: `(grid, block)`. A block is one warp, a
@@ -466,12 +531,32 @@ fn few_groups(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, ldy: 
         }
         let warps = line_warps(part[0].k);
         let fmts: Vec<_> = part.iter().map(|g| (g.fmt, g.n)).collect();
-        let form = act.form(m, &fmts);
+        let form = act.form(m, part[0].k, &fmts);
         let (name, threads) = if m == 1 { ("pq_line_groups", 32 * warps) } else { (form.groups, form.threads) };
-        let grid = part.iter().map(|g| blocks(g.n, if m == 1 { warps } else { form.per / g.fmt.chains() })).sum();
+        let grid = part.iter().map(|g| blocks(g.n, if m == 1 { warps } else { form.rows(g.fmt) })).sum();
         launch(name, &bufs, &c, [grid, 1, 1], [threads as u32, 1, 1])?;
     }
     Ok(())
+}
+
+/// Launch reads of the first `bytes` of a fused weight, in the order the matmul of up to
+/// [`GEMV_ROWS`] rows reads it, into the L2 (`replay_fetch`), in 85 blocks: the best of 21 to 170 beside the small kernels of a step.
+pub fn fetch(groups: &[PqGroup], bytes: usize, sink: &CuBuf, launch: &crate::qwen35::Launch) -> Result<()> {
+    let mut by: Vec<&PqGroup> = groups.iter().collect();
+    by.sort_by_key(|g| g.n);
+    let (mut bufs, mut kb, mut left) = (Vec::new(), Vec::new(), bytes);
+    for i in 0..3 {
+        let g = by.get(i).copied().unwrap_or(by[0]);
+        let row = g.fmt.planes().map(|p| p * (g.k / 256));
+        let rows = if i < by.len() { (left / row.iter().sum::<usize>()).min(g.n) } else { 0 };
+        left -= rows * row.iter().sum::<usize>();
+        for (o, r) in g.off.into_iter().zip(row) {
+            bufs.push((&g.buf, o as u64));
+            kb.push((rows * r).div_ceil(1024).min((g.buf.len() - o) / 1024) as u32);
+        }
+    }
+    bufs.push((sink, 0));
+    launch("replay_fetch", &bufs, &kb, [85, 1, 1], [256, 1, 1])
 }
 
 /// `y[m, col..] (+)= x[m, :] . W` for every group of a fused weight, rows of `y` being `ldy`
@@ -495,8 +580,8 @@ pub fn matmul_act(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, l
                 let (grid, block) = line_grid(g.n, k);
                 launch(&format!("pq_line_{t}"), &bufs, &c(accum), grid, block)?;
             } else {
-                let form = act.form(m, &[(g.fmt, g.n)]);
-                launch(&format!("{}_{t}", form.name), &bufs, &c(accum), [blocks(g.n, form.per / g.fmt.chains()), 1, 1], [form.threads as u32, 1, 1])?;
+                let form = act.form(m, k, &[(g.fmt, g.n)]);
+                launch(&format!("{}_{t}", form.name), &bufs, &c(accum), [blocks(g.n, form.rows(g.fmt)), 1, 1], [form.threads as u32, 1, 1])?;
             }
             continue;
         }
@@ -508,16 +593,13 @@ pub fn matmul_act(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, l
         let p = if two { "w" } else { "" };
         // K in parts that run side by side, where one part a tile leaves SMs idle: each writes its
         // own sums, which are added after, in their order, so a product is the same every time
-        let ns = if m <= 64 { splits(m, g.n, k) } else if g.n <= 128 { (k / 512).clamp(1, 8) } else { 1 };
+        let ns = parts_of_k(m, g.n, k);
         if ns > 1 && ns * m * g.n * 4 <= act.part.len() {
             *bufs.last_mut().unwrap() = (&act.part, 0);
             launch(&format!("pq_gemm64p{p}_{t}"), &bufs, &c(false), [blocks(m, 64), blocks(g.n, 128), ns as u32], [256, 1, 1])?;
             launch("pq_sum_parts", &[(&act.part, 0), out], &[g.n as u32, m as u32, ldy as u32, accum as u32, ns as u32], [blocks(m * g.n, 256), 1, 1], [256, 1, 1])?;
         } else {
-            let bm = if m <= 64 { 64 } else { 128 };
-            // tiles of 64 tokens go round where those of 128 leave SMs idle
-            let tiles = blocks(g.n, 128) * blocks(m, 128);
-            let bm = if tiles <= SMS { 64 } else { bm };
+            let bm = if narrow_tiles(g.n, m) { 64 } else { 128 };
             let (name, threads) = if bm == 128 && two_up(&g, m, two) { (format!("pq_gemm128t{p}_{t}"), 128) } else { (format!("pq_gemm{bm}{p}_{t}"), 256) };
             launch(&name, &bufs, &c(accum), [blocks(m, bm), blocks(g.n, 128), 1], [threads, 1, 1])?;
         }
