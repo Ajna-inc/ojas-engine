@@ -1020,6 +1020,14 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
     int K, int kpad, int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {
     constexpr int BM = 256, BN = 128, ST = 3, BK = 32, MI = 4, NI = 8;
     constexpr int AS = BM * 64, BS = BN * 64;
+#ifdef OJAS_TN_SPLITK
+    // split along K: block z of the grid sums its own K columns of x and w (K here is one part's) into its own
+    // M x N f32 result, the bias in part 0 only; the parts are added by another kernel
+    x += (long long)blockIdx.z * K;
+    w += (long long)blockIdx.z * K;
+    y = (__half*)((float*)y + (long long)blockIdx.z * M * N);
+    has_bias = has_bias && blockIdx.z == 0;
+#endif
     extern __shared__ __align__(128) unsigned char smem_t[];
     const unsigned sbase = (unsigned)__cvta_generic_to_shared(smem_t);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp & 3, wn = warp >> 2;
@@ -1155,6 +1163,28 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
     // The arithmetic and its rounding are cnn_igemm_body's, per element.
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
+#if defined(OJAS_TN_MATMUL) && !defined(OJAS_TN_OUT16)
+    if (!H) {
+        // f32 sums and an f32 result: straight from the accumulators, so a sum beyond f16's range stays
+        // (the staged tile below is f16). A quad of lanes writes 32 contiguous bytes of a row: whole sectors.
+        const int R = lane >> 2, Q = lane & 3;
+        #pragma unroll
+        for (int mi = 0; mi < MI; mi++)
+            #pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const int m = m0 + wm * 64 + mi * 16 + hh * 8 + R;
+                if (m >= M) continue;
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++) {
+                    const int n = n0 + wn * 64 + ni * 8 + 2 * Q;
+                    if (n >= N) continue;  // N is a multiple of 4: both of a pair or neither
+                    float2 b = has_bias ? *(const float2*)((const float*)bias + n) : make_float2(0.f, 0.f);
+                    *(float2*)((float*)y + (long long)m * N + n) = make_float2(acc[mi][ni][hh * 2] + b.x, acc[mi][ni][hh * 2 + 1] + b.y);
+                }
+            }
+        return;
+    }
+#endif
     constexpr int EP = BN + 8;  // halves to a row of the staged tile: the 4-byte writes below do not collide
     __half* et = (__half*)smem_t;
     const int R = lane >> 2, Q = lane & 3;

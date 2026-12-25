@@ -191,8 +191,13 @@ fn matmul_half_act16_source((n, k, bias): (usize, usize, bool), act: u32, exact:
 /// the f32 result and the pass that activates and narrows it. `n` is a multiple of 8.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matmul_half_act16(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, act: u32) -> Result<()> {
+    matmul_half_act16_summed(g, x, w, y, bias, m, n, k, act, exact_sums())
+}
+
+/// [`matmul_half_act16`], with f32 sums if `exact`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_half_act16_summed(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, act: u32, exact: bool) -> Result<()> {
     ensure!(k % 32 == 0 && n % 8 == 0, "a {k} x {n} matrix is not a multiple of 32 by 8");
-    let exact = exact_sums();
     type Made = std::collections::HashMap<((usize, usize, bool), u32, bool), crate::CuPipeline>;
     let key = ((n, k, bias.is_some()), act, exact);
     static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
@@ -273,6 +278,47 @@ pub(crate) fn matmul_half_summed(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, b
         made[&key].clone()
     };
     launch_half(g, &f, x, w, y, bias, m, n, k)
+}
+
+/// How many parts of `k` a `m` x `n` product is split into so that its blocks fill the card's waves: the 256 x 128 tile
+/// of a product with few rows (a text stream's 256) leaves most multiprocessors idle. 1 when splitting does not pay.
+pub(crate) fn split_parts(m: usize, n: usize, k: usize) -> usize {
+    const SMS: usize = 84;
+    let tiles = m.div_ceil(256) * n.div_ceil(128);
+    let cost = |s: usize| (tiles * s).div_ceil(SMS) as f64 / s as f64;
+    let steps = k / 32;
+    let best = [2usize, 3, 4, 6, 8].into_iter().filter(|s| steps % s == 0).min_by(|a, b| cost(*a).total_cmp(&cost(*b)));
+    match best {
+        Some(s) if k % 32 == 0 && cost(s) < 0.8 * cost(1) => s,
+        _ => 1,
+    }
+}
+
+/// [`matmul_half_summed`] (f32 sums, an f32 result) with `k` cut into `parts` runs, one z of the grid each over its
+/// own columns of `x` and `w`: the partial results land one after the other in `out` (`parts` times `m * n` f32, the
+/// bias in the first), for the caller to add (`qi_add_parts`). More blocks for a product of few rows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_half_split(g: &CudaGpu, x: &CuBuf, w: &CuBuf, out: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, parts: usize) -> Result<()> {
+    ensure!(k % (32 * parts) == 0 && n % 4 == 0, "{k} deep, {n} wide cannot be cut in {parts}");
+    type Made = std::collections::HashMap<(usize, usize, usize, bool), crate::CuPipeline>;
+    static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+    let part = k / parts;
+    let key = (n, k, parts, bias.is_some());
+    let f = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let made = made.get_or_insert_with(Default::default);
+        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry(key) {
+            let v = [n, part, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
+            let fixed: Vec<(&str, u32)> = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"].into_iter().zip(v).collect();
+            let (source, entry) = tile_source(ConvVariant::Tn { fused: false }, 128, false, &fixed);
+            slot.insert(g.kept_pipeline(intern(format!("#define OJAS_TN_MATMUL 1\n#define OJAS_TN_SPLITK 1\n{source}")), &entry)?);
+        }
+        made[&key].clone()
+    };
+    let consts = [m, n, part, k, 1, k, n, k, 1, 0, usize::from(bias.is_some())].map(|c| c as u32);
+    let [a, b, _] = cnn::igemm_grid(m, n, 256, 128);
+    let b_ = bias.unwrap_or(w);
+    g.dispatch_pipeline(&f, &[(x, 0), (w, 0), (out, 0), (w, 0), (w, 0), (w, 0), (b_, 0)], &consts, [a, b, parts as u32], [256, 1, 1], gemm_shared(256, 128, 32, 3))
 }
 
 #[allow(clippy::too_many_arguments)]

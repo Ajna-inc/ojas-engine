@@ -24,6 +24,7 @@ use crate::CuBuf;
 
 const ACT_GELU_TANH: u32 = 1;
 /// Rows the feed-forward takes at a time.
+const CNN_GELU_TANH: u32 = 14;
 const FF_ROWS: usize = 8192;
 
 /// One stream's weights in a block.
@@ -198,6 +199,17 @@ impl LtxGpu<'_> {
         Ok(out)
     }
 
+    /// [`Self::qi_norm`] with the result as f16, what the products that follow read.
+    pub(crate) fn qi_norm_h(&self, x: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<CuBuf> {
+        let rows: usize = runs.iter().map(|r| r.1).sum();
+        let out = self.alloc((rows * d).div_ceil(2))?;
+        for &(first, count, row) in runs {
+            let (at, table) = ((first * d * 4) as u64, |p: usize| ((row * 6 + p) * d * 4) as u64);
+            self.k("dit_norm_adaln_h", &[(x, at), (modulation, table(part + 1)), (modulation, table(part)), (&out, (first * d * 2) as u64)], &[d as u32, count as u32, EPS.to_bits()], [count as u32, 1, 1], [256, 1, 1])?;
+        }
+        Ok(out)
+    }
+
     /// `x += y * gate` with part `part` of the modulation.
     pub(crate) fn qi_gate(&self, x: &CuBuf, y: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<()> {
         for &(first, count, row) in runs {
@@ -213,6 +225,22 @@ impl LtxGpu<'_> {
     /// and comes back times 8192, and the sums are kept in f32.
     pub(crate) fn qi_split_mm(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let len = rows * l.k;
+        if std::env::var("OJAS_QI_PROBE").is_ok() {
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let i = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let v = self.download(x, len)?;
+            let (mut big, mut over16, mut over_half) = (0f32, 0usize, 0usize);
+            for a in v.iter().map(|a| a.abs()) { big = big.max(a); over16 += (a > 16.0) as usize; over_half += (a > 65504.0) as usize; }
+            eprintln!("PROBE call {i} rows {rows} k {} n {} max {big:e} over16 {over16} overhalf {over_half}", l.k, l.n);
+        }
+        if std::env::var("OJAS_QI_SPLIT").is_err() {
+            // the product keeps its f32 sums and writes them as f32: no split is needed for values past f16's range
+            let half = self.wan_half(x, 0, len)?;
+            let y = self.alloc(rows * l.n)?;
+            crate::conv::matmul_half_summed(self.gpu, &half, w, &y, Some(&l.bias), rows, l.n, l.k, true)?;
+            self.lora_add_half(&l.lora, &half, (&y, l.n), l.k, rows)?;
+            return Ok(y);
+        }
         let (lo, hi, flag) = (self.alloc(len.div_ceil(2))?, self.alloc(len.div_ceil(2))?, self.zeros(1)?);
         self.k("wan_clamp_split", &[(x, 0), (&lo, 0), (&hi, 0), (&flag, 0)], &[len as u32], [blocks(len, 256), 1, 1], [256, 1, 1])?;
         let y = self.alloc(rows * l.n)?;
@@ -227,10 +255,38 @@ impl LtxGpu<'_> {
         Ok(y)
     }
 
+    /// `x . Wᵀ + bias` of a few f16 rows (the modulation's: one or two) by a fp8 weight read as it lies, without widening it first.
+    pub(crate) fn qi_mod_mm(&self, half: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+        if let Weight::E4m3 { bytes, scale } = &l.w {
+            if rows <= 4 && l.k % 512 == 0 && l.n % 8 == 0 && l.lora.is_empty() && std::env::var("OJAS_QI_NOGEMV").is_err() {
+                let y = self.alloc(rows * l.n)?;
+                self.k("qi_gemv_e4m3", &[(half, 0), (bytes, 0), (&l.bias, 0), (&y, 0)], &[scale.to_bits(), l.k as u32, l.n as u32, rows as u32], [(l.n / 8) as u32, 1, 1], [256, 1, 1])?;
+                return Ok(y);
+            }
+        }
+        self.wan_product(half, rows, l, &*self.wan_weights(l)?)
+    }
+
+    /// `x . Wᵀ + bias` for rows already in f16: f32 sums, an f32 result (so a result past f16's range is kept).
+    pub(crate) fn qi_half_mm(&self, half: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
+        let y = self.alloc(rows * l.n)?;
+        let parts = if std::env::var("OJAS_QI_NOSPLITK").is_ok() { 1 } else { crate::conv::split_parts(rows, l.n, l.k) };
+        if parts > 1 {
+            let scratch = self.alloc(parts * rows * l.n)?;
+            self.profile.span(self.gpu, &format!("gemm_splitk{parts} {rows}x{}x{}", l.k, l.n), || crate::conv::matmul_half_split(self.gpu, half, w, &scratch, Some(&l.bias), rows, l.n, l.k, parts))?;
+            self.k("qi_add_parts", &[(&y, 0), (&scratch, 0)], &[(rows * l.n) as u32, parts as u32], [blocks(rows * l.n, 256), 1, 1], [256, 1, 1])?;
+        } else {
+            self.profile.span(self.gpu, &format!("gemm {rows}x{}x{}", l.k, l.n), || crate::conv::matmul_half_summed(self.gpu, half, w, &y, Some(&l.bias), rows, l.n, l.k, true))?;
+        }
+        self.lora_add_half(&l.lora, half, (&y, l.n), l.k, rows)?;
+        Ok(y)
+    }
+
     /// `x += (attn . Wᵀ + bias) * gate`, by [`Self::qi_split_mm`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn qi_out_gate(&self, x: &CuBuf, attn: &CuBuf, rows: usize, l: &Lin, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
-        let y = self.qi_split_mm(attn, rows, l, &*self.wan_weights(l)?)?;
+        let half = self.wan_half(attn, 0, rows * l.k)?;
+        let y = self.qi_half_mm(&half, rows, l, &*self.wan_weights(l)?)?;
         self.qi_gate(x, &y, d, runs, modulation, 2)
     }
 
@@ -243,26 +299,31 @@ impl LtxGpu<'_> {
                 let part = [(first + from, n, row)];
                 let at = ((first + from) * d * 4) as u64;
                 // the run is normed in place of its own rows
-                let normed = self.alloc(n * d)?;
+                let normed = self.alloc((n * d).div_ceil(2))?;
                 let table = |p: usize| ((row * 6 + p) * d * 4) as u64;
-                self.k("dit_norm_adaln", &[(x, at), (modulation, table(4)), (modulation, table(3)), (&normed, 0)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
-                let wide = self.qi_split_mm(&normed, n, s_up, &*up)?;
-                drop(normed);
+                self.k("dit_norm_adaln_h", &[(x, at), (modulation, table(4)), (modulation, table(3)), (&normed, 0)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                let half = normed;
                 let probe = FF_TRACED.swap(false, std::sync::atomic::Ordering::Relaxed);
-                let stat = |what: &str, v: Vec<f32>| {
-                    let bad = v.iter().position(|x| !x.is_finite());
-                    let big = v.iter().cloned().fold(0f32, |a, x| if x.is_finite() { a.max(x.abs()) } else { a });
-                    eprintln!("    feed-forward {what}: first non-finite at {bad:?}, largest {big:e}");
+                let y = if s_up.lora.is_empty() && hidden % 8 == 0 && crate::conv::split_parts(n, hidden, d) == 1 {
+                    // the up product's sums are f32 and the GELU is applied to them before they are narrowed to the f16 the down product reads
+                    let wide = self.alloc((n * hidden).div_ceil(2))?;
+                    self.profile.span(self.gpu, &format!("gemm_gelu {n}x{d}x{hidden}"), || crate::conv::matmul_half_act16_summed(self.gpu, &half, &up, &wide, Some(&s_up.bias), n, hidden, d, CNN_GELU_TANH, true))?;
+                    drop(half);
+                    self.qi_half_mm(&wide, n, s_down, &*down)?
+                } else {
+                    // an adapter on the up product adds to its sum before the GELU
+                    let wide = self.qi_half_mm(&half, n, s_up, &*up)?;
+                    drop(half);
+                    self.wan_gelu(&wide, n * hidden)?;
+                    let wide_half = self.wan_half(&wide, 0, n * hidden)?;
+                    drop(wide);
+                    self.qi_half_mm(&wide_half, n, s_down, &*down)?
                 };
-                if probe {
-                    stat("up", self.download(&wide, n * hidden)?);
-                }
-                self.wan_gelu(&wide, n * hidden)?;
-                let y = self.qi_split_mm(&wide, n, s_down, &*down)?;
-                drop(wide);
                 self.k("dit_addcmul", &[(x, at), (&y, 0), (modulation, table(5))], &[d as u32, n as u32, (n * d) as u32], [blocks(n * d, 256), 1, 1], [256, 1, 1])?;
                 if probe {
-                    stat("down", self.download(&y, n * d)?);
+                    let v = self.download(&y, n * d)?;
+                    let big = v.iter().cloned().fold(0f32, |a, x| if x.is_finite() { a.max(x.abs()) } else { a });
+                    eprintln!("    feed-forward down: first non-finite at {:?}, largest {big:e}", v.iter().position(|x| !x.is_finite()));
                 }
                 let _ = part;
             }
@@ -274,12 +335,12 @@ impl LtxGpu<'_> {
         let d = c.dim;
         let (nt, ni) = (f.text, f.images);
         let rows = nt + ni;
-        let img_mod = self.wan_mm(cond, cond_rows, &b.img.modulation)?;
-        let txt_mod = self.wan_mm(cond_txt, 1, &b.txt.modulation)?;
+        let img_mod = self.qi_mod_mm(cond, cond_rows, &b.img.modulation)?;
+        let txt_mod = self.qi_mod_mm(cond_txt, 1, &b.txt.modulation)?;
         let txt_runs = [(0, nt, 0)];
 
-        let img_n = self.qi_norm(img, d, &f.runs, &img_mod, 0)?;
-        let txt_n = self.qi_norm(txt, d, &txt_runs, &txt_mod, 0)?;
+        let img_n = self.qi_norm_h(img, d, &f.runs, &img_mod, 0)?;
+        let txt_n = self.qi_norm_h(txt, d, &txt_runs, &txt_mod, 0)?;
 
         let keys = |label: &CuBuf| -> Result<CuBuf> { let _ = label; self.gpu.alloc_bytes((rows + 64) * d * 2) };
         let (kh, vh) = (keys(&img_n)?, keys(&txt_n)?);
@@ -295,9 +356,10 @@ impl LtxGpu<'_> {
         let mut queries = Vec::new();
         for (s, h, count, first) in [(&b.txt, &txt_n, nt, 0), (&b.img, &img_n, ni, nt)] {
             // split products: the normed rows of the streams' large rows give results beyond f16's range
-            let q = self.qi_split_mm(h, count, &s.q, &*self.wan_weights(&s.q)?)?;
-            let k = self.qi_split_mm(h, count, &s.k, &*self.wan_weights(&s.k)?)?;
-            let v = self.qi_split_mm(h, count, &s.v, &*self.wan_weights(&s.v)?)?;
+            let hh = h;
+            let q = self.qi_half_mm(&hh, count, &s.q, &*self.wan_weights(&s.q)?)?;
+            let k = self.qi_half_mm(&hh, count, &s.k, &*self.wan_weights(&s.k)?)?;
+            let v = self.qi_half_mm(&hh, count, &s.v, &*self.wan_weights(&s.v)?)?;
             turn(&q, &s.q_norm, first, count)?;
             turn(&k, &s.k_norm, first, count)?;
             put(&k, &kh, first, count)?;
@@ -399,6 +461,7 @@ impl LtxGpu<'_> {
         self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, target as u32, EPS.to_bits()], [target as u32, 1, 1], [256, 1, 1])?;
         let out = self.qi_mm(&normed, target, &m.proj_out)?;
         let out = self.download(&out, target * c.channels * 4)?;
+        self.profile.report(self.gpu, "qwen-image step");
         Ok(host::unpatch(&out, c.channels, x.target.height, x.target.width))
     }
 }
@@ -479,6 +542,92 @@ mod tests {
             let v = ltx.download(&y, m * n).unwrap();
             eprintln!("exact {exact}: first {} last {} (want {})", v[0], v[m * n - 1], 2000.0 * k as f32);
         }
+    }
+
+    /// A product cut along k (the text stream's) and the fp8 gemv give what the plain product gives; sums past f16's range stay.
+    /// `cargo test -p ojas-cuda --release --lib -- --ignored split_and_gemv_match --nocapture`
+    #[test]
+    #[ignore]
+    fn split_and_gemv_match() {
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let g = ltx.gpu;
+        let mut seed = 12345u64;
+        let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        let h = |v: f32| half::f16::from_f32(v).to_le_bytes();
+        for (m, n, k, parts) in [(256usize, 384usize, 3072usize, 3usize), (200, 256, 12288, 6), (256, 512, 3072, 2)] {
+            // x up to 3000 and w up to 30: sums beyond 65504
+            let xs: Vec<f32> = (0..m * k).map(|_| next() * 6000.0).collect();
+            let ws: Vec<f32> = (0..n * k).map(|_| next() * 60.0).collect();
+            let bias: Vec<f32> = (0..n).map(|_| next()).collect();
+            let up = |v: &[f32]| g.upload_bytes(&v.iter().flat_map(|&a| h(a)).collect::<Vec<u8>>()).unwrap();
+            let (x, w, b) = (up(&xs), up(&ws), ltx.f32(&bias).unwrap());
+            let plain = ltx.alloc(m * n).unwrap();
+            crate::conv::matmul_half_summed(g, &x, &w, &plain, Some(&b), m, n, k, true).unwrap();
+            let out = ltx.alloc(parts * m * n).unwrap();
+            crate::conv::matmul_half_split(g, &x, &w, &out, Some(&b), m, n, k, parts).unwrap();
+            let y = ltx.alloc(m * n).unwrap();
+            ltx.k("qi_add_parts", &[(&y, 0), (&out, 0)], &[(m * n) as u32, parts as u32], [blocks(m * n, 256), 1, 1], [256, 1, 1]).unwrap();
+            let (a, c) = (ltx.download(&plain, m * n).unwrap(), ltx.download(&y, m * n).unwrap());
+            let e = ojas_diffusion::rel_l2(&c, &a);
+            let big = a.iter().cloned().fold(0f32, |p, v| p.max(v.abs()));
+            eprintln!("split {parts} of {m}x{k}x{n}: rel-L2 {e:e} against the plain product, largest {big:e}");
+            assert!(big > 65504.0 && e < 1e-4 && c.iter().all(|v| v.is_finite()));
+        }
+        // fp8 gemv against widening first
+        let (k, n, rows) = (3072usize, 256usize, 2usize);
+        let bytes: Vec<u8> = (0..n * k).map(|_| (next() * 255.0 + 127.0) as u8 & 0x7f | ((next() > 0.0) as u8) << 7).map(|b| if b & 0x78 == 0x78 { b & 0x87 } else { b }).collect();
+        let w8 = g.upload_bytes(&bytes).unwrap();
+        let scale = 0.5f32;
+        let xs: Vec<f32> = (0..rows * k).map(|_| next() * 4.0).collect();
+        let bias: Vec<f32> = (0..n).map(|_| next()).collect();
+        let x = g.upload_bytes(&xs.iter().flat_map(|&a| h(a)).collect::<Vec<u8>>()).unwrap();
+        let lin = Lin { w: Weight::E4m3 { bytes: w8, scale }, bias: ltx.f32(&bias).unwrap(), n, k, narrow: k, exact: true, lora: vec![] };
+        let fast = ltx.qi_mod_mm(&x, rows, &lin).unwrap();
+        let wide = ltx.wan_weights(&lin).unwrap();
+        let slow = ltx.qi_half_mm(&x, rows, &lin, &*wide).unwrap();
+        let (a, c) = (ltx.download(&slow, rows * n).unwrap(), ltx.download(&fast, rows * n).unwrap());
+        let e = ojas_diffusion::rel_l2(&c, &a);
+        eprintln!("fp8 gemv: rel-L2 {e:e} against the widened product");
+        assert!(e < 1e-4);
+    }
+
+    /// The exact product over odd shapes against the host's.
+    /// `cargo test -p ojas-cuda --release --lib -- --ignored exact_product_shapes --nocapture`
+    #[test]
+    #[ignore]
+    fn exact_product_shapes() {
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let g = ltx.gpu;
+        let mut seed = 99u64;
+        let mut next = || { seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); ((seed >> 33) as f32 / (1u64 << 31) as f32) - 0.5 };
+        let h = |v: f32| half::f16::from_f32(v).to_le_bytes();
+        for m in [1usize, 5, 200, 256, 300] {
+            for n in [4usize, 12, 36, 64, 132, 260] {
+                for k in [32usize, 64, 96, 3072] {
+                    for with_bias in [false, true] {
+                        let xs: Vec<f32> = (0..m * k).map(|_| half::f16::from_f32(next()).to_f32()).collect();
+                        let ws: Vec<f32> = (0..n * k).map(|_| half::f16::from_f32(next()).to_f32()).collect();
+                        let bias: Vec<f32> = (0..n).map(|_| next()).collect();
+                        let up = |v: &[f32]| g.upload_bytes(&v.iter().flat_map(|&a| h(a)).collect::<Vec<u8>>()).unwrap();
+                        let (x, w, b) = (up(&xs), up(&ws), ltx.f32(&bias).unwrap());
+                        let y = ltx.alloc(m * n).unwrap();
+                        crate::conv::matmul_half_summed(g, &x, &w, &y, with_bias.then_some(&b), m, n, k, true).unwrap();
+                        let got = ltx.download(&y, m * n).unwrap();
+                        let mut want = vec![0f32; m * n];
+                        for r in 0..m { for c in 0..n {
+                            let mut a = if with_bias { bias[c] as f64 } else { 0.0 };
+                            for t in 0..k { a += xs[r * k + t] as f64 * ws[c * k + t] as f64; }
+                            want[r * n + c] = a as f32;
+                        } }
+                        let e = ojas_diffusion::rel_l2(&got, &want);
+                        assert!(e < 1e-5 && got.iter().all(|v| v.is_finite()), "m {m} n {n} k {k} bias {with_bias}: rel-L2 {e}");
+                    }
+                }
+            }
+        }
+        eprintln!("all shapes agree");
     }
 
     /// A released file's pass against the reference implementation's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and

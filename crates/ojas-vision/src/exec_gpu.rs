@@ -2595,7 +2595,7 @@ mod tests {
             assert_eq!(writes, written(name).unwrap(), "{name}({params})");
             listed += 1;
         }
-        assert_eq!(listed, 49);
+        assert_eq!(listed, 52);
     }
 
     /// Two branches off one input, run interleaved, as a detector's heads are. Planned for
