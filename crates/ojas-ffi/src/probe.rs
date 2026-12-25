@@ -215,9 +215,10 @@ pub extern "C" fn ojas_version() -> *const c_char {
 
 /// The interface number: one integer, raised by one on any change of `ojas.h` (a call added,
 /// removed or its arguments or structures changed). A caller built against another number must
-/// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of them (ControlNet's control calls,
-/// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`, and what the other lanes add).
-pub const ABI_VERSION: c_int = 3;
+/// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of the first lanes (ControlNet's control calls,
+/// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`); 4 adds the Real-ESRGAN upscaler and detector calls, the SD
+/// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes.
+pub const ABI_VERSION: c_int = 4;
 
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> c_int {

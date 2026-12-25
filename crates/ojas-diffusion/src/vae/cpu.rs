@@ -159,6 +159,27 @@ impl Backend for Cpu {
         Ok(a)
     }
 
+    fn scale(&self, x: &Tensor, factor: f32) -> Result<Tensor> {
+        let mut y = Tensor { shape: x.shape, data: x.data.clone() };
+        y.data.iter_mut().for_each(|v| *v *= factor);
+        Ok(y)
+    }
+
+    fn sum_scaled(&self, terms: &[(&Tensor, f32)]) -> Result<Tensor> {
+        ensure!(!terms.is_empty() && terms.iter().all(|(t, _)| t.shape == terms[0].0.shape), "a sum of tensors of different shapes");
+        let mut y = Tensor::zeros(terms[0].0.shape);
+        for (t, f) in terms {
+            y.data.iter_mut().zip(&t.data).for_each(|(y, v)| *y += f * v);
+        }
+        Ok(y)
+    }
+
+    fn add_scaled(&self, mut a: Tensor, b: &Tensor, factor: f32) -> Result<Tensor> {
+        ensure!(a.shape == b.shape, "{:?} + {:?}", a.shape, b.shape);
+        a.data.iter_mut().zip(&b.data).for_each(|(a, b)| *a += factor * b);
+        Ok(a)
+    }
+
     fn upsample(&self, x: &Tensor, _next: Option<&ConvDef>) -> Result<Tensor> {
         let s = x.shape;
         let mut out = Tensor::zeros(Shape { h: 2 * s.h, w: 2 * s.w, ..s });

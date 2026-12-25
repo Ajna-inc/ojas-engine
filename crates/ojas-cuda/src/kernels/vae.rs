@@ -40,6 +40,60 @@ extern "C" __global__ void vae_add(__half* y, const __half* b, int total, int h,
     *(uint4*)to = a.u;
 }
 
+// y = f x (a new volume, rounded once)
+extern "C" __global__ void vae_scale(const __half* x, __half* y, int f, int total, int h, int w, int cv,
+    int xb, int xt, int xy, int xx, int yb, int yt, int yy, int yx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    Vae8 a, c;
+    a.u = *(const uint4*)(x + vae_at(pt, py, px, xb, xt, xy, xx) + k * 8);
+    float s = __int_as_float(f);
+    #pragma unroll
+    for (int j = 0; j < 8; j++) c.h[j] = __float2half(s * __half2float(a.h[j]));
+    *(uint4*)(y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8) = c.u;
+}
+
+// y = f0 b0 + f1 b1 + f2 b2 + f3 b3, summed in f32 and rounded once (a term with f = 0 reads b0)
+extern "C" __global__ void vae_sum4(__half* y, const __half* b0, const __half* b1, const __half* b2, const __half* b3,
+    int f0, int f1, int f2, int f3, int total, int h, int w, int cv, int yb, int yt, int yy, int yx,
+    int b0b, int b0t, int b0y, int b0x, int b1b, int b1t, int b1y, int b1x,
+    int b2b, int b2t, int b2y, int b2x, int b3b, int b3t, int b3y, int b3x) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    Vae8 a[4], o;
+    a[0].u = *(const uint4*)(b0 + vae_at(pt, py, px, b0b, b0t, b0y, b0x) + k * 8);
+    a[1].u = *(const uint4*)(b1 + vae_at(pt, py, px, b1b, b1t, b1y, b1x) + k * 8);
+    a[2].u = *(const uint4*)(b2 + vae_at(pt, py, px, b2b, b2t, b2y, b2x) + k * 8);
+    a[3].u = *(const uint4*)(b3 + vae_at(pt, py, px, b3b, b3t, b3y, b3x) + k * 8);
+    float f[4] = { __int_as_float(f0), __int_as_float(f1), __int_as_float(f2), __int_as_float(f3) };
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        float v = 0.f;
+        #pragma unroll
+        for (int t = 0; t < 4; t++) v += f[t] * __half2float(a[t].h[j]);
+        o.h[j] = __float2half(v);
+    }
+    *(uint4*)(y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8) = o.u;
+}
+
+// y += f b, rounded once
+extern "C" __global__ void vae_axpy(__half* y, const __half* b, int f, int total, int h, int w, int cv,
+    int yb, int yt, int yy, int yx, int bb, int bt, int by, int bx) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    int k = i % cv, p = i / cv, px = p % w, py = p / w % h, pt = p / w / h;
+    __half* to = y + vae_at(pt, py, px, yb, yt, yy, yx) + k * 8;
+    Vae8 a, c;
+    a.u = *(const uint4*)to;
+    c.u = *(const uint4*)(b + vae_at(pt, py, px, bb, bt, by, bx) + k * 8);
+    float s = __int_as_float(f);
+    #pragma unroll
+    for (int j = 0; j < 8; j++) a.h[j] = __float2half(__half2float(a.h[j]) + s * __half2float(c.h[j]));
+    *(uint4*)to = a.u;
+}
+
 // The offsets an implicit GEMM reads its rows at: for output pixel p = (t, y, x), of its first
 // tap in the input and of its place in the output.
 extern "C" __global__ void vae_offsets(int* xoff, int* yoff, int total, int h, int w, int st, int s,
@@ -278,6 +332,9 @@ extern "C" __global__ void vae_avg_down(const __half* x, __half* y, int total, i
 pub const NAMES: &[&str] = &[
     "vae_copy",
     "vae_add",
+    "vae_scale",
+    "vae_axpy",
+    "vae_sum4",
     "vae_offsets",
     "vae_sums",
     "vae_gn_stats",

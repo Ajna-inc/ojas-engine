@@ -484,6 +484,46 @@ impl Backend for CudaVae<'_> {
         Ok(a)
     }
 
+    fn scale(&self, x: &Tensor, factor: f32) -> Result<Tensor> {
+        let s = x.shape;
+        let y = self.volume(s, Pad::default())?;
+        let total = x.pixels() * x.cs / 8;
+        let mut consts = vec![factor.to_bits(), total as u32, s.h as u32, s.w as u32, (x.cs / 8) as u32];
+        consts.extend(x.view().consts().into_iter().chain(y.view().consts()));
+        self.k("vae_scale", &[(&x.buf, 0), (&y.buf, 0)], &consts, blocks(total, 256))?;
+        Ok(y)
+    }
+
+    fn sum_scaled(&self, terms: &[(&Tensor, f32)]) -> Result<Tensor> {
+        ensure!(!terms.is_empty() && terms.len() <= 4, "a sum of {} terms", terms.len());
+        let first = terms[0].0;
+        let s = first.shape;
+        ensure!(terms.iter().all(|(t, _)| t.shape == s), "terms of different shapes");
+        let y = self.volume(s, Pad::default())?;
+        let total = first.pixels() * first.cs / 8;
+        // missing terms read the first with a factor of 0
+        let at = |i: usize| terms.get(i).copied().unwrap_or((first, 0.0));
+        let mut consts: Vec<u32> = (0..4).map(|i| at(i).1.to_bits()).collect();
+        consts.extend([total as u32, s.h as u32, s.w as u32, (first.cs / 8) as u32]);
+        consts.extend(y.view().consts());
+        for i in 0..4 {
+            consts.extend(at(i).0.view().consts());
+        }
+        let bufs: Vec<(&CuBuf, u64)> = std::iter::once((&y.buf, 0)).chain((0..4).map(|i| (&at(i).0.buf, 0))).collect();
+        self.k("vae_sum4", &bufs, &consts, blocks(total, 256))?;
+        Ok(y)
+    }
+
+    fn add_scaled(&self, a: Tensor, b: &Tensor, factor: f32) -> Result<Tensor> {
+        ensure!(a.shape == b.shape, "{:?} + {:?}", a.shape, b.shape);
+        let s = a.shape;
+        let total = a.pixels() * a.cs / 8;
+        let mut consts = vec![factor.to_bits(), total as u32, s.h as u32, s.w as u32, (a.cs / 8) as u32];
+        consts.extend(a.view().consts().into_iter().chain(b.view().consts()));
+        self.k("vae_axpy", &[(&a.buf, 0), (&b.buf, 0)], &consts, blocks(total, 256))?;
+        Ok(a)
+    }
+
     fn upsample(&self, x: &Tensor, next: Option<&Conv>) -> Result<Tensor> {
         let s = x.shape;
         let out = self.volume(Shape { h: 2 * s.h, w: 2 * s.w, ..s }, next.map(Pad::of).unwrap_or_default())?;

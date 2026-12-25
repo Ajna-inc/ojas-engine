@@ -17,13 +17,13 @@ use ojas_diffusion::source::{patches, Patches, Source};
 use ojas_diffusion::textenc::clip as host_clip;
 use ojas_diffusion::unet::{self, sdxl_vector, Input, Schedule, UNet};
 use ojas_diffusion::vae::latent::{SD15_SCALE, SDXL_SCALE};
-use ojas_diffusion::vae::{Planar, Shape, Vae, Weights};
+use ojas_diffusion::vae::{Backend as _, Planar, Shape, Vae, Weights};
 use ojas_formats::safetensors::SafeIndex;
 use ojas_tokenize::ClipTokenizer;
 
 use crate::clip::ClipText;
 use crate::ltx::LtxGpu;
-use crate::vae::{CudaVae, Tile};
+use crate::vae::{CudaVae, Tensor, Tile};
 use crate::CudaGpu;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,7 +171,30 @@ pub struct StableDiffusion<'a> {
     loras: Vec<(Arc<LoraFile>, Matched)>,
     /// ControlNets on the device, by the number their opening gave; a closed one leaves a hole
     controls: Vec<Option<UNet<CudaVae<'a>>>>,
+    /// what each ControlNet made of its hint, with the key the caller gave it and the picture's size
+    guides: HashMap<usize, Guide>,
+    /// residuals left on the device between a ControlNet and the UNet, by number
+    sets: HashMap<u64, Vec<Tensor>>,
+    next_set: u64,
 }
+
+struct Guide {
+    key: u64,
+    size: [usize; 3],
+    tensor: Tensor,
+}
+
+/// One residual a step adds at one place: entry `index` of set `set` times `scale`.
+#[derive(Debug, Clone, Copy)]
+pub struct Term {
+    pub place: usize,
+    pub set: u64,
+    pub index: usize,
+    pub scale: f32,
+}
+
+/// Residual sets a caller may hold at once.
+const MAX_SETS: usize = 64;
 
 const UNET: &str = "model.diffusion_model.";
 const VAE: &str = "first_stage_model.";
@@ -258,7 +281,7 @@ impl<'a> StableDiffusion<'a> {
 
         gpu.ensure_families(&["cnn", "vae", "unet"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
         let gpu: &'a CudaGpu = gpu;
-        Ok(StableDiffusion { kind, schedule: Schedule::default(), images: CudaVae::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Wide)?)?, net: CudaVae::for_unet(gpu)?, texts: LtxGpu::shared(gpu), file, tokenizer, towers, unet_weights, unet: None, vae: None, loras: vec![], controls: vec![] })
+        Ok(StableDiffusion { kind, schedule: Schedule::default(), images: CudaVae::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Wide)?)?, net: CudaVae::for_unet(gpu)?, texts: LtxGpu::shared(gpu), file, tokenizer, towers, unet_weights, unet: None, vae: None, loras: vec![], controls: vec![], guides: HashMap::new(), sets: HashMap::new(), next_set: 0 })
     }
 
     /// Take a part off the device. It comes back by itself when it is next needed.
@@ -485,6 +508,7 @@ impl<'a> StableDiffusion<'a> {
     /// Take a ControlNet off the device.
     pub fn close_control(&mut self, id: usize) -> Result<()> {
         ensure!(self.controls.get_mut(id).and_then(Option::take).is_some(), "no ControlNet {id}");
+        self.guides.remove(&id);
         self.images.gpu().release_pool_memory()
     }
 
@@ -505,6 +529,84 @@ impl<'a> StableDiffusion<'a> {
             rest = later;
             (now.to_vec(), s)
         }).collect())
+    }
+
+    /// [`Self::control_residuals`] with the residuals left on the device: the number of the set they are in. The hint
+    /// (`None` to use the one of the last call with the same `key`) is kept as what it becomes at the first level.
+    pub fn control_run_device(&mut self, id: usize, input: &Input, hint: Option<&[f32]>, key: u64) -> Result<(u64, Vec<[usize; 3]>)> {
+        ensure!(self.sets.len() < MAX_SETS, "{} sets of residuals are held and not released", self.sets.len());
+        let net = self.controls.get(id).and_then(Option::as_ref).with_context(|| format!("no ControlNet {id}"))?;
+        let size = [input.batch, input.height, input.width];
+        let cached = self.guides.get(&id).is_some_and(|g| g.key == key && g.size == size);
+        if !cached {
+            let hint = hint.with_context(|| format!("no hint for key {key} and {size:?} is held"))?;
+            let tensor = net.control_guide(&self.net, size[0], size[1], size[2], hint)?;
+            self.guides.insert(id, Guide { key, size, tensor });
+        }
+        let guide = &self.guides[&id].tensor;
+        let tensors = net.control_tensors(&self.net, input, guide)?;
+        self.net.profile.report(self.net.gpu(), "ControlNet");
+        let shapes = tensors.iter().map(|t| { let s = self.net.shape(t); [s.c, s.h, s.w] }).collect();
+        let set = self.next_set;
+        self.next_set += 1;
+        self.sets.insert(set, tensors);
+        Ok((set, shapes))
+    }
+
+    /// One residual of a set, `[batch][channels][height][width]`, with its channels, height and width.
+    pub fn fetch_residual(&self, set: u64, index: usize) -> Result<(Vec<f32>, [usize; 3])> {
+        let t = self.sets.get(&set).with_context(|| format!("no set of residuals {set}"))?.get(index).with_context(|| format!("no residual {index} in set {set}"))?;
+        let s = self.net.shape(t);
+        Ok((unet::planar(&self.net.download(t)?, s), [s.c, s.h, s.w]))
+    }
+
+    /// Let go of a set of residuals.
+    pub fn free_set(&mut self, set: u64) -> Result<()> {
+        ensure!(self.sets.remove(&set).is_some(), "no set of residuals {set}");
+        Ok(())
+    }
+
+    /// [`Self::predict`] with residuals from sets on the device: each place (`inputs` before the middle block's, then
+    /// the output blocks') gets the sum of its terms; `places` is how many there are.
+    pub fn predict_device(&mut self, input: &Input, places: usize, inputs: usize, terms: &[Term]) -> Result<Vec<f32>> {
+        self.load(Part::UNet)?;
+        ensure!(places > inputs, "control for {places} places with {inputs} before the middle one");
+        let mut owned: Vec<Option<Tensor>> = (0..places).map(|_| None).collect();
+        let mut single: Vec<Option<&Tensor>> = vec![None; places];
+        let net = &self.net;
+        for place in 0..places {
+            let mine: Vec<&Term> = terms.iter().filter(|t| t.place == place).collect();
+            let mut parts = Vec::with_capacity(mine.len());
+            for t in &mine {
+                let set = self.sets.get(&t.set).with_context(|| format!("no set of residuals {}", t.set))?;
+                parts.push((set.get(t.index).with_context(|| format!("set {} has {} residuals, not {}", t.set, set.len(), t.index))?, t.scale));
+            }
+            match parts[..] {
+                [] => {}
+                [(r, 1.0)] => single[place] = Some(r),
+                _ => {
+                    // more than four terms (a long chain of ControlNets) cost one more rounding for each three
+                    let take = parts.len().min(4);
+                    let mut sum = net.sum_scaled(&parts[..take])?;
+                    let mut rest = &parts[take..];
+                    while !rest.is_empty() {
+                        let take = rest.len().min(3);
+                        let mut group = vec![(&sum, 1.0f32)];
+                        group.extend_from_slice(&rest[..take]);
+                        sum = net.sum_scaled(&group)?;
+                        rest = &rest[take..];
+                    }
+                    owned[place] = Some(sum);
+                }
+            }
+        }
+        ensure!(terms.iter().all(|t| t.place < places), "a term for a place past the {places}");
+        let pick = |p: usize| owned[p].as_ref().or(single[p]);
+        let control = unet::DeviceControl { input: (0..inputs).map(pick).collect(), middle: pick(inputs), output: (inputs + 1..places).map(pick).collect() };
+        let unet = self.unet.as_ref().context("the UNet is not loaded")?;
+        let noise = self.net.finite(|b| unet.predict_device(b, input, &control))?;
+        self.net.profile.report(self.net.gpu(), "UNet");
+        Ok(noise)
     }
 
     /// If a part is on the device.

@@ -353,6 +353,25 @@ pub struct Control<'a> {
     pub output: Vec<Option<&'a [f32]>>,
 }
 
+/// What a ControlNet or an adapter adds, as tensors the backend already holds (one for each place, strengths
+/// and sums done).
+pub struct DeviceControl<'a, T> {
+    pub input: Vec<Option<&'a T>>,
+    pub middle: Option<&'a T>,
+    pub output: Vec<Option<&'a T>>,
+}
+
+enum Place {
+    Input(usize),
+    Middle,
+    Output(usize),
+}
+
+enum Residual<'a, T> {
+    Host(&'a [f32]),
+    Device(&'a T),
+}
+
 impl<B: Backend> UNet<B> {
     /// The network whose tensors `w` holds under latent-diffusion's names (`input_blocks.0.0`).
     pub fn load(b: &B, w: &Source, heads: Option<Heads>) -> Result<Self> {
@@ -484,20 +503,50 @@ impl<B: Backend> UNet<B> {
     }
 
     /// Adds `residual` (planar, one of the batch's) to the feature `h`.
-    fn add_residual(b: &B, h: B::T, residual: Option<&[f32]>, batch: usize, what: &str) -> Result<B::T> {
+    fn add_residual(b: &B, h: B::T, residual: Option<Residual<B::T>>, batch: usize, what: &str) -> Result<B::T> {
         let Some(r) = residual else { return Ok(h) };
         let s = b.shape(&h);
-        ensure!(r.len() == batch * s.c * s.h * s.w, "{what}: {} values for a feature of {batch}x{}x{}x{}", r.len(), s.c, s.h, s.w);
-        b.add(h, &b.upload(&interleave(r, Shape::new(batch, s.h, s.w, s.c)), Shape::new(batch, s.h, s.w, s.c))?)
+        match r {
+            Residual::Host(r) => {
+                ensure!(r.len() == batch * s.c * s.h * s.w, "{what}: {} values for a feature of {batch}x{}x{}x{}", r.len(), s.c, s.h, s.w);
+                b.add(h, &b.upload(&interleave(r, Shape::new(batch, s.h, s.w, s.c)), Shape::new(batch, s.h, s.w, s.c))?)
+            }
+            Residual::Device(r) => {
+                ensure!(b.shape(r) == s, "{what}: a residual of {:?} for a feature of {s:?}", b.shape(r));
+                b.add(h, r)
+            }
+        }
     }
 
     /// [`Self::predict`] with a ControlNet's or an adapter's residuals.
     pub fn predict_with(&self, b: &B, x: &Input, control: Option<&Control>) -> Result<Vec<f32>> {
-        let c = &self.config;
-        let batch = x.batch;
         if let Some(k) = control {
             ensure!(k.input.len() <= self.input.len() && k.output.len() <= self.output.len(), "control for {} input and {} output blocks, the network has {} and {}", k.input.len(), k.output.len(), self.input.len(), self.output.len());
         }
+        self.predict_places(b, x, |place| match place {
+            Place::Input(i) => control.and_then(|k| k.input.get(i).copied().flatten()).map(Residual::Host),
+            Place::Middle => control.and_then(|k| k.middle).map(Residual::Host),
+            Place::Output(i) => control.and_then(|k| k.output.get(i).copied().flatten()).map(Residual::Host),
+        })
+    }
+
+    /// [`Self::predict_with`] with residuals that are already on the device (a feature's channels last, as the
+    /// backend keeps it).
+    pub fn predict_device(&self, b: &B, x: &Input, control: &DeviceControl<B::T>) -> Result<Vec<f32>> {
+        ensure!(control.input.len() <= self.input.len() && control.output.len() <= self.output.len(), "control for {} input and {} output blocks, the network has {} and {}", control.input.len(), control.output.len(), self.input.len(), self.output.len());
+        self.predict_places(b, x, |place| match place {
+            Place::Input(i) => control.input.get(i).copied().flatten().map(Residual::Device),
+            Place::Middle => control.middle.map(Residual::Device),
+            Place::Output(i) => control.output.get(i).copied().flatten().map(Residual::Device),
+        })
+    }
+
+    fn predict_places<'r>(&self, b: &B, x: &Input, control: impl Fn(Place) -> Option<Residual<'r, B::T>>) -> Result<Vec<f32>>
+    where
+        B::T: 'r,
+    {
+        let c = &self.config;
+        let batch = x.batch;
         ensure!(x.batch > 0 && x.height > 0 && x.width > 0 && x.latent.len() == x.batch * c.channels_in * x.height * x.width, "a latent of {} values is not {}x{}x{}x{}", x.latent.len(), x.batch, c.channels_in, x.height, x.width);
         ensure!(x.steps.len() == x.batch, "{} noise levels for {} latents", x.steps.len(), x.batch);
         ensure!(!x.context.is_empty() && x.context.len() % (x.batch * c.context) == 0, "the text is not {} rows of {}", x.batch, c.context);
@@ -521,16 +570,16 @@ impl<B: Backend> UNet<B> {
         let mut skips: Vec<B::T> = Vec::with_capacity(self.input.len());
         for (i, modules) in self.input.iter().enumerate() {
             let mut y = self.run(b, modules, skips.last().unwrap_or(&x), &emb, &context, None).with_context(|| format!("input block {i}"))?;
-            if let Some(r) = control.and_then(|k| k.input.get(i).copied().flatten()) {
+            if let Some(r) = control(Place::Input(i)) {
                 y = Self::add_residual(b, y, Some(r), batch, &format!("control of input block {i}"))?;
             }
             skips.push(y);
         }
         let mut h = self.run(b, &self.middle, skips.last().unwrap_or(&x), &emb, &context, None).context("the middle block")?;
-        h = Self::add_residual(b, h, control.and_then(|k| k.middle), batch, "control of the middle block")?;
+        h = Self::add_residual(b, h, control(Place::Middle), batch, "control of the middle block")?;
         for (i, modules) in self.output.iter().enumerate() {
             let mut skip = skips.pop().context("a level without its twin")?;
-            if let Some(r) = control.and_then(|k| k.output.get(i).copied().flatten()) {
+            if let Some(r) = control(Place::Output(i)) {
                 skip = Self::add_residual(b, skip, Some(r), batch, &format!("control of output block {i}"))?;
             }
             h = b.concat_channels(&h, &skip)?;
@@ -559,7 +608,7 @@ fn interleave(x: &[f32], s: Shape) -> Vec<f32> {
 }
 
 /// The inverse of [`interleave`].
-fn planar(x: &[f32], s: Shape) -> Vec<f32> {
+pub fn planar(x: &[f32], s: Shape) -> Vec<f32> {
     let plane = s.h * s.w;
     let mut out = vec![0.0; x.len()];
     for (image, to) in x.chunks_exact(plane * s.c).zip(out.chunks_exact_mut(plane * s.c)) {

@@ -58,9 +58,37 @@ impl<B: Backend> UNet<B> {
     /// `[batch][channels][height][width]`, with their channels and sides. `hint` is `[batch][3][h][w]` of eight
     /// times the latent's sides, in 0..1 as the reference implementation hands it.
     pub fn control_residuals(&self, b: &B, x: &Input, hint: &[f32]) -> Result<Vec<(Vec<f32>, [usize; 3])>> {
+        let guide = self.control_guide(b, x.batch, x.height, x.width, hint)?;
+        let tensors = self.control_tensors(b, x, &guide)?;
+        tensors
+            .iter()
+            .map(|r| {
+                let s = b.shape(r);
+                Ok((planar(&b.download(r)?, s), [s.c, s.h, s.w]))
+            })
+            .collect()
+    }
+
+    /// What the hint becomes at the first level: it does not change from one step to the next.
+    pub fn control_guide(&self, b: &B, batch: usize, height: usize, width: usize, hint: &[f32]) -> Result<B::T> {
+        let parts = self.control.as_ref().context("not a ControlNet")?;
+        ensure!(batch > 0 && height > 0 && width > 0 && hint.len() == batch * 3 * 64 * height * width, "a hint of {} values is not {batch} pictures of 3x{}x{}", hint.len(), 8 * height, 8 * width);
+        let side = Shape::new(batch, 8 * height, 8 * width, 3);
+        let mut guide = b.upload(&interleave(hint, side), side)?;
+        for (i, id) in parts.hint.iter().enumerate() {
+            guide = b.conv(&guide, &self.convs[id.0].2, None)?;
+            if i + 1 < parts.hint.len() {
+                guide = b.silu(guide)?;
+            }
+        }
+        Ok(guide)
+    }
+
+    /// [`Self::control_residuals`] left where the backend keeps them, from a hint's [`Self::control_guide`].
+    pub fn control_tensors(&self, b: &B, x: &Input, guide: &B::T) -> Result<Vec<B::T>> {
         let (c, parts) = (&self.config, self.control.as_ref().context("not a ControlNet")?);
         ensure!(x.batch > 0 && x.height > 0 && x.width > 0 && x.latent.len() == x.batch * c.channels_in * x.height * x.width, "a latent of {} values is not {}x{}x{}x{}", x.latent.len(), x.batch, c.channels_in, x.height, x.width);
-        ensure!(hint.len() == x.batch * 3 * 64 * x.height * x.width, "a hint of {} values is not {} pictures of 3x{}x{}", hint.len(), x.batch, 8 * x.height, 8 * x.width);
+        ensure!(b.shape(guide).t == x.batch, "a hint for {} pictures, {} latents", b.shape(guide).t, x.batch);
         ensure!(x.steps.len() == x.batch, "{} noise levels for {} latents", x.steps.len(), x.batch);
         // a network without cross-attention reads no text: the rows given are not looked at
         ensure!(c.context == 0 || !x.context.is_empty() && x.context.len() % (x.batch * c.context) == 0, "the text is not {} rows of {}", x.batch, c.context);
@@ -83,34 +111,20 @@ impl<B: Backend> UNet<B> {
             b.upload(x.context, Shape::new(x.batch, 1, x.context.len() / (x.batch * c.context), c.context))?
         };
 
-        let side = Shape::new(x.batch, 8 * x.height, 8 * x.width, 3);
-        let mut guide = b.upload(&interleave(hint, side), side)?;
-        for (i, id) in parts.hint.iter().enumerate() {
-            guide = b.conv(&guide, &self.convs[id.0].2, None)?;
-            if i + 1 < parts.hint.len() {
-                guide = b.silu(guide)?;
-            }
-        }
         let shape = Shape::new(x.batch, x.height, x.width, c.channels_in);
         let x0 = b.upload(&interleave(x.latent, shape), shape)?;
         let mut out = Vec::with_capacity(self.input.len() + 1);
-        let mut give = |h: &B::T, id: ConvId| -> Result<()> {
-            let r = b.conv(h, &self.convs[id.0].2, None)?;
-            let s = b.shape(&r);
-            out.push((planar(&b.download(&r)?, s), [s.c, s.h, s.w]));
-            Ok(())
-        };
         let mut last: Option<B::T> = None;
         for (i, modules) in self.input.iter().enumerate() {
             let mut y = self.run(b, modules, last.as_ref().unwrap_or(&x0), &emb, &context, None).with_context(|| format!("input block {i}"))?;
             if i == 0 {
-                y = b.add(y, &guide)?;
+                y = b.add(y, guide)?;
             }
-            give(&y, parts.zero[i])?;
+            out.push(b.conv(&y, &self.convs[parts.zero[i].0].2, None)?);
             last = Some(y);
         }
         let h = self.run(b, &self.middle, last.as_ref().unwrap_or(&x0), &emb, &context, None).context("the middle block")?;
-        give(&h, parts.mid_out)?;
+        out.push(b.conv(&h, &self.convs[parts.mid_out.0].2, None)?);
         Ok(out)
     }
 }

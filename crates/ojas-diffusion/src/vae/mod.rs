@@ -91,6 +91,18 @@ pub trait Backend {
     /// for a backend that lays its tensors out for it.
     fn norm(&self, x: &Self::T, norm: &Self::Norm, silu: bool, next: Option<&Self::Conv>) -> Result<Self::T>;
     fn add(&self, a: Self::T, b: &Self::T) -> Result<Self::T>;
+    /// `factor x`, as a new tensor (the strength of a ControlNet's residual).
+    fn scale(&self, _x: &Self::T, _factor: f32) -> Result<Self::T> {
+        anyhow::bail!("this backend cannot scale a tensor")
+    }
+    /// The sum of the terms' tensors times their factors, rounded once (at most four at a time where the backend limits it).
+    fn sum_scaled(&self, _terms: &[(&Self::T, f32)]) -> Result<Self::T> {
+        anyhow::bail!("this backend cannot sum scaled tensors")
+    }
+    /// `a + factor b`, rounded once.
+    fn add_scaled(&self, _a: Self::T, _b: &Self::T, _factor: f32) -> Result<Self::T> {
+        anyhow::bail!("this backend cannot add a scaled tensor")
+    }
     /// Nearest-neighbour, rows and columns doubled.
     fn upsample(&self, x: &Self::T, next: Option<&Self::Conv>) -> Result<Self::T>;
     /// One head over the pixels of each frame.

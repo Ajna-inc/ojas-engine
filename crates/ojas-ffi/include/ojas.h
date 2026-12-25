@@ -322,6 +322,26 @@ int64_t ojas_sd_control_open(const OjasSd *model, const char *path, size_t *coun
 int ojas_sd_control_close(const OjasSd *model, int64_t control);
 int64_t ojas_sd_control_run(const OjasSd *model, int64_t control, const OjasSdStep *step, const float *hint, size_t hint_len);
 int ojas_sd_control_take(const OjasSd *model, float *out, size_t len, size_t *shapes, size_t count);
+/* The same without the host: control_run_device leaves the residuals on the card and returns the number of their set
+ * (or -1). The hint is kept, as the ControlNet makes of it, under hint_key: a
+ * call with the same key and sides may give hint NULL (hint_len 0). step_control_device is ojas_sd_step_control with
+ * residuals from sets: each term adds entry `index` of set `set` times `scale` to place `place` (input blocks 0..,
+ * then the middle block's, then the output blocks'; terms at one place are summed); a place without a term is left
+ * alone. control_release lets go of a set (at most 64 are held). */
+typedef struct {
+    size_t place;
+    int64_t set;
+    size_t index;
+    float scale;
+} OjasSdTerm;
+int64_t ojas_sd_control_run_device(const OjasSd *model, int64_t control, const OjasSdStep *step, const float *hint,
+                                   size_t hint_len, uint64_t hint_key, size_t *shapes, size_t count);
+/* shapes receives each residual's channels, height and width (3 values, count of them: what open gave). fetch copies
+ * residual `index` of a set to the host ([batch, channels, h, w]; len values) with its channels, height and width. */
+int ojas_sd_control_fetch(const OjasSd *model, int64_t set, size_t index, float *out, size_t len, size_t *shape);
+int ojas_sd_step_control_device(const OjasSd *model, const OjasSdStep *step, size_t places, size_t inputs,
+                                const OjasSdTerm *terms, size_t count);
+int ojas_sd_control_release(const OjasSd *model, int64_t set);
 
 /* As ojas_sd_encode reading the state `skip` layers short of the text encoders' last ("clip skip":
  * The reference implementation's CLIP Set Last Layer of -2 is 1); a negative skip is the model's own. */

@@ -393,6 +393,51 @@ mod tests {
         }
     }
 
+    /// Residuals left on the device give the answer of the host's round trip, bit for bit, with strengths and sums.
+    #[test]
+    #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
+    fn device_residuals_equal_the_host_round_trip() {
+        use ojas_diffusion::unet::{control, DeviceControl};
+
+        let dir = std::env::var("OJAS_UNET_REF").expect("OJAS_UNET_REF");
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let b = CudaVae::with_unet(&mut gpu).unwrap();
+        let r = SafeTensors::open(&format!("{dir}/control_sdxl.ref.safetensors")).unwrap();
+        let f = |n: &str| r.f32(n).unwrap();
+        let shape = r.shape("latent").unwrap();
+        let (latent, steps, context, vector, hint) = (f("latent"), f("steps"), f("context"), r.f32("vector").ok(), f("hint"));
+        let input = Input { latent: &latent, batch: shape[0], height: shape[2], width: shape[3], steps: &steps, context: &context, vector: vector.as_deref() };
+        let w = control::source(Arc::new(SafeIndex::open_file(format!("{dir}/control_sdxl.safetensors")).unwrap())).unwrap();
+        let ctl = UNet::load(&b, &w, Some(Heads::Width(64))).unwrap();
+        let w = Source::under(Arc::new(SafeIndex::open_file(format!("{dir}/unet_sdxl.safetensors")).unwrap()), "model.diffusion_model.").unwrap();
+        let net = UNet::load(&b, &w, Some(Heads::Width(64))).unwrap();
+        let guide = ctl.control_guide(&b, input.batch, input.height, input.width, &hint).unwrap();
+        let tensors = ctl.control_tensors(&b, &input, &guide).unwrap();
+        let host = ctl.control_residuals(&b, &input, &hint).unwrap();
+        assert_eq!(tensors.len(), host.len());
+        let n = host.len();
+        for (case, scale) in [("strength 1", 1.0f32), ("strength 0.6", 0.6)] {
+            // the output blocks take the input blocks' residuals from the last; the middle block's is the last of all
+            let scaled: Vec<Vec<f32>> = host.iter().map(|(v, _)| v.iter().map(|x| x * scale).collect()).collect();
+            let control = Control { input: vec![], middle: Some(&scaled[n - 1][..]), output: scaled[..n - 1].iter().rev().map(|v| Some(&v[..])).collect() };
+            let want = net.predict_with(&b, &input, Some(&control)).unwrap();
+            let made: Vec<_> = tensors.iter().map(|t| if scale == 1.0 { None } else { Some(b.scale(t, scale).unwrap()) }).collect();
+            let pick = |i: usize| made[i].as_ref().unwrap_or(&tensors[i]);
+            let device = DeviceControl { input: vec![], middle: Some(pick(n - 1)), output: (0..n - 1).rev().map(|i| Some(pick(i))).collect() };
+            let got = net.predict_device(&b, &input, &device).unwrap();
+            let e = rel_l2(&got, &want);
+            eprintln!("{case}: device against host round trip rel-L2 {e:.2e}, identical: {}", got == want);
+            assert!(e < 1e-6, "{case}: {e}");
+        }
+        // a sum of two terms is one rounding, the host's two roundings differ by the last bit of f16 at most
+        let both = b.sum_scaled(&[(&tensors[n - 1], 0.5), (&tensors[n - 1], 0.25)]).unwrap();
+        let back = b.download(&both).unwrap();
+        let once = b.download(&tensors[n - 1]).unwrap();
+        let e = rel_l2(&back, &once.iter().map(|v| 0.75 * v).collect::<Vec<_>>());
+        eprintln!("scale and add_scaled: rel-L2 {e:.2e}");
+        assert!(e < 1e-3);
+    }
+
     /// A LoRA put on, changed in strength and taken off a loaded network, against the host's.
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]

@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ojas_cuda::stable_diffusion::{check_lora, About, Kind, Latents, Part, StableDiffusion, Text};
+use ojas_cuda::stable_diffusion::{check_lora, About, Kind, Latents, Part, StableDiffusion, Term, Text};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::lora::LoraFile;
 use ojas_diffusion::unet::{Control, Input};
@@ -378,6 +378,128 @@ fn run_step(h: &OjasSd, s: &OjasSdStep, control: Option<(Vec<Vec<f32>>, usize)>)
     ensure!(noise.len() == want, "the step returned {} values", noise.len());
     unsafe { std::slice::from_raw_parts_mut(s.noise, want) }.copy_from_slice(&noise);
     Ok(0)
+}
+
+/// One residual a step adds on the device: entry `index` of set `set` (what `ojas_sd_control_run_device` gave), times
+/// `scale`, at place `place` (the input blocks' from 0, then the middle block's, then the output blocks').
+#[repr(C)]
+pub struct OjasSdTerm {
+    pub place: usize,
+    pub set: i64,
+    pub index: usize,
+    pub scale: f32,
+}
+
+/// [`ojas_sd_step`] with residuals that stay on the card: `places` places (`inputs` before the middle block's, as for
+/// `ojas_sd_step_control`), each the sum of its terms; a place without a term is left alone.
+///
+/// # Safety
+/// As [`ojas_sd_step`]; `terms` holds `count` entries.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_step_control_device(p: *const OjasSd, step: *const OjasSdStep, places: usize, inputs: usize, terms: *const OjasSdTerm, count: usize) -> c_int {
+    guard(-1, || {
+        ensure!(places > inputs && (count == 0 || !terms.is_null()), "control for {places} places with {inputs} before the middle one");
+        let terms = (0..count)
+            .map(|i| {
+                let t = &*terms.add(i);
+                Ok(Term { place: t.place, set: u64::try_from(t.set).context("no such set of residuals")?, index: t.index, scale: t.scale })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (h, s) = (handle(p)?, step.as_ref().ok_or_else(|| anyhow!("no step"))?);
+        let (batch, height, width) = (s.batch, s.height, s.width);
+        let want = product(&[batch, 4, height, width])?;
+        let given = product(&[batch, h.about.channels, height, width])?;
+        ensure!(want > 0 && s.latent_len == given && s.noise_len == want, "{batch} latents of {}x{height}x{width} are {given} values, not {}; the output holds {} of {want}", h.about.channels, s.latent_len, s.noise_len);
+        ensure!(!s.noise.is_null(), "a null output");
+        let row = product(&[batch, h.about.context])?;
+        ensure!(s.context_len > 0 && s.context_len % row == 0, "a text of {} values for {batch} latents, {} to a row", s.context_len, h.about.context);
+        let vector = product(&[batch, h.about.vector])?;
+        ensure!(s.vector_len == vector, "a vector of {} values, the model takes {vector}", s.vector_len);
+        let (latent, steps, context) = (copy(s.latent, given)?, copy(s.timesteps, batch)?, copy(s.context, s.context_len)?);
+        ensure!(steps.iter().all(|t| (0.0..=999.0).contains(t)), "timesteps of {steps:?}, not 0 to 999");
+        let vector = if vector > 0 { Some(copy(s.vector, vector)?) } else { None };
+        let noise = h.call(move |sd| {
+            let input = Input { latent: &latent, batch, height, width, steps: &steps, context: &context, vector: vector.as_deref() };
+            sd.predict_device(&input, places, inputs, &terms)
+        })?;
+        ensure!(noise.len() == want, "the step returned {} values", noise.len());
+        std::slice::from_raw_parts_mut(s.noise, want).copy_from_slice(&noise);
+        Ok(0)
+    })
+}
+
+/// As [`ojas_sd_control_run`], but the residuals stay on the card: returns the number of their set (or -1), which
+/// `ojas_sd_step_control_device` reads and `ojas_sd_control_release` lets go of; `shapes` receives each residual's
+/// channels, height and width (3 values each, `count` of them: what the ControlNet's open gave).
+/// The hint is kept as what the ControlNet makes of it under `hint_key`: a call with the same key and sides may give a
+/// null `hint` (and `hint_len` 0) to use it again.
+///
+/// # Safety
+/// As [`ojas_sd_control_run`]; `shapes` holds `3 count` values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_run_device(p: *const OjasSd, id: i64, step: *const OjasSdStep, hint: *const f32, hint_len: usize, hint_key: u64, shapes: *mut usize, count: usize) -> i64 {
+    guard(-1, || {
+        let (h, s) = (handle(p)?, step.as_ref().ok_or_else(|| anyhow!("no step"))?);
+        let id = usize::try_from(id).context("no such ControlNet")?;
+        ensure!(!shapes.is_null(), "a null output");
+        let (batch, height, width) = (s.batch, s.height, s.width);
+        let want = product(&[batch, 4, height, width])?;
+        ensure!(want > 0 && s.latent_len == want, "{batch} latents of 4x{height}x{width} are {want} values, not {}", s.latent_len);
+        let hint = if hint.is_null() || hint_len == 0 {
+            None
+        } else {
+            ensure!(hint_len == product(&[batch, 3, 8 * height, 8 * width])?, "a hint of {hint_len} values, not {batch} pictures of 3x{}x{}", 8 * height, 8 * width);
+            Some(copy(hint, hint_len)?)
+        };
+        let row = product(&[batch, h.about.context])?;
+        ensure!(s.context_len > 0 && s.context_len % row == 0, "a text of {} values for {batch} latents, {} to a row", s.context_len, h.about.context);
+        let vector = product(&[batch, h.about.vector])?;
+        ensure!(s.vector_len == vector, "a vector of {} values, the model takes {vector}", s.vector_len);
+        let (latent, steps, context) = (copy(s.latent, want)?, copy(s.timesteps, batch)?, copy(s.context, s.context_len)?);
+        ensure!(steps.iter().all(|t| (0.0..=999.0).contains(t)), "timesteps of {steps:?}, not 0 to 999");
+        let vector = if vector > 0 { Some(copy(s.vector, vector)?) } else { None };
+        let (set, found) = h.call(move |sd| {
+            let input = Input { latent: &latent, batch, height, width, steps: &steps, context: &context, vector: vector.as_deref() };
+            sd.control_run_device(id, &input, hint.as_deref(), hint_key)
+        })?;
+        ensure!(found.len() == count, "the ControlNet gives {} residuals, not {count}", found.len());
+        let shapes = std::slice::from_raw_parts_mut(shapes, 3 * count);
+        for (i, f) in found.iter().enumerate() {
+            shapes[3 * i..3 * i + 3].copy_from_slice(f);
+        }
+        Ok(set as i64)
+    })
+}
+
+/// Copies residual `index` of a set to the host, `[batch][channels][height][width]`; `shape` receives its channels, height
+/// and width. `len` is its number of values.
+///
+/// # Safety
+/// `p` is an open handle; `out` holds `len` values and `shape` 3.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_fetch(p: *const OjasSd, set: i64, index: usize, out: *mut f32, len: usize, shape: *mut usize) -> c_int {
+    guard(-1, || {
+        let set = u64::try_from(set).context("no such set of residuals")?;
+        ensure!(!out.is_null() && !shape.is_null(), "a null output");
+        let (values, s) = handle(p)?.call(move |sd| sd.fetch_residual(set, index))?;
+        ensure!(values.len() == len, "the residual is {} values, the output {len}", values.len());
+        std::slice::from_raw_parts_mut(out, len).copy_from_slice(&values);
+        std::slice::from_raw_parts_mut(shape, 3).copy_from_slice(&s);
+        Ok(0)
+    })
+}
+
+/// Lets go of a set of residuals `ojas_sd_control_run_device` made.
+///
+/// # Safety
+/// `p` is an open handle.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_release(p: *const OjasSd, set: i64) -> c_int {
+    guard(-1, || {
+        let set = u64::try_from(set).context("no such set of residuals")?;
+        handle(p)?.call(move |sd| sd.free_set(set))?;
+        Ok(0)
+    })
 }
 
 /// Puts the ControlNet of the file at `path` on the device. Returns its number (or -1) and, in `count`, how many
