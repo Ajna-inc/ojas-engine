@@ -20,15 +20,13 @@ fn matches_reference() {
     let qwen = QwenTokenizer::open(&tokenizer).unwrap();
     let only = std::env::var("OJAS_TE_ONLY").ok();
     let mut wrong = Vec::new();
-    // T5-XXL is checked twice: with E4M3 matrices (`flux1`) and in f16
-    let files = Target::ALL.map(|t| (t, t.name())).into_iter().chain([(Target::Flux1, "flux1-f16")]);
-    for (target, name) in files {
+    for target in Target::ALL {
+        let name = target.name();
         if only.as_deref().is_some_and(|o| o != name) {
             continue;
         }
         let weights = Weights::open(&format!("{dir}/{name}.safetensors")).unwrap();
-        // a T5-XXL file has no SentencePiece model: the script wrote one beside it
-        let spiece = weights.umt5.then(|| if weights.has_spiece() { weights.spiece().unwrap() } else { Weights::spiece_file(&format!("{dir}/t5.spiece.model")).unwrap() });
+        let spiece = weights.umt5.then(|| weights.spiece().unwrap());
         let tokenizer = spiece.as_ref().map_or(Tokenizer::Qwen(&qwen), Tokenizer::Umt5);
         let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap()).unwrap();
         let outputs = SafeTensors::open(&format!("{dir}/{name}.out.safetensors")).unwrap();

@@ -30,6 +30,14 @@ int ojas_ltx_info(OjasLtx *model, size_t *video_width, size_t *audio_width, uint
 int ojas_ltx_load(OjasLtx *model);
 int64_t ojas_ltx_unload(OjasLtx *model, uint64_t bytes);
 
+/* LoRA, LoKr, LoHa, diff and DoRA files (safetensors) beside the weights of the transformer: never
+ * merged into them, so int8 and GGUF weights stay as they are. check_lora gives the number of
+ * modules of a file that fit the model, or -1 with a message that names those that do not (a
+ * file that does not fit as a whole is refused). set_loras makes exactly these files, each with
+ * its strength, the adapters from the next step on; count may be 0. */
+int64_t ojas_ltx_check_lora(OjasLtx *model, const char *path);
+int ojas_ltx_set_loras(OjasLtx *model, const char *const *paths, const float *strengths, size_t count);
+
 /* features: [tokens][video_width + audio_width] from the text encoder. Returns the number of
  * values in the context, then ojas_ltx_take_context copies them out. */
 int64_t ojas_ltx_context(OjasLtx *model, const float *features, size_t len);
@@ -99,15 +107,13 @@ int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size
 typedef struct OjasDit OjasDit;
 
 typedef struct {
-    char architecture[32];         /* "zimage", "flux1", "flux2", "krea2", "qwen_image21" or "wan" */
+    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21" or "wan" */
     size_t channels, out_channels; /* of the latent and of the velocity */
     size_t patch;                  /* a latent's height and width are multiples of it */
     size_t context_width;          /* values in a row of conditioning */
     int video;                     /* takes several frames, and a noise level for each */
     int loaded;                    /* the weights are on the device */
     uint64_t weight_bytes;         /* the file's size, about what the weights take there */
-    size_t pooled_width;           /* values of ojas_dit_set_extra's pooled vector: 768 for "flux1", else 0 */
-    int guided;                    /* takes a guidance scale in ojas_dit_set_extra ("flux1" dev) */
 } OjasDitInfo;
 
 /* One denoising step. latent is [channels, frames, height, width] (frames is 1 for a picture)
@@ -145,13 +151,6 @@ int64_t ojas_dit_condition(const OjasDit *model, const float *context, size_t le
 
 /* 0, -1 on failure, or 1 if ojas_dit_cancel stopped it. */
 int ojas_dit_step(const OjasDit *model, const OjasDitStep *step);
-/* "flux1" (FLUX.1 dev and schnell; latent 16 channels, even sides, 2x2 patches) takes, beside the
- * caption of ojas_dit_condition (T5-XXL's states, 4096 wide), the caption's pooled CLIP vector
- * (OjasDitInfo.pooled_width: 768) and for dev a guidance scale, which every following
- * ojas_dit_step uses until it is set again. pooled_len must be what the model takes (0 for
- * the others); has_guidance is 1 for dev and 0 for schnell. A dev step without guidance, or a
- * schnell one with, is an error. */
-int ojas_dit_set_extra(const OjasDit *model, const float *pooled, size_t pooled_len, float guidance, int has_guidance);
 /* A picture the model sees beside the one it makes ("reference picture"): latent is
  * [channels, height, width] after the model's latent format, with no noise. FLUX.2 and Krea-2
  * place its tokens at (picture index, row, column) = at, counted in tokens, the picture being

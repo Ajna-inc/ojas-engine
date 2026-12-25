@@ -4,9 +4,11 @@
 //! those states are cut and laid out, as the reference implementation does each. [`reference`] is the forward
 //! pass on the CPU, which the device one is checked against.
 
+pub mod cache;
 pub mod clip;
 pub mod reference;
 pub mod tokens;
+pub mod vision;
 pub mod weights;
 
 use anyhow::{ensure, Result};
@@ -39,13 +41,10 @@ pub enum Target {
     Wan,
     /// Qwen3-VL 32B cut after 50 layers: the last one.
     MiniMaxH3,
-    /// T5-XXL (Flux.1): the last layer, at least 256 rows, padding included (every row is
-    /// read by attention, as the reference implementation runs it).
-    Flux1,
 }
 
 impl Target {
-    pub const ALL: [Target; 7] = [Target::ZImage, Target::Klein, Target::Krea2, Target::QwenImage21, Target::Wan, Target::MiniMaxH3, Target::Flux1];
+    pub const ALL: [Target; 6] = [Target::ZImage, Target::Klein, Target::Krea2, Target::QwenImage21, Target::Wan, Target::MiniMaxH3];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -55,7 +54,6 @@ impl Target {
             Target::QwenImage21 => "qwen-image-2.1",
             Target::Wan => "wan",
             Target::MiniMaxH3 => "minimax-h3",
-            Target::Flux1 => "flux1",
         }
     }
 
@@ -78,7 +76,7 @@ impl Target {
             Target::ZImage => vec![layers.saturating_sub(1)],
             Target::Klein => vec![9, 18, 27],
             Target::Krea2 => (0..12).map(|i| 2 + 3 * i).collect(),
-            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 => vec![layers],
+            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan => vec![layers],
         };
         ensure!(taps.iter().all(|&t| t <= layers), "{} reads layer states {taps:?}, the encoder has {layers} layers", self.name());
         Ok(taps)
@@ -111,8 +109,7 @@ pub enum Tokenizer<'a> {
 pub fn prompt(target: Target, tokenizer: &Tokenizer, text: &str) -> Result<Prompt> {
     let p = match (target, tokenizer) {
         (Target::Wan, Tokenizer::Umt5(t)) => tokens::umt5_prompt(t, text)?,
-        (Target::Flux1, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text)?,
-        (Target::Wan | Target::Flux1, _) | (_, Tokenizer::Umt5(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
+        (Target::Wan, _) | (_, Tokenizer::Umt5(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
         (_, Tokenizer::Qwen(t)) => qwen_prompt(target, t, text)?,
     };
     ensure!(p.real <= MAX_TOKENS && p.ids.len() <= MAX_TOKENS, "a prompt of {} tokens is longer than {MAX_TOKENS}", p.ids.len());
@@ -138,7 +135,7 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
         Target::Krea2 => format!("{DESCRIBE}{}", user_turn(&text)),
         Target::QwenImage21 => format!("{COMPREHEND}{}", user_turn(&text)),
         Target::MiniMaxH3 => text,
-        Target::Wan | Target::Flux1 => anyhow::bail!("{} has no chat template", target.name()),
+        Target::Wan => anyhow::bail!("Wan has no chat template"),
     })
 }
 
@@ -199,42 +196,6 @@ pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
     }
 }
 
-/// `weigh` for `target`: `empty` is what the encoder made of `empty_ids`, `[rows][d]`. T5-XXL
-/// (Flux.1) reads a whole empty prompt, so every row moves from its own row of it.
-pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32], d: usize) {
-    if target == Target::Flux1 {
-        for (row, (values, &w)) in out.chunks_exact_mut(d).zip(weights).enumerate() {
-            if w != 1.0 {
-                for (v, &e) in values.iter_mut().zip(&empty[row * d..]) {
-                    *v = (*v - e) * w + e;
-                }
-            }
-        }
-    } else {
-        weigh(out, weights, &empty[..d]);
-    }
-}
-
-impl Target {
-    /// Whether the encoder is T5-family (names `encoder.block.*`).
-    pub fn is_t5(self) -> bool {
-        matches!(self, Target::Wan | Target::Flux1)
-    }
-}
-
-/// The tokens the reference implementation weighs a prompt against: an empty prompt's, as long as `p`'s.
-/// UMT5 (Wan) is given one end token; T5-XXL (Flux.1) an end token and the padding,
-/// every row of it read.
-pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
-    if target == Target::Flux1 {
-        let mut ids = vec![0; p.ids.len()];
-        ids[0] = T5_EOS;
-        (ids, p.ids.len())
-    } else {
-        (vec![T5_EOS], 1)
-    }
-}
-
 /// Split-half rotary angles of `rows` positions, `(cos, sin)` as `[rows][hd / 2]`.
 pub fn rotary(rows: usize, hd: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
     // the frequencies are rounded to f32 before they meet the position, as the reference does
@@ -243,6 +204,96 @@ pub fn rotary(rows: usize, hd: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
         .flat_map(|p| freq.iter().map(move |f| (p as f32 * f).sin_cos()))
         .map(|(s, c)| (c, s))
         .unzip()
+}
+
+/// Rotary dimensions of the time, row and column axes of Qwen3-VL's three-axis positions.
+pub const MROPE_SECTIONS: [usize; 3] = [24, 20, 20];
+
+/// A picture or video block spliced into a prompt: the rows the tower made, where they go, and the
+/// DeepStack rows added after each of the first layers.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// the first token of its span (after the vision-start token)
+    pub index: usize,
+    /// `[size][d]`
+    pub rows: Vec<f32>,
+    /// the patch grid `[t, h, w]` before the 2x2 merge
+    pub grid: [usize; 3],
+    /// per layer, `[size][d]`
+    pub deepstack: Vec<Vec<f32>>,
+}
+
+impl Picture {
+    pub fn size(&self) -> usize {
+        self.grid[0] * self.grid[1] * self.grid[2] / 4
+    }
+}
+
+/// The three-axis position of every token (time, row, column), as the reference implementation's `qwen2vl_mrope_position_ids`
+/// makes them: text runs on, a picture's rows and columns count from where it starts, and the text
+/// after it resumes past the longest side of its grid.
+pub fn mrope_positions(pictures: &[Picture], seq: usize) -> [Vec<i64>; 3] {
+    let mut pos: [Vec<i64>; 3] = [vec![0; seq], vec![0; seq], vec![0; seq]];
+    let mut offset = 0i64;
+    for (k, p) in pictures.iter().enumerate() {
+        let (start, size) = (p.index, p.size());
+        if k == 0 {
+            for axis in pos.iter_mut() {
+                for (i, v) in axis.iter_mut().enumerate().take(start) {
+                    *v = i as i64;
+                }
+            }
+        }
+        let end = start + size;
+        let len_max = (*p.grid.iter().max().expect("a grid") / 2) as i64;
+        let start_next = len_max + start as i64;
+        for axis in pos.iter_mut() {
+            for (j, v) in axis[end..].iter_mut().enumerate() {
+                *v = start_next + offset + j as i64;
+            }
+        }
+        for v in &mut pos[0][start..end] {
+            *v = start as i64 + offset;
+        }
+        let rows = (p.grid[1] / 2).max(1);
+        let cols = (p.grid[2] / 2).max(1);
+        let row_rep = size.div_ceil(rows);
+        for j in 0..size {
+            pos[1][start + j] = start as i64 + offset + (j / row_rep) as i64;
+            pos[2][start + j] = start as i64 + offset + (j % cols) as i64;
+        }
+        offset += len_max - size as i64;
+    }
+    pos
+}
+
+/// Split-half rotary angles for three-axis positions with the interleaved sections of Qwen3-VL:
+/// the time axis everywhere but every third entry of the row and column sections.
+pub fn rotary_mrope(pos: &[Vec<i64>; 3], hd: usize, theta: f64, sections: [usize; 3]) -> (Vec<f32>, Vec<f32>) {
+    let freq: Vec<f32> = (0..hd / 2).map(|j| 1.0 / (theta as f32).powf((2 * j) as f32 / hd as f32)).collect();
+    let axis_of = |j: usize| -> usize {
+        if j % 3 == 1 && j < sections[1] * 3 {
+            1
+        } else if j % 3 == 2 && j < sections[2] * 3 {
+            2
+        } else {
+            0
+        }
+    };
+    (0..pos[0].len())
+        .flat_map(|r| freq.iter().enumerate().map(move |(j, f)| (pos[axis_of(j)][r] as f32 * f).sin_cos()))
+        .map(|(s, c)| (c, s))
+        .unzip()
+}
+
+/// The adaLN tags of MiniMax-H3's tokens: 0 over a vision block and the tokens flanking it, 1 elsewhere.
+pub fn token_tags(seq: usize, pictures: &[Picture]) -> Vec<u8> {
+    let mut tags = vec![1u8; seq];
+    for p in pictures {
+        let (from, to) = (p.index.saturating_sub(1), (p.index + p.size() + 1).min(seq));
+        tags[from..to].fill(0);
+    }
+    tags
 }
 
 /// T5's bucket of the offset `key - query`: 32 buckets, both directions, out to 128.

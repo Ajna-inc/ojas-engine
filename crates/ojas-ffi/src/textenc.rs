@@ -37,17 +37,8 @@ impl OjasText {
         let worker = std::thread::Builder::new().name("ojas-text".into()).spawn(move || {
             let loaded = || -> Result<Loaded> {
                 let encoder = TextEncoder::open(&path)?;
-                ensure!(encoder.is_umt5() == target.is_t5(), "{} does not run on this encoder", target.name());
-                // a T5-XXL file has no SentencePiece model of its own: the tokenizer argument is
-                // a `spiece.model` file then
-                let spiece = if !encoder.is_umt5() {
-                    None
-                } else if encoder.has_spiece() {
-                    Some(encoder.spiece()?)
-                } else {
-                    let path = tokenizer.as_deref().context("this T5 file has no SentencePiece model: pass spiece.model as the tokenizer")?;
-                    Some(ojas_diffusion::textenc::weights::Weights::spiece_file(path)?)
-                };
+                ensure!(encoder.is_umt5() == (target == Target::Wan), "{} does not run on this encoder", target.name());
+                let spiece = encoder.is_umt5().then(|| encoder.spiece()).transpose()?;
                 let qwen = match spiece {
                     Some(_) => None,
                     None => Some(QwenTokenizer::open(&tokenizer.context("a Qwen encoder needs a tokenizer directory")?)?),
@@ -58,7 +49,7 @@ impl OjasText {
                 Ok(g) => g,
                 Err(e) => return drop(ready.send(Err(e))),
             };
-            match LtxGpu::for_wan(&mut gpu).and_then(|ltx| Ok((ltx, loaded()?))) {
+            match LtxGpu::new(&mut gpu).and_then(|ltx| Ok((ltx, loaded()?))) {
                 Ok((ltx, mut loaded)) => {
                     let _ = ready.send(Ok(()));
                     for job in inbox {

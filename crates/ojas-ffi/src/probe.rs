@@ -21,7 +21,6 @@ use crate::guard;
 pub const IMPLEMENTED: &[&str] = &[
     "diffusion:ltx",
     "diffusion:zimage",
-    "diffusion:flux1",
     "diffusion:flux2",
     "diffusion:krea2",
     "diffusion:qwen_image21",
@@ -31,7 +30,6 @@ pub const IMPLEMENTED: &[&str] = &[
     "text_encoder:qwen",
     "text_encoder:gemma",
     "text_encoder:umt5",
-    "text_encoder:t5",
     "vae:image",
     "vae:wan",
     "vae:ltx",
@@ -67,7 +65,7 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "adapter:lora"
     } else if n.starts("double_blocks.") && n.starts("single_blocks.") {
         if n.starts("vector_in.") {
-            "diffusion:flux1"
+            "unsupported:flux1"
         } else if n.starts("double_stream_modulation_img.") {
             "diffusion:flux2"
         } else {
@@ -104,9 +102,8 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     } else if n.starts("decoder.middle.0.residual.") && n.starts("decoder.upsamples.") {
         "vae:wan"
     } else if n.has("encoder.block.") && n.has("SelfAttention") {
-        // the converted UMT5 files carry their tokenizer; T5-XXL files (Flux.1) do not, and
-        // take a spiece.model beside them
-        if n.starts("spiece_model") { "text_encoder:umt5" } else { "text_encoder:t5" }
+        // the converted UMT5 files carry their tokenizer; other T5 encoders do not
+        if n.starts("spiece_model") { "text_encoder:umt5" } else { "unsupported:t5" }
     } else if n.has("layers.") && n.has("pre_feedforward_layernorm") {
         "text_encoder:gemma"
     } else if n.has("layers.") && n.has("self_attn.q_proj") && n.has("embed_tokens") {
@@ -245,7 +242,7 @@ mod tests {
         );
         assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:zimage");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "double_stream_modulation_img.lin.weight"]), "diffusion:flux2");
-        assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "diffusion:flux1");
+        assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "unsupported:flux1");
         assert_eq!(of(&["txtfusion.layerwise_blocks.0.attn.wq.weight", "txtfusion.refiner_blocks.0.attn.wq.weight", "blocks.0.mod.lin"]), "diffusion:krea2");
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
@@ -276,7 +273,7 @@ mod tests {
             "text_encoder:gemma"
         );
         assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight", "spiece_model"]), "text_encoder:umt5");
-        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "text_encoder:t5");
+        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "unsupported:t5");
         assert_eq!(of(&["decoder.middle.0.residual.2.weight", "decoder.upsamples.0.upsamples.0.residual.2.weight", "conv2.weight"]), "vae:wan");
         assert_eq!(of(&["double_blocks.0.x.lora_down.weight", "double_blocks.0.x.lora_up.weight"]), "adapter:lora");
         assert_eq!(of(&["something.weight"]), "unknown");

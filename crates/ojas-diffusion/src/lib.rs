@@ -6,12 +6,15 @@
 
 pub mod avi;
 pub mod convrot;
-pub mod flux1;
 pub mod flux2;
 pub mod krea2;
 pub mod lora;
 pub mod ltx;
 pub mod minimax;
+pub mod minimax_audio;
+pub mod minimax_video;
+pub mod minimax_video_enc;
+pub mod minimax_video_sol;
 pub mod mmdit;
 pub mod placing;
 pub mod qwen_image;
