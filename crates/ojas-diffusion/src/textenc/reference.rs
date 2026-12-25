@@ -4,7 +4,7 @@
 use anyhow::{ensure, Result};
 
 use super::weights::Weights;
-use super::{arrange, relative_bias, rotary, rotary_mrope, weigh, Prompt, Target, EPS, T5_EOS};
+use super::{arrange, empty_ids, relative_bias, rotary, rotary_mrope, weigh_for, Prompt, Target, EPS};
 pub use super::{mrope_positions, token_tags, Picture, MROPE_SECTIONS};
 
 fn rms(x: &[f32], w: &[f32]) -> Vec<f32> {
@@ -152,8 +152,8 @@ pub fn encode(w: &Weights, target: Target, p: &Prompt) -> Result<Vec<f32>> {
     let states = if w.umt5 { vec![umt5(w, &p.ids)?] } else { qwen(w, target, p)? };
     let mut out = arrange(p, &states, d);
     if let Some(weights) = &p.weights {
-        let empty = umt5(w, &[T5_EOS])?;
-        weigh(&mut out, weights, &empty);
+        let empty = umt5(w, &empty_ids(target, p).0)?;
+        weigh_for(target, &mut out, weights, &empty, d);
     }
     Ok(out)
 }

@@ -1,4 +1,4 @@
-//! Low-rank adapters in GGUF, as a reference engine's `convert_lora_to_gguf.py` writes them.
+//! Low-rank adapters in GGUF, as `convert_lora_to_gguf.py` writes them.
 //!
 //! `general.type` is `adapter`, `adapter.type` is `lora`, `adapter.lora.alpha` the alpha, and
 //! every adapted weight `T` has two tensors, `T.lora_a` (GGUF dims `[k, r]`, that is `r` rows of
@@ -30,7 +30,7 @@ pub struct GgufAdapter {
     pub arch: String,
     pub alpha: f32,
     pub pairs: Vec<AdapterPair>,
-    /// Norm-weight tensors, which a reference engine skips too and which are not applied here.
+    /// Norm-weight tensors, which GGUF loaders commonly skip and which are not applied here.
     pub skipped: Vec<String>,
 }
 
@@ -193,7 +193,7 @@ mod tests {
         // an unknown tensor
         write(&p, &head, Some(1.0), &[("x.weight", vec![2], vec![0.0; 2])]);
         assert!(GgufAdapter::open(p.to_str().unwrap()).unwrap_err().to_string().contains("suffix"));
-        // the token embedding is flipped in a reference engine's layout and not handled
+        // the token embedding is flipped in the converter's layout and not handled
         write(&p, &head, Some(1.0), &[("token_embd.weight.lora_a", vec![2, 2], vec![0.0; 4]), ("token_embd.weight.lora_b", vec![2, 2], vec![0.0; 4])]);
         assert!(GgufAdapter::open(p.to_str().unwrap()).unwrap_err().to_string().contains("token embedding"));
     }

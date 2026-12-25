@@ -177,6 +177,19 @@ mod tests {
         assert_eq!(g.tensors.len(), 4349);
     }
 
+    /// The `config.transformer` string of the released `ltx-2.3-22b-dev.safetensors` (read from its header,
+    /// 25 December 2026): no `ff_bias` (the feed-forwards have biases), no keyframe position embedding, the
+    /// spelling `per_token_rms`.
+    #[test]
+    fn parses_the_released_ltx23_config() {
+        let c = LtxConfig::from_json(include_str!("../../tests/data/ltx23_transformer_config.json")).unwrap();
+        assert_eq!((c.layers, c.video_width(), c.audio.width(), c.caption_channels, c.audio_in_channels), (48, 4096, 2048, 3840, 128));
+        assert!(c.ff_bias && !c.keyframes_abs_pos, "2.3: feed-forward biases, no keyframe embedding");
+        assert!(c.rope_split && c.gated_attention && c.cross_attention_adaln && c.av_cross_ada_norm && c.causal_temporal_positioning && c.middle_indices_grid);
+        assert_eq!((c.connector_layers, c.connector_registers), (8, 128));
+        assert_eq!((c.timestep_scale, c.av_ca_timestep_scale), (1000.0, 1000.0));
+    }
+
     #[test]
     fn refuses_another_class() {
         assert!(LtxConfig::from_json(r#"{"_class_name":"Other"}"#).is_err());

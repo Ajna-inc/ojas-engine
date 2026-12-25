@@ -8,7 +8,6 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::{ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::ltx::block::BlockIn;
 use ojas_diffusion::ltx::model::{self, StepIn};
 use ojas_diffusion::ltx::rope::RopeTable;
@@ -119,7 +118,7 @@ struct Rotary {
 /// The CUDA side of the block: the device and the launch helpers.
 pub struct LtxGpu<'a> {
     pub(crate) gpu: &'a CudaGpu,
-    profile: crate::KernelProfile,
+    pub(crate) profile: crate::KernelProfile,
     pub(crate) watch: Option<Arc<crate::dit::Watch>>,
     pub(crate) pace: Cell<Option<crate::dit::Pace>>,
     /// `(used when measuring began, most used since)` bytes of the card, when a run is being measured
@@ -171,13 +170,11 @@ pub(crate) struct Dense {
 
 impl<'a> LtxGpu<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
-        for fam in Self::FAMILIES {
-            gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
-        }
+        gpu.ensure_families(&Self::FAMILIES)?;
         Ok(Self::shared(gpu))
     }
 
-    pub(crate) const FAMILIES: [&'static str; 11] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"];
+    pub const FAMILIES: [&'static str; 11] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "na", "textenc", "minimax"];
 
     /// Over a device others use too, whose [`Self::FAMILIES`] are compiled.
     pub(crate) fn shared(gpu: &'a CudaGpu) -> Self {
@@ -310,7 +307,7 @@ impl<'a> LtxGpu<'a> {
             Repr::Q5K(w) => self.k("gemm_mm_q5k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             Repr::Q6K(w) => self.k("gemm_mm_q6k_wide", &[(x, at), (w, 0), (y, 0)], &consts, grid, [256, 1, 1])?,
             // the shared dispatch launches over `x` from its start: move the first buffer along
-            _ => gemm_rows(&l.w, x, y, m, 0, "", &|name, bufs, consts, grid, block| {
+            _ => gemm_rows(&l.w, (x, 0), y, m, 0, "", &|name, bufs, consts, grid, block| {
                 let mut bufs = bufs.to_vec();
                 bufs[0].1 += at;
                 self.k(name, &bufs, consts, grid, block)

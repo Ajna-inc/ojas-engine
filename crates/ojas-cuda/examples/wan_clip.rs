@@ -281,7 +281,7 @@ fn main() -> Result<()> {
                 levels[0] = 0.0;
             }
             let mut step = |caption: &[f32], id: u64| {
-                model.step(&StepIn { latent: &x, frames: shape.t, height: shape.h, width: shape.w, sigmas: &levels, caption, id, references: &[], clean: false })
+                model.step(&StepIn { latent: &x, frames: shape.t, height: shape.h, width: shape.w, sigmas: &levels, caption, id, pooled: &[], guidance: None, references: &[], controls: &[], clean: false })
             };
             let mut v = step(&positive, 0)?;
             if e.guidance != 1.0 {

@@ -138,6 +138,58 @@ pub fn flux2_names(sites: &Sites) -> Vec<Alias> {
     to.out
 }
 
+/// FLUX.1: the names of the diffusers layout (the file's own names and the kohya spelling of them need no alias).
+pub fn flux1_names(sites: &Sites) -> Vec<Alias> {
+    let mut to = Names { sites, out: Vec::new() };
+    for i in between(sites, "double_blocks.", ".img_attn.qkv") {
+        let (from, block) = (format!("transformer_blocks.{i}"), format!("double_blocks.{i}"));
+        to.thirds(&from, ["attn.to_q", "attn.to_k", "attn.to_v"], &format!("{block}.img_attn.qkv"));
+        to.thirds(&from, ["attn.add_q_proj", "attn.add_k_proj", "attn.add_v_proj"], &format!("{block}.txt_attn.qkv"));
+        for (name, weight) in [("attn.to_out.0", "img_attn.proj"), ("attn.to_out", "img_attn.proj"), ("attn.to_add_out", "txt_attn.proj"), ("norm1.linear", "img_mod.lin"), ("norm1_context.linear", "txt_mod.lin")] {
+            to.whole(format!("{from}.{name}"), &format!("{block}.{weight}"));
+        }
+        for (ff, mlp) in [("ff", "img_mlp"), ("ff_context", "txt_mlp")] {
+            for (name, part) in [("net.0.proj", 0), ("net.2", 2)] {
+                to.whole(format!("{from}.{ff}.{name}"), &format!("{block}.{mlp}.{part}"));
+            }
+        }
+    }
+    for i in between(sites, "single_blocks.", ".linear1") {
+        let (from, block) = (format!("single_transformer_blocks.{i}"), format!("single_blocks.{i}"));
+        let (joined, out) = (format!("{block}.linear1"), format!("{block}.linear2"));
+        to.whole(format!("{from}.proj_out"), &out);
+        to.whole(format!("{from}.norm.linear"), &format!("{block}.modulation.lin"));
+        // linear1 holds q, k and v (each as wide as the model), then the feed-forward's first layer
+        if let Some(&(rows, width)) = sites.get(&joined) {
+            let mut some = |name: String, first: usize, rows: usize| to.out.push(Alias { name, weight: joined.clone(), first, rows, swap: false });
+            for (at, name) in ["to_q", "to_k", "to_v"].into_iter().enumerate() {
+                some(format!("{from}.attn.{name}"), at * width, width);
+            }
+            some(format!("{from}.proj_mlp"), 3 * width, rows - 3 * width);
+        }
+    }
+    let ends = [
+        ("x_embedder", "img_in"),
+        ("context_embedder", "txt_in"),
+        ("time_text_embed.timestep_embedder.linear_1", "time_in.in_layer"),
+        ("time_text_embed.timestep_embedder.linear_2", "time_in.out_layer"),
+        ("time_text_embed.guidance_embedder.linear_1", "guidance_in.in_layer"),
+        ("time_text_embed.guidance_embedder.linear_2", "guidance_in.out_layer"),
+        ("time_text_embed.text_embedder.linear_1", "vector_in.in_layer"),
+        ("time_text_embed.text_embedder.linear_2", "vector_in.out_layer"),
+        ("proj_out", "final_layer.linear"),
+        ("norm_out.linear", "final_layer.adaLN_modulation.1"),
+    ];
+    for (name, weight) in ends {
+        to.whole(name.to_string(), weight);
+        if name == "norm_out.linear" {
+            // that layout writes the scale before the shift
+            to.out.iter_mut().filter(|a| a.name == name).for_each(|a| a.swap = true);
+        }
+    }
+    to.out
+}
+
 /// Krea-2: the names of the diffusers layout.
 pub fn krea2_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
@@ -297,5 +349,38 @@ mod tests {
         let a = zimage_names(&sites(&[("x_embedder", 4, 4), ("final_layer.linear", 4, 4)]));
         has(&a, "all_x_embedder.2-1", "x_embedder", 0, 4);
         has(&a, "all_final_layer.2-1.linear", "final_layer.linear", 0, 4);
+    }
+
+    #[test]
+    fn flux1_diffusers_names_land_on_the_rows_of_the_joined_weights() {
+        // a model 4 wide: linear1 holds q, k, v and the feed-forward's 16
+        let s: Sites = [("single_blocks.0.linear1", (28, 4)), ("single_blocks.0.linear2", (4, 20)), ("double_blocks.1.img_attn.qkv", (12, 4)), ("double_blocks.1.txt_attn.qkv", (12, 4)), ("final_layer.linear", (8, 4))]
+            .into_iter()
+            .map(|(n, v)| (n.to_string(), v))
+            .collect();
+        let f = file(vec![
+            ("transformer.single_transformer_blocks.0.attn.to_v", lora(4, 4, 1)),
+            ("transformer.single_transformer_blocks.0.proj_mlp", lora(16, 4, 1)),
+            ("transformer.single_transformer_blocks.0.proj_out", lora(4, 20, 1)),
+            ("transformer.transformer_blocks.1.attn.to_k", lora(4, 4, 1)),
+            ("transformer.transformer_blocks.1.attn.add_q_proj", lora(4, 4, 1)),
+            ("lora_unet_double_blocks_1_img_attn_qkv", lora(12, 4, 1)),
+            ("transformer.proj_out", lora(8, 4, 1)),
+        ]);
+        let mut placed: Vec<_> = place(&f, &s, &flux1_names(&s)).unwrap().into_iter().map(|p| (p.weight, p.first, p.rows)).collect();
+        placed.sort();
+        let w = |n: &str| n.to_string();
+        assert_eq!(
+            placed,
+            [
+                (w("double_blocks.1.img_attn.qkv"), 0, 12),
+                (w("double_blocks.1.img_attn.qkv"), 4, 4),
+                (w("double_blocks.1.txt_attn.qkv"), 0, 4),
+                (w("final_layer.linear"), 0, 8),
+                (w("single_blocks.0.linear1"), 8, 4),
+                (w("single_blocks.0.linear1"), 12, 16),
+                (w("single_blocks.0.linear2"), 0, 4),
+            ]
+        );
     }
 }

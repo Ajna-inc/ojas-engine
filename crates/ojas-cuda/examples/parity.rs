@@ -65,7 +65,7 @@ fn group(name: &str) -> &'static str {
 /// Quantization types with a CUDA `mul_mat_vec_q` kernel in llama.cpp, transcribed from
 /// `ggml/src/ggml-cuda/mmvq.cu` at `66fba63` (23 Sep 2026). Paired with our own tag for the same
 /// format, or `""` for a format neither backend implements.
-const LLAMA_CUDA_MMVQ: &[(&str, &str)] = &[
+const REFERENCE_CUDA_MMVQ: &[(&str, &str)] = &[
     ("Q4_0", "q40"), ("Q4_1", "q41"), ("Q5_0", "q50"), ("Q5_1", "q51"), ("Q8_0", "q80"),
     ("Q2_K", "q2k"), ("Q3_K", "q3k"), ("Q4_K", "q4k"), ("Q5_K", "q5k"), ("Q6_K", "q6k"),
     ("IQ1_S", "iq1s"), ("IQ1_M", "iq1m"), ("IQ2_XXS", "iq2xxs"), ("IQ2_XS", "iq2xs"),
@@ -77,7 +77,7 @@ const LLAMA_CUDA_MMVQ: &[(&str, &str)] = &[
 
 /// llama.cpp's KV cache types (`common/arg.cpp::kv_cache_types`, same commit). This engine
 /// supports F16 only.
-const LLAMA_KV_TYPES: &[&str] =
+const REFERENCE_KV_TYPES: &[&str] =
     &["F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "IQ4_NL", "Q5_0", "Q5_1"];
 
 fn formats_report(metal: &BTreeSet<String>, cuda: &BTreeSet<String>) {
@@ -91,12 +91,12 @@ fn formats_report(metal: &BTreeSet<String>, cuda: &BTreeSet<String>) {
             let e = format!("gemv_nat_{tag}");
             (metal.contains(&e), cuda.contains(&e))
         };
-        println!("  {:<10} {:>8} {:>8} {:>8}", llama_name, "yes",
+        println!("  {:<10} {:>9} {:>8} {:>8}", ref_name, "yes",
                  if m { "yes" } else { "-" }, if c { "yes" } else { "-" });
         if !m && !c {
-            only_llama.push(*llama_name);
+            only_reference.push(*ref_name);
         } else if m && !c {
-            metal_only.push(*llama_name);
+            metal_only.push(*ref_name);
         }
     }
     println!("\n  in llama.cpp, in neither of ours: {}",

@@ -107,13 +107,15 @@ int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size
 typedef struct OjasDit OjasDit;
 
 typedef struct {
-    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21", "qwen_image" or "wan" */
+    char architecture[32];         /* "zimage", "flux1", "flux2", "krea2", "qwen_image21", "qwen_image" or "wan" */
     size_t channels, out_channels; /* of the latent and of the velocity */
     size_t patch;                  /* a latent's height and width are multiples of it */
     size_t context_width;          /* values in a row of conditioning */
     int video;                     /* takes several frames, and a noise level for each */
     int loaded;                    /* the weights are on the device */
     uint64_t weight_bytes;         /* the file's size, about what the weights take there */
+    size_t pooled_width;           /* values of ojas_dit_set_extra's pooled vector: 768 for "flux1", else 0 */
+    int guided;                    /* takes a guidance scale in ojas_dit_set_extra ("flux1" dev) */
 } OjasDitInfo;
 
 /* One denoising step. latent is [channels, frames, height, width] (frames is 1 for a picture)
@@ -151,6 +153,13 @@ int64_t ojas_dit_condition(const OjasDit *model, const float *context, size_t le
 
 /* 0, -1 on failure, or 1 if ojas_dit_cancel stopped it. */
 int ojas_dit_step(const OjasDit *model, const OjasDitStep *step);
+/* "flux1" (FLUX.1 dev and schnell; latent 16 channels, even sides, 2x2 patches) takes, beside the
+ * caption of ojas_dit_condition (T5-XXL's states, 4096 wide), the caption's pooled CLIP vector
+ * (OjasDitInfo.pooled_width: 768) and for dev a guidance scale, which every following
+ * ojas_dit_step uses until it is set again. pooled_len must be what the model takes (0 for
+ * the others); has_guidance is 1 for dev and 0 for schnell. A dev step without guidance, or a
+ * schnell one with, is an error. */
+int ojas_dit_set_extra(const OjasDit *model, const float *pooled, size_t pooled_len, float guidance, int has_guidance);
 /* A picture the model sees beside the one it makes ("reference picture"): latent is
  * [channels, height, width] after the model's latent format, with no noise. FLUX.2 and Krea-2
  * place its tokens at (picture index, row, column) = at, counted in tokens, the picture being
@@ -182,6 +191,48 @@ int ojas_dit_progress(const OjasDit *model, size_t *done, size_t *total);
  * and returns the number of weights the file changes, or -1. */
 int64_t ojas_dit_check_lora(const OjasDit *model, const char *path);
 int ojas_dit_set_loras(const OjasDit *model, const char *const *paths, const float *strengths, size_t count);
+
+/* Control files ("union" ControlNets) beside the weights of a "zimage" or "qwen_image21" model:
+ * a second, shorter stack of the model's own blocks, run on a stream that starts from the control
+ * picture's latent and adds, scaled by strength, to the main stream after one main block each
+ * (Z-Image: every 5th, 2nd or 10th of its 30 layers, by the file's 6, 15 or 3 blocks, and
+ * after both noise refiner blocks for the 2.1 files; Qwen-Image 2.1: every 2nd of 32).
+ * ojas_dit_control_open reads the file's header (and one block's projection to tell the 2.0
+ * release, which is refused) and checks it against the model: kind, width, block count. A file
+ * of another kind, an unknown tensor, FLUX.2 dev's file and the 2.0 release are errors that
+ * name the cause. Nothing goes to the device until a step uses the control.
+ * info: the architecture of the model it fits ("zimage", "qwen_image21"), the latent channels
+ * a control picture has (Z-Image 16 for the first union, 33 for 2.1: 16 picture, 1 mask,
+ * 16 masked picture; Qwen-Image 129: 64, 1, 64), its control blocks, and the bytes of the file,
+ * which is about what the device holds for it (f16, or int8 as in the file).
+ * set_controls makes the controls of the next steps exactly these count items; each has the
+ * control picture's latent [channels][height][width] with the height and width of the step's
+ * latent, as the autoencoder and the model's latent format make it, and a strength. A strength
+ * of zero is not run and does not load the file; a control missing from a call is given up
+ * (its weights leave the device at the next step). Z-Image and Qwen-Image 2.1 only; a step with
+ * controls on another model, or a latent of another size, is an error. Controls apply to the
+ * main model: LoRAs do not touch the control file's weights. The handle may be closed after
+ * set_controls. */
+typedef struct OjasControl OjasControl;
+typedef struct {
+    char architecture[32];
+    size_t channels, blocks, refiner_blocks;
+    int refiner_control;
+    uint64_t weight_bytes;
+} OjasControlInfo;
+typedef struct {
+    const OjasControl *control;
+    const float *latent;
+    size_t latent_len;
+    float strength;
+} OjasDitControl;
+/* What a file is a control for, from its header and with no model: writes "zimage" or "qwen_image21"
+ * into out (cap bytes) and returns its length, or -1 with the reason (the same refusals as open). */
+int ojas_control_probe(const char *path, char *out, size_t cap);
+OjasControl *ojas_dit_control_open(const OjasDit *model, const char *path); /* NULL on failure */
+void ojas_dit_control_close(OjasControl *control);
+int ojas_dit_control_info(const OjasControl *control, OjasControlInfo *out);
+int ojas_dit_set_controls(const OjasDit *model, const OjasDitControl *items, size_t count);
 
 /* An SD 1.5 or SDXL base checkpoint: UNet, text encoders and autoencoder of one safetensors
  * file. open reads the header only. A part goes to the device when it is first used, or with
@@ -290,6 +341,11 @@ int ojas_mm_stage_tags(OjasMmStage *stage, uint8_t *out, size_t len, int *cached
 
 /* The library version (static string). */
 const char *ojas_version(void);
+
+/* The interface number of this header: one integer, raised by one on any change to it (a call
+ * added or removed, arguments or structures changed). A caller compiled or bound against another
+ * number must refuse to use the library. */
+int ojas_abi_version(void);
 
 /* Number of CUDA devices (0 without a driver), or -1. Free and total memory of a device in
  * bytes: 0, or -1. mem_info opens the device for the call. */

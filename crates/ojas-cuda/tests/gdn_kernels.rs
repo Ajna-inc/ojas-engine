@@ -62,11 +62,14 @@ fn recurrence_matches_f64() {
           [u((long.div_ceil(16) * hv).div_ceil(4)), 1, u(runs.len())], 128);
         k("gdn", "gdn_run", &[(&s1, 0), (&dq, 0), (&coef, 0), (&o1, 0), (&dseg, 0)], &[u(S), u(hk), u(hv), u(ch), u(sf)],
           [u(S / 32), u(hv), u(runs.len())], 64);
-        let (s3, o3) = (g.upload(&st), g.upload(&vec![0f32; m * hv * S]));
-        k("gdn", "gdn_run_h", &[(&s3, 0), (&dq, 0), (&coef, 0), (&o3, 0), (&dseg, 0)], &[u(S), u(hk), u(hv), u(ch), u(sf)],
-          [u(S / 32), u(hv), u(runs.len())], 64);
         k("ssm", "deltanet_fused", &[(&s2, 0), (&dq, 0), (&da, 0), (&db, 0), (&o2, 0), (&dseg, 0)], &[u(S), u(hk), u(hv), u(ch), u(sf), eps.to_bits()],
           [u(S / 16), u(hv), u(runs.len())], 128);
+        let (s3, o3) = (g.upload(&st), g.upload(&vec![0f32; m * hv * S]));
+        // last: it leaves its own form of K and Q in the rows
+        k("gdn", "gdn_prep_h", &[(&dq, 0), (&da, 0), (&db, 0), (&coef, 0), (&dseg, 0)], &[u(S), u(hk), u(hv), u(ch), eps.to_bits()],
+          [u((long.div_ceil(16) * hk).div_ceil(4)), 1, u(runs.len())], 128);
+        k("gdn", "gdn_run_h", &[(&s3, 0), (&dq, 0), (&coef, 0), (&o3, 0), (&dseg, 0)], &[u(S), u(hk), u(hv), u(ch), u(sf)],
+          [u(S / 32), u(hv), u(runs.len())], 64);
 
         let (mut want, mut state) = (vec![0f64; m * hv * S], st.iter().map(|x| *x as f64).collect::<Vec<_>>());
         let mut r0 = 0;

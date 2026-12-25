@@ -145,6 +145,34 @@ fn weighted(text: &str, weight: f64, out: &mut Vec<(String, f64)>) {
 /// UMT5's prompt: each weighted run tokenized on its own, one end-of-sequence token, and
 /// padding to 512 rows.
 pub(super) fn umt5_prompt(tokenizer: &Unigram, text: &str) -> Result<Prompt> {
+    spm_prompt(tokenizer, text, false)
+}
+
+/// `<extra_id_N>` is a token of its own in T5-XXL, id 32099 - N; the text around it is
+/// tokenized without it, so a space before it leaves no piece behind.
+fn encode_t5(tokenizer: &Unigram, run: &str) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut rest = run;
+    while let Some(at) = rest.find("<extra_id_") {
+        let tail = &rest[at + 10..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        match tail[digits..].strip_prefix('>').zip(tail[..digits].parse::<u32>().ok().filter(|&n| n < 100)) {
+            Some((after, n)) => {
+                ids.extend(tokenizer.encode(&rest[..at]));
+                ids.push(32099 - n);
+                rest = after;
+            }
+            None => {
+                ids.extend(tokenizer.encode(&rest[..at + 10]));
+                rest = tail;
+            }
+        }
+    }
+    ids.extend(tokenizer.encode(rest));
+    ids
+}
+
+fn spm_prompt(tokenizer: &Unigram, text: &str, t5: bool) -> Result<Prompt> {
     let escaped = text.replace("\\)", "\0\x01").replace("\\(", "\0\x02");
     let mut runs = Vec::new();
     weighted(&escaped, 1.0, &mut runs);
@@ -158,7 +186,7 @@ pub(super) fn umt5_prompt(tokenizer: &Unigram, text: &str) -> Result<Prompt> {
         if run.is_empty() {
             continue;
         }
-        let run = tokenizer.encode(&run);
+        let run = if t5 { encode_t5(tokenizer, &run) } else { tokenizer.encode(&run) };
         weights.extend(std::iter::repeat_n(w as f32, run.len()));
         ids.extend(run);
     }
@@ -169,6 +197,20 @@ pub(super) fn umt5_prompt(tokenizer: &Unigram, text: &str) -> Result<Prompt> {
     let rows = real.max(512);
     weights.resize(rows, 1.0);
     Ok(Prompt { ids, real, from: 0, rows, weights: weighted.then_some(weights) })
+}
+
+/// T5-XXL's prompt as Flux.1 runs it: each weighted run tokenized on its own, one end token,
+/// then padding (id 0) to 256 tokens. Attention reads all of them.
+pub(super) fn t5_prompt(tokenizer: &Unigram, text: &str) -> Result<Prompt> {
+    let mut p = spm_prompt(tokenizer, text, true)?;
+    let rows = p.ids.len().max(256);
+    p.ids.resize(rows, 0);
+    p.real = rows;
+    p.rows = rows;
+    if let Some(w) = &mut p.weights {
+        w.resize(rows, 1.0);
+    }
+    Ok(p)
 }
 
 #[cfg(test)]

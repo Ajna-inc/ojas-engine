@@ -2,21 +2,47 @@
 //! to load reference checkpoints (Mimi codec) directly without a GGUF
 //! conversion pass: F32 and BF16 tensors → Vec<f32>.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Result};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub struct SafeTensors {
-    data: Vec<u8>,
+    data: Backing,
     /// name → (dtype, shape, byte range)
     index: HashMap<String, (String, Vec<usize>, usize, usize)>,
 }
 
+/// The file's bytes: mapped, so that a tensor is read from the page cache when it is asked
+/// for and nothing is copied up front (a file read whole is as much anonymous memory as the
+/// file is long, for as long as the reader lives). A file that cannot be mapped is read.
+enum Backing {
+    Map(memmap2::Mmap),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for Backing {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Backing::Map(m) => m,
+            Backing::Owned(v) => v,
+        }
+    }
+}
+
 impl SafeTensors {
     pub fn open(path: &str) -> Result<SafeTensors> {
-        let data = std::fs::read(path)?;
+        let file = std::fs::File::open(path)?;
+        // SAFETY: the file is only read; a file cut short by someone else while mapped is a
+        // fault the caller shares with every reader that maps a model.
+        let data = match unsafe { memmap2::Mmap::map(&file) } {
+            Ok(m) if m.len() >= 8 => Backing::Map(m),
+            _ => Backing::Owned(std::fs::read(path)?),
+        };
+        ensure!(data.len() >= 8, "{path}: not a safetensors file");
         let n = u64::from_le_bytes(data[..8].try_into()?) as usize;
+        ensure!(n <= data.len() - 8, "{path}: the header is longer than the file");
         let hdr: serde_json::Value = serde_json::from_slice(&data[8..8 + n])?;
         let base = 8 + n;
         let mut index = HashMap::new();
@@ -476,4 +502,41 @@ pub fn read_all_f32(path: &str) -> Result<Vec<(String, Vec<usize>, Vec<f32>)>> {
     let mut names: Vec<String> = st.names().cloned().collect();
     names.sort();
     names.into_iter().map(|n| Ok((n.clone(), st.shape(&n)?.to_vec(), st.f32(&n)?))).collect()
+}
+
+#[cfg(test)]
+mod mapped_tests {
+    use super::*;
+
+    fn temp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("ojas-st-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_mapped_file_gives_its_tensors_back() {
+        let path = temp("roundtrip.safetensors");
+        let a: Vec<f32> = (0..1000).map(|i| i as f32 * 0.5).collect();
+        let b = vec![-1.0f32, 2.5, 7.0];
+        write_f32(&path, &[("a".into(), vec![10, 100], a.clone()), ("b".into(), vec![3], b.clone())]).unwrap();
+        let st = SafeTensors::open(path.to_str().unwrap()).unwrap();
+        assert!(matches!(st.data, Backing::Map(_)), "a file is mapped, not read whole");
+        assert_eq!(st.shape("a").unwrap(), &[10, 100]);
+        assert_eq!(st.f32("a").unwrap(), a);
+        assert_eq!(st.f32("b").unwrap(), b);
+        assert!(st.f32("c").is_err());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn a_file_too_short_is_an_error_not_a_panic() {
+        let path = temp("short.safetensors");
+        std::fs::write(&path, [1u8, 2, 3]).unwrap();
+        assert!(SafeTensors::open(path.to_str().unwrap()).is_err());
+        // a header that claims more than the file holds
+        let mut v = (1u64 << 40).to_le_bytes().to_vec();
+        v.extend_from_slice(b"{}");
+        std::fs::write(&path, v).unwrap();
+        assert!(SafeTensors::open(path.to_str().unwrap()).is_err());
+        std::fs::remove_file(path).ok();
+    }
 }

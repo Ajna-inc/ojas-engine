@@ -155,6 +155,35 @@ pub fn e4m3(b: u8) -> f32 {
     }
 }
 
+/// The `F8_E4M3` byte nearest `x` (ties to even), as `torch.float8_e4m3fn` converts it:
+/// past 464 (the midpoint above 448) the result is NaN, there is no infinity.
+pub fn to_e4m3(x: f32) -> u8 {
+    let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
+    let a = x.abs();
+    if a.is_nan() || a > 464.0 {
+        return 0x7f | sign;
+    }
+    // Subnormals and normals alike are multiples of 2^(e-10) with e the larger of the
+    // exponent and 1; round the multiple to even.
+    let e = if a == 0.0 { 1 } else { (a.log2().floor() as i32).clamp(-6, 8) };
+    let unit = 2.0f32.powi(e - 3);
+    let q = a / unit; // exact: a power of two scales
+    let mut n = q.floor();
+    let r = q - n;
+    if r > 0.5 || (r == 0.5 && n % 2.0 == 1.0) {
+        n += 1.0;
+    }
+    let v = n * unit;
+    if v == 0.0 {
+        return sign;
+    }
+    // Re-split v, which may have carried into the next binade.
+    let e2 = (v.log2().floor() as i32).clamp(-6, 8);
+    let m = (v / 2.0f32.powi(e2 - 3)) as i32; // 8..=15 for a normal, 0..=7 for a subnormal
+    let byte = if v < 2.0f32.powi(-6) { m as u8 } else { (((e2 + 7) as u8) << 3) | (m as u8 - 8) };
+    byte | sign
+}
+
 /// The scale of an fp8 weight `<prefix>.weight`; 1 for a file that has none.
 pub fn weight_scale(ix: &SafeIndex, prefix: &str) -> Result<f32> {
     for name in [format!("{prefix}.scale_weight"), format!("{prefix}.weight_scale")] {
@@ -473,6 +502,30 @@ mod tests {
                 assert!(ix.get(&scale).is_some_and(|t| t.numel() == 1), "{scale}");
             });
             eprintln!("{path}: {} tensors, {} in fp8 with a scale each; {c:?}", ix.len(), scaled.count());
+        }
+    }
+
+    #[test]
+    fn fp8_matches_torch_bit_for_bit() {
+        let g = include_bytes!("../tests/data/fp8_e4m3.bin");
+        let word = |i: usize| u32::from_le_bytes(g[i * 4..i * 4 + 4].try_into().unwrap());
+        for b in 0..=255u8 {
+            let (got, want) = (e4m3(b).to_bits(), word(b as usize));
+            assert!(got == want || (e4m3(b).is_nan() && f32::from_bits(want).is_nan()), "byte {b:#04x}: {got:#x} vs {want:#x}");
+        }
+        let n = word(256) as usize;
+        let xs = |i: usize| f32::from_bits(word(257 + i));
+        let enc = &g[(257 + n) * 4..];
+        assert_eq!(enc.len(), n);
+        for i in 0..n {
+            assert_eq!(to_e4m3(xs(i)), enc[i], "{} encodes to {:#04x}, torch {:#04x}", xs(i), to_e4m3(xs(i)), enc[i]);
+        }
+        // Every byte survives decode then encode.
+        for b in 0..=255u8 {
+            if !e4m3(b).is_nan() {
+                let back = to_e4m3(e4m3(b));
+                assert!(back == b || (b & 0x7f == 0 && back & 0x7f == 0), "byte {b:#04x} came back {back:#04x}");
+            }
         }
     }
 

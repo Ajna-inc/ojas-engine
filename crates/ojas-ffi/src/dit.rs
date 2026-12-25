@@ -12,9 +12,10 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_cuda::dit::{Beside, Cancelled, Dit, Info, Kind, StepIn, Watch};
+use ojas_cuda::dit::{Beside, Cancelled, ControlIn, Dit, Info, Kind, StepIn, Watch};
 use ojas_cuda::read_ahead::{self, Started};
 use ojas_cuda::CudaGpu;
+use ojas_diffusion::control::{ControlInfo, Family};
 use ojas_diffusion::lora::LoraFile;
 use ojas_diffusion::mmdit::Reference;
 use ojas_diffusion::placing::{place, Placed};
@@ -165,6 +166,18 @@ struct Inputs {
     /// Latent, height and width, place, rows of the caption before it.
     pictures: Vec<(Vec<f32>, [usize; 2], [u32; 3], usize)>,
     clean: bool,
+    controls: Vec<Control>,
+    /// FLUX.1: the pooled caption vector and the guidance scale, from `ojas_dit_set_extra`.
+    pooled: Vec<f32>,
+    guidance: Option<f32>,
+}
+
+/// A control file and the latent it is given, as set for the steps that follow.
+#[derive(Clone)]
+struct Control {
+    info: Arc<ControlInfo>,
+    latent: Arc<Vec<f32>>,
+    strength: f32,
 }
 
 impl Inputs {
@@ -175,7 +188,8 @@ impl Inputs {
             .map(|(latent, [height, width], at, words_before)| Beside { picture: Reference { latent, height: *height, width: *width, at: *at }, words_before: *words_before })
             .collect();
         let [frames, height, width] = self.size;
-        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, references: &references, clean: self.clean })
+        let controls: Vec<ControlIn> = self.controls.iter().map(|c| ControlIn { info: &c.info, latent: &c.latent, strength: c.strength }).collect();
+        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, pooled: &self.pooled, guidance: self.guidance, references: &references, controls: &controls, clean: self.clean })
     }
 }
 
@@ -184,8 +198,12 @@ pub struct OjasDit {
     device: usize,
     watch: Arc<Watch>,
     captions: Mutex<Captions>,
+    /// The pooled vector and guidance scale of the next steps (FLUX.1).
+    extra: Mutex<(Vec<f32>, Option<f32>)>,
     /// What the next step runs with; those of a loaded model are the same.
     adapters: Mutex<Vec<Adapter>>,
+    /// What the next steps run with.
+    controls: Mutex<Vec<Control>>,
     worker: Mutex<Option<Worker>>,
     loaded: AtomicBool,
 }
@@ -212,7 +230,9 @@ impl OjasDit {
             device,
             watch: Arc::default(),
             captions: Mutex::default(),
+            extra: Mutex::default(),
             adapters: Mutex::default(),
+            controls: Mutex::default(),
             worker: Mutex::default(),
             loaded: AtomicBool::new(false),
         })
@@ -281,6 +301,8 @@ pub struct OjasDitInfo {
     pub video: c_int,
     pub loaded: c_int,
     pub weight_bytes: u64,
+    pub pooled_width: usize,
+    pub guided: c_int,
 }
 
 #[repr(C)]
@@ -365,6 +387,8 @@ pub unsafe extern "C" fn ojas_dit_info(p: *const OjasDit, out: *mut OjasDitInfo)
             video: c_int::from(i.video),
             loaded: c_int::from(h.loaded.load(Ordering::SeqCst)),
             weight_bytes: i.bytes,
+            pooled_width: i.pooled,
+            guided: c_int::from(i.guided),
         });
         Ok(0)
     })
@@ -410,6 +434,21 @@ pub unsafe extern "C" fn ojas_dit_condition(p: *const OjasDit, context: *const f
 }
 
 /// # Safety
+/// `p` is an open handle and `pooled` holds `len` values (or `len` is 0).
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_set_extra(p: *const OjasDit, pooled: *const f32, len: usize, guidance: f32, has_guidance: c_int) -> c_int {
+    guard(-1, || {
+        let h = handle(p)?;
+        ensure!(len == 0 || !pooled.is_null(), "a null array");
+        ensure!(len == h.info.pooled, "{}: a pooled vector of {len} values, {} wanted", h.info.kind.name(), h.info.pooled);
+        ensure!(has_guidance == 0 || h.info.guided, "{} has no guidance embedding: it takes no guidance scale", h.info.kind.name());
+        ensure!(has_guidance == 0 || guidance.is_finite(), "a guidance scale of {guidance}");
+        *lock(&h.extra) = (copy(pooled, len)?, (has_guidance != 0).then_some(guidance));
+        Ok(0)
+    })
+}
+
+/// # Safety
 /// `p` is an open handle and `step`'s arrays hold as much as it says.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_dit_step(p: *const OjasDit, step: *const OjasDitStep) -> c_int {
@@ -435,7 +474,9 @@ pub unsafe extern "C" fn ojas_dit_step_beside(p: *const OjasDit, step: *const Oj
             let r = &*references.add(i);
             pictures.push((copy(r.latent, r.latent_len)?, [r.height, r.width], r.at, r.words_before));
         }
-        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0 };
+        let (pooled, guidance) = lock(&h.extra).clone();
+        let controls = lock(&h.controls).clone();
+        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0, controls, pooled, guidance };
         inputs.with(|x| h.info.check(x))?;
         // `check` has multiplied these out against the latent's length
         let want = h.info.out_channels * frames * height * width;
@@ -498,6 +539,109 @@ pub unsafe extern "C" fn ojas_dit_set_loras(p: *const OjasDit, paths: *const *co
         ensure!(count == 0 || !paths.is_null() && !strengths.is_null(), "a null array");
         let adapters = (0..count).map(|i| Adapter::new(text(*paths.add(i))?, *strengths.add(i))).collect::<Result<_>>()?;
         h.set_adapters(adapters)?;
+        Ok(0)
+    })
+}
+
+/// A control file that was checked against a model; see `ojas.h`.
+pub struct OjasControl {
+    info: Arc<ControlInfo>,
+}
+
+/// What a control file is; see `ojas.h`.
+#[repr(C)]
+pub struct OjasControlInfo {
+    pub architecture: [c_char; 32],
+    pub channels: usize,
+    pub blocks: usize,
+    pub refiner_blocks: usize,
+    /// Whether the file's own 2.1 kind adds to the model's noise refiner too (Z-Image).
+    pub refiner_control: c_int,
+    pub weight_bytes: u64,
+}
+
+/// A control for the next steps; see `ojas.h`.
+#[repr(C)]
+pub struct OjasDitControl {
+    pub control: *const OjasControl,
+    pub latent: *const f32,
+    pub latent_len: usize,
+    pub strength: f32,
+}
+
+/// # Safety
+/// `p` is an open handle and `path` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_control_open(p: *const OjasDit, path: *const c_char) -> *mut OjasControl {
+    guard(std::ptr::null_mut(), || {
+        let h = handle(p)?;
+        let path = text(path)?;
+        let family = match h.info.kind {
+            Kind::ZImage => Family::ZImage,
+            Kind::QwenImage21 => Family::QwenImage21,
+            k => anyhow::bail!("{} models take no control files (Z-Image and Qwen-Image 2.1 do)", k.name()),
+        };
+        // not beside the reading of a model from the same disk
+        read_ahead::finish(h.info.path.as_ref())?;
+        let info = ControlInfo::read(&path)?;
+        info.check_for(family, h.info.dim, h.info.layers)?;
+        Ok(Box::into_raw(Box::new(OjasControl { info: Arc::new(info) })))
+    })
+}
+
+/// What a control file fits, from its header alone and with no model: "zimage" or "qwen_image21".
+///
+/// # Safety
+/// `path` is a NUL-terminated string and `out` holds `cap` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_control_probe(path: *const c_char, out: *mut c_char, cap: usize) -> c_int {
+    guard(-1, || crate::probe::give(ControlInfo::read(&text(path)?)?.family.name(), out, cap))
+}
+
+/// # Safety
+/// `c` is null or came from [`ojas_dit_control_open`] and was not closed.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_control_close(c: *mut OjasControl) {
+    if !c.is_null() {
+        guard((), || {
+            drop(Box::from_raw(c));
+            Ok(())
+        });
+    }
+}
+
+/// # Safety
+/// `c` is an open control and `out` is writable.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_control_info(c: *const OjasControl, out: *mut OjasControlInfo) -> c_int {
+    guard(-1, || {
+        let c = c.as_ref().ok_or_else(|| anyhow!("no control"))?;
+        ensure!(!out.is_null(), "a null output");
+        let mut architecture = [0 as c_char; 32];
+        for (to, from) in architecture[..31].iter_mut().zip(c.info.family.name().bytes()) {
+            *to = from as c_char;
+        }
+        out.write(OjasControlInfo { architecture, channels: c.info.channels, blocks: c.info.blocks, refiner_blocks: c.info.refiner, refiner_control: c_int::from(c.info.refiner_control), weight_bytes: c.info.bytes });
+        Ok(0)
+    })
+}
+
+/// # Safety
+/// `p` is an open handle; `items` holds `count` controls whose arrays are as long as they say,
+/// or `count` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_set_controls(p: *const OjasDit, items: *const OjasDitControl, count: usize) -> c_int {
+    guard(-1, || {
+        let h = handle(p)?;
+        ensure!(count == 0 || !items.is_null(), "a null array");
+        let mut wanted = Vec::with_capacity(count);
+        for i in 0..count {
+            let it = &*items.add(i);
+            let control = it.control.as_ref().ok_or_else(|| anyhow!("control {i}: no control"))?;
+            ensure!(it.strength.is_finite(), "control {i}: a strength of {}", it.strength);
+            wanted.push(Control { info: control.info.clone(), latent: Arc::new(copy(it.latent, it.latent_len)?), strength: it.strength });
+        }
+        *lock(&h.controls) = wanted;
         Ok(0)
     })
 }

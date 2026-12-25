@@ -3,8 +3,8 @@
 //! `cargo run --release -p ojas-cuda --example dense_gate -- model.gguf reference.txt [min_agree]`
 //!
 //! `reference.txt` holds token ids, not text (re-tokenising text can differ from what the other
-//! engine generated). Two lines: `prompt: <ids>` and `reference: <ids>`. Produce it from a reference engine
-//! on the SAME gguf with `scripts/dense_reference.py` (see the header there: a `llama-server`
+//! engine generated). Two lines: `prompt: <ids>` and `reference: <ids>`. Produce it with a reference engine
+//! on the SAME gguf with `scripts/dense_reference.py` (see the header there: a server
 //! run greedy, `temperature 0`, `top_k 1`, `return_tokens`).
 //!
 //! Two measurements:

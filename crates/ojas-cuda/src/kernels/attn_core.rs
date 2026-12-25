@@ -15,7 +15,7 @@ extern "C" __global__ void store_kv_g(__half* dst, const float* src, const int* 
     if (g < n) dst[(long long)ctl[1] * kvdim + g] = __float2half(src[g]);
 }
 
-// ---- KV context-reuse (llama's n_cache_reuse): shift a cached KV chunk to a new
+// ---- KV context-reuse (`--cache-reuse`): shift a cached KV chunk to a new
 // position so it can back a different absolute position in the next prompt. ----
 //
 // Copy a contiguous KV chunk of `n` positions (all kvdim elems each): the dst

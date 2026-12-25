@@ -31,7 +31,11 @@ pub struct Shape {
 
 pub struct Weights {
     pub st: SafeIndex,
+    /// A T5-family encoder (UMT5 for Wan, T5-XXL for Flux.1): `encoder.block.*` names.
     pub umt5: bool,
+    /// T5-XXL keeps one relative position table, in block 0, for every layer; UMT5 has one
+    /// a layer.
+    pub shared_bias: bool,
     /// What the language model's tensor names start with (Qwen).
     pub prefix: &'static str,
     pub shape: Shape,
@@ -42,6 +46,7 @@ fn widen(dtype: &str, b: &[u8]) -> Result<Vec<f32>> {
         "BF16" => b.as_chunks::<2>().0.iter().map(|&c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16)).collect(),
         "F16" => b.as_chunks::<2>().0.iter().map(|&c| half(u16::from_le_bytes(c))).collect(),
         "F32" => b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect(),
+        "F8_E4M3" => b.iter().map(|&c| crate::wan::e4m3(c)).collect(),
         t => anyhow::bail!("a float tensor of dtype {t}"),
     })
 }
@@ -83,7 +88,8 @@ impl Weights {
         } else {
             "model."
         };
-        let mut w = Weights { st, umt5, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0 } };
+        let shared_bias = umt5 && !st.contains("encoder.block.1.layer.0.SelfAttention.relative_attention_bias.weight");
+        let mut w = Weights { st, umt5, shared_bias, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0 } };
         let mut layers = 0;
         while w.st.contains(&format!("{}.weight", w.linear(layers, "q"))) {
             layers += 1;
@@ -136,10 +142,15 @@ impl Weights {
     }
 
     pub fn relative_bias(&self, i: usize) -> String {
+        let i = if self.shared_bias { 0 } else { i };
         format!("encoder.block.{i}.layer.0.SelfAttention.relative_attention_bias.weight")
     }
 
     pub fn floats(&self, name: &str) -> Result<Vec<f32>> {
+        if self.st.dtype(name)? == "F8_E4M3" {
+            // a weight times its scale, when the file has one
+            return crate::wan::read(&self.st, name);
+        }
         widen(self.st.dtype(name)?, &self.st.read_raw(name)?)
     }
 
@@ -176,6 +187,16 @@ impl Weights {
         }
     }
 
+    /// Whether the file carries its SentencePiece model (UMT5's do, T5-XXL's do not).
+    pub fn has_spiece(&self) -> bool {
+        self.st.contains("spiece_model")
+    }
+
+    /// A SentencePiece model file (`spiece.model`).
+    pub fn spiece_file(path: &str) -> Result<Unigram> {
+        Unigram::from_spm(&std::fs::read(path).with_context(|| format!("reading {path}"))?).with_context(|| format!("{path} is not a SentencePiece model"))
+    }
+
     /// UMT5's tokenizer: the SentencePiece model the file carries.
     pub fn spiece(&self) -> Result<Unigram> {
         Unigram::from_spm(&self.st.read_raw("spiece_model")?).context("spiece_model is not a SentencePiece model")
@@ -193,7 +214,7 @@ impl Weights {
             Kind::Float => None,
         };
         let size = match dtype {
-            "I8" => 1,
+            "I8" | "F8_E4M3" => 1,
             "F32" => 4,
             _ => 2,
         };
@@ -210,6 +231,10 @@ impl Weights {
                         ensure!(d % 256 == 0, "{name}: a width of {d} is not made of runs of 256");
                         hadamard256(&mut out[at..]);
                     }
+                }
+                None if dtype == "F8_E4M3" => {
+                    let scale = crate::wan::weight_scale(&self.st, &name)?;
+                    out.extend(widen(dtype, &row)?.into_iter().map(|v| v * scale));
                 }
                 None => out.extend(widen(dtype, &row)?),
             }

@@ -21,6 +21,7 @@ use crate::guard;
 pub const IMPLEMENTED: &[&str] = &[
     "diffusion:ltx",
     "diffusion:zimage",
+    "diffusion:flux1",
     "diffusion:flux2",
     "diffusion:krea2",
     "diffusion:qwen_image21",
@@ -31,6 +32,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "text_encoder:qwen",
     "text_encoder:gemma",
     "text_encoder:umt5",
+    "text_encoder:t5",
     "vae:image",
     "vae:wan",
     "vae:ltx",
@@ -66,7 +68,7 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "adapter:lora"
     } else if n.starts("double_blocks.") && n.starts("single_blocks.") {
         if n.starts("vector_in.") {
-            "unsupported:flux1"
+            "diffusion:flux1"
         } else if n.starts("double_stream_modulation_img.") {
             "diffusion:flux2"
         } else {
@@ -103,8 +105,9 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     } else if n.starts("decoder.middle.0.residual.") && n.starts("decoder.upsamples.") {
         "vae:wan"
     } else if n.has("encoder.block.") && n.has("SelfAttention") {
-        // the converted UMT5 files carry their tokenizer; other T5 encoders do not
-        if n.starts("spiece_model") { "text_encoder:umt5" } else { "unsupported:t5" }
+        // the converted UMT5 files carry their tokenizer; T5-XXL files (Flux.1) do not, and
+        // take a spiece.model beside them
+        if n.starts("spiece_model") { "text_encoder:umt5" } else { "text_encoder:t5" }
     } else if n.has("layers.") && n.has("pre_feedforward_layernorm") {
         "text_encoder:gemma"
     } else if n.has("layers.") && n.has("self_attn.q_proj") && n.has("embed_tokens") {
@@ -161,7 +164,7 @@ pub fn probe_file(path: &str) -> Result<String> {
 ///
 /// # Safety
 /// `out` points to `cap` writable bytes.
-unsafe fn give(text: &str, out: *mut c_char, cap: usize) -> Result<c_int> {
+pub(crate) unsafe fn give(text: &str, out: *mut c_char, cap: usize) -> Result<c_int> {
     ensure!(!out.is_null(), "a null buffer");
     if text.len() + 1 > cap {
         bail!("the buffer holds {cap} bytes, the answer needs {}", text.len() + 1);
@@ -196,6 +199,17 @@ pub unsafe extern "C" fn ojas_architectures(out: *mut c_char, cap: usize) -> c_i
 #[no_mangle]
 pub extern "C" fn ojas_version() -> *const c_char {
     concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr() as *const c_char
+}
+
+/// The interface number: one integer, raised by one on any change of `ojas.h` (a call added,
+/// removed or its arguments or structures changed). A caller built against another number must
+/// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of them (ControlNet's control calls,
+/// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`, and what the other lanes add).
+pub const ABI_VERSION: c_int = 3;
+
+#[no_mangle]
+pub extern "C" fn ojas_abi_version() -> c_int {
+    ABI_VERSION
 }
 
 /// The number of CUDA devices, 0 when there is no driver; -1 with the reason otherwise.
@@ -243,7 +257,7 @@ mod tests {
         );
         assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:zimage");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "double_stream_modulation_img.lin.weight"]), "diffusion:flux2");
-        assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "unsupported:flux1");
+        assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "diffusion:flux1");
         assert_eq!(of(&["txtfusion.layerwise_blocks.0.attn.wq.weight", "txtfusion.refiner_blocks.0.attn.wq.weight", "blocks.0.mod.lin"]), "diffusion:krea2");
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
@@ -274,7 +288,7 @@ mod tests {
             "text_encoder:gemma"
         );
         assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight", "spiece_model"]), "text_encoder:umt5");
-        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "unsupported:t5");
+        assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "text_encoder:t5");
         assert_eq!(of(&["decoder.middle.0.residual.2.weight", "decoder.upsamples.0.upsamples.0.residual.2.weight", "conv2.weight"]), "vae:wan");
         assert_eq!(of(&["double_blocks.0.x.lora_down.weight", "double_blocks.0.x.lora_up.weight"]), "adapter:lora");
         assert_eq!(of(&["something.weight"]), "unknown");
@@ -359,6 +373,7 @@ mod tests {
         let mut big = [0 as c_char; 512];
         assert!(unsafe { ojas_architectures(big.as_mut_ptr(), big.len()) } > 0);
         assert_eq!(unsafe { CStr::from_ptr(ojas_version()) }.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
+        assert_eq!(ojas_abi_version(), ABI_VERSION);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

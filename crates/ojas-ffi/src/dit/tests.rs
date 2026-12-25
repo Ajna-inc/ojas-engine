@@ -65,6 +65,9 @@ impl Open {
         let mut out = vec![0.0; x.latent.len()];
         let id = self.condition(&x.caption);
         assert!(id > 0, "{}", last_error());
+        if let Some((pooled, guidance)) = &x.extra {
+            assert_eq!(unsafe { ojas_dit_set_extra(self.0, pooled.as_ptr(), pooled.len(), guidance.unwrap_or(0.0), c_int::from(guidance.is_some())) }, 0, "{}", last_error());
+        }
         assert_eq!(self.raw_step(&x.latent, x.shape, &x.sigmas, id, &mut out), 0, "{}", last_error());
         out
     }
@@ -261,6 +264,8 @@ struct Inputs {
     sigmas: Vec<f32>,
     caption: Vec<f32>,
     out: Vec<f32>,
+    /// FLUX.1: the pooled caption vector and, for dev, the guidance scale.
+    extra: Option<(Vec<f32>, Option<f32>)>,
 }
 
 /// The first case the reference implementation's outputs were written for.
@@ -269,13 +274,15 @@ fn golden(file: &str) -> Inputs {
     let f = |n: &str| r.f32(n).unwrap();
     if file.contains("/wan/") {
         let s = r.shape("latent").unwrap();
-        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out") }
+        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra: None }
     } else if file.contains("/qwen/") {
         let s = r.shape("t2i.x").unwrap();
-        Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out") }
+        Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out"), extra: None }
     } else {
         let s = f("0.size");
-        Inputs { latent: f("0.latent"), shape: [1, s[0] as usize, s[1] as usize], sigmas: f("0.sigma")[..1].to_vec(), caption: f("0.context"), out: f("0.out") }
+        // the FLUX.1 reference has a pooled vector, and a guidance scale where the model is guided
+        let extra = r.shape("0.pooled").is_ok().then(|| (f("0.pooled"), (!file.contains("schnell")).then(|| f("0.guidance")[0])));
+        Inputs { latent: f("0.latent"), shape: [1, s[0] as usize, s[1] as usize], sigmas: f("0.sigma")[..1].to_vec(), caption: f("0.context"), out: f("0.out"), extra }
     }
 }
 
@@ -285,7 +292,9 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 8] = [
+const TINY: [(&str, &str, f32); 10] = [
+    ("flux1/flux1_dev_fp8_model", "flux1/flux1_dev_fp8_golden", 0.02),
+    ("flux1/flux1_schnell_model", "flux1/flux1_schnell_golden", 0.02),
     ("mmdit/flux2_model", "mmdit/flux2_golden", 0.02),
     ("mmdit/krea2_model", "mmdit/krea2_golden", 0.02),
     ("mmdit/krea2_int8_model", "mmdit/krea2_int8_golden", 0.05),
@@ -373,15 +382,27 @@ fn dit_loras_do_what_merged_weights_do() {
         eprintln!("{model}: the adapter changes the output by {size:.2}; error of the change {e:.3}");
         assert!(size > 0.05 && e < 0.05, "{model}: {e}");
 
+        // the names of the diffusers layout (FLUX.1), which split the joined weights, give the same
+        let diffusers = format!("{at}.lora_diffusers.safetensors");
+        if std::path::Path::new(&diffusers).exists() {
+            assert_eq!(m.loras(&[(&diffusers, 1.0)]), 0, "{}", last_error());
+            let split = rel_l2(&m.step(&x), &with);
+            eprintln!("{model}: diffusers names against the file's own: {split:.2e}");
+            assert!(split < 1e-3, "{model}: {split}");
+            assert_eq!(m.loras(&[(&lora, 1.0)]), 0);
+        }
+
         // two halves are the whole; strengths change without the files; none is the base again
         assert_eq!(m.loras(&[(&lora, 0.5), (&lora, 0.5)]), 0);
         let halves = m.step(&x);
         // int8 rounds the activations, so how close "the same" is depends on the model: no further
         // apart than a few times what a millionth more of the latent does
-        let nudged = Inputs { latent: x.latent.iter().map(|v| v * (1.0 + 1e-6)).collect(), shape: x.shape, sigmas: x.sigmas.clone(), caption: x.caption.clone(), out: vec![] };
+        let nudged = Inputs { latent: x.latent.iter().map(|v| v * (1.0 + 1e-6)).collect(), shape: x.shape, sigmas: x.sigmas.clone(), caption: x.caption.clone(), out: vec![], extra: x.extra.clone() };
         assert_eq!(m.loras(&[(&lora, 1.0)]), 0);
         let (apart, floor) = (rel_l2(&halves, &with), rel_l2(&m.step(&nudged), &with));
-        assert!(apart < 3.0 * floor, "{model}: halves {apart}, rounding {floor}");
+        // FLUX.1 rounds its activations to f16 before every product, so that a millionth more of the latent changes nothing
+        // and the floor is zero: two adapters of half the strength still differ by the rounding of what each adds
+        assert!(apart < 3.0 * floor.max(2e-3), "{model}: halves {apart}, rounding {floor}");
         assert_eq!(m.loras(&[(&lora, 0.0), (&lora, 0.0)]), 0);
         assert_eq!(m.step(&x), base, "{model}: strength 0");
         assert_eq!(m.loras(&[(&lora, 1.0), (&lora, 0.0)]), 0);
@@ -418,7 +439,7 @@ fn dit_two_experts_match_reference() {
             assert_eq!(m.loras(&[(lora.as_str(), 1.0)][..usize::from(adapted)]), 0, "{}", last_error());
             assert_eq!(experts[1 - e].info().1.loaded, 0, "one expert at a time");
             for i in steps {
-                let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![] });
+                let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![], extra: None });
                 let (yes, no) = (run("positive"), run("negative"));
                 let by = sigmas[i + 1] - sigmas[i];
                 x.iter_mut().zip(yes.iter().zip(&no)).for_each(|(x, (y, n))| *x += (n + guidance * (y - n)) * by);
@@ -462,4 +483,145 @@ fn dit_steps_can_be_cancelled() {
     assert_eq!(code, 1, "{}", last_error());
     assert!(last_error().contains("cancelled"));
     assert_eq!(m.step(&x), whole);
+}
+
+// ---- control files
+
+/// A Z-Image header whose width is 256 and that has 30 layers; the blocks' shapes are not read.
+fn z_image_header(dir: &std::path::Path) -> String {
+    let mut t: Vec<(String, Vec<usize>)> = vec![
+        ("cap_embedder.0.weight".into(), vec![128]),
+        ("cap_embedder.1.weight".into(), vec![256, 128]),
+        ("x_embedder.weight".into(), vec![256, 64]),
+        ("noise_refiner.0.attention.qkv.weight".into(), vec![2, 2]),
+        ("context_refiner.0.attention.qkv.weight".into(), vec![2, 2]),
+    ];
+    t.extend((0..30).map(|i| (format!("layers.{i}.attention.qkv.weight"), vec![2, 2])));
+    let t: Vec<(&str, Vec<usize>)> = t.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+    write(dir, "zimage.safetensors", &t.iter().map(|(n, s)| (*n, s.as_slice())).collect::<Vec<_>>())
+}
+
+/// A Qwen-Image 2.1 control file of two blocks, split feed-forward, 256 wide; all zeros.
+fn qwen_control(dir: &std::path::Path, dim: usize) -> String {
+    let mut t: Vec<(String, Vec<usize>)> = vec![("control_img_in.weight".into(), vec![dim, 129]), ("control_img_in.bias".into(), vec![dim])];
+    for i in 0..2 {
+        let p = format!("control_blocks.{i}");
+        for n in ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "after_proj"] {
+            t.push((format!("{p}.{n}.weight"), vec![dim, dim]));
+        }
+        t.extend([(format!("{p}.attn.norm_q.weight"), vec![128]), (format!("{p}.attn.norm_k.weight"), vec![128]), (format!("{p}.img_mlp.out.weight"), vec![dim, 3 * dim])]);
+        t.extend(["gate_layer", "proj"].map(|n| (format!("{p}.img_mlp.{n}.weight"), vec![3 * dim, dim])));
+        if i == 0 {
+            t.push((format!("{p}.before_proj.weight"), vec![dim, dim]));
+        }
+    }
+    write(dir, &format!("qwen_control_{dim}.safetensors"), &t.iter().map(|(n, s)| (n.as_str(), s.as_slice())).collect::<Vec<_>>())
+}
+
+#[test]
+fn a_control_file_is_checked_against_the_model_before_any_device() {
+    let dir = scratch("control");
+    let open = |m: &Open, path: &str| unsafe { ojas_dit_control_open(m.0, c(path).as_ptr()) };
+    let file = qwen_control(&dir, 256);
+    // what a file fits is told with no model
+    let mut name = [0 as c_char; 32];
+    assert_eq!(unsafe { ojas_control_probe(c(&file).as_ptr(), name.as_mut_ptr(), name.len()) }, 12);
+    assert_eq!(unsafe { CStr::from_ptr(name.as_ptr()) }.to_str().unwrap(), "qwen_image21");
+    assert_eq!(unsafe { ojas_control_probe(c(&wan_header(&dir)).as_ptr(), name.as_mut_ptr(), name.len()) }, -1);
+    assert!(last_error().contains("not a control file"), "{}", last_error());
+    assert_eq!(unsafe { ojas_control_probe(c(&file).as_ptr(), name.as_mut_ptr(), 4) }, -1);
+    // a model that takes none
+    let wan = Open::new(&wan_header(&dir));
+    assert!(open(&wan, &file).is_null());
+    assert!(last_error().contains("wan models take no control files"), "{}", last_error());
+    // a control file of the other family
+    let z = Open::new(&z_image_header(&dir));
+    assert!(open(&z, &file).is_null());
+    assert!(last_error().contains("qwen_image21 control file cannot be used with a zimage model"), "{}", last_error());
+    // what is no control file
+    assert!(open(&z, &wan_header(&dir)).is_null());
+    assert!(last_error().contains("not a control file"), "{}", last_error());
+    assert!(open(&z, dir.join("absent.safetensors").to_str().unwrap()).is_null());
+    assert!(unsafe { ojas_dit_control_open(std::ptr::null(), c(&file).as_ptr()) }.is_null());
+    // the controls of a step: a null item, and a null array
+    assert_eq!(unsafe { ojas_dit_set_controls(z.0, std::ptr::null(), 1) }, -1);
+    let item = OjasDitControl { control: std::ptr::null(), latent: std::ptr::null(), latent_len: 0, strength: 1.0 };
+    assert_eq!(unsafe { ojas_dit_set_controls(z.0, &item, 1) }, -1);
+    assert!(last_error().contains("no control"), "{}", last_error());
+    assert_eq!(unsafe { ojas_dit_set_controls(z.0, std::ptr::null(), 0) }, 0, "none is allowed");
+    assert_eq!(unsafe { ojas_dit_control_info(std::ptr::null(), std::ptr::null_mut()) }, -1);
+    unsafe { ojas_dit_control_close(std::ptr::null_mut()) };
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+struct OpenControl(*mut OjasControl);
+
+impl Drop for OpenControl {
+    fn drop(&mut self) {
+        unsafe { ojas_dit_control_close(self.0) };
+    }
+}
+
+/// The step through the C functions with a control file against the reference implementation's: a tiny Z-Image of
+/// 30 layers with the three kinds of file, a tiny Qwen-Image 2.1 with both feed-forwards; the
+/// control given and taken away, a strength of zero, a wrong size.
+/// `python scripts/control_reference.py <the reference implementation> <dir>`, then
+/// `OJAS_CONTROL_REF=<dir> cargo test -p ojas-ffi --lib -- --ignored dit_controls --test-threads=1 --nocapture`
+#[test]
+#[ignore = "needs a CUDA device and OJAS_CONTROL_REF"]
+fn dit_controls_match_reference() {
+    let Ok(dir) = std::env::var("OJAS_CONTROL_REF") else { return };
+    for (family, kinds, case, x) in [("zimage", &["first", "big", "lite"][..], "1", "latent"), ("qwen", &["split", "fused"][..], "t2i", "x")] {
+        let model = Open::new(&format!("{dir}/{family}/model.safetensors"));
+        let r = SafeTensors::open(&format!("{dir}/{family}/io.safetensors")).unwrap();
+        for kind in kinds {
+            let control = OpenControl(unsafe { ojas_dit_control_open(model.0, c(&format!("{dir}/{family}/control_{kind}.safetensors")).as_ptr()) });
+            assert!(!control.0.is_null(), "{}", last_error());
+            let mut info = std::mem::MaybeUninit::uninit();
+            assert_eq!(unsafe { ojas_dit_control_info(control.0, info.as_mut_ptr()) }, 0);
+            let info: OjasControlInfo = unsafe { info.assume_init() };
+            let name = unsafe { CStr::from_ptr(info.architecture.as_ptr()) }.to_str().unwrap().to_string();
+            assert_eq!(name, if family == "zimage" { "zimage" } else { "qwen_image21" });
+            assert!(info.channels == 16 || info.channels == 33 || info.channels == 129 && family == "qwen", "{} channels", info.channels);
+
+            let f = |n: &str| r.f32(&format!("{kind}.{case}.{n}")).unwrap();
+            let size = r.shape(&format!("{kind}.{case}.{x}")).unwrap().to_vec();
+            let (latent, sigma, picture) = (f(x), f("sigma"), f("control"));
+            let id = model.condition(&f("context"));
+            let step = |out: &mut [f32]| model.raw_step(&latent, [1, size[1], size[2]], &sigma, id, out);
+            let set = |picture: &[f32], strength: f32| {
+                let item = OjasDitControl { control: control.0, latent: picture.as_ptr(), latent_len: picture.len(), strength };
+                unsafe { ojas_dit_set_controls(model.0, &item, 1) }
+            };
+            let mut plain = vec![0.0; latent.len()];
+            assert_eq!(step(&mut plain), 0, "{}", last_error());
+            assert!(rel_l2(&plain, &f("base")) < 0.02, "{kind}: no control");
+            for (strength, key) in [(1.0, "s1.0"), (0.6, "s0.6")] {
+                assert_eq!(set(&picture, strength), 0, "{}", last_error());
+                let mut out = vec![0.0; latent.len()];
+                assert_eq!(step(&mut out), 0, "{}", last_error());
+                let e = rel_l2(&out, &f(key));
+                eprintln!("{family}/{kind} strength {strength}: rel-L2 {e:.2e} against the reference implementation; control moves the step by {:.2}", rel_l2(&out, &plain));
+                assert!(e < 0.02, "{family}/{kind} {strength}: {e}");
+            }
+            // zero is no control, and is not run; a control given up is no control
+            assert_eq!(set(&picture, 0.0), 0);
+            let mut out = vec![0.0; latent.len()];
+            assert_eq!(step(&mut out), 0);
+            assert_eq!(out, plain, "{kind}: strength zero");
+            assert_eq!(set(&picture, 1.0), 0);
+            assert_eq!(unsafe { ojas_dit_set_controls(model.0, std::ptr::null(), 0) }, 0);
+            assert_eq!(step(&mut out), 0);
+            assert_eq!(out, plain, "{kind}: controls taken away");
+            // a picture of another size is refused by the step
+            assert_eq!(set(&picture[..picture.len() - 1], 1.0), 0, "the size is checked by the step");
+            assert_eq!(step(&mut out), -1);
+            assert!(last_error().contains("control 0 has"), "{}", last_error());
+            assert_eq!(unsafe { ojas_dit_set_controls(model.0, std::ptr::null(), 0) }, 0);
+        }
+        // a control file of the other family is refused by this model
+        let other = if family == "zimage" { format!("{dir}/qwen/control_split.safetensors") } else { format!("{dir}/zimage/control_big.safetensors") };
+        assert!(unsafe { ojas_dit_control_open(model.0, c(&other).as_ptr()) }.is_null());
+        assert!(last_error().contains("cannot be used with"), "{}", last_error());
+    }
 }

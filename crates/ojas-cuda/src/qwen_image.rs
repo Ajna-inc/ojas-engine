@@ -13,11 +13,13 @@ use ojas_formats::gguf::Gguf;
 
 use crate::kernels::attn_bidir::{mma_bidir_launch, MMA_SPAN_BQ};
 use crate::adapt;
+use crate::control::QRun;
+use ojas_diffusion::control::{Family as ControlFamily, QWEN_CHANNELS};
 use crate::ltx::{Dense, GpuLin, LtxGpu, ACT_GELU_TANH};
 use crate::qwen35::{blocks, u32s_bytes};
 use crate::CuBuf;
 
-struct Block {
+pub(crate) struct Block {
     q: GpuLin,
     k: GpuLin,
     v: GpuLin,
@@ -104,9 +106,23 @@ fn silu(x: &mut [f32]) {
 
 impl LtxGpu<'_> {
     fn qwen_block(&self, g: &mut Gguf, i: usize, c: &Config) -> Result<Block> {
-        let p = format!("transformer_blocks.{i}");
-        let gate_up = format!("{p}.img_mlp.gate_up");
-        ensure!(shape(g, &gate_up)?.1 == 2 * c.hidden, "{gate_up} is not {} wide", 2 * c.hidden);
+        self.qwen_block_named(g, &format!("transformer_blocks.{i}"), c, false)
+    }
+
+    /// The block whose tensors are named `{p}.attn...`; its gate and up matrices are the rows of
+    /// one `gate_up`, or with `separate` the two tensors `gate_layer` and `proj`.
+    pub(crate) fn qwen_block_named(&self, g: &mut Gguf, p: &str, c: &Config, separate: bool) -> Result<Block> {
+        let (gate, up) = if separate {
+            let (gate, up) = (format!("{p}.img_mlp.gate_layer"), format!("{p}.img_mlp.proj"));
+            for n in [&gate, &up] {
+                ensure!(shape(g, n)?.1 == c.hidden, "{n} is not {} wide", c.hidden);
+            }
+            (self.matrix_lin(g, &gate, None)?, self.matrix_lin(g, &up, None)?)
+        } else {
+            let gate_up = format!("{p}.img_mlp.gate_up");
+            ensure!(shape(g, &gate_up)?.1 == 2 * c.hidden, "{gate_up} is not {} wide", 2 * c.hidden);
+            (self.matrix_lin(g, &gate_up, Some(0..c.hidden))?, self.matrix_lin(g, &gate_up, Some(c.hidden..2 * c.hidden))?)
+        };
         Ok(Block {
             q: self.matrix_lin(g, &format!("{p}.attn.to_q"), None)?,
             k: self.matrix_lin(g, &format!("{p}.attn.to_k"), None)?,
@@ -114,8 +130,8 @@ impl LtxGpu<'_> {
             q_norm: self.f32(&g.read_f32(&format!("{p}.attn.norm_q.weight"))?)?,
             k_norm: self.f32(&g.read_f32(&format!("{p}.attn.norm_k.weight"))?)?,
             out: self.matrix_lin(g, &format!("{p}.attn.to_out.0"), None)?,
-            gate: self.matrix_lin(g, &gate_up, Some(0..c.hidden))?,
-            up: self.matrix_lin(g, &gate_up, Some(c.hidden..2 * c.hidden))?,
+            gate,
+            up,
             down: self.matrix_lin(g, &format!("{p}.img_mlp.out"), None)?,
         })
     }
@@ -195,7 +211,7 @@ impl LtxGpu<'_> {
             let at = (first * d * 4) as u64;
             let (grid, block) = mma_bidir_launch(heads as u32, count as u32);
             let keys = (first + count) as u32;
-            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, at), (&kh, 0), (&vh, 0), (&out, at)], &[HEAD as u32, d as u32, keys, 1, scale, heads as u32, count as u32], grid, block)?;
+            self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, at), (&kh, 0), (&vh, 0), (&out, at)], &[HEAD as u32, d as u32, keys, 1, scale, heads as u32, count as u32], grid, block)?;
         }
         let y = self.alloc(rows * d)?;
         self.mm(&out, &b.out, &y, rows)?;
@@ -228,8 +244,31 @@ impl LtxGpu<'_> {
         })
     }
 
+    /// One block, adding to `h` (the joint sequence) in place.
+    #[allow(clippy::too_many_arguments)]
+    fn qwen_block_body(&self, b: &Block, h: &CuBuf, joint: &Joint, heads: usize, hidden: usize, d: usize, zero: &[CuBuf; 4], now: &[CuBuf; 4], shift: &CuBuf) -> Result<()> {
+        let n = self.qwen_norm(h, d, joint, &zero[0], &now[0], shift)?;
+        let y = self.qwen_attention(b, &n, heads, joint)?;
+        self.qwen_gated(h, &y, d, joint, &zero[1], &now[1])?;
+
+        let n = self.qwen_norm(h, d, joint, &zero[2], &now[2], shift)?;
+        let (gate, up) = (self.alloc(joint.rows * hidden)?, self.alloc(joint.rows * hidden)?);
+        self.mm_shared(&n, &[(&b.gate, &gate), (&b.up, &up)], joint.rows)?;
+        let total = joint.rows * hidden;
+        self.k("dit_silu_mul", &[(&gate, 0), (&up, 0), (&gate, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        let y = self.alloc(joint.rows * d)?;
+        self.mm(&gate, &b.down, &y, joint.rows)?;
+        self.qwen_gated(h, &y, d, joint, &zero[3], &now[3])
+    }
+
     /// The velocity of the target latent at a noise level, `[channels][height][width]`.
     pub fn qwen_image_step(&self, m: &QwenImage, x: &Step) -> Result<Vec<f32>> {
+        self.qwen_image_step_with(m, x, &[])
+    }
+
+    /// [`Self::qwen_image_step`] with control files: each adds to the joint sequence after the
+    /// main blocks it belongs to.
+    pub fn qwen_image_step_with(&self, m: &QwenImage, x: &Step, controls: &[QRun]) -> Result<Vec<f32>> {
         let c = m.config;
         host::check(&c, x)?;
         let (d, words) = (c.dim, x.context.len() / c.text);
@@ -257,6 +296,7 @@ impl LtxGpu<'_> {
             }
         }
         let h = self.f32(&joined)?;
+        let entered = if controls.iter().any(|c| c.strength != 0.0) { Some(self.f32(&joined)?) } else { None };
 
         // one modulation for every block: the noise level's and, for the prefix, level zero's
         let condition = |level: f32| -> Vec<f32> {
@@ -280,20 +320,41 @@ impl LtxGpu<'_> {
         let (now, zero) = (upload(&now)?, upload(&zero)?);
         let shift = self.f32(&vec![0.0; d])?;
 
+        // the control streams: each starts from the joint sequence as it enters block 0 and the
+        // control picture's tokens laid over the target's rows
+        let controls: Vec<&QRun> = controls.iter().filter(|c| c.strength != 0.0).collect();
+        let mut streams = Vec::with_capacity(controls.len());
+        for c in &controls {
+            c.model.info.check_for(ControlFamily::QwenImage21, d, m.blocks.len())?;
+            let count = joint.rows - joint.prefix;
+            ensure!(c.tokens.len() == count * QWEN_CHANNELS, "a control of {} values for a target of {count} tokens of {QWEN_CHANNELS}", c.tokens.len());
+            let mut padded = vec![0.0f32; count * c.model.embed.k];
+            for (to, from) in padded.chunks_mut(c.model.embed.k).zip(c.tokens.chunks(QWEN_CHANNELS)) {
+                to[..QWEN_CHANNELS].copy_from_slice(from);
+            }
+            let mut rows = vec![0.0f32; joint.prefix * d];
+            rows.extend(self.download(&self.dense(&self.f32(&padded)?, &c.model.embed, count)?, count * d)?);
+            let first = c.model.blocks.first().and_then(|b| b.before.as_ref()).context("the first control block has no before_proj")?;
+            let stream = self.alloc(joint.rows * d)?;
+            self.mm(&self.f32(&rows)?, first, &stream, joint.rows)?;
+            self.add_scaled(&stream, 0, entered.as_ref().expect("controls"), joint.rows, d, 1.0)?;
+            streams.push(stream);
+        }
+
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
-            let n = self.qwen_norm(&h, d, &joint, &zero[0], &now[0], &shift)?;
-            let y = self.qwen_attention(b, &n, c.heads, &joint)?;
-            self.qwen_gated(&h, &y, d, &joint, &zero[1], &now[1])?;
-
-            let n = self.qwen_norm(&h, d, &joint, &zero[2], &now[2], &shift)?;
-            let (gate, up) = (self.alloc(joint.rows * c.hidden)?, self.alloc(joint.rows * c.hidden)?);
-            self.mm_shared(&n, &[(&b.gate, &gate), (&b.up, &up)], joint.rows)?;
-            let total = joint.rows * c.hidden;
-            self.k("dit_silu_mul", &[(&gate, 0), (&up, 0), (&gate, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
-            let y = self.alloc(joint.rows * d)?;
-            self.mm(&gate, &b.down, &y, joint.rows)?;
-            self.qwen_gated(&h, &y, d, &joint, &zero[3], &now[3])?;
+            self.qwen_block_body(b, &h, &joint, c.heads, c.hidden, d, &zero, &now, &shift)?;
+            for (control, stream) in controls.iter().zip(&streams) {
+                let spacing = control.model.info.spacing(m.blocks.len())?;
+                let j = i / spacing;
+                if i % spacing == 0 && j < control.model.blocks.len() {
+                    let cb = &control.model.blocks[j];
+                    self.qwen_block_body(&cb.block, stream, &joint, c.heads, c.hidden, d, &zero, &now, &shift)?;
+                    let skip = self.alloc(joint.rows * d)?;
+                    self.mm(stream, &cb.after, &skip, joint.rows)?;
+                    self.add_scaled(&h, 0, &skip, joint.rows, d, control.strength)?;
+                }
+            }
         }
 
         let count = joint.rows - joint.prefix;

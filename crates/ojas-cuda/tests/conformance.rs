@@ -106,7 +106,7 @@ fn expand(text: &str, macros: &Macros, depth: usize) -> String {
     out
 }
 
-/// Every `__global__ void [__launch_bounds__(..)] name(params)` of a family's source, macros
+/// Every `__global__ void [__launch_bounds__(..)] [__maxnreg__(..)] name(params)` of a family's source, macros
 /// expanded, as `(name, params)`.
 fn signatures_in(src: &str) -> Vec<(String, String)> {
     let src = expanded(src);
@@ -121,10 +121,11 @@ fn signatures_in(src: &str) -> Vec<(String, String)> {
     };
     src.split("__global__").skip(1).map(|part| {
         let part = part.trim_start().strip_prefix("void").expect("a kernel returns void").trim_start();
-        let part = match part.strip_prefix("__launch_bounds__") {
-            Some(p) => p[group(p).expect("launch bounds").1 + 1..].trim_start(),
-            None => part,
-        };
+        // `__launch_bounds__(..)` and `__maxnreg__(..)` may stand before the name
+        let mut part = part;
+        while let Some(p) = part.strip_prefix("__launch_bounds__").or_else(|| part.strip_prefix("__maxnreg__")) {
+            part = p[group(p).expect("a kernel attribute").1 + 1..].trim_start();
+        }
         let (open, close) = group(part).expect("a kernel has a parameter list");
         (part[..open].trim().to_string(), part[open + 1..close].to_string())
     }).collect()
@@ -335,10 +336,17 @@ mod gpu {
         let mut g = gpu();
         // every family the crate ships: a hardcoded list would stop covering new ones
         let families: Vec<&str> = ojas_cuda::kernels::families().map(|(f, _)| f).collect();
+        let cc = g.properties().unwrap().compute_capability;
+        let fp4 = cc >= (12, 0);
+        if !fp4 {
+            println!("skipping family 'nv4': compute capability {}.{} lacks the FP4 and FP8 conversion instructions (needs 12.0)", cc.0, cc.1);
+        }
         for fam in families {
+            if fam == "nv4" && !fp4 { continue; }
             g.ensure_family(fam).unwrap_or_else(|e| panic!("family '{fam}' failed NVRTC: {e:?}"));
         }
         for name in ojas_cuda::kernels::all_names() {
+            if !fp4 && ojas_cuda::kernels::family_of(name) == Some("nv4") { continue; }
             assert!(g.has_kernel(name), "'{name}' did not load");
         }
     }

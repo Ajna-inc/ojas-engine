@@ -10,7 +10,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use anyhow::{ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::vae::{Backend, ConvDef, NormDef, Shape};
 
 use crate::kernels::cnn;
@@ -172,9 +171,7 @@ pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
 
 impl<'a> CudaVae<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
-        for family in ["cnn", "vae"] {
-            gpu.ensure_family(family).with_context(|| format!("compiling CUDA family {family}"))?;
-        }
+        gpu.ensure_families(&["cnn", "vae"])?;
         // not yet measured on the wide tile with every family's released weights
         Self::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Narrow)?)
     }

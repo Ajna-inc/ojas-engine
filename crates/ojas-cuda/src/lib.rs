@@ -10,6 +10,7 @@
 mod adapt;
 pub mod bert;
 pub mod clip;
+pub mod control;
 pub mod conv;
 pub mod deepseek41;
 pub mod decision;
@@ -19,6 +20,7 @@ pub mod dit;
 mod dit_weights;
 pub mod expert_cache;
 pub mod expert_stream;
+pub mod flux1;
 pub mod flux2;
 pub mod inkling2;
 pub mod ltx;
@@ -39,6 +41,7 @@ pub mod kernel_pack;
 pub use nvrtc_cubin::cubin as compile_cubin;
 #[cfg(target_os = "linux")]
 pub mod own;
+pub mod nv4;
 pub mod pq;
 pub mod qwen35;
 pub mod qwen_image;
@@ -61,5 +64,5 @@ pub use device::{CuBuf, CuEnc, CuPipeline, CudaGpu, DeviceProps, GpuEvent, Kerne
 pub use expert_cache::{ExpertCache, GatherStats};
 pub use inkling2::{CudaInkling, SparseOptions};
 pub use kv_store::{KvOptions, KvSpill, KvType};
-pub use qwen35::{CudaSsm, CudaSsmOpts, CudaVit, GemmMode, VitAttn};
+pub use qwen35::{CudaSsm, CudaSsmOpts, MOST_SLOTS, CudaVit, GemmMode, VitAttn};
 pub use speech::CudaSpeechEncoder;

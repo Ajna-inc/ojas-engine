@@ -12,7 +12,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::lora::{Adapter, LoraFile};
 use ojas_diffusion::source::{patches, Patches, Source};
 use ojas_diffusion::textenc::clip as host_clip;
@@ -190,9 +189,7 @@ impl<'a> StableDiffusion<'a> {
         let towers = towers.into_iter().map(|w| (w, None)).collect();
         let tokenizer = merges.map(ClipTokenizer::open).transpose()?;
 
-        for family in ["cnn", "vae", "unet"].into_iter().chain(LtxGpu::FAMILIES) {
-            gpu.ensure_family(family).with_context(|| format!("compiling CUDA family {family}"))?;
-        }
+        gpu.ensure_families(&["cnn", "vae", "unet"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
         let gpu: &'a CudaGpu = gpu;
         Ok(StableDiffusion { kind, schedule: Schedule::default(), images: CudaVae::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Wide)?)?, net: CudaVae::for_unet(gpu)?, texts: LtxGpu::shared(gpu), file, tokenizer, towers, unet_weights, unet: None, vae: None, loras: vec![] })
     }
