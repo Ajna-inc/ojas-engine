@@ -122,6 +122,8 @@ pub struct LtxGpu<'a> {
     profile: crate::KernelProfile,
     pub(crate) watch: Option<Arc<crate::dit::Watch>>,
     pub(crate) pace: Cell<Option<crate::dit::Pace>>,
+    /// `(used when measuring began, most used since)` bytes of the card, when a run is being measured
+    pub(crate) vram: Cell<Option<(usize, usize)>>,
 }
 
 fn ada(table: &[f32], ts: &[f32], frames: usize, n: usize, d: usize, idx: usize) -> Vec<f32> {
@@ -179,7 +181,7 @@ impl<'a> LtxGpu<'a> {
 
     /// Over a device others use too, whose [`Self::FAMILIES`] are compiled.
     pub(crate) fn shared(gpu: &'a CudaGpu) -> Self {
-        LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None) }
+        LtxGpu { gpu, profile: crate::KernelProfile::from_env(), watch: None, pace: Cell::new(None), vram: Cell::new(None) }
     }
 
     pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {

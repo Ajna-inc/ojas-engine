@@ -11,7 +11,8 @@
 
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::textenc::weights::{Kind, Weights};
-use ojas_diffusion::textenc::{arrange, relative_bias, rotary, weigh, Prompt, Target, EPS, MAX_TOKENS};
+use ojas_diffusion::textenc::cache::{Entry, Key, PromptCache};
+use ojas_diffusion::textenc::{arrange, mrope_positions, relative_bias, rotary, rotary_mrope, token_tags, weigh, Picture, Prompt, Target, EPS, MAX_TOKENS, MROPE_SECTIONS};
 use ojas_tokenize::Unigram;
 
 use crate::ltx::{GpuLin, LtxGpu};
@@ -274,15 +275,29 @@ impl LtxGpu<'_> {
 
     /// The states numbered in `taps` over `ids`: state `i` is what layer `i` takes in,
     /// state `layers` the last one's output.
-    fn te_run(&self, e: &TextEncoder, target: Target, ids: &[u32], real: usize, taps: &[usize]) -> Result<Vec<Vec<f32>>> {
+    fn te_run(&self, e: &TextEncoder, target: Target, ids: &[u32], real: usize, taps: &[usize], pictures: &[Picture]) -> Result<Vec<Vec<f32>>> {
         let s = e.weights.shape;
         let (rows, d, inner) = (ids.len(), s.d, s.heads * s.hd);
         ensure!(rows <= MAX_TOKENS && real <= rows, "{rows} tokens");
-        let x = self.f32(&e.weights.embed(ids)?)?;
+        let mut embedded = e.weights.embed(ids)?;
+        for pic in pictures {
+            ensure!(pic.index + pic.size() <= rows && pic.rows.len() == pic.size() * d, "a picture of {} rows at {} in {rows} tokens", pic.size(), pic.index);
+            embedded[pic.index * d..(pic.index + pic.size()) * d].copy_from_slice(&pic.rows);
+        }
+        let x = self.f32(&embedded)?;
+        drop(embedded);
+        // the tower's DeepStack rows, one buffer per layer and picture
+        let deepstack: Vec<Vec<CuBuf>> = (0..pictures.iter().map(|p| p.deepstack.len()).max().unwrap_or(0))
+            .map(|i| pictures.iter().map(|p| self.f32(p.deepstack.get(i).map_or(&[][..], |v| &v[..]))).collect::<Result<Vec<_>>>())
+            .collect::<Result<_>>()?;
+        if self.vram.get().is_some() {
+            let used = self.gpu.mem_info().map(|(free, total)| total - free)?;
+            self.vram.set(Some((used, used)));
+        }
         // Qwen: rotary tables repeated for each query head and each key head
         let pe = (!e.weights.umt5)
             .then(|| -> Result<[(CuBuf, CuBuf); 2]> {
-                let (cos, sin) = rotary(rows, s.hd, target.rope_theta());
+                let (cos, sin) = if pictures.is_empty() { rotary(rows, s.hd, target.rope_theta()) } else { rotary_mrope(&mrope_positions(pictures, rows), s.hd, target.rope_theta(), MROPE_SECTIONS) };
                 let table = |heads: usize| -> Result<(CuBuf, CuBuf)> {
                     let tile = |t: &[f32]| -> Vec<f32> { t.chunks_exact(s.hd / 2).flat_map(|row| row.repeat(heads)).collect() };
                     Ok((self.f32(&tile(&cos))?, self.f32(&tile(&sin))?))
@@ -344,6 +359,18 @@ impl LtxGpu<'_> {
             }
             let y = self.te_mm(&hidden, to_down, rows)?;
             self.te_add(&x, &y, rows * d)?;
+            if let Some((base, peak)) = self.vram.get() {
+                // every buffer of the layer is still alive here
+                self.sync()?;
+                let used = self.gpu.mem_info().map(|(free, total)| total - free)?;
+                self.vram.set(Some((base, peak.max(used))));
+            }
+            for (pic, rows_of) in pictures.iter().zip(deepstack.get(i).into_iter().flatten()) {
+                if i < pic.deepstack.len() {
+                    let total = pic.size() * d;
+                    self.k("na_add", &[(&x, (pic.index * d * 4) as u64), (rows_of, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+                }
+            }
         }
         if taps.contains(&s.layers) {
             // only UMT5's output is normalized
@@ -362,14 +389,50 @@ impl LtxGpu<'_> {
     pub fn encode_prompt(&self, e: &TextEncoder, target: Target, p: &Prompt) -> Result<(Vec<f32>, usize)> {
         ensure!(e.weights.umt5 == (target == Target::Wan), "{} does not run on this encoder", target.name());
         let taps = target.taps(e.weights.shape.layers)?;
-        let states = self.te_run(e, target, &p.ids, p.real, &taps)?;
+        let states = self.te_run(e, target, &p.ids, p.real, &taps, &[])?;
         let d = e.weights.shape.d;
         let mut out = arrange(p, &states, d);
         if let Some(weights) = &p.weights {
-            let empty = self.te_run(e, target, &[ojas_diffusion::textenc::T5_EOS], 1, &taps)?;
+            let empty = self.te_run(e, target, &[ojas_diffusion::textenc::T5_EOS], 1, &taps, &[])?;
             weigh(&mut out, weights, &empty[0]);
         }
         Ok((out, taps.len() * d))
+    }
+}
+
+impl LtxGpu<'_> {
+    /// Count the card's memory while text runs: `(used before, most used while a layer's buffers were alive)`,
+    /// both read from the card's own counter (`cuMemGetInfo`), so other users of the card show in them.
+    pub fn measure_text_vram(&self, on: bool) {
+        self.vram.set(on.then_some((0, 0)));
+    }
+
+    pub fn text_vram_peak(&self) -> Option<(usize, usize)> {
+        self.vram.get()
+    }
+
+    /// MiniMax-H3's text conditioning of `ids` with pictures spliced in (the places of their rows hold any
+    /// token): the last layer's rows `[ids.len()][d]` and each token's adaLN tag. With a `cache` and the
+    /// content of the prompt (`text` and the pictures' own rows), a repeat reads the file of the last pass.
+    /// The second value says the cache answered.
+    pub fn encode_minimax(&self, e: &TextEncoder, ids: &[u32], pictures: &[Picture], cache: Option<(&PromptCache, &str)>) -> Result<(Entry, bool)> {
+        ensure!(!e.weights.umt5, "MiniMax-H3 does not run on UMT5");
+        let target = Target::MiniMaxH3;
+        let d = e.weights.shape.d;
+        let make = || -> Result<Entry> {
+            let taps = target.taps(e.weights.shape.layers)?;
+            let states = self.te_run(e, target, ids, ids.len(), &taps, pictures)?;
+            Ok(Entry { rows: ids.len(), width: d, values: states.into_iter().next().context("no state")?, tags: token_tags(ids.len(), pictures) })
+        };
+        let Some((cache, file)) = cache else { return Ok((make()?, false)) };
+        let mut key = Key::new("minimax-h3-text").file(file)?.ids(ids);
+        for p in pictures {
+            key = key.text(&format!("{}:{:?}", p.index, p.grid)).floats(&p.rows);
+            for f in &p.deepstack {
+                key = key.floats(f);
+            }
+        }
+        cache.get_or_make(&key.hex(), make)
     }
 }
 
@@ -562,5 +625,100 @@ mod tests {
         ltx.hold_text_layers(&mut e, u64::MAX).unwrap();
         let (every, _) = ltx.encode_prompt(&e, target, &p).unwrap();
         assert!(none == some && some == every, "the states depend on what is held");
+    }
+
+    /// The card's number for the memory of the tiny 50-layer MiniMax encoder under three budgets, against
+    /// the plan's computed bound (`OJAS_TE_REF`, `OJAS_TE_TOKENIZER`). The counter is the whole card's, so
+    /// another user's allocations show in it: each configuration runs five times, the least peak counts.
+    #[test]
+    #[ignore = "needs a CUDA device, OJAS_TE_REF and OJAS_TE_TOKENIZER"]
+    fn the_peak_memory_is_measured_on_the_card() {
+        let (Some((file, _)), Ok(tokenizer)) = (minimax_file(), std::env::var("OJAS_TE_TOKENIZER")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let qwen = QwenTokenizer::open(&tokenizer).unwrap();
+        let mut e = TextEncoder::open(&file).unwrap();
+        let target = Target::MiniMaxH3;
+        let p = prompt(target, &Tokenizer::Qwen(&qwen), "A red ceramic mug on a wooden table, steam rising, soft window light").unwrap();
+        let layers = e.weights.shape.layers;
+        let sizes: Vec<u64> = (0..layers).map(|i| e.layer_bytes(i).unwrap()).collect();
+        let rows = p.ids.len();
+        let all = e.plan_hold(u64::MAX, rows).unwrap();
+        let one = sizes[0] + sizes.iter().max().unwrap() * 5 / 4 + e.activation_bytes(rows);
+        // warm up: kernels compile and the allocator settles
+        let (reference, _) = ltx.encode_prompt(&e, target, &p).unwrap();
+        for (name, budget) in [("none held", 0u64), ("one held", one), ("all held", u64::MAX)] {
+            e.release();
+            let plan = if budget == 0 { None } else { Some(ltx.hold_text_layers_within(&mut e, budget, rows).unwrap()) };
+            let mut deltas = Vec::new();
+            for _ in 0..5 {
+                ltx.measure_text_vram(true);
+                let (got, _) = ltx.encode_prompt(&e, target, &p).unwrap();
+                let (base, peak) = ltx.text_vram_peak().unwrap();
+                ltx.measure_text_vram(false);
+                assert!(got == reference, "{name}: the states changed");
+                deltas.push(peak.saturating_sub(base));
+            }
+            deltas.sort_unstable();
+            let held_bytes: u64 = plan.as_ref().map_or(0, |pl| pl.layers as u64) * 0;
+            let _ = held_bytes;
+            eprintln!(
+                "{name}: {} layers held, peak over the start {:.1} MB (least of five; all five {:?} MB), the plan's bound for the run {:.1} MB",
+                plan.as_ref().map_or(0, |pl| pl.layers),
+                deltas[0] as f64 / 1e6,
+                deltas.iter().map(|d| (*d as f64 / 1e6).round()).collect::<Vec<_>>(),
+                plan.as_ref().map_or(0, |pl| pl.peak) as f64 / 1e6
+            );
+        }
+        eprintln!("all held: the plan's peak {:.1} MB", all.peak as f64 / 1e6);
+    }
+
+    /// MiniMax-H3 with pictures on the card, and the prompt cache (`OJAS_MINIMAX_VISION_REF`, the folder
+    /// `tools/minimax/vision_reference.py` wrote).
+    #[test]
+    #[ignore = "needs a CUDA device and OJAS_MINIMAX_VISION_REF"]
+    fn minimax_pictures_match_reference_on_the_card() {
+        let Ok(dir) = std::env::var("OJAS_MINIMAX_VISION_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let file = format!("{dir}/weights.safetensors");
+        let e = TextEncoder::open(&file).unwrap();
+        let d = e.weights.shape.d;
+        let io = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap()).unwrap();
+        let cache = PromptCache::new(std::env::temp_dir().join(format!("ojas-pe-card-{}", std::process::id())));
+        for name in ["fl2va", "ref2va"] {
+            let c = &cases[name];
+            let (mut ids, mut pictures) = (Vec::new(), Vec::new());
+            for id in c["ids"].as_array().unwrap() {
+                let id = id.as_i64().unwrap();
+                if id >= 0 {
+                    ids.push(id as u32);
+                    continue;
+                }
+                let i = pictures.len();
+                let g: Vec<usize> = c["pictures"][i]["grid"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+                let key = |s: &str| format!("{name}.pic{i}.{s}");
+                let rows = io.f32(&key("merged")).unwrap();
+                let deepstack = (0..3).map(|j| io.f32(&key(&format!("deepstack{j}"))).unwrap()).collect();
+                let size = rows.len() / d;
+                pictures.push(Picture { index: ids.len(), rows, grid: [g[0], g[1], g[2]], deepstack });
+                ids.extend(std::iter::repeat(151643).take(size));
+            }
+            let want = io.f32(&format!("{name}.out")).unwrap();
+            let clock = std::time::Instant::now();
+            let (got, cached) = ltx.encode_minimax(&e, &ids, &pictures, Some((&cache, &file))).unwrap();
+            let first = clock.elapsed();
+            assert!(!cached);
+            let err = rel_l2(&got.values, &want);
+            eprintln!("MiniMax encoder with pictures on the card, {name} ({} tokens): rel-L2 {err:.2e}, {first:.2?}", ids.len());
+            assert!(err < 2e-2, "{err}");
+            let tags: Vec<f32> = got.tags.iter().map(|&t| f32::from(t)).collect();
+            assert_eq!(tags, io.f32(&format!("{name}.tags")).unwrap());
+            let clock = std::time::Instant::now();
+            let (again, cached) = ltx.encode_minimax(&e, &ids, &pictures, Some((&cache, &file))).unwrap();
+            eprintln!("  the same prompt again: cached {cached}, {:.2?}", clock.elapsed());
+            assert!(cached && again == got);
+        }
     }
 }

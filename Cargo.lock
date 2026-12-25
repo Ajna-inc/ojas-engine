@@ -633,6 +633,7 @@ dependencies = [
  "ojas-formats",
  "ojas-tokenize",
  "serde_json",
+ "sha2",
  "unicode-normalization",
 ]
 
