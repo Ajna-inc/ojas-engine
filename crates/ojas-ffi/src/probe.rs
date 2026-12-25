@@ -39,6 +39,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "vae:wan",
     "vae:ltx",
     "upscaler:ltx",
+    "upscaler:rrdb",
 ];
 
 const PREFIXES: &[&str] = &["model.diffusion_model.", "diffusion_model.", "first_stage_model.", "vae."];
@@ -68,6 +69,9 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     let n = Names::new(names);
     let found = if n.has("lora_down") || n.has("lora_up") || n.has("lora_A") || n.has("lora_B") || n.has(".lora.") {
         "adapter:lora"
+    } else if (n.starts("body.") && n.has(".rdb1.conv1.") && n.starts("conv_first.")) || n.has("sub.0.RDB1.conv1.") {
+        // ESRGAN, Real-ESRGAN, UltraSharp and the other residual-in-residual dense networks
+        "upscaler:rrdb"
     } else if n.starts("double_blocks.") && n.starts("single_blocks.") {
         if n.starts("vector_in.") {
             "diffusion:flux1"
@@ -296,6 +300,8 @@ mod tests {
         assert_eq!(of(&["encoder.block.0.layer.0.SelfAttention.q.weight", "shared.weight"]), "text_encoder:t5");
         assert_eq!(of(&["decoder.middle.0.residual.2.weight", "decoder.upsamples.0.upsamples.0.residual.2.weight", "conv2.weight"]), "vae:wan");
         assert_eq!(of(&["double_blocks.0.x.lora_down.weight", "double_blocks.0.x.lora_up.weight"]), "adapter:lora");
+        assert_eq!(of(&["conv_first.weight", "body.0.rdb1.conv1.weight", "conv_up1.weight"]), "upscaler:rrdb");
+        assert_eq!(of(&["model.0.weight", "model.1.sub.0.RDB1.conv1.0.weight", "model.3.weight"]), "upscaler:rrdb");
         assert_eq!(of(&["something.weight"]), "unknown");
         assert_eq!(of(&[]), "unknown");
     }

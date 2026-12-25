@@ -647,6 +647,7 @@ dependencies = [
  "ojas-diffusion",
  "ojas-formats",
  "ojas-tokenize",
+ "ojas-vision",
 ]
 
 [[package]]

@@ -8,6 +8,7 @@ pub mod avi;
 pub mod control;
 pub mod convrot;
 pub mod flux1;
+pub mod esrgan;
 pub mod flux2;
 pub mod krea2;
 pub mod lora;

@@ -47,6 +47,7 @@ pub mod ssm;
 pub mod step;
 pub mod unet;
 pub mod vae;
+pub mod esr;
 pub mod textenc;
 pub mod vision;
 pub mod wan;
@@ -110,6 +111,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("deepseek41", deepseek41::BODY, deepseek41::NAMES),
     ("deepseek41_attn", deepseek41_attn::BODY, deepseek41_attn::NAMES),
     ("vae", vae::BODY, vae::NAMES),
+    ("esr", esr::BODY, esr::NAMES),
     ("unet", unet::BODY, unet::NAMES),
     ("textenc", textenc::BODY, textenc::NAMES),
     ("minimax", minimax::BODY, minimax::NAMES),

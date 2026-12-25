@@ -90,11 +90,11 @@ impl Tensor {
 
 pub struct Conv {
     /// `[n][kpad]`, a row's values in tap-major order
-    w: CuBuf,
-    bias: CuBuf,
-    cout: usize,
+    pub(crate) w: CuBuf,
+    pub(crate) bias: CuBuf,
+    pub(crate) cout: usize,
     /// input channels as stored, the file's padded with zero weights
-    cin: usize,
+    pub(crate) cin: usize,
     kernel: [usize; 3],
     stride: usize,
     stride_t: usize,

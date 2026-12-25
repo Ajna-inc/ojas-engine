@@ -73,6 +73,26 @@ void ojas_vae_close(OjasVae *vae); /* frees its device memory */
 int ojas_vae_info(OjasVae *vae, size_t *channels, size_t *scale, size_t *time_scale, size_t *colours);
 int ojas_vae_decode(OjasVae *vae, const float *latent, size_t frames, size_t height, size_t width, float *out, size_t out_len);
 int ojas_vae_encode(OjasVae *vae, const float *pixels, size_t frames, size_t height, size_t width, const float *noise, float *out, size_t out_len);
+/* The RRDB super-resolution upscalers (ESRGAN, Real-ESRGAN x4plus / x2plus / anime, UltraSharp and
+ * the other 4x-style models), from a safetensors file in either tensor-name scheme. Pictures are
+ * [height][width][3], 0..1 (the reference implementation's IMAGE layout), the result [height scale][width scale][3] not
+ * clamped. tile (0: 512) and overlap bound the device memory: the picture is cut into tiles blended
+ * as the reference implementation's tiled upscale does. cuda_device -1 runs the host reference (slow). */
+typedef struct OjasUpscaler OjasUpscaler;
+
+OjasUpscaler *ojas_upscaler_open(const char *path, int cuda_device); /* NULL on failure */
+void ojas_upscaler_close(OjasUpscaler *up);
+int ojas_upscaler_info(OjasUpscaler *up, size_t *scale, size_t *in_channels, size_t *unshuffle, size_t *blocks, size_t *features, uint64_t *weight_bytes);
+int ojas_upscaler_run(OjasUpscaler *up, const float *pixels, size_t height, size_t width, size_t tile, size_t overlap, float *out, size_t out_len);
+/* Object detectors from an ONNX file (Ultralytics YOLOv8/v9/11 exports, YOLOX, DETR family): boxes for
+ * the face / hand / person detail workflows. rgb is [height][width][3] bytes. Each detection is six floats:
+ * x0 y0 x1 y1 (picture pixels), score, class number, best first. ojas_detector_run returns the number of
+ * detections (rows past capacity are counted, not written) or -1. cuda_device -1 runs on the host. */
+typedef struct OjasDetector OjasDetector;
+
+OjasDetector *ojas_detector_open(const char *onnx_path, int cuda_device, float confidence, float iou, size_t max_detections);
+void ojas_detector_close(OjasDetector *det);
+int64_t ojas_detector_run(OjasDetector *det, const uint8_t *rgb, size_t height, size_t width, float *out, size_t capacity);
 /* The text encoders of picture and video models. target is one of "z-image", "flux2-klein",
  * "krea2", "qwen-image-2.1", "wan", "minimax-h3"; tokenizer_dir holds vocab.json, merges.txt
  * and tokenizer_config.json for the Qwen encoders and is NULL for Wan (UMT5). */

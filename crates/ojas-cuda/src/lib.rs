@@ -53,6 +53,7 @@ pub mod speech;
 pub mod stable_diffusion;
 pub mod unet;
 pub mod vae;
+pub mod esrgan;
 pub mod textenc;
 pub mod wan;
 pub mod zimage;
