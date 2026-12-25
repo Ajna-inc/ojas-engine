@@ -243,6 +243,11 @@ impl Wan {
                 for (part, l) in [("q", &mut a.q), ("k", &mut a.k), ("v", &mut a.v), ("o", &mut a.o)] {
                     out.push(Part::new(format!("blocks.{i}.{name}.{part}"), l));
                 }
+                // the picture attention of a model with a picture encoder
+                if let Some(img) = &mut a.img {
+                    out.push(Part::new(format!("blocks.{i}.{name}.k_img"), &mut img.k));
+                    out.push(Part::new(format!("blocks.{i}.{name}.v_img"), &mut img.v));
+                }
             }
             out.push(Part::new(format!("blocks.{i}.ffn.0"), &mut b.up));
             out.push(Part::new(format!("blocks.{i}.ffn.2"), &mut b.down));
@@ -325,7 +330,7 @@ impl<'a> LtxGpu<'a> {
 
     /// A transformer from its safetensors file.
     pub fn load_wan(&self, path: &str) -> Result<Wan> {
-        let ix = SafeIndex::open_file(path)?;
+        let ix = host::open(path)?;
         let config = WanConfig::read(&ix)?;
         config.require(&ix)?;
         let lin = |p: &str| self.wan_lin(&ix, p, None);
@@ -571,7 +576,7 @@ impl<'a> LtxGpu<'a> {
             let tokens = {
                 let mut held = m.picture.lock().unwrap_or_else(|e| e.into_inner());
                 if held.as_ref().is_none_or(|(features, _)| features != clip) {
-                    *held = Some((clip.to_vec(), host::picture_tokens(&SafeIndex::open_file(&m.path)?, c, clip)?));
+                    *held = Some((clip.to_vec(), host::picture_tokens(&host::open(&m.path)?, c, clip)?));
                 }
                 held.as_ref().map(|(_, t)| t.clone()).expect("just made")
             };

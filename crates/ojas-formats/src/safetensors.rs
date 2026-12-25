@@ -277,6 +277,13 @@ impl SafeIndex {
         Ok(SafeIndex { dir, tensors, metadata: HashMap::new(), shard_base })
     }
 
+    /// The same index with `prefix` taken off the front of every name that has it (a whole checkpoint's
+    /// `model.diffusion_model.` is one of them); names without it stay.
+    pub fn without_prefix(mut self, prefix: &str) -> SafeIndex {
+        self.tensors = self.tensors.into_iter().map(|(k, v)| (k.strip_prefix(prefix).map_or(k.clone(), String::from), v)).collect();
+        self
+    }
+
     /// `len` bytes of a tensor from byte `offset`.
     pub fn read_slice(&self, name: &str, offset: usize, len: usize) -> Result<Vec<u8>> {
         let t = self.tensors.get(name).ok_or_else(|| anyhow!("{name} not found"))?;

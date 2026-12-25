@@ -198,7 +198,7 @@ impl Info {
         let mut magic = [0; 4];
         std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic)?;
         ensure!(&magic != b"GGUF", "a GGUF file: {} models are read from safetensors files only", kind.name());
-        let ix = SafeIndex::open_file(path)?;
+        let ix = if kind == Kind::Wan { ojas_diffusion::wan::open(path)? } else { SafeIndex::open_file(path)? };
         let prefix = ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("");
         let g = || Gguf::open_safetensors(path, prefix);
         let (mut pooled, mut guided) = (0, false);
@@ -268,7 +268,7 @@ impl Info {
     /// The weight `name` of the file as float32, and its bias. `open` keeps the file open.
     fn weight(&self, open: &mut Option<Gguf>, name: &str) -> Result<Base> {
         if self.kind == Kind::Wan {
-            let ix = SafeIndex::open_file(&self.path)?;
+            let ix = ojas_diffusion::wan::open(&self.path)?;
             let bias = format!("{name}.bias");
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });

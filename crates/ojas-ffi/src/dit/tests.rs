@@ -62,7 +62,7 @@ impl Open {
         unsafe { ojas_dit_step_beside(self.0, &s, references.as_ptr(), references.len(), 1) }
     }
     fn step(&self, x: &Inputs) -> Vec<f32> {
-        let mut out = vec![0.0; x.out.len()];
+        let mut out = vec![0.0; self.info().1.out_channels * x.shape.iter().product::<usize>()];
         let id = self.condition(&x.caption);
         assert!(id > 0, "{}", last_error());
         if let Some((pooled, guidance)) = &x.extra {

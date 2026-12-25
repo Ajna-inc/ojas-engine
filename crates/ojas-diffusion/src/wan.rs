@@ -165,10 +165,42 @@ impl WanConfig {
             name == "scaled_fp8" || known.contains_key(name) || (config.img_tokens > 0 && name == "img_emb.emb_pos") || beside()
         };
         if let Some(name) = ix.names().filter(|n| !has_place(n)).min() {
-            anyhow::bail!("{name} has no place in a Wan text-to-video transformer of {layers} blocks: this is another kind of Wan model");
+            match variant_of(name) {
+                Some(kind) => anyhow::bail!("{name}: this is {kind}, which has parts beyond a Wan transformer's (see docs/IMAGE_VIDEO_MODELS.md, \"Wan family\"); only text-to-video, image-to-video (a picture or a control video as channels, or CLIP vision features) and first-last-frame files are supported"),
+                None => anyhow::bail!("{name} has no place in a Wan transformer of {layers} blocks: this is another kind of Wan model"),
+            }
         }
         Ok(config)
     }
+}
+
+/// A Wan transformer's file: the names as the reference implementation's network has them, whether the file's carry `model.diffusion_model.` (the
+/// repackaged Wan 2.1 files do) or `diffusion_model.` or not.
+pub fn open(path: &str) -> Result<SafeIndex> {
+    let ix = SafeIndex::open_file(path)?;
+    let prefix = ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p)));
+    Ok(match prefix {
+        Some(prefix) => ix.without_prefix(prefix),
+        None => ix,
+    })
+}
+
+/// The kind of Wan model a tensor that has no place in a plain one belongs to, by the reference implementation's own way of telling them apart.
+pub fn variant_of(name: &str) -> Option<&'static str> {
+    const KINDS: [(&str, &str); 11] = [
+        ("vace_", "Wan VACE (extra blocks on a second video input)"),
+        ("control_adapter.", "Wan Fun camera (a camera-pose adapter convolution added to the tokens)"),
+        ("casual_audio_encoder.", "Wan 2.2 speech-to-video (audio encoder, injector blocks, motion frames)"),
+        ("audio_proj.", "Wan HuMo (audio projection and audio attention in the blocks)"),
+        ("face_adapter.", "Wan 2.2 Animate (face encoder and face adapter blocks)"),
+        ("pose_patch_embedding.", "Wan 2.2 Animate (a pose video embedding)"),
+        ("patch_embedding_pose.", "Wan SCAIL (a pose video embedding)"),
+        ("patch_embedding_mask.", "Wan SCAIL 2 (a mask embedding)"),
+        ("patch_embedding_global.", "Wan Dancer (a second patch embedding)"),
+        ("lq_proj_in.", "Wan Relay video super-resolution (low-quality frame projection)"),
+        ("ref_conv.", "Wan with a reference-image convolution (MagRef, Fun reference): reference tokens in front of the clip"),
+    ];
+    KINDS.iter().find(|(prefix, _)| name.starts_with(prefix)).map(|(_, kind)| *kind)
 }
 
 /// An `F8_E4M3` byte: a sign, 4 exponent bits biased by 7, 3 of mantissa; only `S.1111.111`
@@ -373,7 +405,7 @@ pub struct Reference {
 
 impl Reference {
     pub fn open(path: &str) -> Result<Self> {
-        let ix = SafeIndex::open_file(path)?;
+        let ix = open(path)?;
         Ok(Reference { config: WanConfig::read(&ix)?, ix })
     }
 
@@ -519,6 +551,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn other_kinds_of_wan_model_are_named() {
+        assert_eq!(variant_of("vace_blocks.0.before_proj.weight").unwrap().split(' ').nth(1), Some("VACE"));
+        assert!(variant_of("control_adapter.conv.weight").unwrap().contains("camera"));
+        assert!(variant_of("casual_audio_encoder.encoder.final_linear.weight").unwrap().contains("speech"));
+        assert!(variant_of("face_adapter.fuser_blocks.0.k_norm.weight").unwrap().contains("Animate"));
+        assert_eq!(variant_of("blocks.0.self_attn.q.weight"), None);
+    }
+
+    #[test]
     fn flow_steps_run_from_noise_to_none_and_linger_at_noise() {
         assert_eq!(flow_sigmas(4, 1.0), [1.0, 0.75, 0.5, 0.25, 0.0]);
         let s = flow_sigmas(4, 5.0);
@@ -563,13 +604,31 @@ mod tests {
         std::fs::remove_file(good).unwrap();
     }
 
+    #[test]
+    fn a_whole_checkpoints_prefix_is_taken_off() {
+        // the repackaged Wan 2.1 files carry `model.diffusion_model.` before every name
+        let plain = file("plain", &[]);
+        let names: Vec<(String, String, Vec<usize>, Vec<u8>)> = ojas_formats::safetensors::SafeTensors::open(plain.to_str().unwrap())
+            .unwrap()
+            .names()
+            .map(|n| (format!("model.diffusion_model.{n}"), "F16".to_string(), vec![1usize], vec![0u8; 2]))
+            .collect();
+        let borrowed: Vec<(&str, &str, Vec<usize>, Vec<u8>)> = names.iter().map(|(n, d, s, b)| (n.as_str(), d.as_str(), s.clone(), b.clone())).collect();
+        let path = std::env::temp_dir().join(format!("ojas-wan-prefixed-{}.safetensors", std::process::id()));
+        std::fs::write(&path, ojas_formats::safetensors::serialize(&borrowed)).unwrap();
+        let ix = open(path.to_str().unwrap()).unwrap();
+        assert!(ix.contains("patch_embedding.weight") && !ix.contains("model.diffusion_model.patch_embedding.weight"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(plain).unwrap();
+    }
+
     /// The headers of released transformers, their weights not read:
     /// `OJAS_WAN_HEADERS=<file>:<file> cargo test -p ojas-diffusion --release -- --ignored wan_headers`
     #[test]
     #[ignore = "needs released files (OJAS_WAN_HEADERS)"]
     fn released_wan_headers_fit() {
         for path in std::env::var("OJAS_WAN_HEADERS").expect("OJAS_WAN_HEADERS").split(':') {
-            let ix = SafeIndex::open_file(path).unwrap();
+            let ix = open(path).unwrap();
             let c = WanConfig::read(&ix).unwrap();
             c.require(&ix).unwrap();
             let scaled = ix.names().filter(|n| ix.dtype(n).unwrap() == "F8_E4M3" && *n != "scaled_fp8").inspect(|n| {
