@@ -23,7 +23,7 @@ use crate::{CuBuf, CudaGpu};
 #[cfg(test)]
 mod bench;
 mod enhance;
-mod ops;
+pub(crate) mod ops;
 mod upscaler;
 pub use upscaler::Upscaler;
 mod video_vae;
@@ -188,6 +188,11 @@ impl<'a> LtxGpu<'a> {
 
     pub(crate) fn f32(&self, v: &[f32]) -> Result<CuBuf> {
         self.gpu.upload_bytes(&f32_bytes(v))
+    }
+
+    /// `len` zeros.
+    pub(crate) fn zeros(&self, len: usize) -> Result<CuBuf> {
+        self.gpu.alloc_bytes(len * 4)
     }
 
     pub(crate) fn alloc(&self, len: usize) -> Result<CuBuf> {

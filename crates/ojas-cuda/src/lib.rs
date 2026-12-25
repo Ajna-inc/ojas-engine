@@ -24,6 +24,7 @@ pub mod inkling2;
 pub mod ltx;
 pub mod minimax;
 pub mod minimax_video;
+pub mod minimax_video_enc;
 mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;

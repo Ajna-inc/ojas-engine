@@ -46,17 +46,17 @@ pub struct Video {
 }
 
 impl Video {
-    fn zeros(shape: [usize; 4]) -> Video {
+    pub(crate) fn zeros(shape: [usize; 4]) -> Video {
         Video { shape, data: vec![0.0; shape.iter().product()] }
     }
 
-    fn at(&self, c: usize, f: usize, y: usize, x: usize) -> usize {
+    pub(crate) fn at(&self, c: usize, f: usize, y: usize, x: usize) -> usize {
         let [_, nf, h, w] = self.shape;
         ((c * nf + f) * h + y) * w + x
     }
 
     /// `from..to` along `dim` (1 frames, 2 rows, 3 columns).
-    fn slice(&self, dim: usize, from: usize, to: usize) -> Video {
+    pub(crate) fn slice(&self, dim: usize, from: usize, to: usize) -> Video {
         let mut shape = self.shape;
         shape[dim] = to - from;
         let mut out = Video::zeros(shape);
@@ -75,7 +75,7 @@ impl Video {
     }
 
     /// `other` after `self` along `dim`.
-    fn cat(&self, dim: usize, other: &Video) -> Video {
+    pub(crate) fn cat(&self, dim: usize, other: &Video) -> Video {
         let mut shape = self.shape;
         shape[dim] += other.shape[dim];
         let mut out = Video::zeros(shape);
@@ -87,7 +87,7 @@ impl Video {
     }
 
     /// Write `src` at `at`.
-    fn put(&mut self, src: &Video, at: [usize; 4]) {
+    pub(crate) fn put(&mut self, src: &Video, at: [usize; 4]) {
         for c in 0..src.shape[0] {
             for f in 0..src.shape[1] {
                 for y in 0..src.shape[2] {
@@ -103,7 +103,7 @@ impl Video {
 
 /// The tail of `a` fades into the head of `b` over `extent` entries along `dim`; the result is as
 /// long as `b`.
-fn blend(a: &Video, b: &Video, extent: usize, dim: usize) -> Video {
+pub(crate) fn blend(a: &Video, b: &Video, extent: usize, dim: usize) -> Video {
     let extent = extent.min(a.shape[dim]).min(b.shape[dim]);
     let (tail, head) = (a.slice(dim, a.shape[dim] - extent, a.shape[dim]), b.slice(dim, 0, extent));
     let mut mixed = head.clone();
@@ -127,7 +127,7 @@ fn blend(a: &Video, b: &Video, extent: usize, dim: usize) -> Video {
 }
 
 /// Starts, lengths and overlaps of the tiles along a side of `len` pixels.
-fn split_tiles(len: usize, tile: usize, least: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+pub(crate) fn split_tiles(len: usize, tile: usize, least: usize) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
     if tile >= len {
         return (vec![0], vec![len], vec![]);
     }
