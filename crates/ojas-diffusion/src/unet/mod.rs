@@ -17,6 +17,7 @@ use crate::ltx::embed::timestep_embedding;
 use crate::source::{Source, Values};
 use crate::vae::{self, ConvDef, NormDef, Shape};
 
+pub mod control;
 pub mod cpu;
 mod names;
 mod schedule;
@@ -157,6 +158,9 @@ pub struct UNet<B: Backend> {
     output: Vec<Vec<Module>>,
     norm_out: NormId,
     conv_out: ConvId,
+    /// a ControlNet: the hint's convolutions, the one after each input block, the one after the
+    /// middle block (the network has no way up)
+    control: Option<control::Parts>,
 }
 
 /// `eps` of the residual blocks' norms, the transformers' and the layer norms.
@@ -168,14 +172,19 @@ const LAYER_EPS: f32 = 1e-5;
 /// is none of the published ones.
 pub fn config(w: &Source, heads: Option<Heads>) -> Result<Config> {
     let first = w.shape("input_blocks.0.0.weight").context("no UNet of the latent-diffusion family")?;
-    let last = w.shape("out.2.weight")?;
-    let key = w.names().find(|n| n.ends_with(".attn2.to_k.weight")).context("a UNet without cross-attention")?;
-    let context = w.shape(key)?[1];
+    // a ControlNet has no way up
+    let last = w.shape("out.2.weight").ok();
+    // a small ControlNet may have no cross-attention at all: it reads no text (width 0)
+    let context = match w.names().find(|n| n.ends_with(".attn2.to_k.weight")) {
+        Some(key) => w.shape(key)?[1],
+        None if w.has("zero_convs.0.0.weight") => 0,
+        None => bail!("a UNet without cross-attention"),
+    };
     let vector = w.has("label_emb.0.0.weight").then(|| w.shape("label_emb.0.0.weight").map(|s| s[1])).transpose()?;
     let levels = w.names().filter(|n| n.starts_with("input_blocks.") && n.ends_with(".op.weight")).count();
     Ok(Config {
         channels_in: first[1],
-        channels_out: last[0],
+        channels_out: last.map_or(first[1], |l| l[0]),
         width: first[0],
         context,
         vector,
@@ -334,6 +343,16 @@ pub struct Input<'a> {
     pub vector: Option<&'a [f32]>,
 }
 
+/// What a ControlNet or a T2I-adapter adds to the UNet's features, as the reference implementation applies it: after
+/// each input block, after the middle block, and to each skip an output block joins. Every
+/// entry is `[batch][channels][height][width]` of the feature it joins, or `None`.
+#[derive(Default)]
+pub struct Control<'a> {
+    pub input: Vec<Option<&'a [f32]>>,
+    pub middle: Option<&'a [f32]>,
+    pub output: Vec<Option<&'a [f32]>>,
+}
+
 impl<B: Backend> UNet<B> {
     /// The network whose tensors `w` holds under latent-diffusion's names (`input_blocks.0.0`).
     pub fn load(b: &B, w: &Source, heads: Option<Heads>) -> Result<Self> {
@@ -353,6 +372,7 @@ impl<B: Backend> UNet<B> {
             output: vec![],
             norm_out: NormId(none),
             conv_out: ConvId(none),
+            control: None,
         };
         let mut l = Loader { b, w, net };
         l.net.time = [l.lin("time_embed.0".into())?, l.lin("time_embed.2".into())?];
@@ -361,6 +381,11 @@ impl<B: Backend> UNet<B> {
         }
         l.net.input = (0..w.count("input_blocks")).map(|i| l.modules(&format!("input_blocks.{i}"))).collect::<Result<_>>()?;
         l.net.middle = l.modules("middle_block")?;
+        if w.has("zero_convs.0.0.weight") {
+            l.net.control = Some(control::Parts::load(&mut l)?);
+            ensure!(!l.net.middle.is_empty(), "a ControlNet without a middle block");
+            return Ok(l.net);
+        }
         l.net.output = (0..w.count("output_blocks")).map(|i| l.modules(&format!("output_blocks.{i}"))).collect::<Result<_>>()?;
         l.net.norm_out = l.norm("out.0".into(), RES_EPS)?;
         l.net.conv_out = l.conv("out.2".into(), ConvKind::Plain)?;
@@ -455,7 +480,24 @@ impl<B: Backend> UNet<B> {
     /// noise in them, for the published models. The latent goes in scaled by
     /// `1 / sqrt(sigma^2 + 1)` ([`crate::unet::Schedule`]).
     pub fn predict(&self, b: &B, x: &Input) -> Result<Vec<f32>> {
+        self.predict_with(b, x, None)
+    }
+
+    /// Adds `residual` (planar, one of the batch's) to the feature `h`.
+    fn add_residual(b: &B, h: B::T, residual: Option<&[f32]>, batch: usize, what: &str) -> Result<B::T> {
+        let Some(r) = residual else { return Ok(h) };
+        let s = b.shape(&h);
+        ensure!(r.len() == batch * s.c * s.h * s.w, "{what}: {} values for a feature of {batch}x{}x{}x{}", r.len(), s.c, s.h, s.w);
+        b.add(h, &b.upload(&interleave(r, Shape::new(batch, s.h, s.w, s.c)), Shape::new(batch, s.h, s.w, s.c))?)
+    }
+
+    /// [`Self::predict`] with a ControlNet's or an adapter's residuals.
+    pub fn predict_with(&self, b: &B, x: &Input, control: Option<&Control>) -> Result<Vec<f32>> {
         let c = &self.config;
+        let batch = x.batch;
+        if let Some(k) = control {
+            ensure!(k.input.len() <= self.input.len() && k.output.len() <= self.output.len(), "control for {} input and {} output blocks, the network has {} and {}", k.input.len(), k.output.len(), self.input.len(), self.output.len());
+        }
         ensure!(x.batch > 0 && x.height > 0 && x.width > 0 && x.latent.len() == x.batch * c.channels_in * x.height * x.width, "a latent of {} values is not {}x{}x{}x{}", x.latent.len(), x.batch, c.channels_in, x.height, x.width);
         ensure!(x.steps.len() == x.batch, "{} noise levels for {} latents", x.steps.len(), x.batch);
         ensure!(!x.context.is_empty() && x.context.len() % (x.batch * c.context) == 0, "the text is not {} rows of {}", x.batch, c.context);
@@ -478,12 +520,19 @@ impl<B: Backend> UNet<B> {
         let x = b.upload(&interleave(x.latent, shape), shape)?;
         let mut skips: Vec<B::T> = Vec::with_capacity(self.input.len());
         for (i, modules) in self.input.iter().enumerate() {
-            let y = self.run(b, modules, skips.last().unwrap_or(&x), &emb, &context, None).with_context(|| format!("input block {i}"))?;
+            let mut y = self.run(b, modules, skips.last().unwrap_or(&x), &emb, &context, None).with_context(|| format!("input block {i}"))?;
+            if let Some(r) = control.and_then(|k| k.input.get(i).copied().flatten()) {
+                y = Self::add_residual(b, y, Some(r), batch, &format!("control of input block {i}"))?;
+            }
             skips.push(y);
         }
         let mut h = self.run(b, &self.middle, skips.last().unwrap_or(&x), &emb, &context, None).context("the middle block")?;
+        h = Self::add_residual(b, h, control.and_then(|k| k.middle), batch, "control of the middle block")?;
         for (i, modules) in self.output.iter().enumerate() {
-            let skip = skips.pop().context("a level without its twin")?;
+            let mut skip = skips.pop().context("a level without its twin")?;
+            if let Some(r) = control.and_then(|k| k.output.get(i).copied().flatten()) {
+                skip = Self::add_residual(b, skip, Some(r), batch, &format!("control of output block {i}"))?;
+            }
             h = b.concat_channels(&h, &skip)?;
             drop(skip);
             let size = skips.last().map(|s| b.shape(s)).map(|s| (s.h, s.w));

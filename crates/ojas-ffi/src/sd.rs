@@ -15,7 +15,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ojas_cuda::stable_diffusion::{check_lora, About, Kind, Latents, Part, StableDiffusion, Text};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::lora::LoraFile;
-use ojas_diffusion::unet::Input;
+use ojas_diffusion::unet::{Control, Input};
 use ojas_diffusion::vae::{Planar, Shape};
 
 use super::{copy, guard};
@@ -127,6 +127,10 @@ pub struct OjasSd {
     worker: Mutex<Option<Worker>>,
     /// The last text, until the caller takes it.
     text: Mutex<Option<Text>>,
+    /// How many ControlNets are open: the device state stays for them.
+    controls: std::sync::atomic::AtomicUsize,
+    /// The last ControlNet's residuals, until the caller takes them.
+    residuals: Mutex<Option<Vec<(Vec<f32>, [usize; 3])>>>,
 }
 
 /// The contract lets any thread call with the same handle.
@@ -143,7 +147,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 impl OjasSd {
     fn open(path: String, device: usize) -> Result<OjasSd> {
         let about = About::read(&path)?;
-        Ok(OjasSd { path, device, about, loaded: Arc::default(), loras: Mutex::default(), worker: Mutex::default(), text: Mutex::default() })
+        Ok(OjasSd { path, device, about, loaded: Arc::default(), loras: Mutex::default(), worker: Mutex::default(), text: Mutex::default(), controls: Default::default(), residuals: Mutex::default() })
     }
 
     fn call<R: Send + 'static>(&self, f: impl FnOnce(&mut StableDiffusion) -> Result<R> + Send + 'static) -> Result<R> {
@@ -164,7 +168,7 @@ impl OjasSd {
         let Some(w) = worker.as_ref() else { return Ok(0) };
         let was = self.holds(part);
         w.call(&self.loaded, move |sd| sd.release(PARTS[part]))?;
-        if (0..PARTS.len()).all(|p| !self.holds(p)) {
+        if (0..PARTS.len()).all(|p| !self.holds(p)) && self.controls.load(Ordering::SeqCst) == 0 {
             *worker = None;
         }
         Ok(if was { self.about.bytes[part] } else { 0 })
@@ -211,6 +215,10 @@ pub struct OjasSdInfo {
     pub vector_width: usize,
     pub loaded: [c_int; 3],
     pub weight_bytes: [u64; 3],
+    /// channels of the latent the UNet takes (4; inpainting 9, editing 8)
+    pub channels_in: usize,
+    /// bit 0: the noise estimate is a velocity (`v_pred`); bit 1: zero terminal SNR (`ztsnr`)
+    pub flags: usize,
 }
 
 #[repr(C)]
@@ -281,12 +289,17 @@ pub unsafe extern "C" fn ojas_sd_info(p: *const OjasSd, out: *mut OjasSdInfo) ->
         let h = handle(p)?;
         ensure!(!out.is_null(), "a null output");
         let mut architecture = [0 as c_char; 32];
-        let name = if h.about.kind == Kind::Sdxl { "sdxl" } else { "sd15" };
+        let name = match h.about.kind {
+            Kind::Sd15 => "sd15",
+            Kind::Sd2 => "sd2",
+            Kind::Sdxl => "sdxl",
+            Kind::Refiner => "sdxl_refiner",
+        };
         for (to, from) in architecture.iter_mut().zip(name.bytes()) {
             *to = from as c_char;
         }
         let loaded = std::array::from_fn(|i| c_int::from(h.holds(i)));
-        out.write(OjasSdInfo { architecture, context_width: h.about.context, vector_width: h.about.vector, loaded, weight_bytes: h.about.bytes });
+        out.write(OjasSdInfo { architecture, context_width: h.about.context, vector_width: h.about.vector, loaded, weight_bytes: h.about.bytes, channels_in: h.about.channels, flags: usize::from(h.about.v_pred) | usize::from(h.about.zsnr) << 1 });
         Ok(0)
     })
 }
@@ -313,23 +326,148 @@ pub unsafe extern "C" fn ojas_sd_unload(p: *const OjasSd, which: c_int) -> i64 {
 /// entry.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_sd_step(p: *const OjasSd, step: *const OjasSdStep) -> c_int {
+    guard(-1, || run_step(handle(p)?, step.as_ref().ok_or_else(|| anyhow!("no step"))?, None))
+}
+
+/// [`ojas_sd_step`] with what a ControlNet or an adapter adds: `count` residuals, the first
+/// `inputs` after the input blocks, then one after the middle block, then one for each output
+/// block, each `[batch][channels][height][width]` of the feature it joins. A length of 0 (the
+/// pointer may then be null) leaves a place without one.
+///
+/// # Safety
+/// As [`ojas_sd_step`]; `residuals` and `lens` hold `count` entries.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_step_control(p: *const OjasSd, step: *const OjasSdStep, residuals: *const *const f32, lens: *const usize, count: usize, inputs: usize) -> c_int {
     guard(-1, || {
+        ensure!(count > inputs && !lens.is_null() && !residuals.is_null(), "control for {count} places with {inputs} before the middle one");
+        let mut all = Vec::with_capacity(count);
+        for i in 0..count {
+            let len = *lens.add(i);
+            all.push(if len == 0 { Vec::new() } else { copy(*residuals.add(i), len)? });
+        }
+        run_step(handle(p)?, step.as_ref().ok_or_else(|| anyhow!("no step"))?, Some((all, inputs)))
+    })
+}
+
+fn run_step(h: &OjasSd, s: &OjasSdStep, control: Option<(Vec<Vec<f32>>, usize)>) -> Result<c_int> {
+    let (batch, height, width) = (s.batch, s.height, s.width);
+    let want = product(&[batch, 4, height, width])?;
+    let given = product(&[batch, h.about.channels, height, width])?;
+    ensure!(want > 0 && s.latent_len == given && s.noise_len == want, "{batch} latents of {}x{height}x{width} are {given} values, not {}; the output holds {} of {want}", h.about.channels, s.latent_len, s.noise_len);
+    ensure!(!s.noise.is_null(), "a null output");
+    let row = product(&[batch, h.about.context])?;
+    ensure!(s.context_len > 0 && s.context_len % row == 0, "a text of {} values for {batch} latents, {} to a row", s.context_len, h.about.context);
+    let vector = product(&[batch, h.about.vector])?;
+    ensure!(s.vector_len == vector, "a vector of {} values, the model takes {vector}", s.vector_len);
+    let (latent, steps, context) = (unsafe { copy(s.latent, given)? }, unsafe { copy(s.timesteps, batch)? }, unsafe { copy(s.context, s.context_len)? });
+    ensure!(steps.iter().all(|t| (0.0..=999.0).contains(t)), "timesteps of {steps:?}, not 0 to 999");
+    let vector = if vector > 0 { Some(unsafe { copy(s.vector, vector)? }) } else { None };
+    let noise = h.call(move |sd| {
+        let input = Input { latent: &latent, batch, height, width, steps: &steps, context: &context, vector: vector.as_deref() };
+        match &control {
+            None => sd.predict(&input),
+            Some((all, inputs)) => {
+                fn some(v: &Vec<f32>) -> Option<&[f32]> {
+                    (!v.is_empty()).then_some(&v[..])
+                }
+                let control = Control { input: all[..*inputs].iter().map(|v| some(v)).collect(), middle: some(&all[*inputs]), output: all[inputs + 1..].iter().map(|v| some(v)).collect() };
+                sd.predict_with(&input, Some(&control))
+            }
+        }
+    })?;
+    ensure!(noise.len() == want, "the step returned {} values", noise.len());
+    unsafe { std::slice::from_raw_parts_mut(s.noise, want) }.copy_from_slice(&noise);
+    Ok(0)
+}
+
+/// Puts the ControlNet of the file at `path` on the device. Returns its number (or -1) and, in `count`, how many
+/// residuals it gives; `bytes` receives what its weights take there. It stays until `ojas_sd_control_close`, or
+/// until every part of the model has been unloaded.
+///
+/// # Safety
+/// `p` is an open handle, `path` a NUL-terminated string, `count` and `bytes` writable.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_open(p: *const OjasSd, path: *const c_char, count: *mut usize, bytes: *mut u64) -> i64 {
+    guard(-1, || {
+        let (h, path) = (handle(p)?, string(path)?);
+        ensure!(!count.is_null() && !bytes.is_null(), "a null output");
+        let (id, n, size) = h.call(move |sd| sd.open_control(&path))?;
+        h.controls.fetch_add(1, Ordering::SeqCst);
+        *count = n;
+        *bytes = size;
+        Ok(id as i64)
+    })
+}
+
+/// # Safety
+/// `p` is an open handle.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_close(p: *const OjasSd, id: i64) -> c_int {
+    guard(-1, || {
+        let id = usize::try_from(id).context("no such ControlNet")?;
         let h = handle(p)?;
-        let s = step.as_ref().ok_or_else(|| anyhow!("no step"))?;
+        h.call(move |sd| sd.close_control(id))?;
+        h.controls.fetch_sub(1, Ordering::SeqCst);
+        // with nothing else on the device the thread can end
+        if (0..PARTS.len()).all(|part| !h.holds(part)) && h.controls.load(Ordering::SeqCst) == 0 {
+            *lock(&h.worker) = None;
+        }
+        Ok(0)
+    })
+}
+
+/// Runs ControlNet `id` for the latents of `step` (4 channels, divided by sqrt(sigma^2 + 1) as for `ojas_sd_step`;
+/// `noise` is not used) and a hint `[batch, 3, 8 height, 8 width]` in 0..1. Returns the values of all its residuals,
+/// which `ojas_sd_control_take` gives.
+///
+/// # Safety
+/// As [`ojas_sd_step`]; `hint` holds `hint_len` values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_run(p: *const OjasSd, id: i64, step: *const OjasSdStep, hint: *const f32, hint_len: usize) -> i64 {
+    guard(-1, || {
+        let (h, s) = (handle(p)?, step.as_ref().ok_or_else(|| anyhow!("no step"))?);
+        let id = usize::try_from(id).context("no such ControlNet")?;
         let (batch, height, width) = (s.batch, s.height, s.width);
         let want = product(&[batch, 4, height, width])?;
-        ensure!(want > 0 && s.latent_len == want && s.noise_len == want, "{batch} latents of 4x{height}x{width} are {want} values, not {}; the output holds {}", s.latent_len, s.noise_len);
-        ensure!(!s.noise.is_null(), "a null output");
+        ensure!(want > 0 && s.latent_len == want, "{batch} latents of 4x{height}x{width} are {want} values, not {}", s.latent_len);
+        ensure!(hint_len == product(&[batch, 3, 8 * height, 8 * width])?, "a hint of {hint_len} values, not {batch} pictures of 3x{}x{}", 8 * height, 8 * width);
         let row = product(&[batch, h.about.context])?;
         ensure!(s.context_len > 0 && s.context_len % row == 0, "a text of {} values for {batch} latents, {} to a row", s.context_len, h.about.context);
         let vector = product(&[batch, h.about.vector])?;
         ensure!(s.vector_len == vector, "a vector of {} values, the model takes {vector}", s.vector_len);
-        let (latent, steps, context) = (copy(s.latent, want)?, copy(s.timesteps, batch)?, copy(s.context, s.context_len)?);
+        let (latent, steps, context, hint) = (copy(s.latent, want)?, copy(s.timesteps, batch)?, copy(s.context, s.context_len)?, copy(hint, hint_len)?);
         ensure!(steps.iter().all(|t| (0.0..=999.0).contains(t)), "timesteps of {steps:?}, not 0 to 999");
         let vector = if vector > 0 { Some(copy(s.vector, vector)?) } else { None };
-        let noise = h.call(move |sd| sd.predict(&Input { latent: &latent, batch, height, width, steps: &steps, context: &context, vector: vector.as_deref() }))?;
-        ensure!(noise.len() == want, "the step returned {} values", noise.len());
-        std::slice::from_raw_parts_mut(s.noise, want).copy_from_slice(&noise);
+        let out = h.call(move |sd| {
+            let input = Input { latent: &latent, batch, height, width, steps: &steps, context: &context, vector: vector.as_deref() };
+            sd.control_residuals(id, &input, &hint)
+        })?;
+        let total = out.iter().map(|(v, _)| v.len()).sum::<usize>();
+        *lock(&h.residuals) = Some(out);
+        Ok(total as i64)
+    })
+}
+
+/// Copies the residuals of the last `ojas_sd_control_run`, one after the other, and for each its channels, height and
+/// width into `shapes` (3 values each, `count` of them).
+///
+/// # Safety
+/// `p` is an open handle; `out` holds `len` values and `shapes` `3 count`.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_control_take(p: *const OjasSd, out: *mut f32, len: usize, shapes: *mut usize, count: usize) -> c_int {
+    guard(-1, || {
+        let mut held = lock(&handle(p)?.residuals);
+        let all = held.as_ref().context("no residuals to take")?;
+        let total = all.iter().map(|(v, _)| v.len()).sum::<usize>();
+        ensure!(!out.is_null() && !shapes.is_null() && len == total && count == all.len(), "the residuals are {} values in {} pieces, the output {len} in {count}", total, all.len());
+        let (out, shapes) = (std::slice::from_raw_parts_mut(out, len), std::slice::from_raw_parts_mut(shapes, 3 * count));
+        let mut at = 0;
+        for (i, (v, s)) in all.iter().enumerate() {
+            out[at..at + v.len()].copy_from_slice(v);
+            at += v.len();
+            shapes[3 * i..3 * i + 3].copy_from_slice(s);
+        }
+        *held = None;
         Ok(0)
     })
 }
@@ -338,17 +476,28 @@ pub unsafe extern "C" fn ojas_sd_step(p: *const OjasSd, step: *const OjasSdStep)
 /// `p` is an open handle; `ids` and `weights` hold `len` values and `tokens` is writable.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_sd_encode(p: *const OjasSd, ids: *const u32, weights: *const f32, len: usize, tokens: *mut usize) -> i64 {
+    ojas_sd_encode_layer(p, ids, weights, len, -1, tokens)
+}
+
+/// [`ojas_sd_encode`] reading the text encoders' state `skip` layers short of their last (the
+/// model's own if `skip` is negative): the reference implementation's `CLIP Set Last Layer` of -2 is 1 here.
+///
+/// # Safety
+/// As [`ojas_sd_encode`].
+#[no_mangle]
+pub unsafe extern "C" fn ojas_sd_encode_layer(p: *const OjasSd, ids: *const u32, weights: *const f32, len: usize, skip: i64, tokens: *mut usize) -> i64 {
     guard(-1, || {
         let h = handle(p)?;
         ensure!(!ids.is_null() && !tokens.is_null(), "a null array");
-        let towers = if h.about.kind == Kind::Sdxl { 2 } else { 1 };
+        let towers = h.about.kind.tower_count();
         ensure!(len > 0 && len % (towers * WINDOW) == 0, "{len} tokens are not windows of {WINDOW} for {towers} text encoders");
         let (ids, weights) = (std::slice::from_raw_parts(ids, len), copy(weights, len)?);
         // 49407 is the end token, the last of the vocabulary
         ensure!(ids.iter().all(|i| *i <= 49407) && weights.iter().all(|w| w.is_finite()), "a token or a weight out of range");
+        let skip = usize::try_from(skip).ok();
         let all: Vec<(u32, f32)> = ids.iter().copied().zip(weights).collect();
         let windows: Vec<Vec<_>> = all.chunks_exact(len / towers).map(|t| t.chunks_exact(WINDOW).map(<[_]>::to_vec).collect()).collect();
-        let text = h.call(move |sd| sd.encode_windows(&windows))?;
+        let text = h.call(move |sd| sd.encode_windows_at(&windows, skip))?;
         *tokens = text.tokens;
         let size = text.rows.len() as i64;
         *lock(&h.text) = Some(text);

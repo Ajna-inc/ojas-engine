@@ -29,7 +29,66 @@ use crate::CudaGpu;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Sd15,
+    /// SD 2.x: one OpenCLIP-H tower (1024 wide), no vector beside the text
+    Sd2,
+    /// SDXL base and its relatives with the same widths (SSD-1B, Vega, the fine-tunes)
     Sdxl,
+    /// the SDXL refiner: bigG alone, a vector of 2560
+    Refiner,
+}
+
+impl Kind {
+    /// Width of a row of the text.
+    pub fn context(self) -> usize {
+        match self {
+            Kind::Sd15 => 768,
+            Kind::Sd2 => 1024,
+            Kind::Sdxl => 2048,
+            Kind::Refiner => 1280,
+        }
+    }
+
+    /// Values of the vector beside the text.
+    pub fn vector(self) -> usize {
+        match self {
+            Kind::Sdxl => 2816,
+            Kind::Refiner => 2560,
+            _ => 0,
+        }
+    }
+
+    /// Where each text encoder's tensors are, and the token that fills its windows.
+    fn towers(self) -> &'static [(&'static str, u32)] {
+        match self {
+            Kind::Sd15 => &[("cond_stage_model.transformer.", host_clip::END)],
+            Kind::Sd2 => &[("cond_stage_model.model.", 0)],
+            Kind::Sdxl => &[("conditioner.embedders.0.transformer.", host_clip::END), ("conditioner.embedders.1.model.", 0)],
+            Kind::Refiner => &[("conditioner.embedders.0.model.", 0)],
+        }
+    }
+
+    pub fn tower_count(self) -> usize {
+        self.towers().len()
+    }
+
+    /// Which tower's end token is the pooled text.
+    fn pooled_tower(self) -> Option<usize> {
+        match self {
+            Kind::Sdxl => Some(1),
+            Kind::Refiner => Some(0),
+            _ => None,
+        }
+    }
+
+    /// The state of the text encoders the model reads, `skip` layers short of the last if given.
+    fn tap(self, skip: Option<usize>) -> host_clip::Tap {
+        let usual = match self {
+            Kind::Sd15 => host_clip::SD15,
+            Kind::Sd2 => host_clip::Tap { skip: 1, normed: true },
+            Kind::Sdxl | Kind::Refiner => host_clip::SDXL,
+        };
+        host_clip::Tap { skip: skip.unwrap_or(usual.skip), normed: usual.normed }
+    }
 }
 
 /// A part of the model that can leave the device.
@@ -110,6 +169,8 @@ pub struct StableDiffusion<'a> {
     vae: Option<(Vae<CudaVae<'a>>, bool)>,
     /// the LoRA files matched to layers so far
     loras: Vec<(Arc<LoraFile>, Matched)>,
+    /// ControlNets on the device, by the number their opening gave; a closed one leaves a hole
+    controls: Vec<Option<UNet<CudaVae<'a>>>>,
 }
 
 const UNET: &str = "model.diffusion_model.";
@@ -121,6 +182,7 @@ struct Header {
     kind: Kind,
     unet: Source,
     towers: Vec<Source>,
+    channels: usize,
 }
 
 impl Header {
@@ -130,19 +192,20 @@ impl Header {
         let config = unet::config(&unet, None).with_context(|| format!("{path} is no SD 1.5 or SDXL checkpoint"))?;
         let kind = match (config.context, config.vector) {
             (768, None) => Kind::Sd15,
+            (1024, None) => Kind::Sd2,
             (2048, Some(2816)) => Kind::Sdxl,
-            (c, v) => bail!("a UNet reading text {c} wide and a vector of {v:?}: only SD 1.5 (768, none) and SDXL base (2048, 2816) are supported"),
+            (1280, Some(2560)) => Kind::Refiner,
+            (c, v) => bail!("a UNet reading text {c} wide and a vector of {v:?}: only SD 1.5 (768, none), SD 2.x (1024, none), SDXL (2048, 2816) and the SDXL refiner (1280, 2560) are supported"),
         };
-        ensure!(config.channels_in == CHANNELS && config.channels_out == CHANNELS, "a UNet from {} to {} channels (inpainting or editing) is not supported", config.channels_in, config.channels_out);
-        for marker in ["v_pred", "ztsnr", "edm_vpred.sigma_max", "edm_mean"] {
-            ensure!(!file.contains(marker), "{path} predicts something else than noise ({marker}), which is not supported");
+        // 4 channels, or the latent beside a mask and the masked picture's (inpainting, 9) or the
+        // picture's (editing, 8): the caller joins them, as the reference implementation's model classes do
+        ensure!(matches!(config.channels_in, 4 | 8 | 9) && config.channels_out == CHANNELS, "a UNet from {} to {} channels is not supported", config.channels_in, config.channels_out);
+        // v prediction only changes what the sampler makes of the output: the network is the same
+        for marker in ["edm_vpred.sigma_max", "edm_mean"] {
+            ensure!(!file.contains(marker), "{path} predicts something else than noise or velocity ({marker}), which is not supported");
         }
-        let prefixes: &[&str] = match kind {
-            Kind::Sd15 => &["cond_stage_model.transformer."],
-            Kind::Sdxl => &["conditioner.embedders.0.transformer.", "conditioner.embedders.1.model."],
-        };
-        let towers = prefixes.iter().map(|p| host_clip::source(file.clone(), p)).collect::<Result<_>>()?;
-        Ok(Header { file, kind, unet, towers })
+        let towers = kind.towers().iter().map(|(p, _)| host_clip::source(file.clone(), p)).collect::<Result<_>>()?;
+        Ok(Header { file, kind, unet, towers, channels: config.channels_in })
     }
 }
 
@@ -160,6 +223,11 @@ pub struct About {
     pub context: usize,
     /// Values of the vector beside it, 0 for SD 1.5.
     pub vector: usize,
+    /// Channels of the latent the UNet takes: 4, or 9 for an inpainting model, 8 for an editing one.
+    pub channels: usize,
+    /// The file says its noise estimate is a velocity (`v_pred`) or has the zero terminal SNR schedule (`ztsnr`).
+    pub v_pred: bool,
+    pub zsnr: bool,
     /// What each part's weights take on the device: text encoders, UNet, autoencoder.
     pub bytes: [u64; 3],
 }
@@ -169,8 +237,7 @@ impl About {
         let h = Header::read(path)?;
         // all weights are held in f16
         let bytes = |under: &[&str]| h.file.names().filter(|n| under.iter().any(|p| n.starts_with(p))).filter_map(|n| h.file.get(n)).map(|t| 2 * t.numel() as u64).sum();
-        let (context, vector) = if h.kind == Kind::Sdxl { (2048, 2816) } else { (768, 0) };
-        Ok(About { kind: h.kind, context, vector, bytes: [bytes(&["cond_stage_model.", "conditioner."]), bytes(&[UNET]), bytes(&[VAE])] })
+        Ok(About { kind: h.kind, context: h.kind.context(), vector: h.kind.vector(), channels: h.channels, v_pred: h.file.contains("v_pred"), zsnr: h.file.contains("ztsnr"), bytes: [bytes(&["cond_stage_model.", "conditioner."]), bytes(&[UNET]), bytes(&[VAE])] })
     }
 }
 
@@ -185,13 +252,13 @@ impl<'a> StableDiffusion<'a> {
     /// The checkpoint at `path`. `merges`: CLIP's `merges.txt`, needed for [`Self::encode`] but
     /// not for [`Self::encode_windows`].
     pub fn open(gpu: &'a mut CudaGpu, path: &str, merges: Option<&str>) -> Result<Self> {
-        let Header { file, kind, unet: unet_weights, towers } = Header::read(path)?;
+        let Header { file, kind, unet: unet_weights, towers, .. } = Header::read(path)?;
         let towers = towers.into_iter().map(|w| (w, None)).collect();
         let tokenizer = merges.map(ClipTokenizer::open).transpose()?;
 
         gpu.ensure_families(&["cnn", "vae", "unet"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
         let gpu: &'a CudaGpu = gpu;
-        Ok(StableDiffusion { kind, schedule: Schedule::default(), images: CudaVae::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Wide)?)?, net: CudaVae::for_unet(gpu)?, texts: LtxGpu::shared(gpu), file, tokenizer, towers, unet_weights, unet: None, vae: None, loras: vec![] })
+        Ok(StableDiffusion { kind, schedule: Schedule::default(), images: CudaVae::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Wide)?)?, net: CudaVae::for_unet(gpu)?, texts: LtxGpu::shared(gpu), file, tokenizer, towers, unet_weights, unet: None, vae: None, loras: vec![], controls: vec![] })
     }
 
     /// Take a part off the device. It comes back by itself when it is next needed.
@@ -287,20 +354,29 @@ impl<'a> StableDiffusion<'a> {
     /// than 75 tokens takes several windows.
     pub fn encode(&mut self, prompt: &str) -> Result<Text> {
         let t = self.tokenizer.as_ref().context("no merges.txt was given to read prompts with")?;
-        // CLIP-L is filled up with end tokens, bigG with zeros
-        let pads = [t.end(), 0];
-        let windows = self.towers.iter().zip(pads).map(|(_, pad)| t.prompt(prompt, pad)).collect::<Result<Vec<_>>>()?;
+        // CLIP-L is filled up with end tokens, bigG and OpenCLIP-H with zeros
+        let windows = self.kind.towers().iter().map(|(_, pad)| t.prompt(prompt, *pad)).collect::<Result<Vec<_>>>()?;
         self.encode_windows(&windows)
     }
 
     /// Encode tokens: for each text encoder (SDXL: CLIP-L, bigG) the same number of windows,
     /// start, end and padding tokens included.
     pub fn encode_windows(&mut self, windows: &[Vec<Window>]) -> Result<Text> {
+        self.encode_windows_at(windows, None)
+    }
+
+    /// [`Self::encode_windows`] reading the state `skip` layers short of the last (the model's own
+    /// layer if `None`): "clip skip" is `skip` of the layer's number from the end, less one.
+    pub fn encode_windows_at(&mut self, windows: &[Vec<Window>], skip: Option<usize>) -> Result<Text> {
         ensure!(windows.len() == self.towers.len(), "tokens for {} text encoders, the model has {}", windows.len(), self.towers.len());
         let count = windows[0].len();
         ensure!(count > 0 && windows.iter().all(|w| w.len() == count), "the text encoders' windows differ in number");
         self.load(Part::Text)?;
-        let tap = if self.kind == Kind::Sdxl { host_clip::SDXL } else { host_clip::SD15 };
+        let tap = self.kind.tap(skip);
+        if let Some(n) = skip {
+            let layers = self.towers.iter().filter_map(|t| t.1.as_ref()).map(|t| t.shape.layers).min().unwrap_or(0);
+            ensure!(n < layers, "a text encoder of {layers} layers cannot be read {n} layers short of its last");
+        }
         let mut parts: Vec<(Vec<f32>, usize)> = Vec::new();
         let mut pooled = None;
         for (tower, windows) in windows.iter().enumerate() {
@@ -312,12 +388,12 @@ impl<'a> StableDiffusion<'a> {
                 ensure!(window.len() == net.shape.positions, "a window of {} tokens, the encoder takes {}", window.len(), net.shape.positions);
                 let ids: Vec<u32> = window.iter().map(|t| t.0).collect();
                 let mut e = run(&ids)?;
-                if i == 0 && tower == 1 {
+                if i == 0 && self.kind.pooled_tower() == Some(tower) {
                     pooled = Some(std::mem::take(&mut e.pooled));
                 }
                 if window.iter().any(|t| t.1 != 1.0) {
                     // a weight moves a row away from an empty prompt's
-                    let pad = if tower == 0 { host_clip::END } else { 0 };
+                    let pad = self.kind.towers()[tower].1;
                     let mut empty = vec![pad; ids.len()];
                     (empty[0], empty[1]) = (host_clip::END - 1, host_clip::END);
                     let empty = run(&empty)?.hidden;
@@ -345,7 +421,8 @@ impl<'a> StableDiffusion<'a> {
     pub fn denoise(&mut self, x: &Latents, sigma: f32, conditions: &[Condition]) -> Result<Vec<Vec<f32>>> {
         ensure!(x.n > 0 && x.data.len() == x.n * CHANNELS * x.h * x.w, "{} values are not {} latents of {CHANNELS}x{}x{}", x.data.len(), x.n, x.h, x.w);
         ensure!(!conditions.is_empty() && sigma > 0.0, "no condition, or a noise level of {sigma}");
-        let width = if self.kind == Kind::Sdxl { 2048 } else { 768 };
+        ensure!(matches!(self.kind, Kind::Sd15 | Kind::Sdxl), "denoise is for SD 1.5 and SDXL; the others are driven through predict");
+        let width = self.kind.context();
         let batch = x.n * conditions.len();
         // texts of different lengths are repeated to a common one, which changes no attention
         let tokens = conditions.iter().fold(1, |a, c| lcm(a, c.text.tokens));
@@ -373,11 +450,61 @@ impl<'a> StableDiffusion<'a> {
 
     /// The noise the UNet finds in latents already scaled for their noise level.
     pub fn predict(&mut self, input: &Input) -> Result<Vec<f32>> {
+        self.predict_with(input, None)
+    }
+
+    /// [`Self::predict`] with residuals added by a ControlNet or an adapter.
+    pub fn predict_with(&mut self, input: &Input, control: Option<&unet::Control>) -> Result<Vec<f32>> {
         self.load(Part::UNet)?;
         let net = self.unet.as_ref().context("the UNet is not loaded")?;
-        let noise = self.net.finite(|b| net.predict(b, input))?;
+        let noise = self.net.finite(|b| net.predict_with(b, input, control))?;
         self.net.profile.report(self.net.gpu(), "UNet");
         Ok(noise)
+    }
+
+    /// Put the ControlNet of the file at `path` on the device: its number, how many residuals it gives and what its
+    /// weights take there. Its text must be this model's.
+    pub fn open_control(&mut self, path: &str) -> Result<(usize, usize, u64)> {
+        let file = Arc::new(SafeIndex::open_file(path).with_context(|| format!("opening {path}"))?);
+        let w = unet::control::source(file).with_context(|| format!("{path} is no ControlNet of the SD family"))?;
+        let config = unet::config(&w, None)?;
+        ensure!((config.context == self.kind.context() || config.context == 0) && config.vector.unwrap_or(0) == self.kind.vector(), "{path} is a ControlNet for text {} wide and a vector of {:?}; this model's are {} and {}", config.context, config.vector, self.kind.context(), self.kind.vector());
+        ensure!(config.channels_in == CHANNELS, "{path} takes {} channels of latent", config.channels_in);
+        let bytes = w.names().filter_map(|n| w.shape(n).ok()).map(|s| 2 * s.iter().product::<usize>() as u64).sum();
+        let net = UNet::load(&self.net, &w, None)?;
+        ensure!(net.is_control(), "{path} has no zero convolutions");
+        let count = net.control_count();
+        let id = self.controls.iter().position(Option::is_none).unwrap_or(self.controls.len());
+        if id == self.controls.len() {
+            self.controls.push(None);
+        }
+        self.controls[id] = Some(net);
+        Ok((id, count, bytes))
+    }
+
+    /// Take a ControlNet off the device.
+    pub fn close_control(&mut self, id: usize) -> Result<()> {
+        ensure!(self.controls.get_mut(id).and_then(Option::take).is_some(), "no ControlNet {id}");
+        self.images.gpu().release_pool_memory()
+    }
+
+    /// What ControlNet `id` gives for latents already scaled for their noise level and a hint of eight times
+    /// their sides: a residual for each input block and the middle block's.
+    pub fn control_residuals(&mut self, id: usize, input: &Input, hint: &[f32]) -> Result<Vec<(Vec<f32>, [usize; 3])>> {
+        let net = self.controls.get(id).and_then(Option::as_ref).with_context(|| format!("no ControlNet {id}"))?;
+        let shapes = std::cell::RefCell::new(Vec::new());
+        let flat = self.net.finite(|b| {
+            let residuals = net.control_residuals(b, input, hint)?;
+            *shapes.borrow_mut() = residuals.iter().map(|(v, s)| (v.len(), *s)).collect::<Vec<_>>();
+            Ok(residuals.into_iter().flat_map(|(v, _)| v).collect())
+        })?;
+        self.net.profile.report(self.net.gpu(), "ControlNet");
+        let mut rest = &flat[..];
+        Ok(shapes.into_inner().into_iter().map(|(n, s)| {
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            (now.to_vec(), s)
+        }).collect())
     }
 
     /// If a part is on the device.
@@ -391,7 +518,7 @@ impl<'a> StableDiffusion<'a> {
 
     /// The factor between the autoencoder's latents and the model's.
     pub fn latent_scale(&self) -> f32 {
-        if self.kind == Kind::Sdxl { SDXL_SCALE } else { SD15_SCALE }
+        if matches!(self.kind, Kind::Sdxl | Kind::Refiner) { SDXL_SCALE } else { SD15_SCALE }
     }
 
     /// The pictures of clean latents, one `[3][1][8h][8w]` each, not clamped to -1..1.

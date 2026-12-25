@@ -145,7 +145,7 @@ mod tests {
     use ojas_formats::safetensors::{SafeIndex, SafeTensors};
 
     use crate::source::Source;
-    use crate::unet::{Heads, Input, UNet};
+    use crate::unet::{Control, Heads, Input, UNet};
     use crate::vae::cpu::Cpu;
 
     /// Every `unet_*` case of the folder `tools/unet/reference.py` writes (`OJAS_UNET_REF`).
@@ -165,7 +165,77 @@ mod tests {
                 let e = crate::rel_l2(&got, &f("out"));
                 eprintln!("{case} {shape:?}: rel-L2 {e:.2e}");
                 assert!(e < 1e-4, "{case}: {e}");
+
+                // the same with what a ControlNet adds, in some places and not others
+                let n = r.names().filter(|k| k.starts_with(&format!("{run}.ctl.res.")) || k.starts_with(&format!("{run}.ctl.in."))).count();
+                if n > 0 {
+                    let blocks = w.count("input_blocks");
+                    let place = |k: String| r.f32(&k).ok();
+                    let input: Vec<Option<Vec<f32>>> = (0..blocks).map(|i| place(format!("{run}.ctl.in.{i}"))).collect();
+                    let output: Vec<Option<Vec<f32>>> = (0..blocks).map(|j| place(format!("{run}.ctl.res.{j}"))).collect();
+                    let middle = place(format!("{run}.ctl.mid"));
+                    let control = Control { input: input.iter().map(|v| v.as_deref()).collect(), middle: middle.as_deref(), output: output.iter().map(|v| v.as_deref()).collect() };
+                    let got = net.predict_with(&Cpu, &Input { latent: &latent, batch: shape[0], height: shape[2], width: shape[3], steps: &steps, context: &context, vector: vector.as_deref() }, Some(&control)).unwrap();
+                    let moved = crate::rel_l2(&got, &f("out"));
+                    let e = crate::rel_l2(&got, &f("ctl.out"));
+                    eprintln!("{case} {shape:?} with control: rel-L2 {e:.2e} (the control moves the answer by {moved:.2})");
+                    assert!(moved > 0.05 && e < 1e-4, "{case} with control: {e}");
+                }
             }
+        }
+    }
+
+    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against the reference implementation's `cldm`.
+    #[test]
+    #[ignore = "needs the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
+    fn controlnets_match_the_published_module() {
+        use crate::unet::control;
+
+        let dir = std::env::var("OJAS_UNET_REF").expect("OJAS_UNET_REF");
+        for (case, heads) in [("control_sd15", Heads::Count(8)), ("control_sdxl", Heads::Width(64))] {
+            let r = SafeTensors::open(&format!("{dir}/{case}.ref.safetensors")).unwrap();
+            let f = |n: &str| r.f32(n).unwrap();
+            let shape = r.shape("latent").unwrap();
+            let (latent, steps, context, vector, hint) = (f("latent"), f("steps"), f("context"), r.f32("vector").ok(), f("hint"));
+            let input = Input { latent: &latent, batch: shape[0], height: shape[2], width: shape[3], steps: &steps, context: &context, vector: vector.as_deref() };
+            for layout in ["", "_diffusers"] {
+                let w = control::source(Arc::new(SafeIndex::open_file(format!("{dir}/{case}{layout}.safetensors")).unwrap())).unwrap();
+                let net = UNet::load(&Cpu, &w, Some(heads)).unwrap();
+                assert!(net.is_control());
+                let got = net.control_residuals(&Cpu, &input, &hint).unwrap();
+                assert_eq!(got.len(), r.names().filter(|n| n.starts_with("out.")).count());
+                for (i, (values, sides)) in got.iter().enumerate() {
+                    let want = f(&format!("out.{i}"));
+                    assert_eq!(r.shape(&format!("out.{i}")).unwrap()[1..], sides[..], "{case}{layout} output {i}");
+                    let e = crate::rel_l2(values, &want);
+                    assert!(e < 1e-4, "{case}{layout} output {i}: {e}");
+                }
+                let worst = got.iter().enumerate().map(|(i, (v, _))| crate::rel_l2(v, &f(&format!("out.{i}")))).fold(0.0, f64::max);
+                eprintln!("{case}{layout}: {} residuals, worst rel-L2 {worst:.2e}", got.len());
+            }
+        }
+    }
+
+    /// A released ControlNet file (OJAS_CONTROL_FILE) loads and gives finite residuals of the shapes its zero convolutions say.
+    #[test]
+    #[ignore = "needs a ControlNet file (OJAS_CONTROL_FILE)"]
+    fn a_released_controlnet_loads() {
+        use crate::unet::control;
+
+        let path = std::env::var("OJAS_CONTROL_FILE").expect("OJAS_CONTROL_FILE");
+        let w = control::source(Arc::new(SafeIndex::open_file(&path).unwrap())).unwrap();
+        let net = UNet::load(&Cpu, &w, None).unwrap();
+        assert!(net.is_control());
+        let (h, wd) = (4, 4);
+        let latent = vec![0.1f32; 4 * h * wd];
+        let hint = vec![0.5f32; 3 * 64 * h * wd];
+        let context = vec![0.0f32; 77 * 2048];
+        let vector = vec![0.1f32; 2816];
+        let input = Input { latent: &latent, batch: 1, height: h, width: wd, steps: &[500.0], context: &context, vector: net.config.vector.map(|_| &vector[..]) };
+        let got = net.control_residuals(&Cpu, &input, &hint).unwrap();
+        for (i, (v, s)) in got.iter().enumerate() {
+            assert!(v.iter().all(|x| x.is_finite()), "residual {i}");
+            eprintln!("residual {i}: {s:?} mean abs {:.4}", v.iter().map(|x| x.abs()).sum::<f32>() / v.len() as f32);
         }
     }
 

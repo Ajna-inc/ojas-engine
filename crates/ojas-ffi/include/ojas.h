@@ -238,20 +238,24 @@ int ojas_dit_set_controls(const OjasDit *model, const OjasDitControl *items, siz
  * file. open reads the header only. A part goes to the device when it is first used, or with
  * load, and leaves it with unload (its bytes; 0 if it was not there). Calls on one handle may
  * come from any thread and wait for each other. close must be the only call left.
- * Refused by open: SD 2, the refiner, v-prediction, inpainting UNets, a UNet without its text
+ * Taken: SD 1.5, SD 2.x, SDXL and its relatives of the same widths (SSD-1B, Vega, the fine-tunes),
+ * the SDXL refiner; UNets of 4 channels, and of 9 (inpainting) or 8 (editing) that the caller joins
+ * the mask and picture channels to. Refused by open: EDM checkpoints, a UNet without its text
  * encoders. */
 typedef struct OjasSd OjasSd;
 enum { OJAS_SD_TEXT = 0, OJAS_SD_UNET = 1, OJAS_SD_AUTOENCODER = 2 };
 
 typedef struct {
-    char architecture[32];    /* "sd15" or "sdxl" */
-    size_t context_width;     /* values in a row of text: 768 or 2048 */
-    size_t vector_width;      /* values beside the text: 0 or 2816 */
+    char architecture[32];    /* "sd15", "sd2", "sdxl" or "sdxl_refiner" */
+    size_t context_width;     /* values in a row of text: 768, 1024, 2048 or 1280 */
+    size_t vector_width;      /* values beside the text: 0, 2816 or 2560 */
     int loaded[3];            /* by part: it is on the device */
     uint64_t weight_bytes[3]; /* by part: what the weights take there */
+    size_t channels_in;       /* channels of the latent the UNet takes: 4, 9 or 8 */
+    size_t flags;             /* bit 0: v_pred in the file, bit 1: ztsnr in the file */
 } OjasSdInfo;
 
-/* One run of the UNet. latent is [batch, 4, height, width], already divided by
+/* One run of the UNet. latent is [batch, channels_in, height, width], already divided by
  * sqrt(sigma^2 + 1); timesteps one a latent, 0 to 999, fractions allowed; context
  * [batch, tokens, context_width]; vector [batch, vector_width]: the pooled text and the
  * embedded sizes, NULL and 0 for SD 1.5. noise receives the noise found, in latent's shape. */
@@ -273,6 +277,12 @@ int ojas_sd_info(const OjasSd *model, OjasSdInfo *out);
 int ojas_sd_load(const OjasSd *model, int part);
 int64_t ojas_sd_unload(const OjasSd *model, int part);
 int ojas_sd_step(const OjasSd *model, const OjasSdStep *step);
+/* As ojas_sd_step with what a ControlNet or a T2I-adapter adds, as the reference implementation applies it: count
+ * residuals, the first `inputs` after the input blocks, then one after the middle block, then
+ * one to the skip each output block joins. Each is [batch, channels, h, w] of the feature it
+ * joins; a length of 0 (pointer may be NULL) leaves that place alone. */
+int ojas_sd_step_control(const OjasSd *model, const OjasSdStep *step, const float *const *residuals,
+                         const size_t *lens, size_t count, size_t inputs);
 
 /* Encodes tokens, each with its weight, in windows of 77 with start, end and padding: for SDXL
  * all windows of CLIP-L (padded with 49407) and then as many of bigG (padded with 0). Returns
@@ -280,6 +290,22 @@ int ojas_sd_step(const OjasSd *model, const OjasSdStep *step);
  * SDXL the 1280 values of the pooled text (pooled_len is 0 for SD 1.5). SDXL reads the layer
  * before the last, SD 1.5 the last. */
 int64_t ojas_sd_encode(const OjasSd *model, const uint32_t *ids, const float *weights, size_t len, size_t *tokens);
+/* ControlNets of the SD family (SD 1.5, SD 2, SDXL; the files of diffusers or of latent-diffusion, canny, depth, and
+ * so on; not union models) run on the checkpoint's device. control_open puts one on the device and returns its
+ * number, or -1; count receives how many residuals it gives (an input block's each, then the middle block's) and
+ * bytes what its weights take. It stays until control_close or until every part of the checkpoint was unloaded
+ * (later runs then fail: open it again). control_run takes the latents of a step (4 channels, divided by
+ * sqrt(sigma^2 + 1)), the text and vector as ojas_sd_step, and the hint [batch, 3, 8 height, 8 width] in 0..1; it
+ * returns the number of values of all residuals, which control_take then copies, with each one's channels, height
+ * and width. The residuals are not scaled by a strength. */
+int64_t ojas_sd_control_open(const OjasSd *model, const char *path, size_t *count, uint64_t *bytes);
+int ojas_sd_control_close(const OjasSd *model, int64_t control);
+int64_t ojas_sd_control_run(const OjasSd *model, int64_t control, const OjasSdStep *step, const float *hint, size_t hint_len);
+int ojas_sd_control_take(const OjasSd *model, float *out, size_t len, size_t *shapes, size_t count);
+
+/* As ojas_sd_encode reading the state `skip` layers short of the text encoders' last ("clip skip":
+ * The reference implementation's CLIP Set Last Layer of -2 is 1); a negative skip is the model's own. */
+int64_t ojas_sd_encode_layer(const OjasSd *model, const uint32_t *ids, const float *weights, size_t len, int64_t skip, size_t *tokens);
 int ojas_sd_take_text(const OjasSd *model, float *rows, size_t len, float *pooled, size_t pooled_len);
 
 /* The autoencoder: latent [4, h, w] in its own scale to pixels [3, 8h, 8w] in -1..1 (not
