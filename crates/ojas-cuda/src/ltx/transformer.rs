@@ -5,12 +5,16 @@
 //! copy is made once.
 
 use anyhow::{ensure, Context, Result};
+use ojas_diffusion::convrot::Matrix;
 use ojas_diffusion::ltx::model::{self, StepIn};
 use ojas_diffusion::ltx::LtxConfig;
+use ojas_diffusion::placing::{Placed, Sites};
+use ojas_diffusion::update::Base;
 use ojas_formats::gguf::Gguf;
 
 use super::session::Weights;
-use super::{Ends, LtxBlock, LtxGpu};
+use super::{Attn, Ends, LtxBlock, LtxGpu};
+use crate::adapt::{self, Attached, Part};
 use crate::CuBuf;
 
 /// Host memory left to the rest of the machine.
@@ -45,6 +49,59 @@ pub struct Transformer {
     on: usize,
     /// device bytes of each block, from the file
     sizes: Vec<u64>,
+    /// The adapters beside the weights, each with its strength. A block that leaves the device
+    /// gives its adapters back with it and gets them again when it returns.
+    adapters: Vec<(Vec<Placed>, f32)>,
+    held: Attached,
+}
+
+/// The matrices of a block that adapters can be put beside, by their names in the file.
+fn block_parts<'b>(i: usize, b: &'b mut LtxBlock) -> Vec<Part<'b>> {
+    let p = format!("transformer_blocks.{i}");
+    let mut out: Vec<Part> = Vec::new();
+    let attns: [(&str, &'b mut Attn); 6] = [
+        ("attn1", &mut b.attn1),
+        ("attn2", &mut b.attn2),
+        ("audio_attn1", &mut b.audio_attn1),
+        ("audio_attn2", &mut b.audio_attn2),
+        ("audio_to_video_attn", &mut b.a2v),
+        ("video_to_audio_attn", &mut b.v2a),
+    ];
+    for (name, a) in attns {
+        out.push(Part::new(format!("{p}.{name}.to_q"), &mut a.to_q));
+        out.push(Part::new(format!("{p}.{name}.to_k"), &mut a.to_k));
+        out.push(Part::new(format!("{p}.{name}.to_v"), &mut a.to_v));
+        out.push(Part::new(format!("{p}.{name}.to_out.0"), &mut a.to_out));
+        if let Some(g) = &mut a.gate {
+            out.push(Part::new(format!("{p}.{name}.to_gate_logits"), g));
+        }
+    }
+    for (name, f) in [("ff", &mut b.ff), ("audio_ff", &mut b.audio_ff)] {
+        out.push(Part::new(format!("{p}.{name}.net.0.proj"), &mut f.up));
+        out.push(Part::new(format!("{p}.{name}.net.2"), &mut f.down));
+    }
+    out
+}
+
+fn ends_parts(e: &mut Ends) -> Vec<Part<'_>> {
+    vec![
+        Part::new("patchify_proj", &mut e.patchify),
+        Part::new("audio_patchify_proj", &mut e.audio_patchify),
+        Part::new("proj_out", &mut e.proj_out),
+        Part::new("audio_proj_out", &mut e.audio_proj_out),
+    ]
+}
+
+/// Whether a weight of the file is a matrix an adapter can be put beside.
+fn takes_adapters(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".weight") else { return false };
+    if let Some(rest) = rest.strip_prefix("transformer_blocks.") {
+        let Some((n, rest)) = rest.split_once('.') else { return false };
+        let (attn, ff) = (rest.split_once('.'), rest);
+        let in_attn = matches!(attn, Some(("attn1" | "attn2" | "audio_attn1" | "audio_attn2" | "audio_to_video_attn" | "video_to_audio_attn", r)) if matches!(r, "to_q" | "to_k" | "to_v" | "to_out.0" | "to_gate_logits"));
+        return n.parse::<usize>().is_ok() && (in_attn || matches!(ff, "ff.net.0.proj" | "ff.net.2" | "audio_ff.net.0.proj" | "audio_ff.net.2"));
+    }
+    matches!(rest, "patchify_proj" | "audio_patchify_proj" | "proj_out" | "audio_proj_out")
 }
 
 impl Transformer {
@@ -61,6 +118,19 @@ impl Transformer {
     /// Device bytes of the blocks now on the device.
     pub fn resident(&self) -> u64 {
         self.sizes[..self.on].iter().sum()
+    }
+
+    /// The weights adapters can change: the name in the file without `.weight`, and the size
+    /// `(rows, columns)`. Every other weight of the file is refused by name when an adapter has
+    /// a module for it.
+    pub fn sites(&self) -> Sites {
+        let mut out = Sites::new();
+        for (name, t) in &self.weights.tensors {
+            if takes_adapters(name) && t.dims.len() == 2 {
+                out.insert(name.strip_suffix(".weight").expect("checked").to_string(), (t.dims[1] as usize, t.dims[0] as usize));
+            }
+        }
+        out
     }
 
     /// Host bytes held in copies of blocks.
@@ -84,7 +154,7 @@ impl LtxGpu<'_> {
         ensure!(sizes.iter().all(|s| *s > 0), "{path}: not every block has tensors");
         let host = model::Host::load(&mut weights, &config)?;
         let ends = self.load_ends(&mut weights)?;
-        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), on: 0, sizes })
+        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), on: 0, sizes, adapters: Vec::new(), held: Attached::default() })
     }
 
     /// Put every block on the device.
@@ -108,8 +178,86 @@ impl LtxGpu<'_> {
                 }
             }
             t.on = i + 1;
+            if !t.adapters.is_empty() {
+                self.attach_block(t, i).with_context(|| format!("the adapters of block {i}"))?;
+            }
         }
         self.sync()
+    }
+
+    fn attach_block(&self, t: &mut Transformer, i: usize) -> Result<()> {
+        let Transformer { weights, blocks, adapters, held, .. } = t;
+        let mut base = |name: &str| -> Result<Base> {
+            let mut m = Matrix::load(weights, name)?;
+            Ok(Base { bias: m.bias.take(), values: m.dense() })
+        };
+        let block = &mut blocks[i].block;
+        adapt::clear(block_parts(i, block));
+        let done = adapt::attach_some(self, block_parts(i, block), adapters, held, &mut base);
+        if done.is_err() {
+            adapt::clear(block_parts(i, block));
+        }
+        done
+    }
+
+    /// Exactly these adapters, each with its strength, from the next step on, in place of those
+    /// before. After an error there are none.
+    pub fn transformer_set_adapters(&self, t: &mut Transformer, adapters: Vec<(Vec<Placed>, f32)>) -> Result<()> {
+        self.sync()?;
+        let sites = t.sites();
+        for name in adapters.iter().flat_map(|(placed, _)| placed).map(|p| p.weight.as_str()) {
+            ensure!(sites.contains_key(name), "{name} cannot take an adapter");
+        }
+        for (i, slot) in t.blocks.iter_mut().enumerate() {
+            adapt::clear(block_parts(i, &mut slot.block));
+        }
+        adapt::clear(ends_parts(&mut t.ends));
+        t.held = Attached::default();
+        t.adapters = adapters;
+        let done = self.attach_all(t);
+        if done.is_err() {
+            for (i, slot) in t.blocks.iter_mut().enumerate() {
+                adapt::clear(block_parts(i, &mut slot.block));
+            }
+            adapt::clear(ends_parts(&mut t.ends));
+            t.adapters.clear();
+        }
+        done
+    }
+
+    fn attach_all(&self, t: &mut Transformer) -> Result<()> {
+        if t.adapters.is_empty() {
+            return Ok(());
+        }
+        {
+            let Transformer { weights, ends, adapters, held, .. } = &mut *t;
+            let mut base = |name: &str| -> Result<Base> {
+                let mut m = Matrix::load(weights, name)?;
+                Ok(Base { bias: m.bias.take(), values: m.dense() })
+            };
+            adapt::attach_some(self, ends_parts(ends), adapters, held, &mut base)?;
+        }
+        for i in 0..t.on {
+            self.attach_block(t, i).with_context(|| format!("the adapters of block {i}"))?;
+        }
+        self.sync()
+    }
+
+    /// Other strengths for the adapters that are there, in the order they were given; `false`,
+    /// and nothing changed, if [`Self::transformer_set_adapters`] is needed for that.
+    pub fn transformer_set_strengths(&self, t: &mut Transformer, strengths: &[f32]) -> Result<bool> {
+        ensure!(strengths.len() == t.adapters.len(), "{} strengths for {} adapters", strengths.len(), t.adapters.len());
+        if t.held.fixed() {
+            return Ok(false);
+        }
+        for (a, s) in t.adapters.iter_mut().zip(strengths) {
+            a.1 = *s;
+        }
+        let mut parts = ends_parts(&mut t.ends);
+        for (i, slot) in t.blocks[..t.on].iter_mut().enumerate() {
+            parts.extend(block_parts(i, &mut slot.block));
+        }
+        adapt::restrength(self, parts, &t.held, strengths)
     }
 
     /// Take blocks off the device, last first, until `bytes` of the device are free of them.
@@ -138,6 +286,8 @@ impl LtxGpu<'_> {
                 *b = CuBuf::gone();
                 b.f16 = f16;
             }
+            // they are attached again when the block returns
+            adapt::clear(block_parts(i, &mut slot.block));
             t.on = i;
             freed += size;
         }

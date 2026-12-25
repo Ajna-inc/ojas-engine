@@ -11,6 +11,7 @@
 //! a 24 GB card holds one: [`WanSlot`] drops the one before loading the other.
 
 use anyhow::{ensure, Context, Result};
+use ojas_core::KernelRuntime;
 use ojas_diffusion::wan::{self as host, WanConfig, EPS, HEAD, PATCH};
 use ojas_formats::safetensors::SafeIndex;
 
@@ -21,21 +22,13 @@ use crate::qwen35::blocks;
 use crate::{CuBuf, CudaGpu};
 
 const ACT_GELU_TANH: u32 = 1;
-/// GELU with tanh in the numbering of the convolution kernels' epilogue.
-const CNN_GELU_TANH: u32 = 14;
-
-/// The feed-forward's first product activates and narrows its result itself, unless
-/// `OJAS_FUSED_ACT=0`.
-fn fused_act() -> bool {
-    std::env::var("OJAS_FUSED_ACT").map_or(true, |v| v != "0")
-}
 /// Tokens the feed-forward takes at a time: its hidden rows are the step's largest buffer.
 const FFN_ROWS: usize = 8192;
 /// Tokens whose queries attend at a time: what a large clip needs beside its keys and values,
 /// and how long one kernel runs. 832x480 with 81 frames has 32760.
 const ATTN_ROWS: usize = 32768;
 
-enum Weight {
+pub(crate) enum Weight {
     F16(CuBuf),
     E4m3 { bytes: CuBuf, scale: f32 },
 }
@@ -49,21 +42,21 @@ fn f32_sums(prefix: &str) -> bool {
 }
 
 /// A `[n][k]` matmul and its bias.
-struct Lin {
-    w: Weight,
-    bias: CuBuf,
-    n: usize,
-    k: usize,
+pub(crate) struct Lin {
+    pub(crate) w: Weight,
+    pub(crate) bias: CuBuf,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
     /// The file's width; the rest of `k` is zeros.
-    narrow: usize,
+    pub(crate) narrow: usize,
     /// The product keeps its sums in f32.
-    exact: bool,
+    pub(crate) exact: bool,
     /// Adapters whose products are added to this one's.
-    lora: Vec<Beside>,
+    pub(crate) lora: Vec<Beside>,
 }
 
 /// A weight as the f16 the product reads.
-enum Half<'a> {
+pub(crate) enum Half<'a> {
     Held(&'a CuBuf),
     Made(CuBuf),
 }
@@ -241,7 +234,7 @@ impl Wan {
 impl<'a> LtxGpu<'a> {
     /// [`LtxGpu::new`] with the Wan kernels compiled as well.
     pub fn for_wan(gpu: &'a mut CudaGpu) -> Result<Self> {
-        gpu.ensure_families(&["wan"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
+        gpu.ensure_family("wan").context("compiling CUDA family wan")?;
         LtxGpu::new(gpu)
     }
 
@@ -326,7 +319,7 @@ impl<'a> LtxGpu<'a> {
         Ok(model)
     }
 
-    fn wan_weights<'w>(&self, l: &'w Lin) -> Result<Half<'w>> {
+    pub(crate) fn wan_weights<'w>(&self, l: &'w Lin) -> Result<Half<'w>> {
         Ok(match &l.w {
             Weight::F16(w) => Half::Held(w),
             Weight::E4m3 { bytes, scale } => {
@@ -339,32 +332,32 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// `len` f32 values from byte `at` as f16.
-    fn wan_half(&self, x: &CuBuf, at: u64, len: usize) -> Result<CuBuf> {
+    pub(crate) fn wan_half(&self, x: &CuBuf, at: u64, len: usize) -> Result<CuBuf> {
         let out = self.alloc(len.div_ceil(2))?;
         self.k("copy_f32_half", &[(x, at), (&out, 0)], &[len as u32], [blocks(len, 256), 1, 1], [256, 1, 1])?;
         Ok(out)
     }
 
     /// `y[rows, n] = x . Wᵀ + bias`, `x` f16, `w` the weight from [`Self::wan_weights`].
-    fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
+    pub(crate) fn wan_product(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
         let y = self.alloc(rows * l.n)?;
-        self.profile.span(self.gpu, &format!("gemm_half {rows}x{}x{}", l.k, l.n), || crate::conv::matmul_half_summed(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k, l.exact))?;
+        crate::conv::matmul_half_summed(self.gpu, x, w, &y, Some(&l.bias), rows, l.n, l.k, l.exact)?;
         self.lora_add_half(&l.lora, x, (&y, l.n), l.k, rows)?;
         Ok(y)
     }
 
-    fn wan_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+    pub(crate) fn wan_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
         self.wan_product(x, rows, l, &*self.wan_weights(l)?)
     }
 
-    fn wan_gelu(&self, x: &CuBuf, len: usize) -> Result<()> {
+    pub(crate) fn wan_gelu(&self, x: &CuBuf, len: usize) -> Result<()> {
         self.k("act_m", &[(x, 0), (x, 0)], &[len as u32, ACT_GELU_TANH], [blocks(len, 256), 1, 1], [256, 1, 1])
     }
 
     /// Layer norm of the rows from byte `x.1` of `x.0`, then `* (1 + scale) + shift` with the
     /// tables from byte `table_at`, a row of them for every `per_row` rows of `x`.
     #[allow(clippy::too_many_arguments)]
-    fn wan_norm(&self, x: (&CuBuf, u64), scale: &CuBuf, shift: &CuBuf, table_at: u64, rows: usize, per_row: usize, dim: usize) -> Result<CuBuf> {
+    pub(crate) fn wan_norm(&self, x: (&CuBuf, u64), scale: &CuBuf, shift: &CuBuf, table_at: u64, rows: usize, per_row: usize, dim: usize) -> Result<CuBuf> {
         let out = self.alloc(rows * dim)?;
         self.k("dit_norm_adaln", &[x, (scale, table_at), (shift, table_at), (&out, 0)], &[dim as u32, per_row as u32, EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
         Ok(out)
@@ -372,7 +365,7 @@ impl<'a> LtxGpu<'a> {
 
     /// `x += y * gate`, rows and tables as in [`Self::wan_norm`].
     #[allow(clippy::too_many_arguments)]
-    fn wan_add(&self, x: (&CuBuf, u64), y: &CuBuf, gate: &CuBuf, table_at: u64, rows: usize, per_row: usize, dim: usize) -> Result<()> {
+    pub(crate) fn wan_add(&self, x: (&CuBuf, u64), y: &CuBuf, gate: &CuBuf, table_at: u64, rows: usize, per_row: usize, dim: usize) -> Result<()> {
         let total = rows * dim;
         self.k("dit_addcmul", &[x, (y, 0), (gate, table_at)], &[dim as u32, per_row as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])
     }
@@ -440,7 +433,7 @@ impl<'a> LtxGpu<'a> {
             let attended = self.alloc(r.count * dim)?;
             let (grid, block) = mma_bidir_launch(heads as u32, r.count as u32);
             let by = 1.0 / (HEAD as f32).sqrt();
-            self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
+            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
             drop(q);
             let narrow = self.wan_half(&attended, 0, r.count * dim)?;
             drop(attended);
@@ -466,19 +459,11 @@ impl<'a> LtxGpu<'a> {
             let h = self.wan_norm((x, r.at(dim)), &ff_scale, &ff_shift, r.table_at, r.count, r.per_row, dim)?;
             let narrow = self.wan_half(&h, 0, r.count * dim)?;
             drop(h);
-            let narrow = if b.up.lora.is_empty() && fused_act() {
-                // the product's own pass turns the sums into the f16 the next one reads
-                let wide = self.alloc((r.count * c.ffn).div_ceil(2))?;
-                self.profile.span(self.gpu, &format!("gemm_half_gelu {}x{}x{}", r.count, b.up.k, b.up.n), || crate::conv::matmul_half_act16(self.gpu, &narrow, &up, &wide, Some(&b.up.bias), r.count, b.up.n, b.up.k, CNN_GELU_TANH))?;
-                wide
-            } else {
-                let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
-                drop(narrow);
-                self.wan_gelu(&wide, r.count * c.ffn)?;
-                let narrow = self.wan_half(&wide, 0, r.count * c.ffn)?;
-                drop(wide);
-                narrow
-            };
+            let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
+            drop(narrow);
+            self.wan_gelu(&wide, r.count * c.ffn)?;
+            let narrow = self.wan_half(&wide, 0, r.count * c.ffn)?;
+            drop(wide);
             let y = self.wan_product(&narrow, r.count, &b.down, &down)?;
             self.wan_add((x, r.at(dim)), &y, &ff_gate, r.table_at, r.count, r.per_row, dim)?;
         }

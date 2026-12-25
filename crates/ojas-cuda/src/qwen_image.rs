@@ -195,7 +195,7 @@ impl LtxGpu<'_> {
             let at = (first * d * 4) as u64;
             let (grid, block) = mma_bidir_launch(heads as u32, count as u32);
             let keys = (first + count) as u32;
-            self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, at), (&kh, 0), (&vh, 0), (&out, at)], &[HEAD as u32, d as u32, keys, 1, scale, heads as u32, count as u32], grid, block)?;
+            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(&q, at), (&kh, 0), (&vh, 0), (&out, at)], &[HEAD as u32, d as u32, keys, 1, scale, heads as u32, count as u32], grid, block)?;
         }
         let y = self.alloc(rows * d)?;
         self.mm(&out, &b.out, &y, rows)?;

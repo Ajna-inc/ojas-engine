@@ -222,7 +222,12 @@ impl LtxGpu<'_> {
     /// `[frames, 128]` mel (both channels side by side) to `[samples, 2]`.
     fn vocode(&self, v: &Vocoder, mel: &[f32], frames: usize) -> Result<Tensor> {
         let x = Tensor { buf: self.f32(mel)?, shape: [1, 1, frames], c: 2 * MELS };
-        let mut x = self.conv1d(&x, &v.pre, 1)?;
+        self.vocode_tensor(v, &x)
+    }
+
+    /// [`Self::vocode`] for a spectrogram that is already on the device, `[frames, channels]`.
+    fn vocode_tensor(&self, v: &Vocoder, x: &Tensor) -> Result<Tensor> {
+        let mut x = self.conv1d(x, &v.pre, 1)?;
         for (up, amps) in &v.stages {
             x = self.apply_conv_transpose(&x, up)?;
             let mut sum: Option<Tensor> = None;
@@ -362,6 +367,177 @@ impl LtxGpu<'_> {
     }
 }
 
+/// The BigVGAN decoder of the MiniMax-H3 audio autoencoder: latent frames of 32 channels to a
+/// 32 kHz waveform, 800 samples a frame; the two stereo sides go through it one after the other.
+pub struct MinimaxAudioDecoder {
+    dec_in: Conv,
+    vocoder: Vocoder,
+    mean: Vec<f32>,
+    std: Vec<f32>,
+}
+
+impl LtxGpu<'_> {
+    /// An anti-aliased activation of the published file; a filter the file does not hold is made.
+    fn minimax_act(&self, st: &SafeTensors, p: &str) -> Result<Act> {
+        let alpha = st.f32(&format!("{p}.act.alpha"))?;
+        let beta = st.f32(&format!("{p}.act.beta"))?;
+        let taps = |name: String| -> Result<Vec<f32>> {
+            if st.shape(&name).is_ok() {
+                return st.f32(&name);
+            }
+            Ok(ojas_diffusion::minimax_audio::kaiser_sinc_filter(0.25, 0.3, 12))
+        };
+        let up = taps(format!("{p}.upsample.filter"))?;
+        let down = taps(format!("{p}.downsample.lowpass.filter"))?;
+        ensure!(up.len() == down.len(), "{p}: filters differ in length");
+        Ok(Act {
+            a: self.f32(&alpha.iter().map(|v| v.exp()).collect::<Vec<_>>())?,
+            inv_b: self.f32(&beta.iter().map(|v| 1.0 / (v.exp() + 1e-9)).collect::<Vec<_>>())?,
+            taps: up.len(),
+            up: self.f32(&up)?,
+            down: self.f32(&down)?,
+        })
+    }
+
+    pub fn load_minimax_audio_decoder(&self, path: &str) -> Result<MinimaxAudioDecoder> {
+        let st = SafeTensors::open(path).with_context(|| format!("opening {path}"))?;
+        let rates = ojas_diffusion::minimax_audio::UPSAMPLE_RATES;
+        let mut stages = vec![];
+        for (i, &rate) in rates.iter().enumerate() {
+            let blocks = (0..3)
+                .map(|j| {
+                    let b = format!("decoder.resblocks.{}", i * 3 + j);
+                    let layers = (0..3)
+                        .map(|l| {
+                            Ok((
+                                self.minimax_act(&st, &format!("{b}.activations.{}", 2 * l))?,
+                                self.conv_f32(&st, &format!("{b}.convs1.{l}"))?,
+                                [1usize, 3, 5][l],
+                                self.minimax_act(&st, &format!("{b}.activations.{}", 2 * l + 1))?,
+                                self.conv_f32(&st, &format!("{b}.convs2.{l}"))?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok(AmpBlock { layers })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            stages.push((self.conv_transpose_f32(&st, &format!("decoder.ups.{i}.0"), rate)?, blocks));
+        }
+        let vocoder = Vocoder { pre: self.conv_f32(&st, "decoder.conv_pre")?, stages, post_act: self.minimax_act(&st, "decoder.activation_post")?, post: self.conv_f32(&st, "decoder.conv_post")? };
+        Ok(MinimaxAudioDecoder { dec_in: self.conv_f32(&st, "dec_in_proj")?, vocoder, mean: st.f32("latents_mean")?, std: st.f32("latents_std")? })
+    }
+
+    /// `z` is `[32][2][frames]`, as the sampler leaves it; the waveform is `[2][frames * 800]`,
+    /// in `-1..=1`.
+    pub fn decode_minimax_audio(&self, d: &MinimaxAudioDecoder, z: &[f32], frames: usize) -> Result<Vec<f32>> {
+        let ch = d.mean.len();
+        ensure!(frames > 0 && z.len() == ch * 2 * frames, "{} values for a latent of {ch} x 2 x {frames}", z.len());
+        let mut out = Vec::with_capacity(2 * frames * 800);
+        for side in 0..2 {
+            let rows: Vec<f32> = (0..frames).flat_map(|t| (0..ch).map(move |c| (c, t))).map(|(c, t)| z[(c * 2 + side) * frames + t] * d.std[c] + d.mean[c]).collect();
+            let x = Tensor { buf: self.f32(&rows)?, shape: [1, 1, frames], c: ch };
+            let x = self.conv1d(&x, &d.dec_in, 1)?;
+            let wave = self.vocode_tensor(&d.vocoder, &x)?;
+            self.scale_clamp(&wave, 1.0, -1.0, 1.0)?;
+            ensure!(wave.c == 1, "the decoder ends in {} channels", wave.c);
+            out.extend(self.download(&wave.buf, wave.tokens())?);
+        }
+        Ok(out)
+    }
+}
+
+struct Snake {
+    a: CuBuf,
+    inv_b: CuBuf,
+}
+
+struct EncUnit {
+    s1: Snake,
+    c1: Conv,
+    s2: Snake,
+    c2: Conv,
+    dilation: usize,
+}
+
+/// The convolutional encoder of the MiniMax-H3 audio autoencoder: a waveform of one side to
+/// `latent_dim` channels, 800 samples a frame. The attention head after it is
+/// `ojas_diffusion::minimax_audio::AudioVae::encode_with`'s, on the host.
+pub struct MinimaxAudioEncoder {
+    first: Conv,
+    blocks: Vec<(Vec<EncUnit>, Snake, Conv, usize)>,
+    last_snake: Snake,
+    last: Conv,
+}
+
+impl LtxGpu<'_> {
+    fn enc_snake(&self, st: &SafeTensors, p: &str) -> Result<Snake> {
+        let alpha = st.f32(&format!("{p}.alpha"))?;
+        Ok(Snake { a: self.f32(&alpha)?, inv_b: self.f32(&alpha.iter().map(|a| 1.0 / (a + 1e-9)).collect::<Vec<_>>())? })
+    }
+
+    pub fn load_minimax_audio_encoder(&self, path: &str) -> Result<MinimaxAudioEncoder> {
+        let st = SafeTensors::open(path).with_context(|| format!("opening {path}"))?;
+        let strides = ojas_diffusion::minimax_audio::ENCODER_STRIDES;
+        let mut blocks = vec![];
+        for (i, &stride) in strides.iter().enumerate() {
+            let b = format!("encoder.block.{}.block", i + 1);
+            let units = [1usize, 3, 9]
+                .iter()
+                .enumerate()
+                .map(|(n, &dilation)| {
+                    Ok(EncUnit {
+                        s1: self.enc_snake(&st, &format!("{b}.{n}.block.0"))?,
+                        c1: self.conv_f32(&st, &format!("{b}.{n}.block.1"))?,
+                        s2: self.enc_snake(&st, &format!("{b}.{n}.block.2"))?,
+                        c2: self.conv_f32(&st, &format!("{b}.{n}.block.3"))?,
+                        dilation,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            blocks.push((units, self.enc_snake(&st, &format!("{b}.3"))?, self.conv_f32(&st, &format!("{b}.4"))?, stride));
+        }
+        let n = strides.len() + 1;
+        Ok(MinimaxAudioEncoder {
+            first: self.conv_f32(&st, "encoder.block.0")?,
+            blocks,
+            last_snake: self.enc_snake(&st, &format!("encoder.block.{n}"))?,
+            last: self.conv_f32(&st, &format!("encoder.block.{}", n + 1))?,
+        })
+    }
+
+    /// `x` through snake: a new tensor.
+    fn snaked(&self, x: &Tensor, s: &Snake) -> Result<Tensor> {
+        let total = x.tokens() * x.c;
+        let out = self.zeros(total)?;
+        self.k("na_add", &[(&out, 0), (&x.buf, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        self.k("dit_snake", &[(&out, 0), (&s.a, 0), (&s.inv_b, 0)], &[x.c as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        Ok(Tensor { buf: out, shape: x.shape, c: x.c })
+    }
+
+    /// One side's waveform (`frames * 800` samples) to the encoder's output `[latent_dim][frames]`.
+    pub fn encode_minimax_audio_conv(&self, e: &MinimaxAudioEncoder, wave: &[f32]) -> Result<Vec<f32>> {
+        let len = wave.len();
+        let x = Tensor { buf: self.f32(wave)?, shape: [1, 1, len], c: 1 };
+        let mut x = self.conv1d(&x, &e.first, 1)?;
+        for (units, snake, down, stride) in &e.blocks {
+            for u in units {
+                let y = self.snaked(&x, &u.s1)?;
+                let y = self.conv1d(&y, &u.c1, u.dilation)?;
+                let y = self.snaked(&y, &u.s2)?;
+                let y = self.conv1d(&y, &u.c2, 1)?;
+                self.add(&x, &y)?;
+            }
+            let y = self.snaked(&x, snake)?;
+            x = self.conv1d_strided(&y, down, *stride, stride.div_ceil(2))?;
+        }
+        let y = self.snaked(&x, &e.last_snake)?;
+        let y = self.conv1d(&y, &e.last, 1)?;
+        let (frames, c) = (y.shape[2], y.c);
+        let v = self.download(&y.buf, frames * c)?;
+        Ok((0..c).flat_map(|k| (0..frames).map(move |t| (k, t))).map(|(k, t)| v[t * c + k]).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,5 +583,45 @@ mod tests {
             let wave = ltx.decode_audio(&d, &latent, t).unwrap();
             eprintln!("48 kHz: {} samples (reference {}), rel-L2 {:.5} in {:.2?}", wave.len() / 2, want.len() / 2, rel_l2(&wave, &want), clock.elapsed());
         }
+    }
+
+    /// `OJAS_MINIMAX_AUDIO_REF` is the folder `tools/minimax/audio_reference.py` wrote.
+    #[test]
+    #[ignore]
+    fn minimax_audio_decoder_matches_reference() {
+        let Ok(dir) = std::env::var("OJAS_MINIMAX_AUDIO_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let d = ltx.load_minimax_audio_decoder(&format!("{dir}/weights.safetensors")).unwrap();
+        let r = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        let z = r.f32("z").unwrap();
+        let frames = r.shape("z").unwrap()[3];
+        let got = ltx.decode_minimax_audio(&d, &z, frames).unwrap();
+        let want = r.f32("decoded").unwrap();
+        assert_eq!(got.len(), want.len());
+        let err = rel_l2(&got, &want);
+        eprintln!("MiniMax audio decoder on the card against the reference implementation: rel-L2 {err:.2e}");
+        // the convolutions run as f32 products on the card; the host is within 1.3e-5 of the reference
+        assert!(err < 5e-3, "{err}");
+    }
+
+    #[test]
+    #[ignore]
+    fn minimax_audio_encoder_matches_reference() {
+        let Ok(dir) = std::env::var("OJAS_MINIMAX_AUDIO_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let file = format!("{dir}/weights.safetensors");
+        let e = ltx.load_minimax_audio_encoder(&file).unwrap();
+        let host = ojas_diffusion::minimax_audio::AudioVae::open(&file).unwrap();
+        let r = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        let wave = r.f32("wave").unwrap();
+        let len = r.shape("wave").unwrap()[2];
+        let got = host.encode_with(&wave, len, &mut |x| ltx.encode_minimax_audio_conv(&e, &x.data)).unwrap();
+        let want = r.f32("encoded").unwrap();
+        assert_eq!(got.len(), want.len());
+        let err = rel_l2(&got, &want);
+        eprintln!("MiniMax audio encoder on the card against the reference implementation: rel-L2 {err:.2e}");
+        assert!(err < 5e-3, "{err}");
     }
 }

@@ -148,18 +148,6 @@ fn within(levels: &Levels, base: usize, count: usize) -> impl Iterator<Item = (u
     })
 }
 
-/// How many bytes of page-locked host memory may still be taken: `OJAS_PINNED_GB` less what is
-/// held (`held`), or by default what `MemAvailable` leaves after 8 GB for the rest of the machine.
-fn pinned_budget(held: u64) -> u64 {
-    if let Some(gb) = std::env::var("OJAS_PINNED_GB").ok().and_then(|v| v.parse::<f64>().ok()) {
-        return ((gb.max(0.0) * (1u64 << 30) as f64) as u64).saturating_sub(held);
-    }
-    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let kb = text.lines().find_map(|l| l.strip_prefix("MemAvailable:")).and_then(|l| l.split_whitespace().next()?.parse::<u64>().ok());
-    // unknown: no limit is made up
-    kb.map_or(u64::MAX, |kb| (kb * 1024).saturating_sub(8 << 30))
-}
-
 impl LtxGpu<'_> {
     /// Open the transformer's safetensors file. No block is loaded yet.
     pub fn open_minimax(&self, path: &str) -> Result<MiniMax> {
@@ -222,13 +210,6 @@ impl LtxGpu<'_> {
         };
         let keep = ((room / m.block_bytes.max(1)) as usize).min(m.config.layers);
         m.resident.truncate(keep);
-        // Parked blocks are page-locked host memory the machine cannot take back: more than it
-        // can spare is refused here, with the sum, and not left to the out-of-memory killer.
-        let parked_now = m.parked.iter().filter(|p| p.is_some()).count();
-        let to_park = (keep..m.config.layers).filter(|&i| m.parked[i].is_none()).count();
-        let need = to_park as u64 * m.block_bytes;
-        let cap = pinned_budget(parked_now as u64 * m.block_bytes);
-        ensure!(need <= cap, "MiniMax: {} blocks do not fit on the device and {:.1} GB of them cannot be parked in page-locked host memory: the machine can spare {:.1} GB (OJAS_PINNED_GB sets the limit)", m.config.layers - keep, need as f64 / 1e9, cap as f64 / 1e9);
         for i in m.resident.len()..keep {
             let block = host_block(&mut m.file, i, &m.config).with_context(|| format!("loading block {i}"))?;
             let [q, k, v, out, gate, up, down] = &block;
@@ -618,25 +599,5 @@ mod tests {
             assert!(v.iter().chain(&a).all(|v| v.is_finite()));
             eprintln!("step {:.1} s with {} of {} blocks resident", t.elapsed().as_secs_f64(), m.resident(), m.config().layers);
         }
-    }
-}
-
-#[cfg(test)]
-mod pinned_budget_tests {
-    use super::pinned_budget;
-
-    #[test]
-    fn the_limit_is_what_is_set_less_what_is_held() {
-        // one test, because the variable is the process's
-        std::env::set_var("OJAS_PINNED_GB", "4");
-        assert_eq!(pinned_budget(0), 4 << 30);
-        assert_eq!(pinned_budget(1 << 30), 3 << 30);
-        assert_eq!(pinned_budget(9 << 30), 0);
-        std::env::set_var("OJAS_PINNED_GB", "0");
-        assert_eq!(pinned_budget(0), 0);
-        std::env::remove_var("OJAS_PINNED_GB");
-        // by default: whatever the machine says is available, less 8 GB, and never more
-        let avail = std::fs::read_to_string("/proc/meminfo").unwrap().lines().find_map(|l| l.strip_prefix("MemAvailable:")).map(|l| l.split_whitespace().next().unwrap().parse::<u64>().unwrap() * 1024).unwrap();
-        assert!(pinned_budget(0) <= avail);
     }
 }

@@ -1375,25 +1375,6 @@ impl KernelRuntime for CudaGpu {
 }
 
 impl CudaGpu {
-    /// [`KernelRuntime::ensure_family`] for several families. On libcuda they are compiled at
-    /// the same time, one thread each: a machine with an empty kernel cache waits for the
-    /// slowest family instead of the sum (the cache is keyed by compiler and source, so threads
-    /// never share an entry). The own driver loads them one by one.
-    pub fn ensure_families(&mut self, families: &[&str]) -> Result<()> {
-        match &self.imp {
-            Imp::Cuda(c) if families.len() > 1 => {
-                let results: Vec<Result<()>> = std::thread::scope(|s| {
-                    let jobs: Vec<_> = families.iter().map(|f| s.spawn(move || c.ensure_family(f).with_context(|| format!("compiling CUDA family {f}")))).collect();
-                    jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a kernel compiler thread panicked")))).collect()
-                });
-                results.into_iter().collect()
-            }
-            _ => families.iter().try_for_each(|f| self.ensure_family(f).with_context(|| format!("compiling CUDA family {f}"))),
-        }
-    }
-}
-
-impl CudaGpu {
     /// Record what `f` enqueues on the stream into a graph (nothing runs while recording).
     pub fn capture(&self, f: &mut dyn FnMut(&CuEnc) -> Result<()>) -> Result<Option<Recorded>> {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
@@ -1569,36 +1550,5 @@ mod include_tests {
         toolkit(&root, "cuda");
         assert!(discover_toolkit(&root).unwrap().ends_with("/cuda/include"));
         fs::remove_dir_all(&root).unwrap();
-    }
-}
-
-#[cfg(test)]
-mod families_tests {
-    use super::*;
-    use ojas_core::KernelRuntime;
-
-    /// Families compiled together load every kernel the ones compiled one by one do, and an
-    /// unknown family is an error that names it.
-    #[test]
-    #[ignore = "needs a CUDA device, and libnvrtc or a filled cache"]
-    fn families_compiled_together_hold_the_same_kernels() {
-        let families = ["ops", "dit", "attn_bidir", "mmdit"];
-        let mut one = CudaGpu::new(0).unwrap();
-        for f in families {
-            one.ensure_family(f).unwrap();
-        }
-        let mut many = CudaGpu::new(0).unwrap();
-        many.ensure_families(&families).unwrap();
-        let mut count = 0;
-        for name in crate::kernels::all_names() {
-            if crate::kernels::family_of(name).is_some_and(|f| families.contains(&f)) {
-                assert!(many.has_kernel(name), "{name} missing after ensure_families");
-                assert_eq!(one.has_kernel(name), many.has_kernel(name));
-                count += 1;
-            }
-        }
-        assert!(count > 20, "only {count} kernels");
-        let e = many.ensure_families(&["ops", "no_such_family"]).unwrap_err();
-        assert!(format!("{e:#}").contains("no_such_family"), "{e:#}");
     }
 }

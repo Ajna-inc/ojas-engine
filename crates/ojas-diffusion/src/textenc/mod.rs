@@ -4,9 +4,11 @@
 //! those states are cut and laid out, as the reference implementation does each. [`reference`] is the forward
 //! pass on the CPU, which the device one is checked against.
 
+pub mod cache;
 pub mod clip;
 pub mod reference;
 pub mod tokens;
+pub mod vision;
 pub mod weights;
 
 use anyhow::{ensure, Result};
@@ -202,6 +204,96 @@ pub fn rotary(rows: usize, hd: usize, theta: f64) -> (Vec<f32>, Vec<f32>) {
         .flat_map(|p| freq.iter().map(move |f| (p as f32 * f).sin_cos()))
         .map(|(s, c)| (c, s))
         .unzip()
+}
+
+/// Rotary dimensions of the time, row and column axes of Qwen3-VL's three-axis positions.
+pub const MROPE_SECTIONS: [usize; 3] = [24, 20, 20];
+
+/// A picture or video block spliced into a prompt: the rows the tower made, where they go, and the
+/// DeepStack rows added after each of the first layers.
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// the first token of its span (after the vision-start token)
+    pub index: usize,
+    /// `[size][d]`
+    pub rows: Vec<f32>,
+    /// the patch grid `[t, h, w]` before the 2x2 merge
+    pub grid: [usize; 3],
+    /// per layer, `[size][d]`
+    pub deepstack: Vec<Vec<f32>>,
+}
+
+impl Picture {
+    pub fn size(&self) -> usize {
+        self.grid[0] * self.grid[1] * self.grid[2] / 4
+    }
+}
+
+/// The three-axis position of every token (time, row, column), as the reference implementation's `qwen2vl_mrope_position_ids`
+/// makes them: text runs on, a picture's rows and columns count from where it starts, and the text
+/// after it resumes past the longest side of its grid.
+pub fn mrope_positions(pictures: &[Picture], seq: usize) -> [Vec<i64>; 3] {
+    let mut pos: [Vec<i64>; 3] = [vec![0; seq], vec![0; seq], vec![0; seq]];
+    let mut offset = 0i64;
+    for (k, p) in pictures.iter().enumerate() {
+        let (start, size) = (p.index, p.size());
+        if k == 0 {
+            for axis in pos.iter_mut() {
+                for (i, v) in axis.iter_mut().enumerate().take(start) {
+                    *v = i as i64;
+                }
+            }
+        }
+        let end = start + size;
+        let len_max = (*p.grid.iter().max().expect("a grid") / 2) as i64;
+        let start_next = len_max + start as i64;
+        for axis in pos.iter_mut() {
+            for (j, v) in axis[end..].iter_mut().enumerate() {
+                *v = start_next + offset + j as i64;
+            }
+        }
+        for v in &mut pos[0][start..end] {
+            *v = start as i64 + offset;
+        }
+        let rows = (p.grid[1] / 2).max(1);
+        let cols = (p.grid[2] / 2).max(1);
+        let row_rep = size.div_ceil(rows);
+        for j in 0..size {
+            pos[1][start + j] = start as i64 + offset + (j / row_rep) as i64;
+            pos[2][start + j] = start as i64 + offset + (j % cols) as i64;
+        }
+        offset += len_max - size as i64;
+    }
+    pos
+}
+
+/// Split-half rotary angles for three-axis positions with the interleaved sections of Qwen3-VL:
+/// the time axis everywhere but every third entry of the row and column sections.
+pub fn rotary_mrope(pos: &[Vec<i64>; 3], hd: usize, theta: f64, sections: [usize; 3]) -> (Vec<f32>, Vec<f32>) {
+    let freq: Vec<f32> = (0..hd / 2).map(|j| 1.0 / (theta as f32).powf((2 * j) as f32 / hd as f32)).collect();
+    let axis_of = |j: usize| -> usize {
+        if j % 3 == 1 && j < sections[1] * 3 {
+            1
+        } else if j % 3 == 2 && j < sections[2] * 3 {
+            2
+        } else {
+            0
+        }
+    };
+    (0..pos[0].len())
+        .flat_map(|r| freq.iter().enumerate().map(move |(j, f)| (pos[axis_of(j)][r] as f32 * f).sin_cos()))
+        .map(|(s, c)| (c, s))
+        .unzip()
+}
+
+/// The adaLN tags of MiniMax-H3's tokens: 0 over a vision block and the tokens flanking it, 1 elsewhere.
+pub fn token_tags(seq: usize, pictures: &[Picture]) -> Vec<u8> {
+    let mut tags = vec![1u8; seq];
+    for p in pictures {
+        let (from, to) = (p.index.saturating_sub(1), (p.index + p.size() + 1).min(seq));
+        tags[from..to].fill(0);
+    }
+    tags
 }
 
 /// T5's bucket of the offset `key - query`: 32 buckets, both directions, out to 128.

@@ -30,6 +30,14 @@ int ojas_ltx_info(OjasLtx *model, size_t *video_width, size_t *audio_width, uint
 int ojas_ltx_load(OjasLtx *model);
 int64_t ojas_ltx_unload(OjasLtx *model, uint64_t bytes);
 
+/* LoRA, LoKr, LoHa, diff and DoRA files (safetensors) beside the weights of the transformer: never
+ * merged into them, so int8 and GGUF weights stay as they are. check_lora gives the number of
+ * modules of a file that fit the model, or -1 with a message that names those that do not (a
+ * file that does not fit as a whole is refused). set_loras makes exactly these files, each with
+ * its strength, the adapters from the next step on; count may be 0. */
+int64_t ojas_ltx_check_lora(OjasLtx *model, const char *path);
+int ojas_ltx_set_loras(OjasLtx *model, const char *const *paths, const float *strengths, size_t count);
+
 /* features: [tokens][video_width + audio_width] from the text encoder. Returns the number of
  * values in the context, then ojas_ltx_take_context copies them out. */
 int64_t ojas_ltx_context(OjasLtx *model, const float *features, size_t len);
@@ -99,7 +107,7 @@ int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size
 typedef struct OjasDit OjasDit;
 
 typedef struct {
-    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21" or "wan" */
+    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21", "qwen_image" or "wan" */
     size_t channels, out_channels; /* of the latent and of the velocity */
     size_t patch;                  /* a latent's height and width are multiples of it */
     size_t context_width;          /* values in a row of conditioning */
@@ -258,6 +266,27 @@ int ojas_ltx_stage_take(OjasLtxStage *stage, float *out, size_t len);
  * ojas_architectures lists what can be opened, comma separated. */
 int ojas_probe_file(const char *path, char *out, size_t cap);
 int ojas_architectures(char *out, size_t cap);
+
+/* The pieces of MiniMax-H3 around its transformer. kind: "text", "video_decoder", "sol_decoder",
+ * "video_encoder", "audio_decoder" or "audio_encoder". options is NULL or "key=value,..." (heads, dim_head,
+ * tile, overlap; window, block, time_shift, trim; cache=<folder>, hold_bytes, taps=8:16:24, vision_heads,
+ * vision_prefix, vision=none). */
+typedef struct OjasMmStage OjasMmStage;
+OjasMmStage *ojas_mm_stage_open(const char *kind, const char *path, const char *options, int cuda_device);
+void ojas_mm_stage_close(OjasMmStage *stage);
+/* Tensor in, the result's length in values out (or -1); then ojas_mm_stage_shape, ojas_mm_stage_take.
+ * Video decoders: [24][d0][d1][d2] normalised latents, out [3][frames][h][w] in 0..1. Video encoder:
+ * [3][d0][d1][d2] in -1..1, out the latent [24][t][h/16][w/16]. Audio decoder: [32][2][d0] latent, out [2][samples].
+ * Audio encoder: [2][d0] samples at 32 kHz, out [32][2][frames]. */
+int64_t ojas_mm_stage_run(OjasMmStage *stage, const float *values, size_t len, size_t d0, size_t d1, size_t d2);
+/* The text stage: ids (a picture's rows hold any id), count pictures at at[i] with grids grid[3i..3i+3] (t h w
+ * in patches) and patches[i] of t*h*w*1536 values. Out [rows][width], tags and the cache flag by ojas_mm_stage_tags. */
+int64_t ojas_mm_stage_text(OjasMmStage *stage, const uint32_t *ids, size_t n, size_t count, const size_t *at,
+                           const size_t *grid, const float *const *patches);
+int ojas_mm_stage_shape(OjasMmStage *stage, size_t out[4]);
+int ojas_mm_stage_take(OjasMmStage *stage, float *out, size_t len);
+int ojas_mm_stage_tags(OjasMmStage *stage, uint8_t *out, size_t len, int *cached);
+
 
 /* The library version (static string). */
 const char *ojas_version(void);

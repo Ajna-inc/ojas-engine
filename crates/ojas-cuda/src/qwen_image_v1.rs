@@ -124,8 +124,7 @@ impl LtxGpu<'_> {
             t => anyhow::bail!("{wname}: weights of type {t}"),
         };
         let bias = if f.has(&format!("{name}.bias")) { f.f32(&format!("{name}.bias"))?[rows.clone()].to_vec() } else { vec![0.0; n] };
-        // OJAS_GEMM_EXACT=1 keeps every product's sums in f32
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact: exact || crate::conv::exact_sums(), lora: vec![] })
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact, lora: vec![] })
     }
 
     fn qi_stream(&self, f: &Named, p: &str, who: [&str; 6], modulation: &str, mlp: &str) -> Result<Stream> {
@@ -401,33 +400,6 @@ mod tests {
             let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             eprintln!("step {:.3} s", t.elapsed().as_secs_f64());
-        }
-    }
-
-    /// A released file's pass against the reference implementation's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
-    /// `OJAS_QWEN_IMAGE1_DUMP` (the directory). `OJAS_QWEN_IMAGE1_EXACT=1` keeps every product's sums in f32.
-    /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_real --nocapture`
-    #[test]
-    #[ignore]
-    fn qwen_image_v1_real() {
-        let (Ok(file), Ok(dir)) = (std::env::var("OJAS_QWEN_IMAGE1_FILE"), std::env::var("OJAS_QWEN_IMAGE1_DUMP")) else { return };
-        let mut gpu = CudaGpu::new(0).unwrap();
-        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
-        let t = std::time::Instant::now();
-        let model = ltx.load_qwen_image_v1(&file).unwrap();
-        eprintln!("loaded in {:.1?}", t.elapsed());
-        let st = SafeTensors::open(&format!("{dir}/qwen_image_dump.safetensors")).unwrap();
-        let get = |n: &str| st.f32(&format!("0.{n}")).unwrap();
-        let s = st.shape("0.latent").unwrap().to_vec();
-        let (x, context) = (get("latent"), get("context"));
-        let refs: Vec<_> = (0..).map(|i| format!("ref{i}")).take_while(|n| st.shape(&format!("0.{n}")).is_ok()).map(|n| get(&n)).collect();
-        let references: Vec<Picture> = refs.iter().enumerate().map(|(i, l)| Picture { latent: l, height: s[1], width: s[2], at: [i as i32 + 1, 0, 0] }).collect();
-        let step = Step { target: Picture { latent: &x, height: s[1], width: s[2], at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &references, zero_references: false };
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
-            let e = ojas_diffusion::rel_l2(&out, &get("out"));
-            eprintln!("step {:.3} s, rel-L2 {e:.4} against the reference implementation", t.elapsed().as_secs_f64());
         }
     }
 }

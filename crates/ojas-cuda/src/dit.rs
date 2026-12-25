@@ -12,6 +12,7 @@ use ojas_diffusion::mmdit::Reference;
 use ojas_diffusion::placing::{self, Alias, Placed, Sites};
 use ojas_diffusion::update::Base;
 use ojas_diffusion::qwen_image::{Picture, Step};
+use ojas_diffusion::qwen_image_v1 as qv1;
 use ojas_diffusion::wan::WanConfig;
 use ojas_diffusion::{flux2, krea2, qwen_image, zimage as zhost};
 use ojas_formats::gguf::Gguf;
@@ -23,6 +24,7 @@ use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
 use crate::ltx::LtxGpu;
 use crate::qwen_image::QwenImage;
+use crate::qwen_image_v1::QwenImage1;
 use crate::wan::Wan;
 use crate::zimage::ZImage;
 use crate::CudaGpu;
@@ -112,11 +114,13 @@ pub enum Kind {
     Flux2,
     Krea2,
     QwenImage21,
+    /// The original Qwen-Image and its Edit variants.
+    QwenImage,
     Wan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [Kind::ZImage, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::Wan];
+    pub const ALL: [Kind; 6] = [Kind::ZImage, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -124,6 +128,7 @@ impl Kind {
             Kind::Flux2 => "flux2",
             Kind::Krea2 => "krea2",
             Kind::QwenImage21 => "qwen_image21",
+            Kind::QwenImage => "qwen_image",
             Kind::Wan => "wan",
         }
     }
@@ -139,7 +144,7 @@ impl Kind {
             Kind::Flux2 => placing::flux2_names(sites),
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
-            Kind::Wan => vec![],
+            Kind::QwenImage | Kind::Wan => vec![],
         }
     }
 }
@@ -195,6 +200,10 @@ impl Info {
                 let c = qwen_image::Config::read(&g()?)?;
                 (c.channels, c.channels, 1, c.text)
             }
+            Kind::QwenImage => {
+                let c = qv1::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.channels, c.channels, qv1::PATCH, c.text)
+            }
             Kind::Wan => {
                 ensure!(prefix.is_empty(), "a Wan file whose tensors are named {prefix}... (a whole checkpoint) is not supported: use the transformer's own file");
                 let c = WanConfig::read(&ix)?;
@@ -211,7 +220,7 @@ impl Info {
         }
         let aliases = kind.names(&sites);
         let bytes = std::fs::metadata(path)?.len();
-        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21), bytes, sites, aliases })
+        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21 | Kind::QwenImage), bytes, sites, aliases })
     }
 
     /// The weight `name` of the file as float32, and its bias. `open` keeps the file open.
@@ -221,6 +230,12 @@ impl Info {
             let bias = format!("{name}.bias");
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
+        }
+        if self.kind == Kind::QwenImage {
+            let ix = SafeIndex::open_file(&self.path)?;
+            let f = qv1::Named { ix: &ix, prefix: self.prefix };
+            let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
+            return Ok(Base { values: f.f32(&format!("{name}.weight"))?, bias });
         }
         if open.is_none() {
             *open = Some(Gguf::open_safetensors(&self.path, self.prefix)?);
@@ -286,6 +301,7 @@ enum Model {
     Flux2(Flux2),
     Krea2(Krea2),
     QwenImage21(QwenImage),
+    QwenImage(QwenImage1),
     Wan(Wan),
 }
 
@@ -296,6 +312,7 @@ impl Model {
             Model::Flux2(m) => m.parts(),
             Model::Krea2(m) => m.parts(),
             Model::QwenImage21(m) => m.parts(),
+            Model::QwenImage(m) => m.parts(),
             Model::Wan(m) => m.parts(),
         }
     }
@@ -306,6 +323,7 @@ impl Model {
             Model::ZImage(m) => m.small(),
             Model::Krea2(m) => m.small(),
             Model::QwenImage21(m) => m.small(),
+            Model::QwenImage(m) => m.small(),
             Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
@@ -330,13 +348,14 @@ impl<'a> Dit<'a> {
     pub fn load(gpu: &'a mut CudaGpu, info: &Info, watch: Option<Arc<Watch>>) -> Result<Dit<'a>> {
         crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
-        let mut g = if info.kind == Kind::Wan { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if matches!(info.kind, Kind::Wan | Kind::QwenImage) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
             Kind::ZImage => Model::ZImage(g.load_zimage(&mut file()?)?),
             Kind::Flux2 => Model::Flux2(g.load_flux2(&mut file()?)?),
             Kind::Krea2 => Model::Krea2(g.load_krea2(&mut file()?)?),
             Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
+            Kind::QwenImage => Model::QwenImage(g.load_qwen_image_v1(&info.path)?),
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
@@ -381,13 +400,7 @@ impl<'a> Dit<'a> {
         self.gpu.gpu.keep_pool_memory()?;
         self.gpu.pace.set(None);
         let out = self.run(x);
-        self.gpu.profile.report(self.gpu.gpu, "step");
-        // experiment: keep the step's buffers on the device for the next step
-        if std::env::var("OJAS_DIT_KEEP_POOL").is_ok_and(|v| v == "1") {
-            self.gpu.gpu.sync()?;
-        } else {
-            self.gpu.gpu.release_pool_memory()?;
-        }
+        self.gpu.gpu.release_pool_memory()?;
         if let (Ok(_), Some(w)) = (&out, &self.gpu.watch) {
             w.done.store(w.total.load(Ordering::SeqCst), Ordering::SeqCst);
         }
@@ -408,6 +421,11 @@ impl<'a> Dit<'a> {
                 let references: Vec<Picture> = beside.iter().map(|r| Picture { latent: r.latent, height: r.height, width: r.width }).collect();
                 let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
                 g.qwen_image_step(m, &Step { target, sigma, context: x.caption, references: &references, slots: &slots })
+            }
+            (Model::QwenImage(m), _) => {
+                let target = qv1::Picture { latent: x.latent, height: h, width: w, at: [0; 3] };
+                let references: Vec<qv1::Picture> = x.references.iter().map(|r| qv1::Picture { latent: r.picture.latent, height: r.picture.height, width: r.picture.width, at: r.picture.at.map(|v| v as i32) }).collect();
+                g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
             }
             (Model::Wan(m), _) => g.wan_step(m, x.latent, x.frames, h, w, x.sigmas, x.caption),
             _ => anyhow::bail!("a caption made for another model"),
