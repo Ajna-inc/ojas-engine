@@ -85,6 +85,14 @@ struct Attn {
     o: Lin,
     q_norm: CuBuf,
     k_norm: CuBuf,
+    /// Cross-attention of a model with a picture encoder: the keys and values the picture's tokens make.
+    img: Option<ImgAttn>,
+}
+
+struct ImgAttn {
+    k: Lin,
+    v: Lin,
+    k_norm: CuBuf,
 }
 
 struct Block {
@@ -111,6 +119,10 @@ pub struct Wan {
     blocks: Vec<Block>,
     head: Lin,
     head_modulation: Vec<f32>,
+    /// The file, and the tokens its picture encoder made of the CLIP vision features of the last step (the features, the tokens): the
+    /// same features come with every step of a clip.
+    path: String,
+    picture: std::sync::Mutex<Option<(Vec<f32>, Vec<f32>)>>,
 }
 
 /// Consecutive tokens worked on at a time, and where their rows of the modulation tables are.
@@ -173,6 +185,8 @@ struct Step {
     /// The time projection, `[levels][6 * dim]`.
     given: Vec<f32>,
     ones: CuBuf,
+    /// The picture encoder's tokens, f16, and how many.
+    img: Option<(CuBuf, usize)>,
 }
 
 /// The expert on the device, if any: at most one, so that a pair whose files together exceed
@@ -279,7 +293,13 @@ impl<'a> LtxGpu<'a> {
 
     fn wan_attn(&self, ix: &SafeIndex, p: &str) -> Result<Attn> {
         let norm = |n: &str| -> Result<CuBuf> { self.f32(&ix.read_f32(&format!("{p}.{n}.weight"))?) };
+        let img = if ix.contains(&format!("{p}.k_img.weight")) {
+            Some(ImgAttn { k: self.wan_lin(ix, &format!("{p}.k_img"), None)?, v: self.wan_lin(ix, &format!("{p}.v_img"), None)?, k_norm: norm("norm_k_img")? })
+        } else {
+            None
+        };
         Ok(Attn {
+            img,
             q: self.wan_lin(ix, &format!("{p}.q"), None)?,
             k: self.wan_lin(ix, &format!("{p}.k"), None)?,
             v: self.wan_lin(ix, &format!("{p}.v"), None)?,
@@ -320,6 +340,8 @@ impl<'a> LtxGpu<'a> {
             blocks: (0..config.layers).map(|i| self.wan_block(&ix, i).with_context(|| format!("loading blocks.{i}"))).collect::<Result<_>>()?,
             head: lin("head.head")?,
             head_modulation: ix.read_f32("head.modulation")?,
+            path: path.to_string(),
+            picture: std::sync::Mutex::new(None),
             config,
         };
         self.sync()?;
@@ -382,7 +404,7 @@ impl<'a> LtxGpu<'a> {
     /// for every `per_level` tokens. Keys and values are made of every token before `x` changes;
     /// then `attn_rows` tokens at a time ask and are updated.
     #[allow(clippy::too_many_arguments)]
-    fn wan_attend(&self, a: &Attn, x: &CuBuf, rows: usize, [scale, shift, gate]: [&CuBuf; 3], per_level: usize, context: Option<(&CuBuf, usize)>, pe: Option<&(CuBuf, CuBuf)>, heads: usize, attn_rows: usize) -> Result<()> {
+    fn wan_attend(&self, a: &Attn, x: &CuBuf, rows: usize, [scale, shift, gate]: [&CuBuf; 3], per_level: usize, context: Option<(&CuBuf, usize)>, picture: Option<(&CuBuf, usize)>, pe: Option<&(CuBuf, CuBuf)>, heads: usize, attn_rows: usize) -> Result<()> {
         let dim = heads * HEAD;
         let runs = runs(rows, per_level, attn_rows, dim);
         let modulated = |r: &Run| -> Result<CuBuf> {
@@ -428,6 +450,19 @@ impl<'a> LtxGpu<'a> {
                 }
             }
         }
+        // a picture's tokens: their own keys and values (norm of the keys, no rotation), attended with the same queries
+        let picture_kv = match (&a.img, picture) {
+            (Some(img), Some((tokens, count))) => {
+                let (v, k) = (self.gpu.alloc_bytes((count + 64) * dim * 2)?, self.gpu.alloc_bytes((count + 64) * dim * 2)?);
+                put(&self.wan_product(tokens, count, &img.v, &*self.wan_weights(&img.v)?)?, &v, 0, count)?;
+                let y = self.wan_product(tokens, count, &img.k, &*self.wan_weights(&img.k)?)?;
+                self.k("rmsnorm_m", &[(&y, 0), (&img.k_norm, 0), (&y, 0)], &[dim as u32, EPS.to_bits()], [count as u32, 1, 1], [256, 1, 1])?;
+                put(&y, &k, 0, count)?;
+                Some((k, v, count))
+            }
+            (None, Some(_)) => anyhow::bail!("a picture's tokens for a block that has no picture attention"),
+            _ => None,
+        };
         let (to_q, to_out) = (self.wan_weights(&a.q)?, self.wan_weights(&a.o)?);
         for r in &runs {
             let narrow = match whole.take() {
@@ -441,6 +476,12 @@ impl<'a> LtxGpu<'a> {
             let (grid, block) = mma_bidir_launch(heads as u32, r.count as u32);
             let by = 1.0 / (HEAD as f32).sqrt();
             self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, 0), (&k, 0), (&v, 0), (&attended, 0)], &[HEAD as u32, dim as u32, keys as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
+            if let Some((ik, iv, count)) = &picture_kv {
+                let beside = self.alloc(r.count * dim)?;
+                self.k(&crate::kernels::attn_bidir::bidir_entry(HEAD), &[(&q, 0), (ik, 0), (iv, 0), (&beside, 0)], &[HEAD as u32, dim as u32, *count as u32, 1, by.to_bits(), heads as u32, r.count as u32], grid, block)?;
+                let total = r.count * dim;
+                self.k("add_inplace", &[(&attended, 0), (&beside, 0)], &[total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+            }
             drop(q);
             let narrow = self.wan_half(&attended, 0, r.count * dim)?;
             drop(attended);
@@ -456,9 +497,9 @@ impl<'a> LtxGpu<'a> {
         let (dim, rows) = (c.dim, s.rows);
         let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = host::tables::<6>(&b.modulation, &s.given, dim, false);
         let (shift, scale, gate) = (self.f32(&shift)?, self.f32(&scale)?, self.f32(&gate)?);
-        self.wan_attend(&b.own, x, rows, [&scale, &shift, &gate], s.per_level, None, Some(&s.pe), c.heads, m.attn_rows)?;
+        self.wan_attend(&b.own, x, rows, [&scale, &shift, &gate], s.per_level, None, None, Some(&s.pe), c.heads, m.attn_rows)?;
         // the norm's weight and bias are one row for every token
-        self.wan_attend(&b.text, x, rows, [&b.norm3.0, &b.norm3.1, &s.ones], rows, Some((&s.context, s.words)), None, c.heads, m.attn_rows)?;
+        self.wan_attend(&b.text, x, rows, [&b.norm3.0, &b.norm3.1, &s.ones], rows, Some((&s.context, s.words)), s.img.as_ref().map(|(b, n)| (b, *n)), None, c.heads, m.attn_rows)?;
 
         let (ff_shift, ff_scale, ff_gate) = (self.f32(&ff_shift)?, self.f32(&ff_scale)?, self.f32(&ff_gate)?);
         let (up, down) = (self.wan_weights(&b.up)?, self.wan_weights(&b.down)?);
@@ -491,8 +532,15 @@ impl<'a> LtxGpu<'a> {
     /// `[out_dim][frames][height][width]`.
     #[allow(clippy::too_many_arguments)]
     pub fn wan_step(&self, m: &Wan, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32]) -> Result<Vec<f32>> {
+        self.wan_step_with(m, latent, frames, height, width, sigmas, caption, &[])
+    }
+
+    /// [`Self::wan_step`] of a model with a picture encoder, given the CLIP vision features `[tokens][1280]` of the picture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_step_with(&self, m: &Wan, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32]) -> Result<Vec<f32>> {
         let c = &m.config;
         host::check(c, latent, frames, height, width, sigmas, caption)?;
+        ensure!(clip.len() == c.img_tokens * host::CLIP_DIM, "{} CLIP vision values: this model takes {} tokens of {}", clip.len(), c.img_tokens, host::CLIP_DIM);
         let dim = c.dim;
         let (gh, gw) = (height / PATCH, width / PATCH);
         let rows = frames * gh * gw;
@@ -517,8 +565,22 @@ impl<'a> LtxGpu<'a> {
         let embedded = self.download(&self.wan_mm(&upload_half(&h)?, levels, &m.time[1])?, levels * dim)?;
         let projected = self.wan_mm(&upload_half(&silu(embedded.clone()))?, levels, &m.projection)?;
 
+        let img = if clip.is_empty() {
+            None
+        } else {
+            let tokens = {
+                let mut held = m.picture.lock().unwrap_or_else(|e| e.into_inner());
+                if held.as_ref().is_none_or(|(features, _)| features != clip) {
+                    *held = Some((clip.to_vec(), host::picture_tokens(&SafeIndex::open_file(&m.path)?, c, clip)?));
+                }
+                held.as_ref().map(|(_, t)| t.clone()).expect("just made")
+            };
+            Some((upload_half(&tokens)?, tokens.len() / dim))
+        };
+
         let (cos, sin) = host::rope(frames, gh, gw);
         let s = Step {
+            img,
             rows,
             per_level: rows / levels,
             pe: (self.f32(&cos)?, self.f32(&sin)?),
@@ -607,7 +669,7 @@ mod tests {
     /// The 14B experts beside a card of 24 GB; `--nocapture` prints the plan.
     #[test]
     fn a_14b_expert_and_its_step_fit_24_gb() {
-        let c = WanConfig { dim: 5120, heads: 40, layers: 40, ffn: 13824, in_dim: 16, out_dim: 16, text_dim: 4096, freq_dim: 256 };
+        let c = WanConfig { dim: 5120, heads: 40, layers: 40, ffn: 13824, in_dim: 16, out_dim: 16, text_dim: 4096, freq_dim: 256, img_tokens: 0 };
         let (file, rank) = (14_293_923_632u64, 64);
         let lora = 40 * 2 * 64 * (8 * (5120 + 5120) + 2 * (5120 + 13824)) as u64;
         for (what, tokens) in [("832x480x81", 21 * 30 * 52), ("1280x720x81", 21 * 45 * 80)] {
@@ -662,7 +724,9 @@ mod tests {
         let Ok(dir) = std::env::var("OJAS_WAN_TINY") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let g = LtxGpu::for_wan(&mut gpu).unwrap();
-        for tag in ["f16", "fp8"] {
+        // i2v and fun take a picture or a control video as channels beside the latent: 36 and 48 in, 16 out
+        // clip and flf: with a picture encoder, given the CLIP vision features the reference was made with
+        for tag in ["f16", "fp8", "i2v", "fun", "clip", "flf"] {
             let path = format!("{dir}/wan_{tag}.safetensors");
             let mut model = g.load_wan(&path).unwrap();
             let cpu = host::Reference::open(&path).unwrap();
@@ -671,11 +735,12 @@ mod tests {
             let shape = r.shape("latent").unwrap().to_vec();
             let (frames, height, width) = (shape[1], shape[2], shape[3]);
             let (latent, sigmas, caption, want) = (f("latent"), f("sigmas"), f("caption"), f("out"));
-            let host_out = cpu.forward(&latent, frames, height, width, &sigmas, &caption).unwrap();
+            let clip = if r.shape("clip").is_ok() { f("clip") } else { vec![] };
+            let host_out = cpu.forward_with(&latent, frames, height, width, &sigmas, &caption, &clip).unwrap();
             // all tokens at once, and in runs that split the clip
             for (attn_rows, ffn_rows) in [(ATTN_ROWS, FFN_ROWS), (ATTN_ROWS, 32), (48, FFN_ROWS), (32, 32)] {
                 (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
-                let out = g.wan_step(&model, &latent, frames, height, width, &sigmas, &caption).unwrap();
+                let out = g.wan_step_with(&model, &latent, frames, height, width, &sigmas, &caption, &clip).unwrap();
                 let (a, b) = (rel_l2(&out, &host_out), rel_l2(&out, &want));
                 eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference implementation");
                 assert!(a < 0.02 && b < 0.02, "{a}, {b}");
@@ -773,6 +838,7 @@ mod tests {
             context: g.wan_half(&g.f32(&context).unwrap(), 0, context.len()).unwrap(),
             given: r.f32("given").unwrap(),
             ones: g.f32(&vec![1.0; dim]).unwrap(),
+            img: None,
         };
         let rounded = r.f32("rounded").unwrap();
         let mut wrong = Vec::new();

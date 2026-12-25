@@ -46,7 +46,17 @@ pub struct WanConfig {
     pub out_dim: usize,
     pub text_dim: usize,
     pub freq_dim: usize,
+    /// Wan 2.1 image-to-video and first-last-frame models, Fun camera 1.1: tokens of CLIP vision features the model takes
+    /// (257 of one picture, or what `img_emb.emb_pos` holds), 0 for a model without a picture encoder.
+    pub img_tokens: usize,
 }
+
+/// Width of a CLIP vision feature (ViT-H).
+pub const CLIP_DIM: usize = 1280;
+/// Tokens of the features of one picture: a class token and 16 x 16 patches.
+pub const CLIP_TOKENS: usize = 257;
+/// Epsilon of the picture encoder's layer norms (the reference framework's default).
+const LAYER_NORM_EPS: f32 = 1e-5;
 
 /// Noise levels of `steps` flow steps, evenly spaced and then moved towards noise by
 /// `shift`: from 1 down to 0, `steps + 1` values.
@@ -86,8 +96,20 @@ impl WanConfig {
             lin(format!("blocks.{i}.ffn.0"), vec![self.ffn, dim]);
             lin(format!("blocks.{i}.ffn.2"), vec![dim, self.ffn]);
         }
+        if self.img_tokens > 0 {
+            lin("img_emb.proj.1".into(), vec![CLIP_DIM, CLIP_DIM]);
+            lin("img_emb.proj.3".into(), vec![dim, CLIP_DIM]);
+            // the layer norms: a weight and a bias of one width
+            lin("img_emb.proj.0".into(), vec![CLIP_DIM]);
+            lin("img_emb.proj.4".into(), vec![dim]);
+            for i in 0..self.layers {
+                lin(format!("blocks.{i}.cross_attn.k_img"), vec![dim, dim]);
+                lin(format!("blocks.{i}.cross_attn.v_img"), vec![dim, dim]);
+            }
+        }
+        let norms: &[&str] = if self.img_tokens > 0 { &["cross_attn.norm_k_img"] } else { &[] };
         for i in 0..self.layers {
-            for norm in ["self_attn.norm_q", "self_attn.norm_k", "cross_attn.norm_q", "cross_attn.norm_k"] {
+            for norm in ["self_attn.norm_q", "self_attn.norm_k", "cross_attn.norm_q", "cross_attn.norm_k"].iter().chain(norms) {
                 out.insert(format!("blocks.{i}.{norm}.weight"), vec![dim]);
             }
             out.insert(format!("blocks.{i}.norm3.weight"), vec![dim]);
@@ -120,7 +142,12 @@ impl WanConfig {
         ensure!(dim % HEAD == 0, "a width of {dim} is not heads of {HEAD}");
         let layers = (0..).take_while(|i| ix.contains(&format!("blocks.{i}.modulation"))).count();
         ensure!(layers > 0, "no blocks: not a Wan transformer");
-        ensure!(!ix.contains("img_emb.proj.0.bias"), "a model with a picture encoder is not supported");
+        // a picture encoder; a file that adds a position table to its tokens (first and last frame) says how many there are
+        let img_tokens = if ix.contains("img_emb.proj.0.bias") {
+            if ix.contains("img_emb.emb_pos") { dims("img_emb.emb_pos", 3)?[1] } else { CLIP_TOKENS }
+        } else {
+            0
+        };
         let config = WanConfig {
             dim,
             heads: dim / HEAD,
@@ -130,11 +157,12 @@ impl WanConfig {
             out_dim: dims("head.head.weight", 2)?[0] / (PATCH * PATCH),
             text_dim: dims("text_embedding.0.weight", 2)?[1],
             freq_dim: dims("time_embedding.0.weight", 2)?[1],
+            img_tokens,
         };
         let known = config.tensors();
         let has_place = |name: &str| {
             let beside = || BESIDE.iter().any(|b| name.strip_suffix(b).is_some_and(|stem| known.get(&format!("{stem}weight")).is_some_and(|s| s.len() > 1)));
-            name == "scaled_fp8" || known.contains_key(name) || beside()
+            name == "scaled_fp8" || known.contains_key(name) || (config.img_tokens > 0 && name == "img_emb.emb_pos") || beside()
         };
         if let Some(name) = ix.names().filter(|n| !has_place(n)).min() {
             anyhow::bail!("{name} has no place in a Wan text-to-video transformer of {layers} blocks: this is another kind of Wan model");
@@ -286,11 +314,15 @@ fn silu(x: &mut [f32]) {
 
 /// Layer norm over rows of `dim`, then `* scale + shift` of the row's level.
 fn norm_modulate(x: &[f32], scale: impl Fn(usize, usize) -> f32, shift: impl Fn(usize, usize) -> f32, dim: usize) -> Vec<f32> {
+    norm_modulate_eps(x, scale, shift, dim, EPS)
+}
+
+fn norm_modulate_eps(x: &[f32], scale: impl Fn(usize, usize) -> f32, shift: impl Fn(usize, usize) -> f32, dim: usize, eps: f32) -> Vec<f32> {
     let mut out = Vec::with_capacity(x.len());
     for (r, row) in x.chunks_exact(dim).enumerate() {
         let mean = row.iter().sum::<f32>() / dim as f32;
         let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / dim as f32;
-        let inv = 1.0 / (var + EPS).sqrt();
+        let inv = 1.0 / (var + eps).sqrt();
         out.extend(row.iter().enumerate().map(|(i, v)| (v - mean) * inv * scale(r, i) + shift(r, i)));
     }
     out
@@ -357,7 +389,7 @@ impl Reference {
         Ok(self.lin(prefix)?.apply(x))
     }
 
-    fn attend(&self, p: &str, x: &[f32], context: Option<&[f32]>, pe: Option<&(Vec<f32>, Vec<f32>)>) -> Result<Vec<f32>> {
+    fn attend(&self, p: &str, x: &[f32], context: Option<&[f32]>, pe: Option<&(Vec<f32>, Vec<f32>)>, picture: Option<&[f32]>) -> Result<Vec<f32>> {
         let heads = self.config.heads;
         let mut q = self.apply(&format!("{p}.q"), x)?;
         let mut k = self.apply(&format!("{p}.k"), context.unwrap_or(x))?;
@@ -368,14 +400,34 @@ impl Reference {
             rotate(&mut q, pe, heads);
             rotate(&mut k, pe, heads);
         }
-        self.apply(&format!("{p}.o"), &attention(&q, &k, &v, heads))
+        let mut attended = attention(&q, &k, &v, heads);
+        if let Some(tokens) = picture {
+            let mut k = self.apply(&format!("{p}.k_img"), tokens)?;
+            rms_norm(&mut k, &read(&self.ix, &format!("{p}.norm_k_img.weight"))?, EPS);
+            let v = self.apply(&format!("{p}.v_img"), tokens)?;
+            attended.iter_mut().zip(attention(&q, &k, &v, heads)).for_each(|(a, b)| *a += b);
+        }
+        self.apply(&format!("{p}.o"), &attended)
+    }
+
+    /// The picture encoder's tokens for CLIP vision features `[tokens][1280]`, `[tokens][dim]`.
+    pub fn picture(&self, clip: &[f32]) -> Result<Vec<f32>> {
+        picture_tokens(&self.ix, &self.config, clip)
     }
 
     /// The velocity of `latent` (`[in_dim][frames][height][width]`) at noise level `sigmas`
     /// (one for all, or one a latent frame), for a caption's hidden states `[tokens][text_dim]`.
     pub fn forward(&self, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32]) -> Result<Vec<f32>> {
+        self.forward_with(latent, frames, height, width, sigmas, caption, &[])
+    }
+
+    /// [`Self::forward`] of a model with a picture encoder, given the CLIP vision features of the picture(s), `[tokens][1280]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with(&self, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32]) -> Result<Vec<f32>> {
         let c = &self.config;
         check(c, latent, frames, height, width, sigmas, caption)?;
+        ensure!(clip.len() == c.img_tokens * CLIP_DIM, "{} CLIP vision values; this model takes {} tokens of {CLIP_DIM}", clip.len(), c.img_tokens);
+        let picture = if clip.is_empty() { None } else { Some(self.picture(clip)?) };
         let dim = c.dim;
         let (gh, gw) = (height / PATCH, width / PATCH);
         let tokens = frames * gh * gw;
@@ -406,11 +458,11 @@ impl Reference {
             };
 
             let h = norm_modulate(&x, |r, i| 1.0 + at(&scale, r, i), |r, i| at(&shift, r, i), dim);
-            add(&mut x, &self.attend(&format!("{p}.self_attn"), &h, None, Some(&pe))?, &gate);
+            add(&mut x, &self.attend(&format!("{p}.self_attn"), &h, None, Some(&pe), None)?, &gate);
 
             let (w, b) = (read(&self.ix, &format!("{p}.norm3.weight"))?, read(&self.ix, &format!("{p}.norm3.bias"))?);
             let h = norm_modulate(&x, |_, i| w[i], |_, i| b[i], dim);
-            let y = self.attend(&format!("{p}.cross_attn"), &h, Some(&context), None)?;
+            let y = self.attend(&format!("{p}.cross_attn"), &h, Some(&context), None, picture.as_deref())?;
             x.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
 
             let h = norm_modulate(&x, |r, i| 1.0 + at(&ff_scale, r, i), |r, i| at(&ff_shift, r, i), dim);
@@ -424,6 +476,29 @@ impl Reference {
         let out = self.apply("head.head", &h)?;
         Ok(unpatchify(&out, c.out_dim, frames, height, width))
     }
+}
+
+/// What the picture encoder (`img_emb`) makes of CLIP vision features `[tokens][1280]`: layer norm, a linear layer, GELU, a linear layer to
+/// the model's width, layer norm; after the position table's rows are added where the file has one. `[tokens][dim]`, f32.
+pub fn picture_tokens(ix: &SafeIndex, c: &WanConfig, clip: &[f32]) -> Result<Vec<f32>> {
+    ensure!(c.img_tokens > 0, "this model has no picture encoder");
+    ensure!(clip.len() == c.img_tokens * CLIP_DIM, "{} CLIP vision values; this model takes {} tokens of {CLIP_DIM}", clip.len(), c.img_tokens);
+    let lin = |prefix: &str| -> Result<Lin> {
+        let name = format!("{prefix}.weight");
+        let s = ix.shape(&name)?.to_vec();
+        Ok(Lin { w: read(ix, &name)?, bias: Some(read(ix, &format!("{prefix}.bias"))?), n: s[0], k: s[1] })
+    };
+    let norm = |x: &[f32], prefix: &str, width: usize| -> Result<Vec<f32>> {
+        let (w, b) = (read(ix, &format!("{prefix}.weight"))?, read(ix, &format!("{prefix}.bias"))?);
+        Ok(norm_modulate_eps(x, |_, i| w[i], |_, i| b[i], width, LAYER_NORM_EPS))
+    };
+    let mut x = clip.to_vec();
+    if ix.contains("img_emb.emb_pos") {
+        x.iter_mut().zip(read(ix, "img_emb.emb_pos")?).for_each(|(a, b)| *a += b);
+    }
+    let mut h = lin("img_emb.proj.1")?.apply(&norm(&x, "img_emb.proj.0", CLIP_DIM)?);
+    h.iter_mut().for_each(|v| *v = crate::textenc::clip::gelu(*v));
+    norm(&lin("img_emb.proj.3")?.apply(&h), "img_emb.proj.4", c.dim)
 }
 
 /// That a step's inputs have the sizes the model takes.
@@ -462,7 +537,7 @@ mod tests {
     }
 
     fn file(name: &str, more: &[(&str, &str, usize)]) -> std::path::PathBuf {
-        let c = WanConfig { dim: 128, heads: 1, layers: 1, ffn: 256, in_dim: 16, out_dim: 16, text_dim: 64, freq_dim: 32 };
+        let c = WanConfig { dim: 128, heads: 1, layers: 1, ffn: 256, in_dim: 16, out_dim: 16, text_dim: 64, freq_dim: 32, img_tokens: 0 };
         let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = c.tensors().into_iter().map(|(n, s)| (n, "F16", s.clone(), vec![0; 2 * s.iter().product::<usize>()])).collect();
         tensors.extend(more.iter().map(|&(n, t, len)| (n.to_string(), t, vec![len], vec![0; len * ojas_formats::safetensors::dtype_size(t).unwrap()])));
         let borrowed: Vec<_> = tensors.iter().map(|(n, t, s, d)| (n.as_str(), *t, s.clone(), d.clone())).collect();

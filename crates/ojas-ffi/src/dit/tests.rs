@@ -62,7 +62,7 @@ impl Open {
         unsafe { ojas_dit_step_beside(self.0, &s, references.as_ptr(), references.len(), 1) }
     }
     fn step(&self, x: &Inputs) -> Vec<f32> {
-        let mut out = vec![0.0; x.latent.len()];
+        let mut out = vec![0.0; x.out.len()];
         let id = self.condition(&x.caption);
         assert!(id > 0, "{}", last_error());
         if let Some((pooled, guidance)) = &x.extra {
@@ -274,7 +274,9 @@ fn golden(file: &str) -> Inputs {
     let f = |n: &str| r.f32(n).unwrap();
     if file.contains("/wan/") {
         let s = r.shape("latent").unwrap();
-        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra: None }
+        // a model with a picture encoder is given the CLIP vision features as its pooled vector
+        let extra = r.shape("clip").is_ok().then(|| (f("clip"), None));
+        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra }
     } else if file.contains("/qwen/") {
         let s = r.shape("t2i.x").unwrap();
         Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out"), extra: None }
@@ -292,7 +294,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 10] = [
+const TINY: [(&str, &str, f32); 14] = [
     ("flux1/flux1_dev_fp8_model", "flux1/flux1_dev_fp8_golden", 0.02),
     ("flux1/flux1_schnell_model", "flux1/flux1_schnell_golden", 0.02),
     ("mmdit/flux2_model", "mmdit/flux2_golden", 0.02),
@@ -302,6 +304,10 @@ const TINY: [(&str, &str, f32); 10] = [
     ("mmdit/zimage_int8_model", "mmdit/zimage_int8_golden", 0.05),
     ("wan/wan_f16", "wan/wan_f16.ref", 0.02),
     ("wan/wan_fp8", "wan/wan_fp8.ref", 0.02),
+    ("wan/wan_i2v", "wan/wan_i2v.ref", 0.02),
+    ("wan/wan_fun", "wan/wan_fun.ref", 0.02),
+    ("wan/wan_clip", "wan/wan_clip.ref", 0.02),
+    ("wan/wan_flf", "wan/wan_flf.ref", 0.02),
     ("qwen/weights", "qwen/io", 0.02),
 ];
 

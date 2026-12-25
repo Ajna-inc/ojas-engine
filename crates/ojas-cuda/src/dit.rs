@@ -238,6 +238,8 @@ impl Info {
             Kind::Wan => {
                 ensure!(prefix.is_empty(), "a Wan file whose tensors are named {prefix}... (a whole checkpoint) is not supported: use the transformer's own file");
                 let c = WanConfig::read(&ix)?;
+                // a picture encoder takes the CLIP vision features of the start picture beside the caption, as FLUX.1 takes its pooled vector
+                pooled = c.img_tokens * ojas_diffusion::wan::CLIP_DIM;
                 (c.in_dim, c.out_dim, ojas_diffusion::wan::PATCH, c.text_dim)
             }
         };
@@ -549,7 +551,7 @@ impl<'a> Dit<'a> {
                 g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
             }
             (Model::Sd3(m), _) => g.sd3_step(m, &Sd3Step { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
-            (Model::Wan(m), _) => g.wan_step(m, x.latent, x.frames, h, w, x.sigmas, x.caption),
+            (Model::Wan(m), _) => g.wan_step_with(m, x.latent, x.frames, h, w, x.sigmas, x.caption, x.pooled),
             _ => anyhow::bail!("a caption made for another model"),
         }
     }
