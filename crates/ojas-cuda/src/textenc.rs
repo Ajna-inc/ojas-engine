@@ -59,10 +59,6 @@ impl TextEncoder {
         self.weights.umt5
     }
 
-    pub fn has_spiece(&self) -> bool {
-        self.weights.has_spiece()
-    }
-
     /// UMT5's tokenizer, which its file carries.
     pub fn spiece(&self) -> Result<Unigram> {
         self.weights.spiece()
@@ -114,13 +110,6 @@ impl LtxGpu<'_> {
                 "BF16" => {
                     let out = self.gpu.alloc_bytes(n * k * 2)?;
                     self.k("na_bf16_half", &[(&raw, 0), (&out, 0)], &[(n * k) as u32], [blocks(n * k, 256), 1, 1], [256, 1, 1])?;
-                    (Repr::F16(out), false)
-                }
-                "F8_E4M3" => {
-                    // widened to f16 times its scale (1 when the file has none), once, here
-                    let out = self.gpu.alloc_bytes(n * k * 2)?;
-                    let scale = ojas_diffusion::wan::weight_scale(st, name)?;
-                    self.k("wan_unpack_e4m3", &[(&raw, 0), (&out, 0)], &[scale.to_bits(), (n * k) as u32], [blocks(n * k / 4, 256), 1, 1], [256, 1, 1])?;
                     (Repr::F16(out), false)
                 }
                 t => anyhow::bail!("{weight}: dtype {t} is not supported"),
@@ -280,15 +269,14 @@ impl LtxGpu<'_> {
 
     /// What `target`'s model is given for `p`: `[p.rows][width]`, and the width.
     pub fn encode_prompt(&self, e: &TextEncoder, target: Target, p: &Prompt) -> Result<(Vec<f32>, usize)> {
-        ensure!(e.weights.umt5 == target.is_t5(), "{} does not run on this encoder", target.name());
+        ensure!(e.weights.umt5 == (target == Target::Wan), "{} does not run on this encoder", target.name());
         let taps = target.taps(e.weights.shape.layers)?;
         let states = self.te_run(e, target, &p.ids, p.real, &taps)?;
         let d = e.weights.shape.d;
         let mut out = arrange(p, &states, d);
         if let Some(weights) = &p.weights {
-            let (ids, real) = ojas_diffusion::textenc::empty_ids(target, p);
-            let empty = self.te_run(e, target, &ids, real, &taps)?;
-            ojas_diffusion::textenc::weigh_for(target, &mut out, weights, &empty[0], d);
+            let empty = self.te_run(e, target, &[ojas_diffusion::textenc::T5_EOS], 1, &taps)?;
+            weigh(&mut out, weights, &empty[0]);
         }
         Ok((out, taps.len() * d))
     }
@@ -313,19 +301,13 @@ mod tests {
     fn encoders_match_the_reference() {
         let (Ok(dir), Ok(tokenizer)) = (std::env::var("OJAS_TE_REF"), std::env::var("OJAS_TE_TOKENIZER")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
-        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
         let qwen = QwenTokenizer::open(&tokenizer).unwrap();
         let mut wrong = Vec::new();
-        let files = Target::ALL.map(|t| (t, t.name())).into_iter().chain([(Target::Flux1, "flux1-f16")]);
-        for (target, name) in files {
+        for target in Target::ALL {
+            let name = target.name();
             let mut e = TextEncoder::open(&format!("{dir}/{name}.safetensors")).unwrap();
-            let spiece = e.is_umt5().then(|| {
-                if e.has_spiece() {
-                    e.spiece().unwrap()
-                } else {
-                    ojas_diffusion::textenc::weights::Weights::spiece_file(&format!("{dir}/t5.spiece.model")).unwrap()
-                }
-            });
+            let spiece = e.is_umt5().then(|| e.spiece().unwrap());
             let tokenizer = spiece.as_ref().map_or(Tokenizer::Qwen(&qwen), Tokenizer::Umt5);
             let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap()).unwrap();
             let outputs = SafeTensors::open(&format!("{dir}/{name}.out.safetensors")).unwrap();
@@ -357,7 +339,7 @@ mod tests {
     fn released_umt5_matches_reference() {
         let (Ok(file), Ok(dir)) = (std::env::var("OJAS_TE_FILE"), std::env::var("OJAS_TE_REF")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
-        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
         let mut e = TextEncoder::open(&file).unwrap();
         assert!(e.is_umt5());
         // with OJAS_TE_HOLD_GB=8 the file is read once, not once a prompt
@@ -408,7 +390,7 @@ mod tests {
         let (Ok(file), Ok(target)) = (std::env::var("OJAS_TE_FILE"), std::env::var("OJAS_TE_TARGET")) else { return };
         let target = Target::from_name(&target).expect("a target name");
         let mut gpu = CudaGpu::new(0).unwrap();
-        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
         let mut e = TextEncoder::open(&file).unwrap();
         let spiece = e.is_umt5().then(|| e.spiece().unwrap());
         let qwen = std::env::var("OJAS_TE_TOKENIZER").ok().map(|d| QwenTokenizer::open(&d).unwrap());

@@ -1375,6 +1375,25 @@ impl KernelRuntime for CudaGpu {
 }
 
 impl CudaGpu {
+    /// [`KernelRuntime::ensure_family`] for several families. On libcuda they are compiled at
+    /// the same time, one thread each: a machine with an empty kernel cache waits for the
+    /// slowest family instead of the sum (the cache is keyed by compiler and source, so threads
+    /// never share an entry). The own driver loads them one by one.
+    pub fn ensure_families(&mut self, families: &[&str]) -> Result<()> {
+        match &self.imp {
+            Imp::Cuda(c) if families.len() > 1 => {
+                let results: Vec<Result<()>> = std::thread::scope(|s| {
+                    let jobs: Vec<_> = families.iter().map(|f| s.spawn(move || c.ensure_family(f).with_context(|| format!("compiling CUDA family {f}")))).collect();
+                    jobs.into_iter().map(|j| j.join().unwrap_or_else(|_| Err(anyhow!("a kernel compiler thread panicked")))).collect()
+                });
+                results.into_iter().collect()
+            }
+            _ => families.iter().try_for_each(|f| self.ensure_family(f).with_context(|| format!("compiling CUDA family {f}"))),
+        }
+    }
+}
+
+impl CudaGpu {
     /// Record what `f` enqueues on the stream into a graph (nothing runs while recording).
     pub fn capture(&self, f: &mut dyn FnMut(&CuEnc) -> Result<()>) -> Result<Option<Recorded>> {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};

@@ -11,7 +11,6 @@
 //! a 24 GB card holds one: [`WanSlot`] drops the one before loading the other.
 
 use anyhow::{ensure, Context, Result};
-use ojas_core::KernelRuntime;
 use ojas_diffusion::wan::{self as host, WanConfig, EPS, HEAD, PATCH};
 use ojas_formats::safetensors::SafeIndex;
 
@@ -234,7 +233,7 @@ impl Wan {
 impl<'a> LtxGpu<'a> {
     /// [`LtxGpu::new`] with the Wan kernels compiled as well.
     pub fn for_wan(gpu: &'a mut CudaGpu) -> Result<Self> {
-        gpu.ensure_family("wan").context("compiling CUDA family wan")?;
+        gpu.ensure_families(&["wan"].into_iter().chain(LtxGpu::FAMILIES).collect::<Vec<_>>())?;
         LtxGpu::new(gpu)
     }
 

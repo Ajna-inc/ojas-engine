@@ -19,7 +19,6 @@ pub mod dit;
 mod dit_weights;
 pub mod expert_cache;
 pub mod expert_stream;
-pub mod flux1;
 pub mod flux2;
 pub mod inkling2;
 pub mod ltx;
