@@ -7,6 +7,7 @@
 pub mod clip;
 pub mod reference;
 pub mod tokens;
+pub mod vision;
 pub mod weights;
 
 use anyhow::{ensure, Result};

@@ -14,18 +14,18 @@ const EPS: f32 = 1e-5;
 const Z: usize = 24;
 const REGISTERS: usize = 4;
 
-struct Vit {
-    norm1: CuBuf,
-    q: GpuLin,
-    k: GpuLin,
-    v: GpuLin,
-    out: GpuLin,
-    scale1: CuBuf,
-    norm2: CuBuf,
-    gate: GpuLin,
-    up: GpuLin,
-    down: GpuLin,
-    scale2: CuBuf,
+pub(crate) struct Vit {
+    pub(crate) norm1: CuBuf,
+    pub(crate) q: GpuLin,
+    pub(crate) k: GpuLin,
+    pub(crate) v: GpuLin,
+    pub(crate) out: GpuLin,
+    pub(crate) scale1: CuBuf,
+    pub(crate) norm2: CuBuf,
+    pub(crate) gate: GpuLin,
+    pub(crate) up: GpuLin,
+    pub(crate) down: GpuLin,
+    pub(crate) scale2: CuBuf,
 }
 
 /// A small matrix the device's tiles do not suit (24 wide): applied on the host.
@@ -72,35 +72,7 @@ impl LtxGpu<'_> {
         ensure!(dim == heads * dh, "a width of {dim} is not {heads} heads of {dh}");
         let layers = (0..).take_while(|i| st.shape(&format!("decoder.transformer_blocks.{i}.norm1.weight")).is_ok()).count();
         ensure!(layers > 0, "no transformer blocks in the file");
-        // to_qkv's rows are, for each head, its query, key and value: take them apart
-        let part = |w: &[f32], width: usize, which: usize| -> Vec<f32> { (0..heads).flat_map(|h| w[(h * 3 + which) * dh * width..(h * 3 + which + 1) * dh * width].to_vec()).collect() };
-        let blocks = (0..layers)
-            .map(|i| {
-                let p = format!("decoder.transformer_blocks.{i}");
-                let w = st.f32(&format!("{p}.attn.to_qkv.weight"))?;
-                let b = st.f32(&format!("{p}.attn.to_qkv.bias"))?;
-                ensure!(w.len() == 3 * dim * dim && b.len() == 3 * dim, "{p}: to_qkv");
-                let lin = |which: usize| self.lin_f16(&part(&w, dim, which), dim, dim, Some(&part(&b, 1, which)));
-                let w1 = st.f32(&format!("{p}.ff.w1.weight"))?;
-                let b1 = st.f32(&format!("{p}.ff.w1.bias"))?;
-                let inner = w1.len() / 2 / dim;
-                let f = |name: &str| -> Result<CuBuf> { self.f32(&st.f32(&format!("{p}.{name}"))?) };
-                let plain = |name: &str, n: usize, k: usize| -> Result<GpuLin> { self.lin_f16(&st.f32(&format!("{p}.{name}.weight"))?, n, k, Some(&st.f32(&format!("{p}.{name}.bias"))?)) };
-                Ok(Vit {
-                    norm1: f("norm1.weight")?,
-                    q: lin(0)?,
-                    k: lin(1)?,
-                    v: lin(2)?,
-                    out: plain("attn.to_out", dim, dim)?,
-                    scale1: f("scale1")?,
-                    norm2: f("norm2.weight")?,
-                    gate: self.lin_f16(&w1[..inner * dim], inner, dim, Some(&b1[..inner]))?,
-                    up: self.lin_f16(&w1[inner * dim..], inner, dim, Some(&b1[inner..]))?,
-                    down: plain("ff.w2", dim, inner)?,
-                    scale2: f("scale2")?,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let blocks = (0..layers).map(|i| self.load_vit(&st, &format!("decoder.transformer_blocks.{i}"), dim, dh, heads)).collect::<Result<Vec<_>>>()?;
         let out_w = st.shape("decoder.proj_out.weight")?.to_vec();
         Ok(MinimaxVideoDecoder {
             post_quant: Small::load(&st, "post_quant_conv")?,
@@ -115,7 +87,34 @@ impl LtxGpu<'_> {
         })
     }
 
-    fn mm_rms(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
+    /// One block of the ViT decoder: `to_qkv`'s rows are, for each head, its query, key and value.
+    pub(crate) fn load_vit(&self, st: &SafeTensors, p: &str, dim: usize, dh: usize, heads: usize) -> Result<Vit> {
+        let part = |w: &[f32], width: usize, which: usize| -> Vec<f32> { (0..heads).flat_map(|h| w[(h * 3 + which) * dh * width..(h * 3 + which + 1) * dh * width].to_vec()).collect() };
+        let w = st.f32(&format!("{p}.attn.to_qkv.weight"))?;
+        let b = st.f32(&format!("{p}.attn.to_qkv.bias"))?;
+        ensure!(w.len() == 3 * dim * dim && b.len() == 3 * dim, "{p}: to_qkv");
+        let lin = |which: usize| self.lin_f16(&part(&w, dim, which), dim, dim, Some(&part(&b, 1, which)));
+        let w1 = st.f32(&format!("{p}.ff.w1.weight"))?;
+        let b1 = st.f32(&format!("{p}.ff.w1.bias"))?;
+        let inner = w1.len() / 2 / dim;
+        let f = |name: &str| -> Result<CuBuf> { self.f32(&st.f32(&format!("{p}.{name}"))?) };
+        let plain = |name: &str, n: usize, k: usize| -> Result<GpuLin> { self.lin_f16(&st.f32(&format!("{p}.{name}.weight"))?, n, k, Some(&st.f32(&format!("{p}.{name}.bias"))?)) };
+        Ok(Vit {
+            norm1: f("norm1.weight")?,
+            q: lin(0)?,
+            k: lin(1)?,
+            v: lin(2)?,
+            out: plain("attn.to_out", dim, dim)?,
+            scale1: f("scale1")?,
+            norm2: f("norm2.weight")?,
+            gate: self.lin_f16(&w1[..inner * dim], inner, dim, Some(&b1[..inner]))?,
+            up: self.lin_f16(&w1[inner * dim..], inner, dim, Some(&b1[inner..]))?,
+            down: plain("ff.w2", dim, inner)?,
+            scale2: f("scale2")?,
+        })
+    }
+
+    pub(crate) fn mm_rms(&self, x: &CuBuf, w: &CuBuf, d: usize, rows: usize) -> Result<CuBuf> {
         let out = self.alloc(rows * d)?;
         self.k("rmsnorm_m", &[(x, 0), (w, 0), (&out, 0)], &[d as u32, EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
         Ok(out)

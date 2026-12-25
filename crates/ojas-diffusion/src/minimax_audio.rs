@@ -21,7 +21,7 @@ const RATES: [usize; 7] = UPSAMPLE_RATES;
 const KERNELS: [usize; 7] = [9, 9, 4, 4, 4, 4, 4];
 const RESBLOCK_KERNELS: [usize; 3] = [3, 7, 11];
 const DILATIONS: [usize; 3] = [1, 3, 5];
-const ENCODER_STRIDES: [usize; 5] = [2, 4, 4, 5, 5];
+pub const ENCODER_STRIDES: [usize; 5] = [2, 4, 4, 5, 5];
 
 /// A signal `[c][len]`.
 #[derive(Clone, Debug)]
@@ -339,23 +339,31 @@ impl Linear {
         Ok(Linear { w: f.read_f32(&format!("{name}.weight"))?, b, n: shape[0], k: shape[1] })
     }
 
-    /// `rows` rows of `k` values.
+    /// `rows` rows of `k` values, on every core.
     fn apply(&self, x: &[f32], extra_bias: Option<&[f32]>) -> Vec<f32> {
         let rows = x.len() / self.k;
         let mut out = vec![0.0; rows * self.n];
-        for (r, y) in x.chunks_exact(self.k).zip(out.chunks_exact_mut(self.n)) {
-            for (o, v) in y.iter_mut().enumerate() {
-                let w = &self.w[o * self.k..(o + 1) * self.k];
-                let mut s: f32 = w.iter().zip(r).map(|(a, b)| a * b).sum();
-                if let Some(b) = &self.b {
-                    s += b[o];
-                }
-                if let Some(b) = extra_bias {
-                    s += b[o];
-                }
-                *v = s;
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let share = rows.div_ceil(threads).max(1);
+        std::thread::scope(|s| {
+            for (xs, ys) in x.chunks(share * self.k).zip(out.chunks_mut(share * self.n)) {
+                s.spawn(move || {
+                    for (r, y) in xs.chunks_exact(self.k).zip(ys.chunks_exact_mut(self.n)) {
+                        for (o, v) in y.iter_mut().enumerate() {
+                            let w = &self.w[o * self.k..(o + 1) * self.k];
+                            let mut s: f32 = w.iter().zip(r).map(|(a, b)| a * b).sum();
+                            if let Some(b) = &self.b {
+                                s += b[o];
+                            }
+                            if let Some(b) = extra_bias {
+                                s += b[o];
+                            }
+                            *v = s;
+                        }
+                    }
+                });
             }
-        }
+        });
         out
     }
 }
@@ -587,6 +595,12 @@ impl AudioVae {
 
     /// `wave` is `[2][len]`; the latents are `[32][2][ceil(len / 800)]`, the right end padded with silence.
     pub fn encode(&self, wave: &[f32], len: usize) -> Result<Vec<f32>> {
+        self.encode_with(wave, len, &mut |x| Ok(self.encoder.run(x)?.data))
+    }
+
+    /// [`Self::encode`] with `run` making the convolutional encoder's output `[latent_dim][frames]` of
+    /// one side's waveform (`[1][frames * 800]`); the attention head after it stays here.
+    pub fn encode_with(&self, wave: &[f32], len: usize, run: &mut dyn FnMut(&Signal) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
         ensure!(wave.len() == 2 * len, "{} values for 2 x {len} samples", wave.len());
         let frames = len.div_ceil(SAMPLES_PER_LATENT);
         let ch = self.mean.len();
@@ -594,9 +608,11 @@ impl AudioVae {
         for side in 0..2 {
             let mut x = Signal::zeros(1, frames * SAMPLES_PER_LATENT);
             x.data[..len].copy_from_slice(&wave[side * len..(side + 1) * len]);
-            let e = self.encoder.run(&x)?;
+            let e = run(&x)?;
+            ensure!(e.len() % frames == 0 && e.len() > 0, "the encoder gave {} values for {frames} frames", e.len());
+            let width = e.len() / frames;
             // `[latent_dim][frames]` to rows of the projection
-            let rows: Vec<f32> = (0..frames).flat_map(|t| (0..e.c).map(move |c| (c, t))).map(|(c, t)| e.data[c * e.len + t]).collect();
+            let rows: Vec<f32> = (0..frames).flat_map(|t| (0..width).map(move |c| (c, t))).map(|(c, t)| e[c * frames + t]).collect();
             let y = self.pre_block.apply(&rows);
             let mut m = Signal::zeros(ch, frames);
             for t in 0..frames {

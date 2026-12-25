@@ -15,10 +15,10 @@ const SPACE: usize = 16;
 const TIME: usize = 4;
 const Z_CHANNELS: usize = 24;
 const OUT_CHANNELS: usize = 3;
-const REGISTERS: usize = 4;
+pub(crate) const REGISTERS: usize = 4;
 const EPS: f32 = 1e-5;
-const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
+pub(crate) const PIXEL_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+pub(crate) const PIXEL_STD: [f32; 3] = [0.229, 0.224, 0.225];
 /// Latent frames of a clip the encoder was trained on, and the tokens it drops from the end.
 const CLIP_LENGTH: usize = 17;
 const TOKEN_DROP: usize = 3;
@@ -56,7 +56,7 @@ impl Video {
     }
 
     /// `from..to` along `dim` (1 frames, 2 rows, 3 columns).
-    pub(crate) fn slice(&self, dim: usize, from: usize, to: usize) -> Video {
+    pub fn slice(&self, dim: usize, from: usize, to: usize) -> Video {
         let mut shape = self.shape;
         shape[dim] = to - from;
         let mut out = Video::zeros(shape);
@@ -75,7 +75,7 @@ impl Video {
     }
 
     /// `other` after `self` along `dim`.
-    pub(crate) fn cat(&self, dim: usize, other: &Video) -> Video {
+    pub fn cat(&self, dim: usize, other: &Video) -> Video {
         let mut shape = self.shape;
         shape[dim] += other.shape[dim];
         let mut out = Video::zeros(shape);
@@ -151,15 +151,15 @@ pub(crate) fn split_tiles(len: usize, tile: usize, least: usize) -> (Vec<usize>,
     (starts, vec![tile; n], overlaps)
 }
 
-struct Linear {
-    w: Vec<f32>,
-    b: Option<Vec<f32>>,
-    n: usize,
-    k: usize,
+pub(crate) struct Linear {
+    pub(crate) w: Vec<f32>,
+    pub(crate) b: Option<Vec<f32>>,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
 }
 
 impl Linear {
-    fn load(f: &SafeIndex, name: &str) -> Result<Linear> {
+    pub(crate) fn load(f: &SafeIndex, name: &str) -> Result<Linear> {
         let shape = f.shape(&format!("{name}.weight"))?.to_vec();
         ensure!(shape.len() >= 2, "{name}: {shape:?}");
         let (n, k) = (shape[0], shape[1..].iter().product());
@@ -167,7 +167,7 @@ impl Linear {
         Ok(Linear { w: f.read_f32(&format!("{name}.weight"))?, b, n, k })
     }
 
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32]) -> Vec<f32> {
         let rows = x.len() / self.k;
         let mut out = vec![0.0; rows * self.n];
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
@@ -188,7 +188,7 @@ impl Linear {
     }
 }
 
-fn rms_norm(x: &mut [f32], width: usize, weight: Option<&[f32]>) {
+pub(crate) fn rms_norm(x: &mut [f32], width: usize, weight: Option<&[f32]>) {
     for row in x.chunks_exact_mut(width) {
         let ms = row.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / width as f64;
         let inv = (1.0 / (ms + f64::from(EPS)).sqrt()) as f32;
@@ -200,7 +200,7 @@ fn rms_norm(x: &mut [f32], width: usize, weight: Option<&[f32]>) {
 
 /// `1 / 100^(i * step)` for each rotary frequency of an axis: a head turns 3/4 of its width, in
 /// pairs, over three axes.
-fn frequencies(dim_head: usize) -> Vec<f64> {
+pub(crate) fn frequencies(dim_head: usize) -> Vec<f64> {
     let rope_dim = (dim_head as f64 * 0.75) as usize;
     let step = 6.0 / rope_dim as f64;
     (0..).map(|i| i as f64 * step).take_while(|e| *e < 1.0).map(|e| 1.0 / 100f64.powf(e)).collect()
@@ -256,15 +256,30 @@ pub fn unpatchify(patches: &[f32], [t, h, w]: [usize; 3]) -> Video {
     out
 }
 
-struct Block {
-    norm1: Vec<f32>,
-    qkv: Linear,
-    out: Linear,
-    scale1: Vec<f32>,
-    norm2: Vec<f32>,
-    w1: Linear,
-    w2: Linear,
-    scale2: Vec<f32>,
+pub(crate) struct Block {
+    pub(crate) norm1: Vec<f32>,
+    pub(crate) qkv: Linear,
+    pub(crate) out: Linear,
+    pub(crate) scale1: Vec<f32>,
+    pub(crate) norm2: Vec<f32>,
+    pub(crate) w1: Linear,
+    pub(crate) w2: Linear,
+    pub(crate) scale2: Vec<f32>,
+}
+
+impl Block {
+    pub(crate) fn load(f: &SafeIndex, p: &str) -> Result<Block> {
+        Ok(Block {
+            norm1: f.read_f32(&format!("{p}.norm1.weight"))?,
+            qkv: Linear::load(f, &format!("{p}.attn.to_qkv"))?,
+            out: Linear::load(f, &format!("{p}.attn.to_out"))?,
+            scale1: f.read_f32(&format!("{p}.scale1"))?,
+            norm2: f.read_f32(&format!("{p}.norm2.weight"))?,
+            w1: Linear::load(f, &format!("{p}.ff.w1"))?,
+            w2: Linear::load(f, &format!("{p}.ff.w2"))?,
+            scale2: f.read_f32(&format!("{p}.scale2"))?,
+        })
+    }
 }
 
 struct Decoder {

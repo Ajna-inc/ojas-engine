@@ -25,6 +25,7 @@ pub mod ltx;
 pub mod minimax;
 pub mod minimax_video;
 pub mod minimax_video_enc;
+pub mod minimax_video_sol;
 mod kernel_cache;
 pub mod kv_store;
 pub mod kernels;
