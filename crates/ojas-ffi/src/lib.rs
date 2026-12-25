@@ -9,6 +9,7 @@ mod sd;
 mod vae;
 mod zimage;
 mod ltxstage;
+mod mmstage;
 mod probe;
 
 use std::cell::RefCell;

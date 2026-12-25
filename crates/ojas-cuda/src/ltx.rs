@@ -33,7 +33,7 @@ mod text;
 mod video_enc;
 pub use video_enc::VideoEncoder;
 mod audio_vae;
-pub use audio_vae::{AudioDecoder, SAMPLE_RATE};
+pub use audio_vae::{AudioDecoder, MinimaxAudioDecoder, MinimaxAudioEncoder, SAMPLE_RATE};
 mod pipeline;
 pub use pipeline::{Picture, Clip, Generated};
 mod session;

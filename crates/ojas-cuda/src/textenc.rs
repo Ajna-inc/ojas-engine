@@ -400,10 +400,21 @@ impl LtxGpu<'_> {
     }
 }
 
+impl TextEncoder {
+    /// The width of its rows.
+    pub fn width(&self) -> usize {
+        self.weights.shape.d
+    }
+}
+
 impl LtxGpu<'_> {
     /// Count the card's memory while text runs: `(used before, most used while a layer's buffers were alive)`,
     /// both read from the card's own counter (`cuMemGetInfo`), so other users of the card show in them.
     pub fn measure_text_vram(&self, on: bool) {
+        // the pool keeps what was freed: give it back, so that what it holds afterwards is what the run needed
+        if on {
+            let _ = self.gpu.release_pool_memory();
+        }
         self.vram.set(on.then_some((0, 0)));
     }
 
@@ -651,6 +662,7 @@ mod tests {
             e.release();
             let plan = if budget == 0 { None } else { Some(ltx.hold_text_layers_within(&mut e, budget, rows).unwrap()) };
             let mut deltas = Vec::new();
+            let mut starts = Vec::new();
             for _ in 0..5 {
                 ltx.measure_text_vram(true);
                 let (got, _) = ltx.encode_prompt(&e, target, &p).unwrap();
@@ -658,13 +670,15 @@ mod tests {
                 ltx.measure_text_vram(false);
                 assert!(got == reference, "{name}: the states changed");
                 deltas.push(peak.saturating_sub(base));
+                starts.push(base);
             }
             deltas.sort_unstable();
             let held_bytes: u64 = plan.as_ref().map_or(0, |pl| pl.layers as u64) * 0;
             let _ = held_bytes;
             eprintln!(
-                "{name}: {} layers held, peak over the start {:.1} MB (least of five; all five {:?} MB), the plan's bound for the run {:.1} MB",
+                "{name}: {} layers held, card in use at the start {:.1} MB (all of it counts, the context included), peak over the start {:.1} MB (least of five; all five {:?} MB), the plan's bound for the run {:.1} MB",
                 plan.as_ref().map_or(0, |pl| pl.layers),
+                starts.iter().min().copied().unwrap_or(0) as f64 / 1e6,
                 deltas[0] as f64 / 1e6,
                 deltas.iter().map(|d| (*d as f64 / 1e6).round()).collect::<Vec<_>>(),
                 plan.as_ref().map_or(0, |pl| pl.peak) as f64 / 1e6
