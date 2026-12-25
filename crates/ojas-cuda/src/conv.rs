@@ -178,6 +178,36 @@ pub(crate) fn matmul_half_source(shape: Option<(usize, usize, bool)>, exact: boo
     (format!("#define OJAS_TN_MATMUL 1\n{source}"), entry)
 }
 
+/// The kernel of [`matmul_half_act16`] for a shape and an activation.
+fn matmul_half_act16_source((n, k, bias): (usize, usize, bool), act: u32, exact: bool) -> (String, String) {
+    let v = [n, k, k, 1, k, n, k, 1, act as usize, usize::from(bias)].map(|c| c as u32);
+    let fixed: Vec<(&str, u32)> = ["N", "K", "kpad", "opix", "iimg", "oimg", "cin", "ntaps", "act", "has_bias"].into_iter().zip(v).collect();
+    let (source, entry) = tile_source(ConvVariant::Tn { fused: false }, 128, !exact, &fixed);
+    (format!("#define OJAS_TN_MATMUL 1\n#define OJAS_TN_OUT16 1\n{source}"), entry)
+}
+
+/// [`matmul_half`] with the result as f16 after the activation `act` (the conv kernels' numbering:
+/// 14 is GELU with tanh), in a buffer of `m * n` halves: what a matrix that follows reads, without
+/// the f32 result and the pass that activates and narrows it. `n` is a multiple of 8.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_half_act16(g: &CudaGpu, x: &CuBuf, w: &CuBuf, y: &CuBuf, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, act: u32) -> Result<()> {
+    ensure!(k % 32 == 0 && n % 8 == 0, "a {k} x {n} matrix is not a multiple of 32 by 8");
+    let exact = exact_sums();
+    type Made = std::collections::HashMap<((usize, usize, bool), u32, bool), crate::CuPipeline>;
+    let key = ((n, k, bias.is_some()), act, exact);
+    static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+    let f = {
+        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let made = made.get_or_insert_with(Default::default);
+        if let std::collections::hash_map::Entry::Vacant(slot) = made.entry(key) {
+            let (source, entry) = matmul_half_act16_source(key.0, act, exact);
+            slot.insert(g.kept_pipeline(intern(source), &entry)?);
+        }
+        made[&key].clone()
+    };
+    launch_half(g, &f, x, w, y, bias, m, n, k)
+}
+
 /// The kernel for a shape. Where it is not at hand and cannot be compiled (`OJAS_NVRTC=0`, or no
 /// toolkit), the general one, which gives the same bytes.
 fn matmul_half_kernel(g: &CudaGpu, shape: (usize, usize, bool), exact: bool) -> Result<crate::CuPipeline> {

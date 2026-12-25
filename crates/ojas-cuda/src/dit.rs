@@ -381,7 +381,13 @@ impl<'a> Dit<'a> {
         self.gpu.gpu.keep_pool_memory()?;
         self.gpu.pace.set(None);
         let out = self.run(x);
-        self.gpu.gpu.release_pool_memory()?;
+        self.gpu.profile.report(self.gpu.gpu, "step");
+        // experiment: keep the step's buffers on the device for the next step
+        if std::env::var("OJAS_DIT_KEEP_POOL").is_ok_and(|v| v == "1") {
+            self.gpu.gpu.sync()?;
+        } else {
+            self.gpu.gpu.release_pool_memory()?;
+        }
         if let (Ok(_), Some(w)) = (&out, &self.gpu.watch) {
             w.done.store(w.total.load(Ordering::SeqCst), Ordering::SeqCst);
         }

@@ -118,7 +118,7 @@ struct Rotary {
 /// The CUDA side of the block: the device and the launch helpers.
 pub struct LtxGpu<'a> {
     pub(crate) gpu: &'a CudaGpu,
-    profile: crate::KernelProfile,
+    pub(crate) profile: crate::KernelProfile,
     pub(crate) watch: Option<Arc<crate::dit::Watch>>,
     pub(crate) pace: Cell<Option<crate::dit::Pace>>,
 }

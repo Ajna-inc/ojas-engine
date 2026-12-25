@@ -20,9 +20,7 @@ use std::thread::JoinHandle;
 use anyhow::{anyhow, bail, ensure, Result};
 use ojas_cuda::ltx::{LtxGpu, Transformer};
 use ojas_cuda::CudaGpu;
-use ojas_diffusion::lora::LoraFile;
 use ojas_diffusion::ltx::model::{Layout, StepIn};
-use ojas_diffusion::placing::{place, Placed, Sites};
 
 mod textenc;
 pub use probe::*;
@@ -35,30 +33,6 @@ pub struct OjasLtx {
     worker: Option<JoinHandle<()>>,
     /// the last context, until the caller takes it
     context: Vec<f32>,
-    /// the adapters beside the weights
-    loras: Vec<Lora>,
-}
-
-/// An adapter's file and its strength. The size and time tell a file written anew.
-#[derive(Clone, PartialEq)]
-struct Lora {
-    path: String,
-    stamp: (u64, Option<std::time::SystemTime>),
-    strength: f32,
-}
-
-impl Lora {
-    fn new(path: String, strength: f32) -> Result<Lora> {
-        ensure!(strength.is_finite(), "{path}: a strength of {strength}");
-        let meta = std::fs::metadata(&path).map_err(|e| anyhow!("{path}: {e}"))?;
-        Ok(Lora { stamp: (meta.len(), meta.modified().ok()), path, strength })
-    }
-}
-
-fn place_lora(sites: &Sites, path: &str) -> Result<Vec<Placed>> {
-    use anyhow::Context;
-    let read = || place(&LoraFile::open(path)?, sites, &[]);
-    read().with_context(|| format!("the adapter {path} cannot be used with this LTX-2.5 model"))
 }
 
 #[repr(C)]
@@ -112,7 +86,7 @@ impl OjasLtx {
                 Ok(g) => g,
                 Err(e) => return drop(ready.send(Err(e))),
             };
-            let opened = ojas_cuda::lora::LoraSlot::prepare(&mut gpu).and_then(|()| LtxGpu::new(&mut gpu)).and_then(|ltx| ltx.open_transformer(&path).map(|t| (ltx, t)));
+            let opened = LtxGpu::new(&mut gpu).and_then(|ltx| ltx.open_transformer(&path).map(|t| (ltx, t)));
             match opened {
                 Ok((ltx, mut transformer)) => {
                     let _ = ready.send(Ok(()));
@@ -124,7 +98,7 @@ impl OjasLtx {
             }
         })?;
         opened.recv().map_err(|_| anyhow!("the ojas thread ended while opening"))??;
-        Ok(OjasLtx { jobs: Some(jobs), worker: Some(worker), context: Vec::new(), loras: Vec::new() })
+        Ok(OjasLtx { jobs: Some(jobs), worker: Some(worker), context: Vec::new() })
     }
 
     /// `f` on the library's thread.
@@ -213,76 +187,6 @@ pub unsafe extern "C" fn ojas_ltx_info(p: *mut OjasLtx, video_width: *mut usize,
 pub unsafe extern "C" fn ojas_ltx_load(p: *mut OjasLtx) -> c_int {
     guard(-1, || {
         handle(p)?.call(|ltx, t| ltx.transformer_load(t))?;
-        Ok(0)
-    })
-}
-
-impl OjasLtx {
-    /// Exactly these adapters from the next step on. On an error there are none.
-    fn set_loras(&mut self, wanted: Vec<Lora>) -> Result<()> {
-        if self.loras == wanted {
-            return Ok(());
-        }
-        let same_files = self.loras.len() == wanted.len() && self.loras.iter().zip(&wanted).all(|(a, b)| a.path == b.path && a.stamp == b.stamp);
-        let before = std::mem::take(&mut self.loras);
-        let done = (|| {
-            let strengths: Vec<f32> = wanted.iter().map(|a| a.strength).collect();
-            if same_files && !wanted.is_empty() {
-                let s = strengths.clone();
-                if self.call(move |ltx, t| ltx.transformer_set_strengths(t, &s))? {
-                    return Ok(());
-                }
-            }
-            let paths: Vec<String> = wanted.iter().map(|a| a.path.clone()).collect();
-            self.call(move |ltx, t| {
-                let sites = t.sites();
-                let adapters = paths.iter().zip(strengths).map(|(path, s)| Ok((place_lora(&sites, path)?, s))).collect::<Result<Vec<_>>>()?;
-                ltx.transformer_set_adapters(t, adapters)
-            })
-        })();
-        match done {
-            Ok(()) => self.loras = wanted,
-            Err(e) => {
-                if !before.is_empty() {
-                    self.call(|ltx, t| ltx.transformer_set_adapters(t, Vec::new()))?;
-                }
-                return Err(e);
-            }
-        }
-        Ok(())
-    }
-}
-
-/// How many modules of the adapter file fit the model; an error names those that do not.
-///
-/// # Safety
-/// `p` is an open handle and `path` a NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn ojas_ltx_check_lora(p: *mut OjasLtx, path: *const c_char) -> i64 {
-    guard(-1, || {
-        ensure!(!path.is_null(), "no path");
-        let path = CStr::from_ptr(path).to_str()?.to_string();
-        Ok(handle(p)?.call(move |_, t| Ok(place_lora(&t.sites(), &path)?.len()))? as i64)
-    })
-}
-
-/// Exactly these adapters (safetensors files) with these strengths from the next step on, in
-/// place of those before; `count` may be 0. On an error there are none.
-///
-/// # Safety
-/// `p` is an open handle; `paths` and `strengths` hold `count` strings and values, or `count`
-/// is 0.
-#[no_mangle]
-pub unsafe extern "C" fn ojas_ltx_set_loras(p: *mut OjasLtx, paths: *const *const c_char, strengths: *const f32, count: usize) -> c_int {
-    guard(-1, || {
-        ensure!(count == 0 || !paths.is_null() && !strengths.is_null(), "a null array");
-        let mut wanted = Vec::with_capacity(count);
-        for i in 0..count {
-            let path = *paths.add(i);
-            ensure!(!path.is_null(), "a null path");
-            wanted.push(Lora::new(CStr::from_ptr(path).to_str()?.to_string(), *strengths.add(i))?);
-        }
-        handle(p)?.set_loras(wanted)?;
         Ok(0)
     })
 }

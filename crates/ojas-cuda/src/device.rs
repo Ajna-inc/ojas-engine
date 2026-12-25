@@ -1571,3 +1571,34 @@ mod include_tests {
         fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[cfg(test)]
+mod families_tests {
+    use super::*;
+    use ojas_core::KernelRuntime;
+
+    /// Families compiled together load every kernel the ones compiled one by one do, and an
+    /// unknown family is an error that names it.
+    #[test]
+    #[ignore = "needs a CUDA device, and libnvrtc or a filled cache"]
+    fn families_compiled_together_hold_the_same_kernels() {
+        let families = ["ops", "dit", "attn_bidir", "mmdit"];
+        let mut one = CudaGpu::new(0).unwrap();
+        for f in families {
+            one.ensure_family(f).unwrap();
+        }
+        let mut many = CudaGpu::new(0).unwrap();
+        many.ensure_families(&families).unwrap();
+        let mut count = 0;
+        for name in crate::kernels::all_names() {
+            if crate::kernels::family_of(name).is_some_and(|f| families.contains(&f)) {
+                assert!(many.has_kernel(name), "{name} missing after ensure_families");
+                assert_eq!(one.has_kernel(name), many.has_kernel(name));
+                count += 1;
+            }
+        }
+        assert!(count > 20, "only {count} kernels");
+        let e = many.ensure_families(&["ops", "no_such_family"]).unwrap_err();
+        assert!(format!("{e:#}").contains("no_such_family"), "{e:#}");
+    }
+}

@@ -118,7 +118,10 @@ __device__ __forceinline__ float2 bidir_load2(const __half* p) { return __half22
 __device__ __forceinline__ void bidir_store2(float* p, float2 v) { *reinterpret_cast<float2*>(p) = v; }
 __device__ __forceinline__ void bidir_store2(__half* p, float2 v) { *reinterpret_cast<__half2*>(p) = __float22half2_rn(v); }
 
-template <int HD, int BKV, int NW, bool SPAN, bool QX2, class QT = float, class OT = float>
+// S16: S = QK^T keeps its running sums in f16 for FL k-chunks at a time (the tensor cores run
+// that at twice the rate of f32 sums), then adds them into f32. O16: P V is summed in f16 over
+// one tile of keys, then added into the f32 O. Both are for entries that say so in their names.
+template <int HD, int BKV, int NW, bool SPAN, bool QX2, class QT = float, class OT = float, bool S16 = false, bool O16 = false>
 __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
     const __half* __restrict__ kc, const __half* __restrict__ vc, OT* __restrict__ out,
     const uint4* __restrict__ tiles, const uint2* __restrict__ span,
@@ -131,6 +134,7 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
     constexpr int NO = HD / 8;            // O n-tiles per warp (head dims)
     constexpr int CH = BKV * HD / 8;      // 16-byte chunks per K (or V) tile
     constexpr int NT = NW * 32;
+    constexpr int FL = 4;                 // k-chunks summed in f16 before they are added into f32 (S16)
     __shared__ __align__(16) __half sK[2][BKV * ST];
     __shared__ __align__(16) __half sV[2][BKV * ST];
 
@@ -219,6 +223,11 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
         float s[NS][4];
         #pragma unroll
         for (int n = 0; n < NS; n++) { s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0.f; }
+        unsigned sh[S16 ? NS : 1][2];
+        if (S16) {
+            #pragma unroll
+            for (int n = 0; n < NS; n++) { sh[n][0] = 0u; sh[n][1] = 0u; }
+        }
         #pragma unroll
         for (int kk = 0; kk < KC; kk++) {
             #pragma unroll
@@ -230,12 +239,21 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
                 unsigned addr = (unsigned)__cvta_generic_to_shared(&K[key * ST + col]);
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+f"(s[n][0]), "+f"(s[n][1]), "+f"(s[n][2]), "+f"(s[n][3])
-                    : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b0), "r"(b1));
-                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                    : "+f"(s[n + 1][0]), "+f"(s[n + 1][1]), "+f"(s[n + 1][2]), "+f"(s[n + 1][3])
-                    : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b2), "r"(b3));
+                if (S16) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                        : "+r"(sh[n][0]), "+r"(sh[n][1])
+                        : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                        : "+r"(sh[n + 1][0]), "+r"(sh[n + 1][1])
+                        : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b2), "r"(b3));
+                } else {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(s[n][0]), "+f"(s[n][1]), "+f"(s[n][2]), "+f"(s[n][3])
+                        : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(s[n + 1][0]), "+f"(s[n + 1][1]), "+f"(s[n + 1][2]), "+f"(s[n + 1][3])
+                        : "r"(qa[kk][0]), "r"(qa[kk][1]), "r"(qa[kk][2]), "r"(qa[kk][3]), "r"(b2), "r"(b3));
+                }
                 if (QX2) {
                     const int kq = QX2 ? kk : 0;
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -244,6 +262,15 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
                     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
                         : "+f"(s[n + 1][0]), "+f"(s[n + 1][1]), "+f"(s[n + 1][2]), "+f"(s[n + 1][3])
                         : "r"(ql[kq][0]), "r"(ql[kq][1]), "r"(ql[kq][2]), "r"(ql[kq][3]), "r"(b2), "r"(b3));
+                }
+            }
+            if (S16 && ((kk + 1) % FL == 0 || kk + 1 == KC)) {
+                #pragma unroll
+                for (int n = 0; n < NS; n++) {
+                    float2 lo = __half22float2(*reinterpret_cast<__half2*>(&sh[n][0]));
+                    float2 hi = __half22float2(*reinterpret_cast<__half2*>(&sh[n][1]));
+                    s[n][0] += lo.x; s[n][1] += lo.y; s[n][2] += hi.x; s[n][3] += hi.y;
+                    sh[n][0] = 0u; sh[n][1] = 0u;
                 }
             }
         }
@@ -289,6 +316,39 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
 
         // O += P V. The S accumulators of n-tiles (2k, 2k+1) are the A fragment of
         // k-chunk k (rows g/g+8, keys 16k + 2c.. and 16k + 8 + 2c..).
+        if (O16) {
+            unsigned pa[BKV / 16][4];
+            #pragma unroll
+            for (int kk = 0; kk < BKV / 16; kk++) {
+                pa[kk][0] = bidir_pack_h2(s[2 * kk][0], s[2 * kk][1]);
+                pa[kk][1] = bidir_pack_h2(s[2 * kk][2], s[2 * kk][3]);
+                pa[kk][2] = bidir_pack_h2(s[2 * kk + 1][0], s[2 * kk + 1][1]);
+                pa[kk][3] = bidir_pack_h2(s[2 * kk + 1][2], s[2 * kk + 1][3]);
+            }
+            #pragma unroll
+            for (int n = 0; n < NO; n += 2) {
+                unsigned t0[2] = {0u, 0u}, t1[2] = {0u, 0u};
+                #pragma unroll
+                for (int kk = 0; kk < BKV / 16; kk++) {
+                    int key = kk * 16 + (lane & 15);
+                    int col = n * 8 + ((lane >> 4) << 3);
+                    unsigned b0, b1, b2, b3;
+                    unsigned addr = (unsigned)__cvta_generic_to_shared(&V[key * ST + col]);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                        : "+r"(t0[0]), "+r"(t0[1])
+                        : "r"(pa[kk][0]), "r"(pa[kk][1]), "r"(pa[kk][2]), "r"(pa[kk][3]), "r"(b0), "r"(b1));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                        : "+r"(t1[0]), "+r"(t1[1])
+                        : "r"(pa[kk][0]), "r"(pa[kk][1]), "r"(pa[kk][2]), "r"(pa[kk][3]), "r"(b2), "r"(b3));
+                }
+                float2 a = __half22float2(*reinterpret_cast<__half2*>(&t0[0])), b = __half22float2(*reinterpret_cast<__half2*>(&t0[1]));
+                o[n][0] += a.x; o[n][1] += a.y; o[n][2] += b.x; o[n][3] += b.y;
+                a = __half22float2(*reinterpret_cast<__half2*>(&t1[0])); b = __half22float2(*reinterpret_cast<__half2*>(&t1[1]));
+                o[n + 1][0] += a.x; o[n + 1][1] += a.y; o[n + 1][2] += b.x; o[n + 1][3] += b.y;
+            }
+        } else {
         #pragma unroll
         for (int kk = 0; kk < BKV / 16; kk++) {
             unsigned a0 = bidir_pack_h2(s[2 * kk][0], s[2 * kk][1]);
@@ -311,6 +371,7 @@ __device__ __forceinline__ void mma_bidir_core(const QT* __restrict__ q,
                     : "+f"(o[n + 1][0]), "+f"(o[n + 1][1]), "+f"(o[n + 1][2]), "+f"(o[n + 1][3])
                     : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
             }
+        }
         }
         __syncthreads();                  // this buffer is refilled by the next prefetch
     }
@@ -397,6 +458,21 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128(cons
     mma_bidir_core<128, 32, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
 }
 
+// hd 128 with f16 sums: P V only (_pv), or QK^T as well (_hh). The tensor cores run f16 sums at
+// twice the rate of f32 ones; see mma_bidir_core and `bidir_entry`.
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128_pv(const float* q,
+    const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
+    unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<128, 32, 4, false, false, float, float, false, true>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
+}
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128_hh(const float* q,
+    const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
+    unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<128, 32, 4, false, false, float, float, true, true>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
+}
+
 extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_128(const float* q,
     const __half* kc, const __half* vc, float* out, const uint4* tiles, const uint2* span,
     unsigned hd, unsigned kvdim, unsigned total, unsigned group, float scale, unsigned n_head,
@@ -416,6 +492,8 @@ pub const NAMES: &[&str] = &[
     "attention_m_mma_batch_80",
     "attention_m_mma_batch_160",
     "attention_m_mma_bidir_128",
+    "attention_m_mma_bidir_128_pv",
+    "attention_m_mma_bidir_128_hh",
     "attention_m_mma_span_64",
     "attention_m_mma_span_128",
 ];
@@ -449,6 +527,18 @@ pub const MMA_BIDIR_BQ: u32 = 64;
 /// `(grid, block)` for `attention_m_mma_bidir_<hd>` over `mtok` query rows and `n_head` heads.
 pub fn mma_bidir_launch(n_head: u32, mtok: u32) -> ([u32; 3], [u32; 3]) {
     ([mtok.div_ceil(MMA_BIDIR_BQ), n_head, 1], [128, 1, 1])
+}
+
+/// The entry for heads of `head`: `OJAS_ATTN_ACC=pv` sums P V in f16 and `OJAS_ATTN_ACC=all` Q K^T as
+/// well (for the heads of 128 that have such entries); otherwise sums are f32.
+pub fn bidir_entry(head: usize) -> String {
+    static ACC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let acc = ACC.get_or_init(|| std::env::var("OJAS_ATTN_ACC").unwrap_or_default());
+    match (head, acc.as_str()) {
+        (128, "pv") => "attention_m_mma_bidir_128_pv".into(),
+        (128, "all") => "attention_m_mma_bidir_128_hh".into(),
+        _ => format!("attention_m_mma_bidir_{head}"),
+    }
 }
 
 /// `(grid, block)` for `attention_m_bidir` (one 256-thread block per query row and head).
