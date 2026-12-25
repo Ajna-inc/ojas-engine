@@ -1,0 +1,392 @@
+//! The original Qwen-Image transformer, and its Edit variants, on CUDA: 60 double blocks, each
+//! with a text stream and a picture stream that have their own modulation, projections and
+//! feed-forward and meet in one attention over all rows (text first, then the target's
+//! picture tokens, then each reference's). `ojas_diffusion::qwen_image_v1` holds the host
+//! side and the CPU reference.
+//!
+//! Weights stay as the file has them: `F8_E4M3` (the files the reference implementation ships have it in every
+//! tensor, with no scales), BF16 or F16. An fp8 weight is widened to f16 just before the
+//! product that reads it, as for Wan, so the model takes its file's size on the card: 20.4 GB for
+//! the fp8 files.
+
+use anyhow::{ensure, Context, Result};
+use ojas_diffusion::ltx::block::Lin as HostLin;
+use ojas_diffusion::ltx::embed::timestep_embedding;
+use ojas_diffusion::qwen_image_v1::{self as host, Config, Named, Sequence, Step, EPS, HEAD, TIME};
+use ojas_formats::safetensors::SafeIndex;
+
+use crate::adapt;
+use crate::kernels::attn_bidir::mma_bidir_launch;
+use crate::ltx::LtxGpu;
+use crate::qwen35::blocks;
+use crate::wan::{Lin, Weight};
+use crate::CuBuf;
+
+const ACT_GELU_TANH: u32 = 1;
+/// Rows the feed-forward takes at a time.
+const FF_ROWS: usize = 8192;
+
+/// One stream's weights in a block.
+struct Stream {
+    modulation: Lin,
+    q: Lin,
+    k: Lin,
+    v: Lin,
+    out: Lin,
+    q_norm: CuBuf,
+    k_norm: CuBuf,
+    up: Lin,
+    down: Lin,
+}
+
+struct Block {
+    img: Stream,
+    txt: Stream,
+}
+
+pub struct QwenImage1 {
+    config: Config,
+    time: [HostLin; 2],
+    norm_out: HostLin,
+    txt_norm: CuBuf,
+    txt_in: Lin,
+    img_in: Lin,
+    proj_out: Lin,
+    blocks: Vec<Block>,
+}
+
+impl QwenImage1 {
+    pub fn config(&self) -> Config {
+        self.config
+    }
+
+    pub(crate) fn small(&mut self) -> Vec<adapt::Small<'_>> {
+        let [a, b] = &mut self.time;
+        let all = [("time_text_embed.timestep_embedder.linear_1", a), ("time_text_embed.timestep_embedder.linear_2", b), ("norm_out.linear", &mut self.norm_out)];
+        all.map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).into()
+    }
+
+    pub(crate) fn parts(&mut self) -> Vec<adapt::Part<'_>> {
+        let mut out: Vec<adapt::Part> = vec![adapt::Part::new("txt_in", &mut self.txt_in), adapt::Part::new("img_in", &mut self.img_in), adapt::Part::new("proj_out", &mut self.proj_out)];
+        for (i, b) in self.blocks.iter_mut().enumerate() {
+            let p = format!("transformer_blocks.{i}");
+            let img = [("img_mod.1", &mut b.img.modulation), ("attn.to_q", &mut b.img.q), ("attn.to_k", &mut b.img.k), ("attn.to_v", &mut b.img.v), ("attn.to_out.0", &mut b.img.out), ("img_mlp.net.0.proj", &mut b.img.up), ("img_mlp.net.2", &mut b.img.down)];
+            let txt = [("txt_mod.1", &mut b.txt.modulation), ("attn.add_q_proj", &mut b.txt.q), ("attn.add_k_proj", &mut b.txt.k), ("attn.add_v_proj", &mut b.txt.v), ("attn.to_add_out", &mut b.txt.out), ("txt_mlp.net.0.proj", &mut b.txt.up), ("txt_mlp.net.2", &mut b.txt.down)];
+            for (name, l) in img.into_iter().chain(txt) {
+                out.push(adapt::Part::new(format!("{p}.{name}"), l));
+            }
+        }
+        out
+    }
+}
+
+/// What every block of one step reads besides its weights.
+struct Frame {
+    text: usize,
+    /// The picture rows in runs `(first, count, row of the modulation table)`.
+    runs: Vec<(usize, usize, usize)>,
+    images: usize,
+    pe: (CuBuf, CuBuf),
+}
+
+fn silu(x: &mut [f32]) {
+    for v in x {
+        *v /= 1.0 + (-*v).exp();
+    }
+}
+
+impl LtxGpu<'_> {
+    /// The matrix `<name>.weight` and its bias from a file whose tensors may be fp8.
+    fn qi_lin(&self, f: &Named, name: &str, exact: bool) -> Result<Lin> {
+        let wname = f.name(&format!("{name}.weight"));
+        let shape = f.ix.shape(&wname)?.to_vec();
+        ensure!(shape.len() == 2, "{wname} is {shape:?}");
+        let (n, k) = (shape[0], shape[1]);
+        ensure!(n % 4 == 0 && k % 32 == 0, "{wname} is {n}x{k}");
+        let w = match f.ix.dtype(&wname)? {
+            "F8_E4M3" => Weight::E4m3 { bytes: self.gpu.upload_bytes(&f.ix.read_raw(&wname)?)?, scale: ojas_diffusion::wan::weight_scale(f.ix, &f.name(name))? },
+            "F16" => Weight::F16(self.gpu.upload_bytes(&f.ix.read_raw(&wname)?)?),
+            _ => Weight::F16(self.gpu.upload_bytes(&f.ix.read_f32(&wname)?.into_iter().flat_map(|v| half::f16::from_f32(v).to_le_bytes()).collect::<Vec<u8>>())?),
+        };
+        let bias = if f.has(&format!("{name}.bias")) { f.f32(&format!("{name}.bias"))? } else { vec![0.0; n] };
+        ensure!(bias.len() == n, "{name}.bias holds {} values for {n} rows", bias.len());
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact, lora: vec![] })
+    }
+
+    fn qi_stream(&self, f: &Named, p: &str, who: [&str; 6], modulation: &str, mlp: &str) -> Result<Stream> {
+        let [q, k, v, out, qn, kn] = who;
+        Ok(Stream {
+            modulation: self.qi_lin(f, &format!("{p}.{modulation}.1"), false)?,
+            q: self.qi_lin(f, &format!("{p}.attn.{q}"), false)?,
+            k: self.qi_lin(f, &format!("{p}.attn.{k}"), false)?,
+            v: self.qi_lin(f, &format!("{p}.attn.{v}"), false)?,
+            out: self.qi_lin(f, &format!("{p}.attn.{out}"), false)?,
+            q_norm: self.f32(&f.f32(&format!("{p}.attn.{qn}.weight"))?)?,
+            k_norm: self.f32(&f.f32(&format!("{p}.attn.{kn}.weight"))?)?,
+            up: self.qi_lin(f, &format!("{p}.{mlp}.net.0.proj"), false)?,
+            down: self.qi_lin(f, &format!("{p}.{mlp}.net.2"), false)?,
+        })
+    }
+
+    fn qi_block(&self, f: &Named, i: usize) -> Result<Block> {
+        let p = format!("transformer_blocks.{i}");
+        Ok(Block {
+            img: self.qi_stream(f, &p, ["to_q", "to_k", "to_v", "to_out.0", "norm_q", "norm_k"], "img_mod", "img_mlp")?,
+            txt: self.qi_stream(f, &p, ["add_q_proj", "add_k_proj", "add_v_proj", "to_add_out", "norm_added_q", "norm_added_k"], "txt_mod", "txt_mlp")?,
+        })
+    }
+
+    /// A transformer from its safetensors file, whole or as a checkpoint's `model.diffusion_model.`.
+    pub fn load_qwen_image_v1(&self, path: &str) -> Result<QwenImage1> {
+        let ix = SafeIndex::open_file(path)?;
+        let f = Named { ix: &ix, prefix: Named::prefix_of(&ix) };
+        let config = Config::read(&f)?;
+        let host_lin = |name: &str| -> Result<HostLin> {
+            let shape = f.shape(&format!("{name}.weight"))?;
+            let bias = if f.has(&format!("{name}.bias")) { Some(f.f32(&format!("{name}.bias"))?) } else { None };
+            Ok(HostLin { w: f.f32(&format!("{name}.weight"))?, bias, k: shape[1], n: shape[0] })
+        };
+        let model = QwenImage1 {
+            config,
+            time: [host_lin("time_text_embed.timestep_embedder.linear_1")?, host_lin("time_text_embed.timestep_embedder.linear_2")?],
+            norm_out: host_lin("norm_out.linear")?,
+            txt_norm: self.f32(&f.f32("txt_norm.weight")?)?,
+            txt_in: self.qi_lin(&f, "txt_in", true)?,
+            img_in: self.qi_lin(&f, "img_in", true)?,
+            proj_out: self.qi_lin(&f, "proj_out", true)?,
+            blocks: (0..config.layers).map(|i| self.qi_block(&f, i).with_context(|| format!("loading transformer_blocks.{i}"))).collect::<Result<_>>()?,
+        };
+        self.sync()?;
+        Ok(model)
+    }
+
+    /// `x` (f32, `rows` of `l.k`) through `l`.
+    fn qi_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+        let half = self.wan_half(x, 0, rows * l.k)?;
+        self.wan_mm(&half, rows, l)
+    }
+
+    /// LayerNorm of the rows of `x`, modulated by `modulation`'s row `row` (`scale` and `shift` are
+    /// parts 1 and 0 of 6 in `first`'s half).
+    fn qi_norm(&self, x: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<CuBuf> {
+        let rows: usize = runs.iter().map(|r| r.1).sum();
+        let out = self.alloc(rows * d)?;
+        for &(first, count, row) in runs {
+            let (at, table) = ((first * d * 4) as u64, |p: usize| ((row * 6 + p) * d * 4) as u64);
+            self.k("dit_norm_adaln", &[(x, at), (modulation, table(part + 1)), (modulation, table(part)), (&out, at)], &[d as u32, count as u32, EPS.to_bits()], [count as u32, 1, 1], [256, 1, 1])?;
+        }
+        Ok(out)
+    }
+
+    /// `x += y * gate` with part `part` of the modulation.
+    fn qi_gate(&self, x: &CuBuf, y: &CuBuf, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf, part: usize) -> Result<()> {
+        for &(first, count, row) in runs {
+            let (at, total) = ((first * d * 4) as u64, count * d);
+            let table = ((row * 6 + part) * d * 4) as u64;
+            self.k("dit_addcmul", &[(x, at), (y, at), (modulation, table)], &[d as u32, count as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        }
+        Ok(())
+    }
+
+    /// `x += gate * ff(norm(x))` over runs of at most [`FF_ROWS`].
+    fn qi_ff(&self, s: &Stream, x: &CuBuf, c: &Config, runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
+        let d = c.dim;
+        let (up, down) = (self.wan_weights(&s.up)?, self.wan_weights(&s.down)?);
+        for &(first, count, row) in runs {
+            for from in (0..count).step_by(FF_ROWS) {
+                let n = FF_ROWS.min(count - from);
+                let part = [(first + from, n, row)];
+                let at = ((first + from) * d * 4) as u64;
+                // the run is normed in place of its own rows
+                let normed = self.alloc(n * d)?;
+                let table = |p: usize| ((row * 6 + p) * d * 4) as u64;
+                self.k("dit_norm_adaln", &[(x, at), (modulation, table(4)), (modulation, table(3)), (&normed, 0)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
+                let h = self.wan_half(&normed, 0, n * d)?;
+                drop(normed);
+                let wide = self.wan_product(&h, n, &s.up, &up)?;
+                self.wan_gelu(&wide, n * c.hidden)?;
+                let wide_half = self.wan_half(&wide, 0, n * c.hidden)?;
+                drop(wide);
+                let y = self.wan_product(&wide_half, n, &s.down, &down)?;
+                self.k("dit_addcmul", &[(x, at), (&y, 0), (modulation, table(5))], &[d as u32, n as u32, (n * d) as u32], [blocks(n * d, 256), 1, 1], [256, 1, 1])?;
+                let _ = part;
+            }
+        }
+        Ok(())
+    }
+
+    fn qi_block_forward(&self, b: &Block, c: &Config, f: &Frame, img: &CuBuf, txt: &CuBuf, cond: &CuBuf, cond_rows: usize, cond_txt: &CuBuf) -> Result<()> {
+        let d = c.dim;
+        let (nt, ni) = (f.text, f.images);
+        let rows = nt + ni;
+        let img_mod = self.wan_mm(cond, cond_rows, &b.img.modulation)?;
+        let txt_mod = self.wan_mm(cond_txt, 1, &b.txt.modulation)?;
+        let txt_runs = [(0, nt, 0)];
+
+        let img_n = self.qi_norm(img, d, &f.runs, &img_mod, 0)?;
+        let txt_n = self.qi_norm(txt, d, &txt_runs, &txt_mod, 0)?;
+        let (img_h, txt_h) = (self.wan_half(&img_n, 0, ni * d)?, self.wan_half(&txt_n, 0, nt * d)?);
+        drop((img_n, txt_n));
+
+        let keys = |label: &CuBuf| -> Result<CuBuf> { let _ = label; self.gpu.alloc_bytes((rows + 64) * d * 2) };
+        let (kh, vh) = (keys(&img_h)?, keys(&txt_h)?);
+        let put = |src: &CuBuf, to: &CuBuf, first: usize, count: usize| -> Result<()> {
+            let t = count * d;
+            self.k("copy_f32_half", &[(src, 0), (to, (first * d * 2) as u64)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])
+        };
+        let turn = |q: &CuBuf, w: &CuBuf, first: usize, count: usize| -> Result<()> {
+            self.k("rmsnorm_m", &[(q, 0), (w, 0), (q, 0)], &[HEAD as u32, EPS.to_bits()], [(count * c.heads) as u32, 1, 1], [256, 1, 1])?;
+            let (pairs, at) = (count * d / 2, (first * HEAD / 2 * 4) as u64);
+            self.k("dit_rope_pairs", &[(q, 0), (&f.pe.0, at), (&f.pe.1, at)], &[c.heads as u32, HEAD as u32, count as u32], [blocks(pairs, 256), 1, 1], [256, 1, 1])
+        };
+        let mut queries = Vec::new();
+        for (s, h, count, first) in [(&b.txt, &txt_h, nt, 0), (&b.img, &img_h, ni, nt)] {
+            let q = self.wan_mm(h, count, &s.q)?;
+            let k = self.wan_mm(h, count, &s.k)?;
+            let v = self.wan_mm(h, count, &s.v)?;
+            turn(&q, &s.q_norm, first, count)?;
+            turn(&k, &s.k_norm, first, count)?;
+            put(&k, &kh, first, count)?;
+            put(&v, &vh, first, count)?;
+            queries.push((q, count, first));
+        }
+        drop((img_h, txt_h));
+        let scale = (1.0 / (HEAD as f32).sqrt()).to_bits();
+        let mut attended = Vec::new();
+        for (q, count, _) in &queries {
+            let out = self.alloc(count * d)?;
+            let (grid, block) = mma_bidir_launch(c.heads as u32, *count as u32);
+            self.k(&format!("attention_m_mma_bidir_{HEAD}"), &[(q, 0), (&kh, 0), (&vh, 0), (&out, 0)], &[HEAD as u32, d as u32, rows as u32, 1, scale, c.heads as u32, *count as u32], grid, block)?;
+            attended.push(out);
+        }
+        drop((queries, kh, vh));
+        let [out_txt, out_img] = <[CuBuf; 2]>::try_from(attended).map_err(|_| anyhow::anyhow!("two attention outputs"))?;
+        let y = self.qi_mm(&out_img, ni, &b.img.out)?;
+        self.qi_gate(img, &y, d, &f.runs, &img_mod, 2)?;
+        let y = self.qi_mm(&out_txt, nt, &b.txt.out)?;
+        self.qi_gate(txt, &y, d, &txt_runs, &txt_mod, 2)?;
+        drop((out_img, out_txt, y));
+
+        self.qi_ff(&b.img, img, c, &f.runs, &img_mod)?;
+        self.qi_ff(&b.txt, txt, c, &txt_runs, &txt_mod)
+    }
+
+    /// The velocity of the target latent at a noise level, `[channels][height][width]`.
+    pub fn qwen_image_v1_step(&self, m: &QwenImage1, x: &Step) -> Result<Vec<f32>> {
+        let c = m.config;
+        host::check(&c, x)?;
+        let d = c.dim;
+        let words = x.context.len() / c.text;
+        let pictures: Vec<_> = [&x.target].into_iter().chain(x.references).collect();
+        let sides: Vec<_> = pictures.iter().map(|p| (p.height, p.width, p.at)).collect();
+        let seq = Sequence::new(words, &sides);
+        let (cos, sin) = seq.rope();
+        let ni = seq.rows - words;
+
+        // the streams' first rows
+        let ctx = self.f32(x.context)?;
+        let normed = self.alloc(words * c.text)?;
+        self.k("rmsnorm_m", &[(&ctx, 0), (&m.txt_norm, 0), (&normed, 0)], &[c.text as u32, EPS.to_bits()], [words as u32, 1, 1], [256, 1, 1])?;
+        let txt = self.qi_mm(&normed, words, &m.txt_in)?;
+        drop((ctx, normed));
+        let mut tokens = Vec::with_capacity(ni * c.channels * 4);
+        for p in &pictures {
+            tokens.extend(host::patches(p.latent, c.channels, p.height, p.width));
+        }
+        let img = self.qi_mm(&self.f32(&tokens)?, ni, &m.img_in)?;
+
+        // the noise level's conditioning, and level zero's for references that count as clean
+        let level = |sigma: f32| -> Vec<f32> {
+            let mut t = m.time[0].apply(&timestep_embedding(sigma * 1000.0, TIME));
+            silu(&mut t);
+            let mut t = m.time[1].apply(&t);
+            silu(&mut t);
+            t
+        };
+        let now = level(x.sigma);
+        let zero = x.zero_references && !x.references.is_empty();
+        let both = if zero { [now.clone(), level(0.0)].concat() } else { now.clone() };
+        let cond_rows = if zero { 2 } else { 1 };
+        let cond = self.wan_half(&self.f32(&both)?, 0, both.len())?;
+        let cond_txt = self.wan_half(&self.f32(&now)?, 0, d)?;
+
+        let target = seq.pictures[0];
+        let mut runs = vec![(0, target, 0)];
+        if ni > target {
+            runs.push((target, ni - target, usize::from(zero)));
+        }
+        let frame = Frame { text: words, runs, images: ni, pe: (self.f32(&cos)?, self.f32(&sin)?) };
+        for (i, b) in m.blocks.iter().enumerate() {
+            self.tick(i, m.blocks.len())?;
+            self.qi_block_forward(b, &c, &frame, &img, &txt, &cond, cond_rows, &cond_txt)?;
+        }
+
+        let emb = m.norm_out.apply(&now);
+        let (scale, shift) = (self.f32(&emb[..d])?, self.f32(&emb[d..])?);
+        let normed = self.alloc(target * d)?;
+        self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, target as u32, EPS.to_bits()], [target as u32, 1, 1], [256, 1, 1])?;
+        let out = self.qi_mm(&normed, target, &m.proj_out)?;
+        let out = self.download(&out, target * c.channels * 4)?;
+        Ok(host::unpatch(&out, c.channels, x.target.height, x.target.width))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CudaGpu;
+    use ojas_diffusion::qwen_image_v1::Picture;
+    use ojas_formats::safetensors::SafeTensors;
+
+    /// The device pass against the reference implementation's on the tiny model (`OJAS_QWEN_IMAGE1_REF`, written by
+    /// `tools/qwen_image/reference.py`):
+    /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_step --nocapture`
+    #[test]
+    #[ignore]
+    fn qwen_image_v1_step_matches_the_reference() {
+        let Ok(dir) = std::env::var("OJAS_QWEN_IMAGE1_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = ltx.load_qwen_image_v1(&format!("{dir}/weights.safetensors")).unwrap();
+        let st = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        for case in ["t2i", "edit", "zero"] {
+            let get = |n: &str| st.f32(&format!("{case}.{n}")).unwrap();
+            let picture = |n: &str| {
+                let s = st.shape(&format!("{case}.{n}")).unwrap();
+                (get(n), s[1], s[2])
+            };
+            let (x, h, w) = picture("x");
+            let refs: Vec<_> = (0..).map(|i| format!("ref{i}")).take_while(|n| st.shape(&format!("{case}.{n}")).is_ok()).map(|n| picture(&n)).collect();
+            let references: Vec<Picture> = refs.iter().enumerate().map(|(i, (l, h, w))| Picture { latent: l, height: *h, width: *w, at: [i as i32 + 1, 0, 0] }).collect();
+            let context = get("context");
+            let step = Step { target: Picture { latent: &x, height: h, width: w, at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &references, zero_references: case == "zero" };
+            let ours = ltx.qwen_image_v1_step(&model, &step).unwrap();
+            let error = ojas_diffusion::rel_l2(&ours, &get("out"));
+            eprintln!("{case}: rel-L2 {error:.5} against the reference implementation");
+            assert!(error < 2e-2, "{case}: {error}");
+        }
+    }
+
+    /// Seconds a step of the real model at 1024x1024 (`OJAS_QWEN_IMAGE1_FILE`), on noise.
+    /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_speed --nocapture`
+    #[test]
+    #[ignore]
+    fn qwen_image_v1_speed() {
+        let Ok(file) = std::env::var("OJAS_QWEN_IMAGE1_FILE") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let t = std::time::Instant::now();
+        let model = ltx.load_qwen_image_v1(&file).unwrap();
+        eprintln!("loaded in {:.1?}", t.elapsed());
+        let c = model.config();
+        let noise = |n: usize| -> Vec<f32> { (0..n).map(|i| (i as f32 * 12.9898).sin()).collect() };
+        let (latent, context) = (noise(c.channels * 128 * 128), noise(256 * c.text));
+        let step = Step { target: Picture { latent: &latent, height: 128, width: 128, at: [0; 3] }, sigma: 0.75, context: &context, references: &[], zero_references: false };
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
+            assert!(out.iter().all(|v| v.is_finite()));
+            eprintln!("step {:.3} s", t.elapsed().as_secs_f64());
+        }
+    }
+}

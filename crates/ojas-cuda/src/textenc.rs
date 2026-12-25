@@ -414,6 +414,10 @@ impl LtxGpu<'_> {
         // the pool keeps what was freed: give it back, so that what it holds afterwards is what the run needed
         if on {
             let _ = self.gpu.release_pool_memory();
+            // then keep what the run frees, so that the process's memory afterwards is the run's high-water mark
+            let _ = self.gpu.keep_pool_memory();
+        } else {
+            let _ = self.gpu.release_pool_memory();
         }
         self.vram.set(on.then_some((0, 0)));
     }
@@ -641,6 +645,16 @@ mod tests {
     /// The card's number for the memory of the tiny 50-layer MiniMax encoder under three budgets, against
     /// the plan's computed bound (`OJAS_TE_REF`, `OJAS_TE_TOKENIZER`). The counter is the whole card's, so
     /// another user's allocations show in it: each configuration runs five times, the least peak counts.
+    /// This process's device memory in bytes as the driver's own tool reports it (`nvidia-smi`, the card's counter).
+    fn process_used() -> Option<u64> {
+        let out = std::process::Command::new("nvidia-smi").args(["--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits"]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        text.lines().find_map(|l| {
+            let (pid, mb) = l.split_once(',')?;
+            (pid.trim() == std::process::id().to_string()).then(|| mb.trim().parse::<u64>().ok().map(|m| m << 20)).flatten()
+        })
+    }
+
     #[test]
     #[ignore = "needs a CUDA device, OJAS_TE_REF and OJAS_TE_TOKENIZER"]
     fn the_peak_memory_is_measured_on_the_card() {
@@ -663,18 +677,19 @@ mod tests {
             let plan = if budget == 0 { None } else { Some(ltx.hold_text_layers_within(&mut e, budget, rows).unwrap()) };
             let mut deltas = Vec::new();
             let mut starts = Vec::new();
+            ltx.measure_text_vram(true);
+            let before = process_used();
             for _ in 0..5 {
-                ltx.measure_text_vram(true);
                 let (got, _) = ltx.encode_prompt(&e, target, &p).unwrap();
                 let (base, peak) = ltx.text_vram_peak().unwrap();
-                ltx.measure_text_vram(false);
                 assert!(got == reference, "{name}: the states changed");
                 deltas.push(peak.saturating_sub(base));
                 starts.push(base);
             }
+            let after = process_used();
+            ltx.measure_text_vram(false);
+            eprintln!("{name}: the process's memory by nvidia-smi: {:?} MB before, {:?} MB after five runs (the pool kept every freed block)", before.map(|b| b >> 20), after.map(|b| b >> 20));
             deltas.sort_unstable();
-            let held_bytes: u64 = plan.as_ref().map_or(0, |pl| pl.layers as u64) * 0;
-            let _ = held_bytes;
             eprintln!(
                 "{name}: {} layers held, card in use at the start {:.1} MB (all of it counts, the context included), peak over the start {:.1} MB (least of five; all five {:?} MB), the plan's bound for the run {:.1} MB",
                 plan.as_ref().map_or(0, |pl| pl.layers),

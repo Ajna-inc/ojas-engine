@@ -18,6 +18,8 @@ pub mod minimax_video_sol;
 pub mod mmdit;
 pub mod placing;
 pub mod qwen_image;
+pub mod qwen_image_v1;
+pub mod sd3;
 pub mod source;
 pub mod textenc;
 pub mod unet;

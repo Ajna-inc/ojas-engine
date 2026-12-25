@@ -24,6 +24,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:flux2",
     "diffusion:krea2",
     "diffusion:qwen_image21",
+    "diffusion:qwen_image",
     "diffusion:wan",
     "diffusion:sd15",
     "diffusion:sdxl",
@@ -81,8 +82,8 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "diffusion:ltx"
     } else if n.starts("transformer_blocks.") && n.has(".img_mlp.gate_up.") && n.starts("txt_in.text_norm.") {
         "diffusion:qwen_image21"
-    } else if n.starts("transformer_blocks.") && n.has(".img_mod.") && n.has(".txt_mod.") {
-        "unsupported:qwen_image"
+    } else if n.starts("transformer_blocks.") && n.has(".img_mod.") && n.has(".txt_mod.") && n.has(".txt_mlp.net.") {
+        "diffusion:qwen_image"
     } else if n.starts("input_blocks.") && n.starts("output_blocks.") {
         // whole checkpoints, told apart by their text encoders; the rest (a UNet alone, SD 2, the
         // refiner) is not opened
@@ -247,7 +248,7 @@ mod tests {
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
         // the first Qwen-Image and its edit models are another architecture
-        assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "img_in.weight"]), "unsupported:qwen_image");
+        assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "transformer_blocks.0.txt_mlp.net.2.weight", "img_in.weight"]), "diffusion:qwen_image");
     }
 
     #[test]

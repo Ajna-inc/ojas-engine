@@ -107,7 +107,7 @@ int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size
 typedef struct OjasDit OjasDit;
 
 typedef struct {
-    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21" or "wan" */
+    char architecture[32];         /* "zimage", "flux2", "krea2", "qwen_image21", "qwen_image" or "wan" */
     size_t channels, out_channels; /* of the latent and of the velocity */
     size_t patch;                  /* a latent's height and width are multiples of it */
     size_t context_width;          /* values in a row of conditioning */

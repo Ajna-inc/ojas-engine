@@ -35,6 +35,8 @@ pub struct Flux2 {
     img_in: Dense,
     txt_in: GpuLin,
     time: [GpuLin; 2],
+    /// FLUX.2 dev's guidance embedding.
+    guidance: Option<[GpuLin; 2]>,
     double_mod: [GpuLin; 2],
     single_mod: GpuLin,
     /// `[picture, caption]` of each double block.
@@ -55,6 +57,11 @@ impl Flux2 {
         }
         for (name, l) in ["double_stream_modulation_img.lin", "double_stream_modulation_txt.lin"].into_iter().zip(&mut self.double_mod) {
             out.push(Part::new(name, l));
+        }
+        if let Some(guidance) = &mut self.guidance {
+            for (name, l) in ["guidance_in.in_layer", "guidance_in.out_layer"].into_iter().zip(guidance) {
+                out.push(Part::new(name, l));
+            }
         }
         out.push(Part::new("single_stream_modulation.lin", &mut self.single_mod));
         for (i, pair) in self.double.iter_mut().enumerate() {
@@ -123,6 +130,7 @@ impl LtxGpu<'_> {
             img_in: self.mmdit_dense(g, "img_in")?,
             txt_in: self.lin(g, "txt_in")?,
             time: [self.lin(g, "time_in.in_layer")?, self.lin(g, "time_in.out_layer")?],
+            guidance: if g.tensors.contains_key("guidance_in.in_layer.weight") { Some([self.lin(g, "guidance_in.in_layer")?, self.lin(g, "guidance_in.out_layer")?]) } else { None },
             double_mod: [self.lin(g, "double_stream_modulation_img.lin")?, self.lin(g, "double_stream_modulation_txt.lin")?],
             single_mod: self.lin(g, "single_stream_modulation.lin")?,
             double,
@@ -236,6 +244,13 @@ impl LtxGpu<'_> {
     /// they are modulated as at noise level zero.
     #[allow(clippy::too_many_arguments)]
     pub fn flux2_step_beside(&self, f: &Flux2, latent: &[f32], height: usize, width: usize, sigma: f32, text: &Flux2Text, references: &[Reference], clean: bool) -> Result<Vec<f32>> {
+        self.flux2_step_guided(f, latent, height, width, sigma, None, text, references, clean)
+    }
+
+    /// [`Self::flux2_step_beside`] with the guidance value of the distilled-guidance model
+    /// (FLUX.2 dev), which is added to the noise level's embedding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux2_step_guided(&self, f: &Flux2, latent: &[f32], height: usize, width: usize, sigma: f32, guidance: Option<f32>, text: &Flux2Text, references: &[Reference], clean: bool) -> Result<Vec<f32>> {
         let c = &f.config;
         for (len, h, w) in references.iter().map(|r| (r.latent.len(), r.height, r.width)).chain([(latent.len(), height, width)]) {
             ensure!(len == c.channels * h * w && len > 0, "a latent of {len} values is not {}x{h}x{w}", c.channels);
@@ -252,7 +267,16 @@ impl LtxGpu<'_> {
         let condition = |sigma: f32| -> Result<CuBuf> {
             let embedded = self.f32(&timestep_embedding(sigma * 1000.0, TIME))?;
             let h = silu(self.mmdit_mm((&embedded, 0), &f.time[0], 1)?)?;
-            silu(self.mmdit_mm((&h, 0), &f.time[1], 1)?)
+            let out = self.mmdit_mm((&h, 0), &f.time[1], 1)?;
+            // the guidance's embedding goes in before the silu
+            if let (Some([a, b]), Some(guidance)) = (&f.guidance, guidance) {
+                let g = self.f32(&timestep_embedding(guidance * 1000.0, TIME))?;
+                let h = silu(self.mmdit_mm((&g, 0), a, 1)?)?;
+                let y = self.mmdit_mm((&h, 0), b, 1)?;
+                let sum = self.f32(&self.download(&out, d)?.iter().zip(self.download(&y, d)?).map(|(a, b)| a + b).collect::<Vec<f32>>())?;
+                return silu(sum);
+            }
+            silu(out)
         };
         let modulation = |condition: &CuBuf, l: &GpuLin| -> Result<Vec<f32>> { self.download(&self.mmdit_mm((condition, 0), l, 1)?, l.w.n) };
         let now = condition(sigma)?;
