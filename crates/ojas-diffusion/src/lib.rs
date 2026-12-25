@@ -11,6 +11,7 @@ pub mod krea2;
 pub mod lora;
 pub mod ltx;
 pub mod minimax;
+pub mod minimax_audio;
 pub mod mmdit;
 pub mod placing;
 pub mod qwen_image;

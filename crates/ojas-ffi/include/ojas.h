@@ -30,6 +30,14 @@ int ojas_ltx_info(OjasLtx *model, size_t *video_width, size_t *audio_width, uint
 int ojas_ltx_load(OjasLtx *model);
 int64_t ojas_ltx_unload(OjasLtx *model, uint64_t bytes);
 
+/* LoRA, LoKr, LoHa, diff and DoRA files (safetensors) beside the weights of the transformer: never
+ * merged into them, so int8 and GGUF weights stay as they are. check_lora gives the number of
+ * modules of a file that fit the model, or -1 with a message that names those that do not (a
+ * file that does not fit as a whole is refused). set_loras makes exactly these files, each with
+ * its strength, the adapters from the next step on; count may be 0. */
+int64_t ojas_ltx_check_lora(OjasLtx *model, const char *path);
+int ojas_ltx_set_loras(OjasLtx *model, const char *const *paths, const float *strengths, size_t count);
+
 /* features: [tokens][video_width + audio_width] from the text encoder. Returns the number of
  * values in the context, then ojas_ltx_take_context copies them out. */
 int64_t ojas_ltx_context(OjasLtx *model, const float *features, size_t len);
