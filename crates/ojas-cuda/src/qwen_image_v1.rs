@@ -95,6 +95,10 @@ fn silu(x: &mut [f32]) {
     }
 }
 
+/// Set once a traced block's stages have been shown.
+static FF_TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl LtxGpu<'_> {
     /// The matrix `<name>.weight` and its bias from a file whose tensors may be fp8.
     pub(crate) fn qi_lin(&self, f: &Named, name: &str, exact: bool) -> Result<Lin> {
@@ -138,8 +142,9 @@ impl LtxGpu<'_> {
             out: self.qi_lin(f, &format!("{p}.attn.{out}"), false)?,
             q_norm: self.f32(&f.f32(&format!("{p}.attn.{qn}.weight"))?)?,
             k_norm: self.f32(&f.f32(&format!("{p}.attn.{kn}.weight"))?)?,
-            up: self.qi_lin(f, &format!("{p}.{mlp}.net.0.proj"), false)?,
-            down: self.qi_lin(f, &format!("{p}.{mlp}.net.2"), false)?,
+            // f32 sums: the feed-forward makes values of 1e7 in a few places, and a half sum of them overflows
+            up: self.qi_lin(f, &format!("{p}.{mlp}.net.0.proj"), true)?,
+            down: self.qi_lin(f, &format!("{p}.{mlp}.net.2"), true)?,
         })
     }
 
@@ -203,6 +208,32 @@ impl LtxGpu<'_> {
         Ok(())
     }
 
+    /// `x . Wᵀ + bias` for rows that hold values of 1e7 in a few places and results that pass f16's range: the rows are
+    /// split in what lies within +-16 and the rest over 8192, the rest goes through a second product (when there is any)
+    /// and comes back times 8192, and the sums are kept in f32.
+    pub(crate) fn qi_split_mm(&self, x: &CuBuf, rows: usize, l: &Lin, w: &CuBuf) -> Result<CuBuf> {
+        let len = rows * l.k;
+        let (lo, hi, flag) = (self.alloc(len.div_ceil(2))?, self.alloc(len.div_ceil(2))?, self.zeros(1)?);
+        self.k("wan_clamp_split", &[(x, 0), (&lo, 0), (&hi, 0), (&flag, 0)], &[len as u32], [blocks(len, 256), 1, 1], [256, 1, 1])?;
+        let y = self.alloc(rows * l.n)?;
+        crate::conv::matmul_half_summed(self.gpu, &lo, w, &y, Some(&l.bias), rows, l.n, l.k, true)?;
+        self.lora_add_half(&l.lora, &lo, (&y, l.n), l.k, rows)?;
+        if self.download(&flag, 1)?[0].to_bits() != 0 {
+            let more = self.alloc(rows * l.n)?;
+            crate::conv::matmul_half_summed(self.gpu, &hi, w, &more, None, rows, l.n, l.k, true)?;
+            let scale = self.f32(&vec![8192.0; l.n])?;
+            self.k("dit_addcmul", &[(&y, 0), (&more, 0), (&scale, 0)], &[l.n as u32, rows as u32, (rows * l.n) as u32], [blocks(rows * l.n, 256), 1, 1], [256, 1, 1])?;
+        }
+        Ok(y)
+    }
+
+    /// `x += (attn . Wᵀ + bias) * gate`, by [`Self::qi_split_mm`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qi_out_gate(&self, x: &CuBuf, attn: &CuBuf, rows: usize, l: &Lin, d: usize, runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
+        let y = self.qi_split_mm(attn, rows, l, &*self.wan_weights(l)?)?;
+        self.qi_gate(x, &y, d, runs, modulation, 2)
+    }
+
     /// `x += gate * ff(norm(x))` over runs of at most [`FF_ROWS`].
     pub(crate) fn qi_ff(&self, (s_up, s_down): (&Lin, &Lin), x: &CuBuf, (d, hidden): (usize, usize), runs: &[(usize, usize, usize)], modulation: &CuBuf) -> Result<()> {
         let (up, down) = (self.wan_weights(s_up)?, self.wan_weights(s_down)?);
@@ -215,14 +246,24 @@ impl LtxGpu<'_> {
                 let normed = self.alloc(n * d)?;
                 let table = |p: usize| ((row * 6 + p) * d * 4) as u64;
                 self.k("dit_norm_adaln", &[(x, at), (modulation, table(4)), (modulation, table(3)), (&normed, 0)], &[d as u32, n as u32, EPS.to_bits()], [n as u32, 1, 1], [256, 1, 1])?;
-                let h = self.wan_half(&normed, 0, n * d)?;
+                let wide = self.qi_split_mm(&normed, n, s_up, &*up)?;
                 drop(normed);
-                let wide = self.wan_product(&h, n, s_up, &up)?;
+                let probe = FF_TRACED.swap(false, std::sync::atomic::Ordering::Relaxed);
+                let stat = |what: &str, v: Vec<f32>| {
+                    let bad = v.iter().position(|x| !x.is_finite());
+                    let big = v.iter().cloned().fold(0f32, |a, x| if x.is_finite() { a.max(x.abs()) } else { a });
+                    eprintln!("    feed-forward {what}: first non-finite at {bad:?}, largest {big:e}");
+                };
+                if probe {
+                    stat("up", self.download(&wide, n * hidden)?);
+                }
                 self.wan_gelu(&wide, n * hidden)?;
-                let wide_half = self.wan_half(&wide, 0, n * hidden)?;
+                let y = self.qi_split_mm(&wide, n, s_down, &*down)?;
                 drop(wide);
-                let y = self.wan_product(&wide_half, n, s_down, &down)?;
                 self.k("dit_addcmul", &[(x, at), (&y, 0), (modulation, table(5))], &[d as u32, n as u32, (n * d) as u32], [blocks(n * d, 256), 1, 1], [256, 1, 1])?;
+                if probe {
+                    stat("down", self.download(&y, n * d)?);
+                }
                 let _ = part;
             }
         }
@@ -239,11 +280,9 @@ impl LtxGpu<'_> {
 
         let img_n = self.qi_norm(img, d, &f.runs, &img_mod, 0)?;
         let txt_n = self.qi_norm(txt, d, &txt_runs, &txt_mod, 0)?;
-        let (img_h, txt_h) = (self.wan_half(&img_n, 0, ni * d)?, self.wan_half(&txt_n, 0, nt * d)?);
-        drop((img_n, txt_n));
 
         let keys = |label: &CuBuf| -> Result<CuBuf> { let _ = label; self.gpu.alloc_bytes((rows + 64) * d * 2) };
-        let (kh, vh) = (keys(&img_h)?, keys(&txt_h)?);
+        let (kh, vh) = (keys(&img_n)?, keys(&txt_n)?);
         let put = |src: &CuBuf, to: &CuBuf, first: usize, count: usize| -> Result<()> {
             let t = count * d;
             self.k("copy_f32_half", &[(src, 0), (to, (first * d * 2) as u64)], &[t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])
@@ -254,17 +293,18 @@ impl LtxGpu<'_> {
             self.k("dit_rope_pairs", &[(q, 0), (&f.pe.0, at), (&f.pe.1, at)], &[c.heads as u32, HEAD as u32, count as u32], [blocks(pairs, 256), 1, 1], [256, 1, 1])
         };
         let mut queries = Vec::new();
-        for (s, h, count, first) in [(&b.txt, &txt_h, nt, 0), (&b.img, &img_h, ni, nt)] {
-            let q = self.wan_mm(h, count, &s.q)?;
-            let k = self.wan_mm(h, count, &s.k)?;
-            let v = self.wan_mm(h, count, &s.v)?;
+        for (s, h, count, first) in [(&b.txt, &txt_n, nt, 0), (&b.img, &img_n, ni, nt)] {
+            // split products: the normed rows of the streams' large rows give results beyond f16's range
+            let q = self.qi_split_mm(h, count, &s.q, &*self.wan_weights(&s.q)?)?;
+            let k = self.qi_split_mm(h, count, &s.k, &*self.wan_weights(&s.k)?)?;
+            let v = self.qi_split_mm(h, count, &s.v, &*self.wan_weights(&s.v)?)?;
             turn(&q, &s.q_norm, first, count)?;
             turn(&k, &s.k_norm, first, count)?;
             put(&k, &kh, first, count)?;
             put(&v, &vh, first, count)?;
             queries.push((q, count, first));
         }
-        drop((img_h, txt_h));
+        drop((img_n, txt_n));
         let scale = (1.0 / (HEAD as f32).sqrt()).to_bits();
         let mut attended = Vec::new();
         for (q, count, _) in &queries {
@@ -275,14 +315,25 @@ impl LtxGpu<'_> {
         }
         drop((queries, kh, vh));
         let [out_txt, out_img] = <[CuBuf; 2]>::try_from(attended).map_err(|_| anyhow::anyhow!("two attention outputs"))?;
-        let y = self.qi_mm(&out_img, ni, &b.img.out)?;
-        self.qi_gate(img, &y, d, &f.runs, &img_mod, 2)?;
-        let y = self.qi_mm(&out_txt, nt, &b.txt.out)?;
-        self.qi_gate(txt, &y, d, &txt_runs, &txt_mod, 2)?;
-        drop((out_img, out_txt, y));
-
+        self.qi_out_gate(img, &out_img, ni, &b.img.out, d, &f.runs, &img_mod)?;
+        self.qi_out_gate(txt, &out_txt, nt, &b.txt.out, d, &txt_runs, &txt_mod)?;
+        drop((out_img, out_txt));
+        // OJAS_QWEN_IMAGE1_TRACE_BLOCK=n: the stages of block n of the first step
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let trace = std::env::var("OJAS_QWEN_IMAGE1_TRACE_BLOCK").ok().and_then(|v| v.parse::<usize>().ok()) == Some(call);
+        FF_TRACED.store(trace, std::sync::atomic::Ordering::Relaxed);
+        let show = |what: &str| -> Result<()> {
+            if trace {
+                let (hi, ht) = (self.download(img, ni * d)?, self.download(txt, nt * d)?);
+                let stat = |v: &[f32]| (v.iter().filter(|x| !x.is_finite()).count(), v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs())), v.iter().position(|x| !x.is_finite()).map(|i| (i / d, i % d)));
+                eprintln!("  {what}: picture {:?}, text {:?} (non-finite, largest); modulation {:?}", stat(&hi), stat(&ht), stat(&self.download(&img_mod, 6 * d)?));
+            }
+            Ok(())
+        };
+        show("after attention")?;
         self.qi_ff((&b.img.up, &b.img.down), img, (d, c.hidden), &f.runs, &img_mod)?;
-        self.qi_ff((&b.txt.up, &b.txt.down), txt, (d, c.hidden), &txt_runs, &txt_mod)
+        self.qi_ff((&b.txt.up, &b.txt.down), txt, (d, c.hidden), &txt_runs, &txt_mod)?;
+        show("after feed-forward")
     }
 
     /// The velocity of the target latent at a noise level, `[channels][height][width]`.
@@ -330,9 +381,16 @@ impl LtxGpu<'_> {
             runs.push((target, ni - target, usize::from(zero)));
         }
         let frame = Frame { text: words, runs, images: ni, pe: (self.f32(&cos)?, self.f32(&sin)?) };
+        // OJAS_QWEN_IMAGE1_TRACE=1: after every block, the count of non-finite values and the largest one of each stream
+        let trace = std::env::var("OJAS_QWEN_IMAGE1_TRACE").is_ok_and(|v| v == "1");
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
             self.qi_block_forward(b, &c, &frame, &img, &txt, &cond, cond_rows, &cond_txt)?;
+            if trace {
+                let (hi, ht) = (self.download(&img, frame.images * d)?, self.download(&txt, frame.text * d)?);
+                let stat = |v: &[f32]| (v.iter().filter(|x| !x.is_finite()).count(), v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs())));
+                eprintln!("block {i}: picture rows {:?}, text rows {:?} (non-finite, largest)", stat(&hi), stat(&ht));
+            }
         }
 
         let emb = m.norm_out.apply(&now);
@@ -401,6 +459,25 @@ mod tests {
             let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
             assert!(out.iter().all(|v| v.is_finite()));
             eprintln!("step {:.3} s", t.elapsed().as_secs_f64());
+        }
+    }
+
+    /// A product whose results are beyond f16's range stays finite, with half sums and with f32 sums.
+    #[test]
+    #[ignore]
+    fn products_beyond_half_range() {
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let gpu = ltx.gpu;
+        let (m, n, k) = (8usize, 32usize, 64usize);
+        let h = |v: f32| half::f16::from_f32(v).to_le_bytes();
+        let x = gpu.upload_bytes(&(0..m * k).flat_map(|_| h(1.0)).collect::<Vec<u8>>()).unwrap();
+        let w = gpu.upload_bytes(&(0..n * k).flat_map(|_| h(2000.0)).collect::<Vec<u8>>()).unwrap();
+        for exact in [false, true] {
+            let y = gpu.alloc_bytes(m * n * 4).unwrap();
+            crate::conv::matmul_half_summed(gpu, &x, &w, &y, None, m, n, k, exact).unwrap();
+            let v = ltx.download(&y, m * n).unwrap();
+            eprintln!("exact {exact}: first {} last {} (want {})", v[0], v[m * n - 1], 2000.0 * k as f32);
         }
     }
 
