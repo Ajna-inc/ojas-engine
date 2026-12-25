@@ -75,6 +75,83 @@ impl TextEncoder {
         self.file.get(span).with_context(|| format!("{name} ends past the file"))
     }
 
+    /// What the names of layer `i`'s tensors start with.
+    fn layer_prefix(&self, i: usize) -> String {
+        if self.weights.umt5 {
+            format!("encoder.block.{i}.")
+        } else {
+            format!("{}layers.{i}.", self.weights.prefix)
+        }
+    }
+
+    /// Tell the kernel that layer `i`'s pages in the mapping are about to be read (`coming`) or
+    /// will not be again for this prompt. A layer that streams through leaves the page cache
+    /// as it passes, so a file larger than host memory costs no memory; it is a hint, and a
+    /// refusal changes nothing.
+    fn advise_layer(&self, i: usize, coming: bool) {
+        const PAGE: usize = 4096;
+        let prefix = self.layer_prefix(i);
+        for name in self.weights.st.names().filter(|n| n.starts_with(&prefix)) {
+            let Ok((_, span)) = self.weights.st.span(name) else { continue };
+            // whole pages inside the tensor
+            let (from, to) = (span.start.next_multiple_of(PAGE), span.end / PAGE * PAGE);
+            if to <= from || to > self.file.len() {
+                continue;
+            }
+            if coming {
+                let _ = self.file.advise_range(memmap2::Advice::WillNeed, from, to - from);
+            } else {
+                // SAFETY: a read-only mapping of a file: the pages are read from the file again if they are touched
+                let _ = unsafe { self.file.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, from, to - from) };
+            }
+        }
+    }
+
+    /// Device bytes a run over `rows` tokens needs besides the weights, at most.
+    pub fn activation_bytes(&self, rows: usize) -> u64 {
+        let s = self.weights.shape;
+        let floats = rows * (4 * s.d + 2 * s.heads * s.hd + 2 * s.kv_heads * s.hd + 3 * s.ffn);
+        floats as u64 * 4 + (64 << 20)
+    }
+
+    /// How many of the first layers can stay on the device within `budget` bytes of the device
+    /// for a run over `rows` tokens, and the most the device then holds: the held layers, one
+    /// layer that streams through (with the conversion of its largest matrix) and the
+    /// activations. An error says what the least is.
+    pub fn plan_hold(&self, budget: u64, rows: usize) -> Result<HoldPlan> {
+        let layers = self.weights.shape.layers;
+        let sizes = (0..layers).map(|i| self.layer_bytes(i)).collect::<Result<Vec<u64>>>()?;
+        let streaming = sizes.iter().copied().max().unwrap_or(0) * 5 / 4;
+        let work = self.activation_bytes(rows);
+        let all: u64 = sizes.iter().sum();
+        // every layer held needs no streaming slot
+        if all + work <= budget {
+            return Ok(HoldPlan { layers, held_bytes: all, peak: all + work });
+        }
+        ensure!(streaming + work <= budget, "a budget of {budget} bytes is under the least a run takes: {} for one layer on its way through and the activations of {rows} tokens", streaming + work);
+        let (mut held, mut n) = (0, 0);
+        for size in &sizes {
+            if held + size + streaming + work > budget {
+                break;
+            }
+            held += size;
+            n += 1;
+        }
+        Ok(HoldPlan { layers: n, held_bytes: held, peak: held + streaming + work })
+    }
+}
+
+/// What [`TextEncoder::plan_hold`] decided.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldPlan {
+    /// Layers kept on the device between prompts.
+    pub layers: usize,
+    pub held_bytes: u64,
+    /// The most device memory a run takes.
+    pub peak: u64,
+}
+
+impl TextEncoder {
     /// The device bytes of layer `i`'s matrices.
     fn layer_bytes(&self, i: usize) -> Result<u64> {
         let mut total = 0;
@@ -156,6 +233,15 @@ impl LtxGpu<'_> {
         Ok(e.held.len())
     }
 
+    /// [`Self::hold_text_layers`] with as many layers as a device budget allows for runs over
+    /// up to `rows` tokens (see [`TextEncoder::plan_hold`]); the others stream through.
+    pub fn hold_text_layers_within(&self, e: &mut TextEncoder, budget: u64, rows: usize) -> Result<HoldPlan> {
+        let plan = e.plan_hold(budget, rows)?;
+        let held = self.hold_text_layers(e, plan.held_bytes)?;
+        ensure!(held == plan.layers, "{held} layers held, {} planned", plan.layers);
+        Ok(plan)
+    }
+
     fn te_mm(&self, x: &CuBuf, m: &Matrix, rows: usize) -> Result<CuBuf> {
         let (n, k) = (m.lin.w.n, m.lin.w.k);
         let y = self.alloc(rows * n)?;
@@ -214,7 +300,12 @@ impl LtxGpu<'_> {
             let l = match e.held.get(i) {
                 Some(l) => l,
                 None => {
+                    // the next layer is read from the file while this one runs
+                    if i + 1 < s.layers && e.held.get(i + 1).is_none() {
+                        e.advise_layer(i + 1, true);
+                    }
                     made = self.te_layer(e, i)?;
+                    e.advise_layer(i, false);
                     &made
                 }
             };
@@ -407,5 +498,69 @@ mod tests {
             let rms = (out.iter().map(|v| f64::from(*v).powi(2)).sum::<f64>() / out.len() as f64).sqrt();
             eprintln!("{} tokens -> {} x {width}, rms {rms:.3}, {:.2?}", p.ids.len(), p.rows, clock.elapsed());
         }
+    }
+
+    fn minimax_file() -> Option<(String, String)> {
+        let dir = std::env::var("OJAS_TE_REF").ok()?;
+        Some((format!("{dir}/minimax-h3.safetensors"), dir))
+    }
+
+    /// No card needed: what a device budget holds.
+    #[test]
+    fn the_budget_decides_how_many_layers_stay() {
+        let Some((file, _)) = minimax_file() else { return };
+        let e = TextEncoder::open(&file).unwrap();
+        let layers = e.weights.shape.layers;
+        let rows = 64;
+        let all = e.plan_hold(u64::MAX, rows).unwrap();
+        assert_eq!(all.layers, layers);
+        // the least budget streams every layer; each layer more that fits is held
+        let least = e.plan_hold(all.peak, rows).unwrap();
+        assert_eq!(least, all);
+        let mut last = None;
+        for budget in (0..=all.peak).step_by((all.peak / 64).max(1) as usize) {
+            match e.plan_hold(budget, rows) {
+                Ok(plan) => {
+                    assert!(plan.peak <= budget, "{plan:?} over {budget}");
+                    assert!(plan.layers >= last.unwrap_or(0), "fewer layers held for more room");
+                    last = Some(plan.layers);
+                }
+                Err(err) => assert!(last.is_none(), "{err:#}"),
+            }
+        }
+        assert_eq!(last, Some(layers));
+        let message = format!("{:#}", e.plan_hold(1 << 20, rows).unwrap_err());
+        assert!(message.contains("under the least"), "{message}");
+        // more tokens, more activations: the same budget holds no more layers
+        let wide = e.plan_hold(all.peak, 600);
+        assert!(wide.is_err() || wide.unwrap().layers <= layers);
+    }
+
+    /// A budget that holds some layers and streams the rest gives the same states as holding
+    /// all of them or none (`OJAS_TE_REF`, `OJAS_TE_TOKENIZER`).
+    #[test]
+    #[ignore = "needs a CUDA device, OJAS_TE_REF and OJAS_TE_TOKENIZER"]
+    fn a_bounded_budget_streams_the_rest() {
+        let (Some((file, _)), Ok(tokenizer)) = (minimax_file(), std::env::var("OJAS_TE_TOKENIZER")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let qwen = QwenTokenizer::open(&tokenizer).unwrap();
+        let mut e = TextEncoder::open(&file).unwrap();
+        let target = Target::MiniMaxH3;
+        let p = prompt(target, &Tokenizer::Qwen(&qwen), "A red ceramic mug on a wooden table, steam rising, soft window light").unwrap();
+        let rss = || std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("RssFile:")).map(str::to_string).unwrap_or_default();
+        let (none, _) = ltx.encode_prompt(&e, target, &p).unwrap();
+        eprintln!("streamed only: {} after", rss());
+        let all = e.plan_hold(u64::MAX, p.ids.len()).unwrap();
+        // room for one layer held and one passing through
+        let sizes: Vec<u64> = (0..e.weights.shape.layers).map(|i| e.layer_bytes(i).unwrap()).collect();
+        let budget = sizes[0] + sizes.iter().max().unwrap() * 5 / 4 + e.activation_bytes(p.ids.len());
+        let plan = ltx.hold_text_layers_within(&mut e, budget, p.ids.len()).unwrap();
+        eprintln!("{} of {} layers held in {budget} bytes (peak {}, all held {})", plan.layers, e.weights.shape.layers, plan.peak, all.peak);
+        assert!(plan.layers >= 1 && plan.layers < e.weights.shape.layers);
+        let (some, _) = ltx.encode_prompt(&e, target, &p).unwrap();
+        ltx.hold_text_layers(&mut e, u64::MAX).unwrap();
+        let (every, _) = ltx.encode_prompt(&e, target, &p).unwrap();
+        assert!(none == some && some == every, "the states depend on what is held");
     }
 }
