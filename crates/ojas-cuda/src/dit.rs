@@ -14,6 +14,9 @@ use ojas_diffusion::placing::{self, Alias, Placed, Sites};
 use ojas_diffusion::update::Base;
 use ojas_diffusion::qwen_image::{Picture, Step};
 use ojas_diffusion::qwen_image_v1 as qv1;
+use ojas_diffusion::auraflow::{self, Step as AuraStep};
+use ojas_diffusion::hidream::{self, Step as HiDreamStep};
+use ojas_diffusion::kandinsky5::{self, Step as KandinskyStep};
 use ojas_diffusion::pixart::{self, Step as PixArtStep};
 use ojas_diffusion::sd3::{self, Step as Sd3Step};
 use ojas_diffusion::wan::WanConfig;
@@ -31,6 +34,9 @@ use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
 use crate::ltx::LtxGpu;
 use crate::qwen_image::QwenImage;
+use crate::auraflow::AuraFlow;
+use crate::hidream::HiDream;
+use crate::kandinsky5::Kandinsky5;
 use crate::pixart::PixArt;
 use crate::sd3::Sd3;
 use crate::qwen_image_v1::QwenImage1;
@@ -135,11 +141,17 @@ pub enum Kind {
     Sd3,
     /// PixArt-Alpha and PixArt-Sigma: epsilon prediction, a T5 caption, 4 latent channels.
     PixArt,
+    /// AuraFlow: a velocity, a T5 caption, 4 latent channels.
+    AuraFlow,
+    /// HiDream-I1: a negated velocity, T5 states, Llama states of 32 layers and a pooled CLIP vector (the last two as the pooled input).
+    HiDream,
+    /// Kandinsky 5 Image Lite: a velocity, Qwen2.5-VL text states, the pooled CLIP-L vector.
+    Kandinsky5,
     Wan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 12] = [Kind::ZImage, Kind::Lumina2, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::PixArt, Kind::Wan];
+    pub const ALL: [Kind; 15] = [Kind::ZImage, Kind::Lumina2, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::PixArt, Kind::AuraFlow, Kind::HiDream, Kind::Kandinsky5, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -154,6 +166,9 @@ impl Kind {
             Kind::QwenImage => "qwen_image",
             Kind::Sd3 => "sd3",
             Kind::PixArt => "pixart",
+            Kind::AuraFlow => "auraflow",
+            Kind::HiDream => "hidream",
+            Kind::Kandinsky5 => "kandinsky5",
             Kind::Wan => "wan",
         }
     }
@@ -170,7 +185,7 @@ impl Kind {
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
             Kind::Flux1 | Kind::Chroma => placing::flux1_names(sites),
-            Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::Wan | Kind::Moss => vec![],
+            Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5 | Kind::Wan | Kind::Moss => vec![],
         }
     }
 }
@@ -262,6 +277,20 @@ impl Info {
                 pooled = if c.micro { 3 } else { 0 };
                 (c.channels, c.channels, pixart::PATCH, c.context)
             }
+            Kind::Kandinsky5 => {
+                let c = kandinsky5::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                pooled = c.pooled;
+                (c.channels, c.channels, kandinsky5::PATCH, c.context)
+            }
+            Kind::HiDream => {
+                let c = hidream::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                pooled = hidream::POOLED;
+                (c.channels, c.channels, hidream::PATCH, 4096)
+            }
+            Kind::AuraFlow => {
+                let c = auraflow::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.channels, c.channels, auraflow::PATCH, c.context)
+            }
             Kind::Sd3 => {
                 let c = sd3::Config::read(&qv1::Named { ix: &ix, prefix })?;
                 pooled = c.pooled;
@@ -305,7 +334,7 @@ impl Info {
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
         }
-        if matches!(self.kind, Kind::QwenImage | Kind::Sd3 | Kind::PixArt) {
+        if matches!(self.kind, Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5) {
             let ix = SafeIndex::open_file(&self.path)?;
             let f = qv1::Named { ix: &ix, prefix: self.prefix };
             let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
@@ -325,6 +354,25 @@ impl Info {
         Ok(Base { bias: m.bias.take(), values: m.dense() })
     }
 
+    /// Whether `len` values are what a step takes beside the caption: `pooled` of them, or for HiDream the CLIP vector and
+    /// then Llama states of 32 layers in rows of 4096.
+    pub fn pooled_fits(&self, len: usize) -> bool {
+        if self.kind == Kind::HiDream {
+            len > self.pooled && (len - self.pooled) % (ojas_diffusion::hidream::LLAMA_LAYERS * 4096) == 0
+        } else {
+            len == self.pooled
+        }
+    }
+
+    /// What [`Self::pooled_fits`] wants, for a message.
+    pub fn pooled_wanted(&self) -> String {
+        if self.kind == Kind::HiDream {
+            format!("{} CLIP values, then {} layers of Llama rows of 4096", self.pooled, ojas_diffusion::hidream::LLAMA_LAYERS)
+        } else {
+            self.pooled.to_string()
+        }
+    }
+
     /// Whether a step with these sizes can be run; says what is wrong with them otherwise.
     pub fn check(&self, x: &StepIn) -> Result<()> {
         let (name, StepIn { frames, height, width, .. }) = (self.kind.name(), *x);
@@ -335,7 +383,7 @@ impl Info {
         ensure!(x.sigmas.len() == 1 || self.video && x.sigmas.len() == frames, "{name}: {} noise levels for {frames} latent frames", x.sigmas.len());
         ensure!(x.sigmas.iter().all(|s| (0.0..=1.0).contains(s)), "{name}: the noise levels {:?} are not all in 0..1", x.sigmas);
         ensure!(self.references || x.references.is_empty(), "{name} takes no reference pictures");
-        ensure!(x.pooled.len() == self.pooled, "{name}: a pooled vector of {} values, {} wanted", x.pooled.len(), self.pooled);
+        ensure!(self.pooled_fits(x.pooled.len()), "{name}: {} values of pooled text, {} wanted", x.pooled.len(), self.pooled_wanted());
         ensure!(self.guided || x.guidance.is_none(), "{name} has no guidance embedding: it takes no guidance scale");
         // Chroma takes a guidance scale too but is trained with none: 0 when it is not given
         ensure!(!self.guided || (self.kind == Kind::Chroma && x.guidance.is_none()) || x.guidance.is_some_and(f32::is_finite), "{name} is guidance-distilled: it needs a guidance scale");
@@ -418,6 +466,9 @@ enum Model {
     QwenImage(QwenImage1),
     Sd3(Sd3),
     PixArt(PixArt),
+    AuraFlow(AuraFlow),
+    HiDream(HiDream),
+    Kandinsky5(Kandinsky5),
     Wan(Wan),
 }
 
@@ -434,6 +485,9 @@ impl Model {
             Model::QwenImage(m) => m.parts(),
             Model::Sd3(m) => m.parts(),
             Model::PixArt(m) => m.parts(),
+            Model::AuraFlow(m) => m.parts(),
+            Model::HiDream(m) => m.parts(),
+            Model::Kandinsky5(m) => m.parts(),
             Model::Wan(m) => m.parts(),
         }
     }
@@ -447,6 +501,9 @@ impl Model {
             Model::QwenImage(m) => m.small(),
             Model::Sd3(m) => m.small(),
             Model::PixArt(m) => m.small(),
+            Model::AuraFlow(m) => m.small(),
+            Model::HiDream(m) => m.small(),
+            Model::Kandinsky5(m) => m.small(),
             Model::Flux1(_) | Model::Chroma(_) | Model::Moss(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
@@ -477,7 +534,7 @@ impl<'a> Dit<'a> {
         crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
         // the fp8 kernels are in the Wan family's
-        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3 | Kind::PixArt) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
             Kind::ZImage | Kind::Lumina2 => Model::ZImage(g.load_zimage(&mut file()?)?),
@@ -490,6 +547,9 @@ impl<'a> Dit<'a> {
             Kind::QwenImage => Model::QwenImage(g.load_qwen_image_v1(&info.path)?),
             Kind::Sd3 => Model::Sd3(g.load_sd3(&info.path)?),
             Kind::PixArt => Model::PixArt(g.load_pixart(&info.path)?),
+            Kind::AuraFlow => Model::AuraFlow(g.load_auraflow(&info.path)?),
+            Kind::HiDream => Model::HiDream(g.load_hidream(&info.path)?),
+            Kind::Kandinsky5 => Model::Kandinsky5(g.load_kandinsky5(&info.path)?),
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
@@ -597,6 +657,9 @@ impl<'a> Dit<'a> {
                 let references: Vec<qv1::Picture> = x.references.iter().map(|r| qv1::Picture { latent: r.picture.latent, height: r.picture.height, width: r.picture.width, at: r.picture.at.map(|v| v as i32) }).collect();
                 g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
             }
+            (Model::Kandinsky5(m), _) => g.kandinsky5_step(m, &KandinskyStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
+            (Model::HiDream(m), _) => g.hidream_step(m, &HiDreamStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
+            (Model::AuraFlow(m), _) => g.auraflow_step(m, &AuraStep { latent: x.latent, height: h, width: w, sigma, context: x.caption }),
             (Model::PixArt(m), _) => g.pixart_step(m, &PixArtStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, size: x.pooled }),
             (Model::Sd3(m), _) => g.sd3_step(m, &Sd3Step { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
             (Model::Wan(m), _) => g.wan_step_with(m, x.latent, x.frames, h, w, x.sigmas, x.caption, x.pooled),

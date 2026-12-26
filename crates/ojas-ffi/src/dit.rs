@@ -440,7 +440,7 @@ pub unsafe extern "C" fn ojas_dit_set_extra(p: *const OjasDit, pooled: *const f3
     guard(-1, || {
         let h = handle(p)?;
         ensure!(len == 0 || !pooled.is_null(), "a null array");
-        ensure!(len == h.info.pooled, "{}: a pooled vector of {len} values, {} wanted", h.info.kind.name(), h.info.pooled);
+        ensure!(h.info.pooled_fits(len), "{}: a pooled vector of {len} values, {} wanted", h.info.kind.name(), h.info.pooled_wanted());
         ensure!(has_guidance == 0 || h.info.guided, "{} has no guidance embedding: it takes no guidance scale", h.info.kind.name());
         ensure!(has_guidance == 0 || guidance.is_finite(), "a guidance scale of {guidance}");
         *lock(&h.extra) = (copy(pooled, len)?, (has_guidance != 0).then_some(guidance));

@@ -4,6 +4,7 @@
 //! the published reference formulas, that a device kernel is checked against node by node.
 #![forbid(unsafe_code)]
 
+pub mod auraflow;
 pub mod avi;
 pub mod control;
 pub mod chroma;
@@ -11,6 +12,8 @@ pub mod convrot;
 pub mod flux1;
 pub mod esrgan;
 pub mod flux2;
+pub mod hidream;
+pub mod kandinsky5;
 pub mod krea2;
 pub mod lora;
 pub mod ltx;

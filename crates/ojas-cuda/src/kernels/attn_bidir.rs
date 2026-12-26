@@ -474,6 +474,14 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128(cons
     mma_bidir_core<128, 32, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
 }
 
+// hd 256 (AuraFlow's heads): 16-key tiles, 4 warps (64 query rows / block).
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_256(const float* q,
+    const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
+    unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<256, 16, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
+}
+
 // hd 128 with f16 sums: P V only (_pv), or QK^T as well (_hh). The tensor cores run f16 sums at
 // twice the rate of f32 ones; see mma_bidir_core and `bidir_entry`.
 extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128_pv(const float* q,
@@ -510,6 +518,7 @@ pub const NAMES: &[&str] = &[
     "attention_m_mma_bidir_80",
     "attention_m_mma_bidir_96",
     "attention_m_mma_bidir_128",
+    "attention_m_mma_bidir_256",
     "attention_m_mma_bidir_128_pv",
     "attention_m_mma_bidir_128_hh",
     "attention_m_mma_span_64",

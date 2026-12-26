@@ -277,6 +277,15 @@ fn golden(file: &str) -> Inputs {
         // a model with a picture encoder is given the CLIP vision features as its pooled vector
         let extra = r.shape("clip").is_ok().then(|| (f("clip"), None));
         Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra }
+    } else if file.contains("/kandinsky5/") {
+        let s = r.shape("0.x").unwrap();
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)) }
+    } else if file.contains("/hidream/") {
+        let s = r.shape("0.x").unwrap();
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)) }
+    } else if file.contains("/auraflow/") {
+        let s = r.shape("0.x").unwrap();
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra: None }
     } else if file.contains("/pixart/") {
         let s = r.shape("0.x").unwrap();
         // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which the reference implementation fills in from the latent when no conditioning names them
@@ -299,7 +308,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 22] = [
+const TINY: [(&str, &str, f32); 25] = [
     ("moss/moss", "moss/moss_golden", 0.02),
     ("moss/moss_fused", "moss/moss_fused_golden", 0.02),
     ("moss/moss_int8", "moss/moss_int8_golden", 0.05),
@@ -315,6 +324,9 @@ const TINY: [(&str, &str, f32); 22] = [
     ("mmdit/lumina2_model", "mmdit/lumina2_golden", 0.02),
     ("pixart/pixart_sigma", "pixart/pixart_sigma_io", 0.02),
     ("pixart/pixart_alpha", "pixart/pixart_alpha_io", 0.02),
+    ("auraflow/aura", "auraflow/aura_io", 0.02),
+    ("hidream/hidream", "hidream/hidream_io", 0.02),
+    ("kandinsky5/kandinsky5", "kandinsky5/kandinsky5_io", 0.02),
     ("wan/wan_f16", "wan/wan_f16.ref", 0.02),
     ("wan/wan_fp8", "wan/wan_fp8.ref", 0.02),
     ("wan/wan_i2v", "wan/wan_i2v.ref", 0.02),

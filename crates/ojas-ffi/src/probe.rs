@@ -31,6 +31,9 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:qwen_image",
     "diffusion:sd3",
     "diffusion:pixart",
+    "diffusion:auraflow",
+    "diffusion:hidream",
+    "diffusion:kandinsky5",
     "diffusion:wan",
     "diffusion:sd15",
     "diffusion:sdxl",
@@ -104,6 +107,12 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "diffusion:qwen_image"
     } else if n.starts("joint_blocks.") && n.has(".x_block.") && n.has(".context_block.") {
         "diffusion:sd3"
+    } else if n.starts("visual_transformer_blocks.") && n.has(".cross_attention.key_norm.") && n.starts("text_transformer_blocks.") {
+        "diffusion:kandinsky5"
+    } else if n.starts("double_stream_blocks.") && n.has(".block.ff_i.gate.") && n.starts("caption_projection.") {
+        "diffusion:hidream"
+    } else if (n.starts("double_layers.") || n.starts("single_layers.")) && n.has(".attn.w1q.") && n.starts("cond_seq_linear.") {
+        "diffusion:auraflow"
     } else if n.starts("t_block.1.") && n.starts("y_embedder.y_proj.") && n.has("cross_attn.q_linear") {
         "diffusion:pixart"
     } else if n.starts("input_blocks.") && n.starts("output_blocks.") {
@@ -291,6 +300,9 @@ mod tests {
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
         assert_eq!(of(&["joint_blocks.0.x_block.attn.qkv.weight", "joint_blocks.0.context_block.attn.qkv.weight", "x_embedder.proj.weight"]), "diffusion:sd3");
         assert_eq!(of(&["x_embedder.proj.weight", "t_block.1.weight", "y_embedder.y_proj.fc1.weight", "blocks.0.cross_attn.q_linear.weight", "blocks.0.attn.qkv.weight"]), "diffusion:pixart");
+        assert_eq!(of(&["double_layers.0.attn.w1q.weight", "single_layers.0.attn.w1q.weight", "cond_seq_linear.weight", "init_x_linear.weight", "modF.1.weight"]), "diffusion:auraflow");
+        assert_eq!(of(&["double_stream_blocks.0.block.ff_i.gate.weight", "caption_projection.0.linear.weight", "x_embedder.proj.weight", "p_embedder.pooled_embedder.linear_1.weight"]), "diffusion:hidream");
+        assert_eq!(of(&["visual_transformer_blocks.0.cross_attention.key_norm.weight", "text_transformer_blocks.0.self_attention.to_query.weight", "visual_embeddings.in_layer.weight"]), "diffusion:kandinsky5");
         // the first Qwen-Image and its edit models are another architecture
         assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "transformer_blocks.0.txt_mlp.net.2.weight", "img_in.weight"]), "diffusion:qwen_image");
     }

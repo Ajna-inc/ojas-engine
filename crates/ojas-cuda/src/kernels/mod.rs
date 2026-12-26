@@ -24,6 +24,7 @@ pub mod gemv;
 pub mod gemv_q8;
 pub mod inkling2;
 pub mod learn;
+pub mod hidream;
 pub mod lora;
 pub mod mmdit;
 pub mod moss;
@@ -102,6 +103,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("mmdit", mmdit::BODY, mmdit::NAMES),
     ("moss", moss::BODY, moss::NAMES),
     ("pixart", pixart::BODY, pixart::NAMES),
+    ("hidream", hidream::BODY, hidream::NAMES),
     ("na", na::BODY, na::NAMES),
     ("learn", learn::BODY, learn::NAMES),
     ("moe", moe::BODY, moe::NAMES),
