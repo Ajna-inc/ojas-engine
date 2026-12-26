@@ -5,6 +5,7 @@
 //! any of its own threads. Arrays are copied across the boundary.
 
 mod detect;
+mod graph;
 mod dit;
 mod esrgan;
 mod sd;

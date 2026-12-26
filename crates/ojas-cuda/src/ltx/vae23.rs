@@ -248,6 +248,7 @@ mod tests {
         let v = ltx.load_video_vae23(&format!("{dir}/vae23.safetensors")).unwrap();
         let io = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
         let (want, got) = (clip(&io, "pixels"), ltx.decode_video23(&v, &clip(&io, "z")).unwrap());
+        let want_pixels = want.data.clone();
         assert_eq!((got.c, got.f, got.h, got.w), (want.c, want.f, want.h, want.w));
         let d = rel_l2(&got.data, &want.data);
         let t = std::time::Instant::now();
@@ -258,5 +259,13 @@ mod tests {
         let e = rel_l2(&got.data, &want.data);
         eprintln!("encode {:?}: rel-L2 {e:.2e}", (got.c, got.f, got.h, got.w));
         assert!(d < 0.02 && e < 0.02);
+        // the same networks opened from a one-file checkpoint (`tools/ltx/onefile23.py`): the `vae.` names are found
+        if let Ok(one) = std::env::var("OJAS_LTX23_ONEFILE") {
+            let v = ltx.load_video_vae23(&one).unwrap();
+            let again = ltx.decode_video23(&v, &clip(&io, "z")).unwrap();
+            let same = rel_l2(&again.data, &want_pixels);
+            eprintln!("one file {one}: decode rel-L2 {same:.2e}");
+            assert!(same < 0.02);
+        }
     }
 }

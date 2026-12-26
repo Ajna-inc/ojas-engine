@@ -612,6 +612,13 @@ mod tests {
         let e_wave = rel_l2(&wave, &want);
         eprintln!("2.3 audio: mel {frames} frames {e_mel:.2e}, 16 kHz {} samples {e_low:.2e}, 48 kHz {} samples {e_wave:.2e}", want_low.len() / 2, want.len() / 2);
         assert!(e_mel < 0.02 && e_low < 0.02 && e_wave < 0.02);
+        // from a one-file checkpoint (`tools/ltx/onefile23.py`): the `audio_vae.` and `vocoder.` names are where they were
+        if let Ok(one) = std::env::var("OJAS_LTX23_ONEFILE") {
+            let d = ltx.load_audio_decoder(&one).unwrap();
+            let e = rel_l2(&ltx.decode_audio(&d, &latent, t).unwrap(), &want);
+            eprintln!("2.3 audio from one file {one}: waveform {e:.2e}");
+            assert!(e < 0.02);
+        }
     }
 
     /// `OJAS_MINIMAX_AUDIO_REF` is the folder `tools/minimax/audio_reference.py` wrote.

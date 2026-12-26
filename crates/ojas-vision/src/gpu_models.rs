@@ -374,3 +374,65 @@ impl AnyGpuTensor {
         each!(self, g => g.run(crops))
     }
 }
+
+/// A `-seg` export on the device: letterbox, forward, both outputs read back whole
+/// (the host decodes boxes and masks). Batch 1.
+pub(crate) struct GpuSeg<G: GpuDev> {
+    exec: GpuExecutor<G>,
+    target: usize,
+    outs: (usize, usize),
+    frames: Option<G::Buf>,
+}
+
+impl<G: GpuDev> GpuSeg<G> {
+    pub(crate) fn load(model: &ojas_formats::onnx::OnnxModel, ordinal: usize, outs: (usize, usize)) -> Result<Self> {
+        let mut plans = plan::<G>(model, &[1], None, None, ordinal)?;
+        let exec = plans.plans.remove(0);
+        let st = exec.input().1;
+        ensure!(st.h == st.w, "segmenter input must be square");
+        Ok(GpuSeg { target: st.w, exec, outs, frames: None })
+    }
+
+    pub(crate) fn run(&mut self, frame: &Frame) -> Result<(Vec<f32>, Vec<f32>, crate::pre::Letterbox)> {
+        let hs = [host(frame)];
+        let dev = upload_rgb(self.exec.gpu(), &mut self.frames, &hs)?;
+        let rois = [Roi::whole(0, dev[0].w, dev[0].h)];
+        let lbs = run_stage(&mut self.exec, &dev, &rois, Placement::Letterbox { target: self.target })?;
+        let lb = lbs.into_iter().next().flatten().context("no letterbox")?;
+        Ok((self.exec.read_output(self.outs.0, 1)?, self.exec.read_output(self.outs.1, 1)?, lb))
+    }
+}
+
+pub(crate) enum AnyGpuSeg {
+    #[cfg(feature = "cuda")]
+    Cuda(GpuSeg<ojas_cuda::CudaGpu>),
+    #[cfg(feature = "vulkan")]
+    Vulkan(GpuSeg<ojas_vulkan::VkGpu>),
+}
+
+impl AnyGpuSeg {
+    /// None: `device` is not a GPU.
+    pub(crate) fn load(model: &ojas_formats::onnx::OnnxModel, device: crate::Device, outs: (usize, usize)) -> Result<Option<Self>> {
+        Ok(match device {
+            #[cfg(feature = "cuda")]
+            crate::Device::Cuda(o) => Some(Self::Cuda(GpuSeg::load(model, o, outs)?)),
+            #[cfg(feature = "vulkan")]
+            crate::Device::Vulkan(o) => Some(Self::Vulkan(GpuSeg::load(model, o, outs)?)),
+            _ => {
+                let _ = (model, outs);
+                None
+            }
+        })
+    }
+    pub(crate) fn backend(&self) -> &'static str {
+        match self {
+            #[cfg(feature = "cuda")]
+            Self::Cuda(_) => <ojas_cuda::CudaGpu as GpuDev>::BACKEND,
+            #[cfg(feature = "vulkan")]
+            Self::Vulkan(_) => <ojas_vulkan::VkGpu as GpuDev>::BACKEND,
+        }
+    }
+    pub(crate) fn run(&mut self, frame: &Frame) -> Result<(Vec<f32>, Vec<f32>, crate::pre::Letterbox)> {
+        each!(self, g => g.run(frame))
+    }
+}

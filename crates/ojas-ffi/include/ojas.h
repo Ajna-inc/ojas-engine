@@ -93,6 +93,24 @@ typedef struct OjasDetector OjasDetector;
 OjasDetector *ojas_detector_open(const char *onnx_path, int cuda_device, float confidence, float iou, size_t max_detections);
 void ojas_detector_close(OjasDetector *det);
 int64_t ojas_detector_run(OjasDetector *det, const uint8_t *rgb, size_t height, size_t width, float *out, size_t capacity);
+
+/* Instance segmentation (Ultralytics -seg ONNX exports). ojas_segmenter_run fills `out` like
+ * ojas_detector_run and keeps the masks of the run; ojas_segmenter_mask(index) gives the box of mask
+ * `index` (x0, y0, width, height in picture pixels) and width*height bytes, 1 = inside. */
+typedef struct OjasSegmenter OjasSegmenter;
+OjasSegmenter *ojas_segmenter_open(const char *onnx_path, int cuda_device, float confidence, float iou, size_t max_detections);
+void ojas_segmenter_close(OjasSegmenter *seg);
+int64_t ojas_segmenter_run(OjasSegmenter *seg, const uint8_t *rgb, size_t height, size_t width, float *out, size_t capacity);
+/* ONNX graphs as tensor functions (SAM encoder / mask decoder, MoGe, BiRefNet exports): one f32 input, f32 outputs.
+ * ojas_graph_shape(which = -1 input, 0.. outputs) returns the rank and fills dims. ojas_graph_run returns the number of
+ * outputs and keeps them; ojas_graph_output copies one (out = NULL asks its element count). */
+typedef struct OjasGraph OjasGraph;
+OjasGraph *ojas_graph_open(const char *onnx_path, int cuda_device);
+void ojas_graph_close(OjasGraph *g);
+int64_t ojas_graph_shape(OjasGraph *g, int64_t which, uint64_t *dims, size_t capacity);
+int64_t ojas_graph_run(OjasGraph *g, const float *input, size_t input_len);
+int64_t ojas_graph_output(OjasGraph *g, size_t which, float *out, size_t capacity);
+int64_t ojas_segmenter_mask(OjasSegmenter *seg, size_t index, int32_t *geometry, uint8_t *mask, size_t capacity);
 /* The text encoders of picture and video models. target is one of "z-image", "flux2-klein",
  * "krea2", "qwen-image-2.1", "wan", "minimax-h3", "flux1", "moss-image" (Qwen3.5), "qwen-image" and
  * "qwen-image-edit" (Qwen2.5-VL, text only), and for Gemma stacks "lumina2" (Gemma-2 2B), "gemma3"
@@ -385,7 +403,11 @@ int ojas_sd_set_loras(const OjasSd *model, const char *const *paths, const float
  * video: latent [128, f, h, w] to pixels [3, 8f-7, 32h, 32w] in -1..1; seed is the noise.
  * audio: latent [8, f, 16] to interleaved stereo at 48000 Hz (height and width ignored).
  * encoder: a picture [3, height, width] in -1..1, sides multiples of 32, to its latent frame
- * [128, height/32, width/32] (frames ignored). */
+ * [128, height/32, width/32] (frames ignored).
+ * For LTX 2.3 the same kinds read its files: "video" and "encoder" find the convolutional autoencoder by its
+ * tensor names (a file of its own, or `vae.`-prefixed in the one-file checkpoint), "audio" the audio autoencoder
+ * and vocoder (`audio_vae.`, `vocoder.`), "upscaler" the x2, x1.5 or temporal x2 upscaler, whose result has the
+ * shape ojas_ltx_stage_shape gives (the upscaler takes the video autoencoder's file as stats). */
 typedef struct OjasLtxStage OjasLtxStage;
 OjasLtxStage *ojas_ltx_stage_open(const char *kind, const char *path, const char *stats, int device);
 void ojas_ltx_stage_close(OjasLtxStage *stage);
@@ -393,6 +415,8 @@ int64_t ojas_ltx_stage_text(OjasLtxStage *stage, const char *prompt);
 int64_t ojas_ltx_stage_run(OjasLtxStage *stage, const float *latent, size_t len, size_t frames,
                            size_t height, size_t width, uint64_t seed);
 int ojas_ltx_stage_take(OjasLtxStage *stage, float *out, size_t len);
+/* [frames, height, width] of the last result of the upscaler or an autoencoder (zeros for the other stages) */
+int ojas_ltx_stage_shape(OjasLtxStage *stage, size_t *out);
 
 /* What a file is, from its header only (no device): "role:architecture", for example
  * "diffusion:wan", "text_encoder:gemma", "vae:image", "upscaler:ltx", "adapter:lora"; or

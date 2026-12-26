@@ -8,7 +8,8 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ojas_cuda::ltx::{AudioDecoder, LtxGpu, TextEncoder, Upscaler, VideoDecoder, VideoEncoder};
+use ojas_cuda::ltx::{AudioDecoder, LtxGpu, TextEncoder, Upscaler, VideoDecoder, VideoEncoder, VideoVae23};
+use ojas_diffusion::ltx::vae23::Clip;
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::ltx::sampler::{self, Noise};
 use ojas_formats::safetensors::SafeTensors;
@@ -23,6 +24,17 @@ enum Stage {
     Video(VideoDecoder),
     Audio(AudioDecoder),
     Encoder(VideoEncoder),
+    /// LTX 2.3's convolutional autoencoder, decoding
+    Video23(VideoVae23),
+    /// and encoding a picture
+    Encoder23(VideoVae23),
+}
+
+/// Whether `path` holds LTX 2.3's convolutional video autoencoder (its tensors are named `vae.decoder.up_blocks...` in a
+/// one-file checkpoint, `decoder.up_blocks...` in a file of its own) and not 2.5's diffusion decoder.
+fn is_conv_vae(path: &str) -> Result<bool> {
+    let st = SafeTensors::open_prefixed(path, "vae.")?;
+    Ok(st.shape("decoder.up_blocks.0.res_blocks.0.conv1.conv.weight").is_ok())
 }
 
 enum Input {
@@ -36,27 +48,30 @@ fn open_stage(g: &LtxGpu, kind: &str, path: &str, stats: Option<&str>) -> Result
         "upscaler" => {
             // the upscaler works on latents before the autoencoder's normalisation
             let stats = stats.context("the upscaler needs the video autoencoder's file for the latent statistics")?;
-            let st = SafeTensors::open(stats)?;
+            let st = SafeTensors::open_prefixed(stats, "vae.")?;
             let mean = st.f32("per_channel_statistics.mean-of-means")?;
             let std = st.f32("per_channel_statistics.std-of-means")?;
             Stage::Upscaler(g.load_upscaler(path)?, mean, std)
         }
+        "video" if is_conv_vae(path)? => Stage::Video23(g.load_video_vae23(path)?),
         "video" => Stage::Video(g.load_video_decoder(path)?),
         "audio" => Stage::Audio(g.load_audio_decoder(path)?),
+        "encoder" if is_conv_vae(path)? => Stage::Encoder23(g.load_video_vae23(path)?),
         "encoder" => Stage::Encoder(g.load_video_encoder(path)?),
         _ => bail!("no LTX stage called {kind}"),
     })
 }
 
-fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Vec<f32>> {
+fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<(Vec<f32>, [usize; 3])> {
+    let plain = |v: Result<Vec<f32>>| v.map(|v| (v, [0; 3]));
     match (stage, input) {
-        (Stage::Text(e), Input::Prompt(prompt)) => g.encode_text(e, &prompt),
+        (Stage::Text(e), Input::Prompt(prompt)) => plain(g.encode_text(e, &prompt)),
         (Stage::Upscaler(u, mean, std), Input::Latent { mut values, shape, .. }) => {
             ensure!(values.len() == CHANNELS * shape.iter().product::<usize>(), "a latent of another size");
             sampler::unnormalize(&mut values, mean, std);
             let mut up = g.upscale(u, &values, shape)?;
             sampler::normalize(&mut up, mean, std);
-            Ok(up)
+            Ok((up, u.output_shape(shape)))
         }
         (Stage::Video(d), Input::Latent { mut values, shape, seed }) => {
             let [f, h, w] = shape;
@@ -64,11 +79,23 @@ fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Vec<f32>> {
             sampler::unnormalize(&mut values, &d.mean, &d.std);
             let noise = Noise::new(seed).fill_wide(3 * (8 * f - 7) * (h * 32) * (w * 32));
             // latent tiles of 704 px and 41 frames, as the pipeline decodes
-            g.decode_video_tiled(d, &values, shape, &noise, [6, 22, 22], [2, 4, 4])
+            plain(g.decode_video_tiled(d, &values, shape, &noise, [6, 22, 22], [2, 4, 4]))
         }
-        (Stage::Audio(d), Input::Latent { values, shape, .. }) => g.decode_audio(d, &values, shape[0]),
+        // 2.3's decoder takes the normalised latent and does its own statistics
+        (Stage::Video23(v), Input::Latent { values, shape: [f, h, w], .. }) => {
+            ensure!(f > 0 && values.len() == CHANNELS * f * h * w, "a latent of another size");
+            let px = g.decode_video23(v, &Clip::new(CHANNELS, f, h, w, values))?;
+            Ok((px.data, [px.f, px.h, px.w]))
+        }
+        (Stage::Audio(d), Input::Latent { values, shape, .. }) => plain(g.decode_audio(d, &values, shape[0])),
         // the input is a picture, `[3, height, width]` in -1..1
-        (Stage::Encoder(e), Input::Latent { values, shape, .. }) => g.encode_picture(e, &values, shape[2], shape[1]),
+        (Stage::Encoder(e), Input::Latent { values, shape, .. }) => plain(g.encode_picture(e, &values, shape[2], shape[1])),
+        (Stage::Encoder23(v), Input::Latent { values, shape, .. }) => {
+            let (h, w) = (shape[1], shape[2]);
+            ensure!(h % 32 == 0 && w % 32 == 0 && values.len() == 3 * h * w, "a picture of another size");
+            let z = g.encode_video23(v, &Clip::new(3, 1, h, w, values))?;
+            Ok((z.data, [z.f, z.h, z.w]))
+        }
         _ => bail!("this stage does not take that input"),
     }
 }
@@ -80,6 +107,8 @@ pub struct OjasLtxStage {
     worker: Option<JoinHandle<()>>,
     /// the last result, until the caller takes it
     out: Vec<f32>,
+    /// `[frames, height, width]` of the result, where it has them (the upscaler's, the autoencoders'), else zeros
+    shape: [usize; 3],
 }
 
 impl OjasLtxStage {
@@ -106,17 +135,17 @@ impl OjasLtxStage {
             let _ = gpu.release_pool_memory();
         })?;
         opened.recv().map_err(|_| anyhow!("the ojas thread ended while opening"))??;
-        Ok(OjasLtxStage { jobs: Some(jobs), worker: Some(worker), out: Vec::new() })
+        Ok(OjasLtxStage { jobs: Some(jobs), worker: Some(worker), out: Vec::new(), shape: [0; 3] })
     }
 
     fn run(&mut self, input: Input) -> Result<i64> {
-        let (answer, answered) = mpsc::channel();
+        let (answer, answered) = mpsc::channel::<Result<(Vec<f32>, [usize; 3])>>();
         let job: Job = Box::new(move |g, s| {
             let out = catch_unwind(AssertUnwindSafe(|| run_stage(g, s, input))).unwrap_or_else(|_| Err(anyhow!("ojas panicked")));
             let _ = answer.send(out);
         });
         self.jobs.as_ref().and_then(|j| j.send(job).ok()).ok_or_else(|| anyhow!("the ojas thread has ended"))?;
-        self.out = answered.recv().map_err(|_| anyhow!("the ojas thread has ended"))??;
+        (self.out, self.shape) = answered.recv().map_err(|_| anyhow!("the ojas thread has ended"))??;
         Ok(self.out.len() as i64)
     }
 }
@@ -199,6 +228,21 @@ pub unsafe extern "C" fn ojas_ltx_stage_take(p: *mut OjasLtxStage, out: *mut f32
         let h = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
         ensure!(!out.is_null() && len == h.out.len(), "the result has {} values, asked for {len}", h.out.len());
         std::slice::from_raw_parts_mut(out, len).copy_from_slice(&std::mem::take(&mut h.out));
+        Ok(0)
+    })
+}
+
+/// The shape `[frames, height, width]` of the last result of the upscaler or of an autoencoder (three values written to
+/// `out`; the channels are 128 for a latent and 3 for pixels): zeros for the stages that have none.
+///
+/// # Safety
+/// `p` is an open handle and `out` holds 3 values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_ltx_stage_shape(p: *mut OjasLtxStage, out: *mut usize) -> c_int {
+    guard(-1, || {
+        let h = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
+        ensure!(!out.is_null(), "no place for the shape");
+        std::slice::from_raw_parts_mut(out, 3).copy_from_slice(&h.shape);
         Ok(0)
     })
 }

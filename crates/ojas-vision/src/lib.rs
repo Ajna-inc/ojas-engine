@@ -38,11 +38,13 @@ pub mod image_text;
 #[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub mod joined;
 pub mod geom;
+pub mod graph_model;
 pub mod import;
 pub mod ir;
 pub mod model;
 pub mod passes;
 pub mod plate_ocr;
+pub mod seg;
 pub mod pre;
 pub mod track_gate;
 #[cfg(any(feature = "cuda", feature = "vulkan", test))]
@@ -56,7 +58,9 @@ use anyhow::{bail, ensure, Context, Result};
 use ojas_formats::onnx::{OnnxDim, OnnxModel};
 
 pub use image_text::{is_image_text, ImageText};
+pub use graph_model::GraphModel;
 pub use import::import;
+pub use seg::{SegInstance, Segmenter};
 pub use plate_ocr::{CtcSteps, Dictionary, PlateRead, CTC_BLANK};
 pub use pre::{ChanNorm, Letterbox, OcrNorm, Thumb, ThumbGeom, ThumbSpec, Window, WindowGeom};
 pub use yolo::{Detection, DecodeCfg};
@@ -247,6 +251,16 @@ impl Runtime {
 
     pub fn detector(&self, model_path: &str, cfg: DetectorCfg) -> Result<Detector> {
         Detector::load(model_path, cfg, self.threads, self.device)
+    }
+
+    /// Any single-input ONNX graph as a tensor function.
+    pub fn graph(&self, model_path: &str) -> Result<GraphModel> {
+        GraphModel::load(model_path, self.threads, self.device)
+    }
+
+    /// An instance segmenter (Ultralytics `-seg` export): boxes and masks.
+    pub fn segmenter(&self, model_path: &str, cfg: DetectorCfg) -> Result<Segmenter> {
+        Segmenter::load(model_path, cfg, self.threads, self.device)
     }
 
     /// Both towers of a two-tower image–text file, on the CPU whatever the device.
