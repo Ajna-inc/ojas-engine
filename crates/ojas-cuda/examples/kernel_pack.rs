@@ -4,8 +4,11 @@
 //!
 //! ```sh
 //! CUDA_PATH=/usr/local/cuda-12.8 LD_LIBRARY_PATH=$CUDA_PATH/lib64 \
-//!   cargo run --release -p ojas-cuda --example kernel_pack -- <dir> [--arch sm_86] [--check]
+//!   cargo run --release -p ojas-cuda --example kernel_pack -- <dir> [--arch sm_86,sm_89] [--check]
 //! ```
+//!
+//! `--arch` takes one architecture or several, separated by commas; the pack holds a kernel for each,
+//! and a run uses the one that matches its card.
 //!
 //! Needs NVRTC for kernels not in the cache, and no card. `--check` compiles nothing: it fails if the pack lacks a kernel
 //! of this build. A kernel whose source has changed since is not found in an older pack.
@@ -21,25 +24,27 @@ fn zeroing() -> Result<String> {
 }
 
 fn main() -> Result<()> {
-    let (mut dir, mut arch, mut check) = (None, "sm_86".to_string(), false);
+    let (mut dir, mut arches, mut check) = (None, "sm_86".to_string(), false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--arch" => arch = args.next().context("--arch sm_86")?,
+            "--arch" => arches = args.next().context("--arch sm_86")?,
             "--check" => check = true,
             _ if dir.is_none() && !arg.starts_with('-') => dir = Some(std::path::PathBuf::from(arg)),
-            _ => bail!("kernel_pack <dir> [--arch sm_86] [--check]"),
+            _ => bail!("kernel_pack <dir> [--arch sm_86,sm_89] [--check]"),
         }
     }
-    let dir = dir.context("kernel_pack <dir> [--arch sm_86] [--check]")?;
+    let dir = dir.context("kernel_pack <dir> [--arch sm_86,sm_89] [--check]")?;
     let mut sources = kernel_pack::sources();
     sources.push(("the driver's zeroing kernel".into(), zeroing()?));
-    if !check {
-        kernel_pack::write(&dir, &sources, &arch)?;
+    for arch in arches.split(',').filter(|a| !a.is_empty()) {
+        if !check {
+            kernel_pack::write(&dir, &sources, arch)?;
+        }
+        let missing = kernel_pack::missing(&dir, &sources, arch);
+        ensure!(missing.is_empty(), "{} lacks {} of {} kernels for {arch}: {}", dir.display(), missing.len(), sources.len(), missing.join(", "));
     }
-    let missing = kernel_pack::missing(&dir, &sources, &arch);
-    ensure!(missing.is_empty(), "{} lacks {} of {} kernels for {arch}: {}", dir.display(), missing.len(), sources.len(), missing.join(", "));
     let bytes: u64 = std::fs::read_dir(&dir)?.filter_map(|e| Some(e.ok()?.metadata().ok()?.len())).sum();
-    println!("{}: {} sources for {arch}, {:.1} MB", dir.display(), sources.len(), bytes as f64 / 1e6);
+    println!("{}: {} sources for {arches}, {:.1} MB", dir.display(), sources.len(), bytes as f64 / 1e6);
     Ok(())
 }

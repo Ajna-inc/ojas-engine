@@ -475,7 +475,9 @@ impl Libcuda {
         };
         // experiment: load NVRTC's own machine code, as the own driver does, instead of PTX
         // that the installed driver compiles with its newer ptxas
-        if std::env::var("OJAS_CUDA_CUBIN").is_ok_and(|v| v == "1") {
+        // A kernel pack that has this kernel for this architecture is used without a compiler:
+        // the same machine code the own driver loads.
+        if std::env::var("OJAS_CUDA_CUBIN").is_ok_and(|v| v == "1") || crate::kernel_cache::from_pack(source, self.arch).is_some() {
             return self.load_cubin(source, keep);
         }
         let ptx = crate::kernel_cache::ptx(keep, source, opts)?;

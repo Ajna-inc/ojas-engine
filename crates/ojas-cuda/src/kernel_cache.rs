@@ -178,14 +178,35 @@ struct Sources {
 /// The binary of `source` for `arch`: from a kernel pack, else, with `keep`, from the cache,
 /// else from NVRTC unless `OJAS_NVRTC=0` forbids it.
 pub(crate) fn cubin(keep: bool, source: &str, arch: &str, include_paths: &[String]) -> Result<Vec<u8>> {
-    let dirs = |name| std::env::var_os(name).map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect::<Vec<_>>()).unwrap_or_default();
     let from = Sources {
-        packs: dirs("OJAS_KERNEL_PACK"),
-        write: dirs("OJAS_KERNEL_PACK_WRITE").pop(),
+        packs: pack_dirs(),
+        write: env_dirs("OJAS_KERNEL_PACK_WRITE").pop(),
         cache: keep.then(KernelCache::from_env).flatten(),
         compile: !std::env::var("OJAS_NVRTC").is_ok_and(|v| v == "0"),
     };
     cubin_in(&from, source, arch, include_paths)
+}
+
+/// The directories a variable lists, separated as `PATH` is.
+fn env_dirs(name: &str) -> Vec<PathBuf> {
+    std::env::var_os(name).map(|v| std::env::split_paths(&v).filter(|p| !p.as_os_str().is_empty()).collect()).unwrap_or_default()
+}
+
+/// Where kernel packs are looked for: `OJAS_KERNEL_PACK`, then the folders an unpacked release
+/// has beside the program (`kernels`, and `../share/ojas/kernels`) that exist.
+pub(crate) fn pack_dirs() -> Vec<PathBuf> {
+    let mut dirs = env_dirs("OJAS_KERNEL_PACK");
+    if let Some(bin) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        dirs.extend([bin.join("kernels"), bin.join("../share/ojas/kernels")].into_iter().filter(|d| d.is_dir()));
+    }
+    dirs
+}
+
+/// The binary of `source` for `arch` if a kernel pack has it, without ever loading a compiler.
+pub(crate) fn from_pack(source: &str, arch: &str) -> Option<Vec<u8>> {
+    let options = crate::nvrtc_cubin::options(arch, &[]);
+    let key = packed(&options, source);
+    pack_dirs().into_iter().find_map(|dir| KernelCache { dir }.get(&key))
 }
 
 /// What a kernel is called in a pack: by architecture and source, with no include directories and
