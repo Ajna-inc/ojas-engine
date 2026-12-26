@@ -9,5 +9,6 @@ pub mod model;
 pub mod ops;
 pub mod rope;
 pub mod sampler;
+pub mod vae23;
 
 pub use config::LtxConfig;

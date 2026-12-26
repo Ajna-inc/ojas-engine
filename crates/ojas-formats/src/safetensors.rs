@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub struct SafeTensors {
     data: Backing,
+    /// the header's `__metadata__` strings
+    metadata: HashMap<String, String>,
     /// name → (dtype, shape, byte range)
     index: HashMap<String, (String, Vec<usize>, usize, usize)>,
 }
@@ -53,7 +55,34 @@ pub fn convrot_dense(name: &str, codes: &[u8], scale: &[f32]) -> Result<Vec<f32>
     Ok(w)
 }
 
+/// An `F8_E4M3` byte: a sign, 4 exponent bits biased by 7, 3 of mantissa; only `S.1111.111` is not a number.
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
+    let (e, m) = (i32::from(b >> 3 & 15), f32::from(b & 7));
+    sign * match e {
+        0 => m / 512.0,
+        15 if m == 7.0 => f32::NAN,
+        _ => (1.0 + m / 8.0) * 2.0f32.powi(e - 7),
+    }
+}
+
 impl SafeTensors {
+    /// [`Self::open`] for a file that holds several models' tensors under prefixes (`vae.`, `audio_vae.`, ...): when any
+    /// name starts with `prefix`, only those are kept, with the prefix taken off; a file without any is opened as it is.
+    pub fn open_prefixed(path: &str, prefix: &str) -> Result<SafeTensors> {
+        let mut st = Self::open(path)?;
+        if st.index.keys().any(|k| k.starts_with(prefix)) {
+            let old = std::mem::take(&mut st.index);
+            st.index = old.into_iter().filter_map(|(k, v)| k.strip_prefix(prefix).map(|k| (k.to_string(), v))).collect();
+        }
+        Ok(st)
+    }
+
+    /// A string of the header's `__metadata__` (the released checkpoints carry their `config` there).
+    pub fn metadata(&self, key: &str) -> Option<&str> {
+        self.metadata.get(key).map(String::as_str)
+    }
+
     pub fn open(path: &str) -> Result<SafeTensors> {
         let file = std::fs::File::open(path)?;
         // SAFETY: the file is only read; a file cut short by someone else while mapped is a
@@ -68,15 +97,19 @@ impl SafeTensors {
         let hdr: serde_json::Value = serde_json::from_slice(&data[8..8 + n])?;
         let base = 8 + n;
         let mut index = HashMap::new();
+        let mut metadata = HashMap::new();
         for (k, v) in hdr.as_object().ok_or_else(|| anyhow!("bad header"))? {
-            if k == "__metadata__" { continue; }
+            if k == "__metadata__" {
+                metadata.extend(v.as_object().into_iter().flatten().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))));
+                continue;
+            }
             let dtype = v["dtype"].as_str().unwrap_or("").to_string();
             let shape: Vec<usize> = v["shape"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as usize)).collect()).unwrap_or_default();
             let offs = v["data_offsets"].as_array().ok_or_else(|| anyhow!("{k}: no offsets"))?;
             let (s, e) = (offs[0].as_u64().unwrap() as usize, offs[1].as_u64().unwrap() as usize);
             index.insert(k.clone(), (dtype, shape, base + s, base + e));
         }
-        Ok(SafeTensors { data, index })
+        Ok(SafeTensors { data, metadata, index })
     }
 
     pub fn shape(&self, name: &str) -> Result<&[usize]> {
@@ -97,6 +130,15 @@ impl SafeTensors {
             "F16" => b.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             // an int8 weight with its row scales beside it (`x.weight` and `x.weight_scale`)
             "I8" => convrot_dense(name, b, &self.f32(&format!("{name}_scale"))?)?,
+            // an fp8 weight with its one scale beside it (`x.weight` and `x.weight_scale`), as the released LTX 2.3 file
+            // has it; without a scale the bytes are the values
+            "F8_E4M3" => {
+                let scale = match self.index.contains_key(&format!("{name}_scale")) {
+                    true => self.f32(&format!("{name}_scale"))?.first().copied().unwrap_or(1.0),
+                    false => 1.0,
+                };
+                b.iter().map(|&v| e4m3_to_f32(v) * scale).collect()
+            }
             t => bail!("{name}: unsupported dtype {t}"),
         })
     }

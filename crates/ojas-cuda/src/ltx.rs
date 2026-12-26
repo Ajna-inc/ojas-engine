@@ -26,6 +26,8 @@ pub(crate) mod ops;
 mod upscaler;
 pub use upscaler::Upscaler;
 mod video_vae;
+mod vae23;
+pub use vae23::VideoVae23;
 pub use video_vae::VideoDecoder;
 mod connector;
 mod text;

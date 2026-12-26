@@ -299,6 +299,70 @@ impl LtxGpu<'_> {
         Ok(Tensor { buf: y, shape: x.shape, c: cout })
     }
 
+
+    /// A 3x3x3 convolution, stride one, with the clip's frames chosen by `frames`: output frame `t` reads the stored
+    /// frames `frames[t]`, `frames[t + 1]`, `frames[t + 2]` (so `frames.len() - 2` frames come out; repeating the end
+    /// frames is the causal or centred padding), and a column and row of padding in space, zeros or mirrored. The
+    /// taps are gathered and multiplied in runs of tokens, so the matrix of patches stays a few hundred megabytes.
+    pub(crate) fn apply_conv_frames(&self, x: &Tensor, c: &Conv, frames: &[usize], reflect: bool) -> Result<Tensor> {
+        ensure!(x.c == c.cin && c.kernel == [3, 3, 3], "a 3x3x3 convolution over {} channels, the tensor has {}", c.cin, x.c);
+        ensure!(frames.len() >= 3 && frames.iter().all(|&f| f < x.shape[0]), "frame map {frames:?} for {} frames", x.shape[0]);
+        let [f, h, w] = x.shape;
+        let fo = frames.len() - 2;
+        let n = fo * h * w;
+        let (taps, cout) = (27 + c.exact.as_ref().map_or(0, |e| e.extra), c.exact.as_ref().map_or(c.lin.w.n, |e| e.cout));
+        ensure!(x.tokens() * x.c <= i32::MAX as usize, "tensor too large to index");
+        let run = std::env::var("OJAS_VAE_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(((1usize << 26) / (taps * x.c)).max(1)).min(n);
+        let out = self.alloc(n * cout)?;
+        let side = |p: usize, d: usize, len: usize| -> Option<usize> {
+            let q = p as isize + d as isize - 1;
+            if (0..len as isize).contains(&q) {
+                Some(q as usize)
+            } else if reflect && len > 1 {
+                Some(if q < 0 { -q } else { 2 * (len as isize - 1) - q }.clamp(0, len as isize - 1) as usize)
+            } else {
+                None
+            }
+        };
+        let _ = f;
+        let mut start = 0;
+        while start < n {
+            let m = run.min(n - start);
+            let mut off = Vec::with_capacity(m * taps);
+            for i in start..start + m {
+                let (t, y, x_) = (i / (h * w), i / w % h, i % w);
+                for dt in 0..3 {
+                    for dy in 0..3 {
+                        for dx in 0..3 {
+                            off.push(match (side(y, dy, h), side(x_, dx, w)) {
+                                (Some(b), Some(d)) => (((frames[t + dt] * h + b) * w + d) * x.c) as i32,
+                                _ => -1,
+                            });
+                        }
+                    }
+                }
+                off.extend(std::iter::repeat(-1).take(taps - 27));
+            }
+            let patches = self.gather(&x.buf, &off, x.c, 1)?;
+            let y = self.product(&patches, &c.lin, &c.exact, m)?;
+            self.k("copy_buf", &[(&out, (start * cout * 4) as u64), (&y, 0)], &[(m * cout) as u32], [blocks(m * cout, 256), 1, 1], [256, 1, 1])?;
+            start += m;
+        }
+        Ok(Tensor { buf: out, shape: [fo, h, w], c: cout })
+    }
+
+    /// Space to depth with the channels grouped and averaged (`group` 1: plain). `tab[i * k + p]` is the element offset of
+    /// the stored token that sub-position `p` of output token `i` reads; the result has `cin * k / group` channels.
+    pub(crate) fn space_to_depth(&self, x: &CuBuf, cin: usize, tab: &[i32], k: usize, group: usize, shape: [usize; 3]) -> Result<Tensor> {
+        let tokens = tab.len() / k;
+        let co = cin * k / group;
+        ensure!(tab.len() == tokens * k && (cin * k) % group == 0, "space to depth of {cin} channels in {k}s, groups of {group}");
+        let out = self.alloc(tokens * co)?;
+        let off = self.gpu.upload_bytes(&i32_bytes(tab))?;
+        self.k("dit_s2d_mean", &[(x, 0), (&off, 0), (&out, 0)], &[cin as u32, k as u32, group as u32, (tokens * co) as u32], [blocks(tokens * co, 256), 1, 1], [256, 1, 1])?;
+        Ok(Tensor { buf: out, shape, c: co })
+    }
+
     /// A 1-D convolution `[len, c]` with `stride` and zero padding `pad` on both sides.
     pub(crate) fn conv1d_strided(&self, x: &Tensor, c: &Conv, stride: usize, pad: usize) -> Result<Tensor> {
         ensure!(x.c == c.cin && x.shape[0] == 1 && x.shape[1] == 1, "convolution over {} channels, the tensor has {}", c.cin, x.c);

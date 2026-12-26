@@ -211,6 +211,22 @@ extern "C" __global__ void dit_gather(const float* in, const int* off, float* ou
     out[g] = o < 0 ? 0.0f : in[(long long)o + (long long)(g % chunk) * stride];
 }
 
+// Space to depth with the channels grouped and averaged: output token i, channel o is the mean over j < g of the
+// element ch = o * g + j of the shuffled tensor, whose channel ch = c * k + p (c outermost) of token i is
+// in[tab[i * k + p] + c]. g = 1 is the plain shuffle.
+extern "C" __global__ void dit_s2d_mean(const float* in, const int* tab, float* out,
+    unsigned cin, unsigned k, unsigned g, unsigned total) {
+    unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    unsigned co = cin * k / g, i = id / co, o = id % co;
+    float s = 0.0f;
+    for (unsigned j = 0; j < g; j++) {
+        unsigned ch = o * g + j;
+        s += in[(long long)tab[i * k + ch % k] + ch / k];
+    }
+    out[id] = s / (float)g;
+}
+
 // Group normalisation of [tokens, groups * gc] in place; one block per group, statistics over
 // every token and the group's channels.
 extern "C" __global__ void dit_group_norm(float* x, const float* w, const float* b,
@@ -444,4 +460,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_h", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_group_norm", "dit_add_silu", "dit_tanh", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_h", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_s2d_mean", "dit_group_norm", "dit_add_silu", "dit_tanh", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
