@@ -227,6 +227,27 @@ extern "C" __global__ void dit_s2d_mean(const float* in, const int* tab, float* 
     out[id] = s / (float)g;
 }
 
+// Depthwise 5x5 binomial blur ([1 4 6 4 1] twice, over 256) of [frames, h, w, c] with stride `s` and zero padding 2, as
+// the latent upscaler's rational resampler lowers its picture.
+extern "C" __global__ void dit_blur5(const float* in, float* out,
+    unsigned h, unsigned w, unsigned c, unsigned s, unsigned oh, unsigned ow, unsigned total) {
+    unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= total) return;
+    unsigned ch = id % c, tok = id / c, x = tok % ow, y = (tok / ow) % oh, t = tok / (ow * oh);
+    const float k[5] = {1.0f, 4.0f, 6.0f, 4.0f, 1.0f};
+    float acc = 0.0f;
+    for (int dy = 0; dy < 5; dy++) {
+        int iy = (int)(y * s) + dy - 2;
+        if (iy < 0 || iy >= (int)h) continue;
+        for (int dx = 0; dx < 5; dx++) {
+            int ix = (int)(x * s) + dx - 2;
+            if (ix < 0 || ix >= (int)w) continue;
+            acc += k[dy] * k[dx] * in[(((long long)t * h + iy) * w + ix) * c + ch];
+        }
+    }
+    out[id] = acc / 256.0f;
+}
+
 // Group normalisation of [tokens, groups * gc] in place; one block per group, statistics over
 // every token and the group's channels.
 extern "C" __global__ void dit_group_norm(float* x, const float* w, const float* b,
@@ -460,4 +481,4 @@ extern "C" __global__ void dit_causal_attention(const float* q, const float* k, 
 }
 "#;
 
-pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_h", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_s2d_mean", "dit_group_norm", "dit_add_silu", "dit_tanh", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];
+pub const NAMES: &[&str] = &["dit_rms_adaln", "dit_rms_adaln_at", "dit_dense_f32", "dit_norm_adaln", "dit_norm_adaln_h", "dit_norm_adaln_at", "dit_modulate", "dit_addcmul", "dit_addcmul_at", "dit_rope_split", "dit_rope_pairs", "dit_columns", "dit_silu_mul", "dit_head_gate", "dit_gather", "dit_s2d_mean", "dit_blur5", "dit_group_norm", "dit_add_silu", "dit_tanh", "dit_snake", "dit_scale_clamp", "dit_fir_up", "dit_fir_down", "dit_mul", "dit_turn_top", "dit_turn_q8", "dit_hadamard256", "dit_causal_attention"];

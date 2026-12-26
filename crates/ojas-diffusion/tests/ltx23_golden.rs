@@ -108,3 +108,17 @@ fn what_the_blocks_read_matches() {
     }
     assert!(worst < 1e-4, "{worst}");
 }
+
+/// The released files are bfloat16 (`ltx-2.3-22b-dev`) or fp8 with a scale for each matrix (`-fp8`): the same step with
+/// the weights stored so (`tools/ltx/tiny23.py <the reference implementation> <dir>/ltx23_tiny_ffbias1_bf16.safetensors 1 bf16`, and `fp8`).
+#[test]
+fn bf16_and_fp8_files_are_read() {
+    if !golden() {
+        return;
+    }
+    for name in ["ltx23_tiny_ffbias1_bf16", "ltx23_tiny_ffbias1_fp8"] {
+        let (ev, ea, _) = run(name, false);
+        eprintln!("{name}: video rel-L2 {ev:.2e}, audio {ea:.2e}");
+        assert!(ev < 1e-3 && ea < 1e-3, "{name}: video {ev}, audio {ea}");
+    }
+}

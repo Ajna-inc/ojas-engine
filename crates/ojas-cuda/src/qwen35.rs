@@ -249,6 +249,21 @@ impl Lin {
                 return Ok(lin);
             }
         }
+        // fp8 weights (with their scales beside them) are widened to f16 as they are read
+        if names.iter().all(|n| g.tensors.get(n).is_some_and(|i| i.ggml_type == ojas_formats::gguf::FP8_SCALED)) {
+            let (mut f16, mut n, mut k0) = (Vec::new(), 0usize, None);
+            for name in names {
+                let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+                let k = info.dims.first().copied().unwrap_or(1) as usize;
+                ensure!(k0.is_none_or(|k0| k0 == k), "{name}: K {k} differs from the fused group's");
+                k0 = Some(k);
+                n += info.dims.get(1).copied().unwrap_or(1) as usize;
+                f16.extend(g.read_tensor(name).with_context(|| format!("reading {name}"))?.2);
+            }
+            let k = k0.unwrap_or(1);
+            ensure!(f16.len() == n * k * 2, "{}: {} f16 bytes for [{n}, {k}]", names.join("|"), f16.len());
+            return Ok(Lin { w: Repr::F16(gpu.upload_bytes(&f16)?), n, k });
+        }
         let (mut raw, mut n, mut k0, mut ty0, mut mixed) = (Vec::new(), 0usize, None, None, false);
         for name in names {
             let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;

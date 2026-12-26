@@ -363,6 +363,38 @@ impl LtxGpu<'_> {
         Ok(Tensor { buf: out, shape, c: co })
     }
 
+    /// `(c p1 p2 p3) d h w` to `c (d p1) (h p2) (w p3)` of a channel-last tensor, without the first frame when `drop_first`.
+    pub(crate) fn depth_to_space(&self, y: &Tensor, stride: [usize; 3], drop_first: bool) -> Result<Tensor> {
+        let k: usize = stride.iter().product();
+        ensure!(y.c % k == 0, "{} channels do not divide into {k} sub-positions", y.c);
+        let [f, h, w] = y.shape;
+        let first = usize::from(drop_first);
+        ensure!(f * stride[0] > first, "no frames left");
+        let mut off = Vec::with_capacity((f * stride[0] - first) * h * stride[1] * w * stride[2]);
+        for t in first..f * stride[0] {
+            for yy in 0..h * stride[1] {
+                for xx in 0..w * stride[2] {
+                    let src = ((t / stride[0]) * h + yy / stride[1]) * w + xx / stride[2];
+                    let p = ((t % stride[0]) * stride[1] + yy % stride[1]) * stride[2] + xx % stride[2];
+                    off.push((src * y.c + p) as i32);
+                }
+            }
+        }
+        let buf = self.gather(&y.buf, &off, y.c / k, k)?;
+        Ok(Tensor { buf, shape: [f * stride[0] - first, h * stride[1], w * stride[2]], c: y.c / k })
+    }
+
+    /// The binomial 5x5 blur of each frame and channel, stride `s`, zero padding 2.
+    pub(crate) fn blur5(&self, x: &Tensor, s: usize) -> Result<Tensor> {
+        let [f, h, w] = x.shape;
+        ensure!(s >= 1 && h + 4 >= 5 && w + 4 >= 5, "a blur of {h}x{w} by {s}");
+        let (oh, ow) = ((h + 4 - 5) / s + 1, (w + 4 - 5) / s + 1);
+        let total = f * oh * ow * x.c;
+        let out = self.alloc(total)?;
+        self.k("dit_blur5", &[(&x.buf, 0), (&out, 0)], &[h as u32, w as u32, x.c as u32, s as u32, oh as u32, ow as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+        Ok(Tensor { buf: out, shape: [f, oh, ow], c: x.c })
+    }
+
     /// A 1-D convolution `[len, c]` with `stride` and zero padding `pad` on both sides.
     pub(crate) fn conv1d_strided(&self, x: &Tensor, c: &Conv, stride: usize, pad: usize) -> Result<Tensor> {
         ensure!(x.c == c.cin && x.shape[0] == 1 && x.shape[1] == 1, "convolution over {} channels, the tensor has {}", c.cin, x.c);

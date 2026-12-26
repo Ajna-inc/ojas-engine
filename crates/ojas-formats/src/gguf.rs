@@ -322,6 +322,8 @@ impl Gguf {
                 Some("F16") => 1,
                 Some("I8") => 24,
                 Some("BF16") => 30,
+                // an fp8 weight with its scale in `<name>_scale` (the released LTX 2.3 fp8 file): read as f16
+                Some("F8_E4M3") => FP8_SCALED,
                 _ => continue,
             };
             let numbers = |key: &str| -> Option<Vec<u64>> { v[key].as_array()?.iter().map(serde_json::Value::as_u64).collect() };
@@ -472,6 +474,19 @@ impl Gguf {
                 }
                 Ok((info.dims, 0, out))
             }
+            FP8_SCALED => {
+                // `x.weight` (F8_E4M3) times the one scale `x.weight_scale` (1 when there is none), as f16
+                let scale = match name.strip_suffix(".weight").map(|stem| format!("{stem}.weight_scale")) {
+                    Some(s) if self.tensors.contains_key(&s) => self.read_f32(&s)?.first().copied().unwrap_or(1.0),
+                    _ => 1.0,
+                };
+                let table: Vec<f32> = (0..=255u8).map(|b| crate::safetensors::e4m3_to_f32(b) * scale).collect();
+                let mut out = Vec::with_capacity(buf.len() * 2);
+                for b in buf {
+                    out.extend_from_slice(&half::f16::from_f32(table[b as usize]).to_bits().to_le_bytes());
+                }
+                Ok((info.dims, 1, out))
+            }
             _ => Ok((info.dims, 1, dequant_to_f16(&buf, info.ggml_type, elems as usize))),
         }
     }
@@ -516,6 +531,7 @@ impl Gguf {
     pub fn read_rows(&mut self, name: &str, rows: &[usize]) -> Result<Vec<Vec<f32>>> {
         let info = self.tensors.get(name).ok_or_else(|| anyhow!("tensor {name} not found"))?.clone();
         ensure!(info.dims.len() == 2, "{name} is not a 2-D tensor ({:?})", info.dims);
+        ensure!(info.ggml_type != FP8_SCALED, "{name}: rows of an fp8 tensor are not read");
         let (width, n_rows) = (info.dims[0], info.dims[1]);
         let row_bytes = stored_bytes(info.ggml_type, width)
             .ok_or_else(|| anyhow!("{name}: unsupported GGUF type {} ({})", info.ggml_type, gguf_type_name(info.ggml_type)))?;
@@ -640,6 +656,9 @@ impl Gguf {
 /// reader does not know. Every type with a native kernel must be listed: a missing
 /// one cannot be mapped zero-copy and falls back to requantization, and a wrong
 /// size mis-offsets every later tensor in the file.
+/// The type number this reader gives an `F8_E4M3` weight of a safetensors file (no GGML type has the number).
+pub const FP8_SCALED: u32 = 100;
+
 fn stored_bytes(ty: u32, elems: u64) -> Option<u64> {
     Some(match ty {
         0 => elems * 4,          // F32
@@ -656,6 +675,7 @@ fn stored_bytes(ty: u32, elems: u64) -> Option<u64> {
         13 => elems / 256 * 176, // Q5_K
         14 => elems / 256 * 210, // Q6_K
         30 => elems * 2,         // BF16
+        FP8_SCALED => elems,     // F8_E4M3 with a scale tensor beside it
         42 => elems / 128 * 34,  // Q2_0 (ternary g128)
         // The IQ family, listed even where `dequant_to_f16` cannot decode the block.
         16 => elems / 256 * 66,  // IQ2_XXS

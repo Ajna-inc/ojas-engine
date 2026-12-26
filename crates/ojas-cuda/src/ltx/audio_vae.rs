@@ -585,6 +585,35 @@ mod tests {
         }
     }
 
+    /// `OJAS_LTX23_AUDIO` is the output folder of `tools/ltx/audio23_reference.py golden`: a tiny audio autoencoder and
+    /// vocoders with the released layout (names as in the one-file 2.3 checkpoint), from the reference implementation's `AudioVAE`.
+    #[test]
+    #[ignore]
+    fn ltx23_audio_matches_reference() {
+        let Ok(dir) = std::env::var("OJAS_LTX23_AUDIO") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let d = ltx.load_audio_decoder(&format!("{dir}/audio23.safetensors")).unwrap();
+        let r = SafeTensors::open(&format!("{dir}/audio23.io.safetensors")).unwrap();
+        let latent = r.f32("latent").unwrap();
+        let t = r.shape("latent").unwrap()[2];
+        let (mel, frames) = ltx.audio_mel(&d, &latent, t).unwrap();
+        let want = r.f32("mel").unwrap();
+        let want: Vec<f32> = (0..frames).flat_map(|f| (0..2).flat_map(move |c| (0..MELS).map(move |m| (c, f, m)))).map(|(c, f, m)| want[(c * frames + f) * MELS + m]).collect();
+        let e_mel = rel_l2(&mel, &want);
+        let low = ltx.vocode(&d.vocoder, &mel, frames).unwrap();
+        ltx.scale_clamp(&low, 1.0, -1.0, 1.0).unwrap();
+        let got = ltx.download(&low.buf, low.tokens() * 2).unwrap();
+        let want_low = last(&r.f32("low").unwrap(), 2);
+        let e_low = rel_l2(&got, &want_low);
+        let wave = ltx.decode_audio(&d, &latent, t).unwrap();
+        let want = last(&r.f32("waveform").unwrap(), 2);
+        assert_eq!(wave.len(), want.len(), "samples");
+        let e_wave = rel_l2(&wave, &want);
+        eprintln!("2.3 audio: mel {frames} frames {e_mel:.2e}, 16 kHz {} samples {e_low:.2e}, 48 kHz {} samples {e_wave:.2e}", want_low.len() / 2, want.len() / 2);
+        assert!(e_mel < 0.02 && e_low < 0.02 && e_wave < 0.02);
+    }
+
     /// `OJAS_MINIMAX_AUDIO_REF` is the folder `tools/minimax/audio_reference.py` wrote.
     #[test]
     #[ignore]

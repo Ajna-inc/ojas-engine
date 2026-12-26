@@ -148,7 +148,9 @@ impl LtxGpu<'_> {
         for name in weights.tensors.keys() {
             let block = name.strip_prefix("transformer_blocks.").and_then(|r| r.split('.').next()?.parse::<usize>().ok());
             if let Some(size) = block.and_then(|i| sizes.get_mut(i)) {
-                *size += weights.tensor_bytes(name).with_context(|| format!("{name}: unknown type"))?;
+                // an fp8 weight is held widened to f16
+                let widen = if weights.tensors.get(name).is_some_and(|t| t.ggml_type == ojas_formats::gguf::FP8_SCALED) { 2 } else { 1 };
+                *size += widen * weights.tensor_bytes(name).with_context(|| format!("{name}: unknown type"))?;
             }
         }
         ensure!(sizes.iter().all(|s| *s > 0), "{path}: not every block has tensors");

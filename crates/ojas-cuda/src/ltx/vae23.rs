@@ -149,21 +149,7 @@ impl LtxGpu<'_> {
                 }
                 Stage::Up { conv, stride } => {
                     let y = self.apply_conv_frames(&x, conv, &frame_map(x.shape[0], 1, 1), reflect)?;
-                    let k: usize = stride.iter().product();
-                    let [f, h, w] = y.shape;
-                    let first = usize::from(stride[0] == 2);
-                    let mut off = Vec::with_capacity((f * stride[0] - first) * h * stride[1] * w * stride[2]);
-                    for t in first..f * stride[0] {
-                        for yy in 0..h * stride[1] {
-                            for xx in 0..w * stride[2] {
-                                let src = ((t / stride[0]) * h + yy / stride[1]) * w + xx / stride[2];
-                                let p = ((t % stride[0]) * stride[1] + yy % stride[1]) * stride[2] + xx % stride[2];
-                                off.push((src * y.c + p) as i32);
-                            }
-                        }
-                    }
-                    let buf = self.gather(&y.buf, &off, y.c / k, k)?;
-                    Tensor { buf, shape: [f * stride[0] - first, h * stride[1], w * stride[2]], c: y.c / k }
+                    self.depth_to_space(&y, *stride, stride[0] == 2)?
                 }
                 Stage::Down { .. } => unreachable!("checked at load"),
             };
