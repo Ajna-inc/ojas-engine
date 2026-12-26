@@ -40,7 +40,7 @@ mod transformer;
 pub use transformer::Transformer;
 pub use enhance::Look;
 pub use session::{LtxFiles, Session};
-pub use text::TextEncoder;
+pub use text::{ProjectionFile, TextEncoder};
 
 pub(crate) const ACT_GELU_TANH: u32 = 1;
 

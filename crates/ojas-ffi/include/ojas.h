@@ -113,6 +113,14 @@ int64_t ojas_text_hold(OjasText *encoder, uint64_t bytes);
 int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, size_t *width,
                          size_t *attended);
 int ojas_text_take(OjasText *encoder, float *out, size_t len);
+/* LTX 2.3's feature extractor for a "gemma3-all" encoder: path is a safetensors file that holds
+ * text_embedding_projection.video_aggregate_embed and .audio_aggregate_embed (weight and bias each): the one-file
+ * LTX 2.3 checkpoint, or a text-encoder file that carries them. After it ojas_text_encode returns only the attended
+ * rows and their projections, [rows][video + audio] (4096 + 2048 for the released model; width is that sum, attended is
+ * rows): each state to unit RMS, the states of a channel side by side, each projection's input scaled by sqrt(out /
+ * hidden width). The conditioning the reference implementation's LTX text encoder makes (unprocessed_ltxav_embeds); the transformer's own
+ * connectors do the rest. Returns 0, or -1 (not a gemma3-all encoder, no projections in the file). */
+int ojas_text_set_projection(OjasText *encoder, const char *path);
 /* ojas_text_encode for "qwen-image" and "qwen-image-edit" with pictures: patches holds the count pictures'
  * flattened patches one after the other (the reference implementation's process_qwen2vl_images: t*h*w rows of 1176 values each) and
  * grids their [t, h, w], three sizes a picture. The picture's rows come from the vision tower in the encoder
@@ -417,12 +425,19 @@ int ojas_mm_stage_tags(OjasMmStage *stage, uint8_t *out, size_t len, int *cached
 /* The transformer as a stage of kind "dit" (option budget_bytes: device bytes for its blocks, the rest wait in pinned
  * memory). ojas_mm_dit_text: the text encoder's rows [n][5120] through the projection and token refiner, out
  * [n][5376]. ojas_mm_dit_step: video [24][t][h][w], audio [32][2][audio_tokens], the video's noise level sigma,
- * refined text [text_rows][5376] and one adaLN tag a row (null: all text); out the video velocity then the audio
- * velocity (their lengths in ojas_mm_stage_shape's first two values). Both return the length in values, or -1. */
+ * refined text [text_rows][width] (5376 for the released model) and one adaLN tag a row (null: all text); out the video velocity then the audio
+ * velocity (their lengths in ojas_mm_stage_shape's first two values). Both return the length in values, or -1.
+ * A MiniMax-H3-Image file has no audio stream (audio_tokens 0, audio may be NULL, the audio velocity is empty, the
+ * shifts are not read) and stacks several output heads, six for the released one: the grid they were distilled on is
+ * the file's config (transformer.pdd_sigmas), and each step reads from the sampler's whole noise schedule, given with
+ * ojas_mm_dit_set_schedule, which intervals of the grid it spans. */
 int64_t ojas_mm_dit_text(OjasMmStage *stage, const float *states, size_t len);
 int64_t ojas_mm_dit_step(OjasMmStage *stage, const float *video, size_t t, size_t h, size_t w, const float *audio,
                          size_t audio_tokens, float sigma, float shift_video, float shift_audio, const float *text,
                          size_t text_rows, const uint8_t *tags);
+/* The sampler's noise schedule, n sigmas decreasing (the reference implementation's sample_sigmas); n 0 clears it. Needed before the steps
+ * of a model with stacked output heads, ignored by the others. Returns 0, or -1. */
+int ojas_mm_dit_set_schedule(OjasMmStage *stage, const float *sigmas, size_t n);
 
 
 /* The library version (static string). */

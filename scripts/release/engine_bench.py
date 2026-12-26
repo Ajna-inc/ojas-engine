@@ -262,7 +262,8 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--label", default=None, help="short name for the report")
     p.add_argument("--ojas", default="target/release/ojas")
-    p.add_argument("--llama-bin", default="/opt/llama.cpp/build-metal/bin")
+    p.add_argument("--reference-bin", default=os.environ.get("OJAS_REFERENCE_BIN", "/opt/reference-engine/build-metal/bin"),
+                   help="the reference engine's bin directory (default: $OJAS_REFERENCE_BIN, else /opt/reference-engine/build-metal/bin)")
     p.add_argument("--ctx", type=int, default=4096)
     p.add_argument("--n-predict", type=int, default=64)
     p.add_argument("--reps", type=int, default=3)

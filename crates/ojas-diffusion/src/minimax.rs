@@ -6,7 +6,7 @@
 //! `[24][frames][height][width]` with 2x2 pixels a token; an audio latent is
 //! `[32][2][tokens]`, its rows one stereo channel after the other.
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use ojas_formats::gguf::Gguf;
 
 use crate::convrot::{shape, Matrix};
@@ -40,6 +40,11 @@ pub struct Config {
     pub text: usize,
     /// Width of the table the modulations are computed from.
     pub basis: usize,
+    /// Whether the file has an audio stream; the image checkpoints have none.
+    pub audio: bool,
+    /// Output heads stacked in `final_layer.video_out` (one for the video checkpoints; six for the image one):
+    /// the first is a whole head, each later one an offset from it, see [`merge_heads`].
+    pub pdd_steps: usize,
 }
 
 impl Config {
@@ -51,8 +56,15 @@ impl Config {
         let (_, three) = shape(g, "blocks.0.attn.qkv_proj")?;
         let (_, gate_up) = shape(g, "blocks.0.mlp.fc1")?;
         let (basis, _) = shape(g, "final_layer.adaln_proj.linear")?;
-        ensure!(shape(g, "final_layer.video_out")?.1 == VIDEO_TOKEN, "stacked (PDD) output heads are not supported");
-        Ok(Config { dim, heads: three / 3 / HEAD, layers, refiners, hidden: gate_up / 2, text, basis })
+        let audio = g.tensors.contains_key("audio_patch_proj.weight");
+        let (_, out) = shape(g, "final_layer.video_out")?;
+        ensure!(out % VIDEO_TOKEN == 0 && out > 0, "final_layer.video_out has {out} rows, not a multiple of {VIDEO_TOKEN}");
+        let pdd_steps = out / VIDEO_TOKEN;
+        // the heads are stacked in a checkpoint that declares them in its config; a stack is only read where the reference implementation's
+        // reference is (the image model, which has no audio stream)
+        ensure!(pdd_steps == 1 || !audio, "stacked output heads on a model with an audio stream are not supported");
+        ensure!(!audio || g.tensors.contains_key("final_layer.audio_out.weight"), "an audio stream without final_layer.audio_out");
+        Ok(Config { dim, heads: three / 3 / HEAD, layers, refiners, hidden: gate_up / 2, text, basis, audio, pdd_steps })
     }
 
     /// Width of the attention's queries, over all heads.
@@ -266,6 +278,73 @@ pub struct Step<'a> {
     /// The levels those were augmented to (the model's defaults are the constants here).
     pub visual_aug: f32,
     pub audio_aug: f32,
+    /// The sampler's whole noise schedule, which a model with stacked output heads reads to know which grid
+    /// intervals a step spans (the reference implementation's `sample_sigmas`); empty where the heads are not stacked.
+    pub schedule: &'a [f32],
+}
+
+/// The grid the stacked heads were distilled on: `pdd_sigmas` of the file's `config`, decreasing from 1 to 0,
+/// `steps + 1` values.
+pub fn pdd_grid(g: &Gguf, steps: usize) -> Result<Vec<f32>> {
+    let Some(ojas_formats::gguf::Meta::Str(config)) = g.meta.get("config") else { anyhow::bail!("the file's header has no config with pdd_sigmas") };
+    let config: serde_json::Value = serde_json::from_str(config)?;
+    let sigmas = config["transformer"]["pdd_sigmas"].as_array().context("the config has no transformer.pdd_sigmas")?;
+    let grid: Vec<f32> = sigmas.iter().map(|v| v.as_f64().map(|v| v as f32).context("a pdd_sigmas entry that is no number")).collect::<Result<_>>()?;
+    ensure!(grid.len() == steps + 1, "{} pdd_sigmas for {steps} stacked heads", grid.len());
+    ensure!(grid.windows(2).all(|w| w[0] > w[1]), "pdd_sigmas do not decrease");
+    Ok(grid)
+}
+
+fn nearest(grid: &[f32], sigma: f32) -> usize {
+    let mut best = 0;
+    for (k, &g) in grid.iter().enumerate() {
+        if (g - sigma).abs() < (grid[best] - sigma).abs() {
+            best = k;
+        }
+    }
+    best
+}
+
+/// The intervals `start..stop` of the grid a step from `sigma` spans: the schedule's entry nearest `sigma` and the
+/// next one, each moved to the grid's nearest point (the reference implementation's `FinalLayer.forward`).
+pub fn pdd_span(grid: &[f32], schedule: &[f32], sigma: f32) -> Result<(usize, usize)> {
+    ensure!(!schedule.is_empty(), "the stacked output heads need the sampler's sigma schedule");
+    let n = grid.len() - 1;
+    let i = schedule.iter().enumerate().fold(0, |b, (i, s)| if (s - sigma).abs() < (schedule[b] - sigma).abs() { i } else { b });
+    let next = schedule[(i + 1).min(schedule.len() - 1)];
+    let start = nearest(grid, sigma).min(n - 1);
+    let stop = nearest(grid, next).max(start + 1);
+    Ok((start, stop))
+}
+
+/// The head one step uses out of a stack of `n` (`weight` `[n * rows][k]`, `bias` `[n * rows]`): the first head plus the
+/// mean, weighted by the grid's gaps, of the offsets the step spans (the first head itself is the offset of interval 0).
+pub fn merge_heads(weight: &[f32], bias: &[f32], n: usize, grid: &[f32], (start, stop): (usize, usize)) -> (Vec<f32>, Vec<f32>) {
+    let (rows, k) = (bias.len() / n, weight.len() / bias.len());
+    let gaps: Vec<f32> = (start..stop).map(|j| grid[j] - grid[j + 1]).collect();
+    let total: f32 = gaps.iter().sum();
+    let mut w = weight[..rows * k].to_vec();
+    let mut b = bias[..rows].to_vec();
+    for j in start.max(1)..stop {
+        let at = gaps[j - start] / total;
+        w.iter_mut().zip(&weight[j * rows * k..(j + 1) * rows * k]).for_each(|(a, x)| *a += at * x);
+        b.iter_mut().zip(&bias[j * rows..(j + 1) * rows]).for_each(|(a, x)| *a += at * x);
+    }
+    (w, b)
+}
+
+/// The output head of video, for a step: the single head, or the merge of a stack.
+pub fn video_head(g: &mut Gguf, c: &Config, x: &Step) -> Result<Matrix> {
+    let m = Matrix::load(g, "final_layer.video_out")?;
+    if c.pdd_steps == 1 {
+        return Ok(m);
+    }
+    let (n, k) = (m.n, m.k);
+    let bias = m.bias.clone().unwrap_or_else(|| vec![0.0; n]);
+    let grid = pdd_grid(g, c.pdd_steps)?;
+    let span = pdd_span(&grid, x.schedule, x.sigma.max(1e-6))?;
+    let (weight, bias) = merge_heads(&m.dense(), &bias, c.pdd_steps, &grid, span);
+    Ok(Matrix { weights: crate::convrot::Weights::Float(weight), bias: Some(bias), n: n / c.pdd_steps, k })
 }
 
 pub fn levels(layout: &Layout, x: &Step) -> Levels {
@@ -323,13 +402,18 @@ pub fn layout(c: &Config, x: &Step) -> Result<Layout> {
     let [t, h, w] = x.shape;
     ensure!(t * h * w > 0 && h % 2 == 0 && w % 2 == 0, "a video latent of {t}x{h}x{w}");
     ensure!(x.video.len() == VIDEO_CHANNELS * t * h * w, "the video latent has {} values", x.video.len());
-    ensure!(x.audio_tokens > 0 && x.audio.len() == AUDIO_CHANNELS * 2 * x.audio_tokens, "the audio latent has {} values", x.audio.len());
+    if c.audio {
+        ensure!(x.audio_tokens > 0 && x.audio.len() == AUDIO_CHANNELS * 2 * x.audio_tokens, "the audio latent has {} values", x.audio.len());
+    } else {
+        ensure!(x.audio_tokens == 0 && x.audio.is_empty() && x.cond_audio.is_empty() && x.keyframes.iter().all(|k| k.audio.is_none()), "this model has no audio stream");
+    }
     ensure!(!x.text.is_empty() && x.text.len() % c.dim == 0, "the refined text is not {} wide", c.dim);
     let words = x.text.len() / c.dim;
     ensure!(x.text_tags.is_none_or(|tags| tags.len() == words && tags.iter().all(|&t| t < 3)), "one tag in 0..3 per text token");
     let layout = Layout::new(words, t, h, w, x.audio_tokens, x.keyframes, x.references);
     let count = |kind: Kind| layout.segments.iter().filter(|s| s.2 == kind).map(|s| s.1).sum::<usize>();
     let (video, audio) = (count(Kind::CondVideo), count(Kind::CondAudio));
+    ensure!(c.audio || audio == 0, "this model has no audio stream, and a reference holds sound");
     ensure!(x.cond_video.len() == video * VIDEO_TOKEN, "{video} conditioning picture rows, {} values", x.cond_video.len());
     ensure!(x.cond_audio.len() == audio * AUDIO_CHANNELS, "{audio} conditioning audio rows, {} values", x.cond_audio.len());
     Ok(layout)
@@ -485,7 +569,7 @@ pub fn refine_text(g: &mut Gguf, states: &[f32]) -> Result<Vec<f32>> {
 /// The embedded rows of the sequence, `[rows][dim]`.
 fn embed(g: &mut Gguf, c: &Config, layout: &Layout, x: &Step) -> Result<Vec<f32>> {
     let video = Matrix::load(g, "video_patch_proj")?;
-    let audio = Matrix::load(g, "audio_patch_proj")?;
+    let audio = if c.audio { Some(Matrix::load(g, "audio_patch_proj")?) } else { None };
     let tokens = patchify(x.video, x.shape);
     let sound = pack_audio(x.audio);
     let (mut vat, mut aat) = (0, 0);
@@ -494,13 +578,13 @@ fn embed(g: &mut Gguf, c: &Config, layout: &Layout, x: &Step) -> Result<Vec<f32>
         match kind {
             Kind::Text => h.extend_from_slice(x.text),
             Kind::Video => h.extend(video.apply(&tokens)),
-            Kind::Audio => h.extend(audio.apply(&sound)),
+            Kind::Audio => h.extend(audio.as_ref().context("no audio stream")?.apply(&sound)),
             Kind::CondVideo => {
                 h.extend(video.apply(&x.cond_video[vat * VIDEO_TOKEN..][..rows * VIDEO_TOKEN]));
                 vat += rows;
             }
             Kind::CondAudio => {
-                h.extend(audio.apply(&x.cond_audio[aat * AUDIO_CHANNELS..][..rows * AUDIO_CHANNELS]));
+                h.extend(audio.as_ref().context("no audio stream")?.apply(&x.cond_audio[aat * AUDIO_CHANNELS..][..rows * AUDIO_CHANNELS]));
                 aat += rows;
             }
         }
@@ -552,7 +636,7 @@ pub fn reference(g: &mut Gguf, x: &Step) -> Result<(Vec<f32>, Vec<f32>)> {
     // [times][shift, scale][dim]
     let m = Matrix::load(g, "final_layer.adaln_proj.linear")?.apply(&basis);
     let norm = g.read_f32("final_layer.norm.weight")?;
-    let mut head = |kind: Kind, time: usize, name: &str| -> Result<Vec<f32>> {
+    let head = |kind: Kind, time: usize, matrix: Matrix| -> Result<Vec<f32>> {
         let &(first, rows, _) = layout.segments.iter().find(|s| s.2 == kind).expect("both targets are present");
         let mut n = rms(&h[first * d..(first + rows) * d], &norm);
         for r in n.chunks_exact_mut(d) {
@@ -560,10 +644,10 @@ pub fn reference(g: &mut Gguf, x: &Step) -> Result<(Vec<f32>, Vec<f32>)> {
             r.iter_mut().zip(sc).zip(sh).for_each(|((v, sc), sh)| *v = *v * (1.0 + sc) + sh);
         }
         // the model predicts the direction towards the data; the velocity is its opposite
-        Ok(Matrix::load(g, name)?.apply(&n).iter().map(|v| -v).collect())
+        Ok(matrix.apply(&n).iter().map(|v| -v).collect())
     };
-    let video = head(Kind::Video, levels.video, "final_layer.video_out")?;
-    let audio = head(Kind::Audio, levels.audio, "final_layer.audio_out")?;
+    let video = head(Kind::Video, levels.video, video_head(g, &c, x)?)?;
+    let audio = if c.audio { head(Kind::Audio, levels.audio, Matrix::load(g, "final_layer.audio_out")?)? } else { Vec::new() };
     Ok((unpatchify(&video, x.shape), unpack_audio(&audio)))
 }
 
@@ -630,6 +714,7 @@ mod tests {
                 cond_audio: &cond_audio,
                 visual_aug: VISUAL_COND_TIMESTEP,
                 audio_aug: AUDIO_COND_TIMESTEP,
+                schedule: &[],
             };
             let (v, a) = reference(&mut g, &step).unwrap();
             let (ev, ea) = (rel_l2(&v, &get("out_video")), rel_l2(&a, &get("out_audio")));
@@ -637,6 +722,65 @@ mod tests {
             // with int8 weights the reference implementation moves this much against itself for inputs moved by
             // 3e-7; a `float` dump agrees to 1e-6
             assert!(refined < 2e-3 && ev < 2e-2 && ea < 2e-2, "{case}");
+        }
+    }
+
+    #[test]
+    fn stacked_heads_take_the_first_plus_the_weighted_offsets() {
+        // three heads of two rows over one input: head 0 is whole, 1 and 2 are offsets from it
+        let (w, b) = ([1.0, 2.0, 3.0, 4.0, 10.0, 20.0, 30.0, 40.0, 100.0, 200.0, 300.0, 400.0], [0.5, 0.6, 1.0, 2.0, 10.0, 20.0]);
+        let grid = [1.0, 0.75, 0.25, 0.0];
+        // one interval: the first head, plus that interval's offset in full
+        assert_eq!(merge_heads(&w, &b, 3, &grid, (1, 2)), (vec![11.0, 22.0, 33.0, 44.0], vec![1.5, 2.6]));
+        // intervals 0 and 1 (gaps .25 and .5): the first head is the offset of interval 0, the other has weight 2/3
+        let (m, mb) = merge_heads(&w, &b, 3, &grid, (0, 2));
+        assert!((m[0] - (1.0 + 20.0 / 3.0)).abs() < 1e-5 && (mb[1] - (0.6 + 4.0 / 3.0)).abs() < 1e-5);
+        // the span: the schedule entry nearest the step's sigma and the one after it, moved to the grid
+        assert_eq!(pdd_span(&grid, &[1.0, 0.25, 0.0], 1.0).unwrap(), (0, 2));
+        assert_eq!(pdd_span(&grid, &[1.0, 0.25, 0.0], 0.25).unwrap(), (2, 3));
+        assert_eq!(pdd_span(&grid, &[1.0, 0.75, 0.25, 0.0], 0.0).unwrap(), (2, 3));
+    }
+
+    /// The image checkpoint's pass against the reference implementation's `MiniMaxH3ImageModel` (`scripts/minimax_h3_image_reference.py`,
+    /// as `OJAS_MINIMAX_IMAGE_REF`): six stacked heads, no audio stream, a reference picture.
+    #[test]
+    fn image_reference_matches_reference() {
+        let Ok(dir) = std::env::var("OJAS_MINIMAX_IMAGE_REF") else { return };
+        let mut g = Gguf::open_safetensors(&format!("{dir}/weights.safetensors"), "").unwrap();
+        let st = ojas_formats::safetensors::SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        let c = Config::read(&g).unwrap();
+        assert!(!c.audio && c.pdd_steps == 6);
+        for case in ["interval2", "first", "last", "coarse", "coarse_mid", "ref"] {
+            let get = |n: &str| st.f32(&format!("{case}.{n}")).unwrap();
+            let opt = |n: &str| st.f32(&format!("{case}.{n}")).unwrap_or_default();
+            let video = get("video");
+            let s = st.shape(&format!("{case}.video")).unwrap().to_vec();
+            let text = refine_text(&mut g, &get("states")).unwrap();
+            let refined = rel_l2(&text, &get("text"));
+            let (cond_video, schedule) = (opt("cond_video"), get("schedule"));
+            let references = if case == "ref" { vec![Reference::Image { height: 6, width: 8 }] } else { vec![] };
+            let step = Step {
+                video: &video,
+                shape: [s[1], s[2], s[3]],
+                audio: &[],
+                audio_tokens: 0,
+                sigma: get("sigma")[0],
+                shift_video: 1.0,
+                shift_audio: 1.0,
+                text: &text,
+                text_tags: None,
+                keyframes: &[],
+                references: &references,
+                cond_video: &cond_video,
+                cond_audio: &[],
+                visual_aug: VISUAL_COND_TIMESTEP,
+                audio_aug: AUDIO_COND_TIMESTEP,
+                schedule: &schedule,
+            };
+            let (v, a) = reference(&mut g, &step).unwrap();
+            let ev = rel_l2(&v, &get("out_video"));
+            eprintln!("{case}: rel-L2 text {refined:.6}, video {ev:.6}");
+            assert!(a.is_empty() && refined < 2e-3 && ev < 2e-2, "{case}");
         }
     }
 }

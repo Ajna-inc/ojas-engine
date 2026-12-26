@@ -56,9 +56,13 @@ struct DitStep {
     shift_audio: f32,
     text: Vec<f32>,
     tags: Option<Vec<u8>>,
+    /// the sampler's sigmas, for a model with stacked output heads
+    schedule: Vec<f32>,
 }
 
 enum Input {
+    /// the transformer's width (the refined text's)
+    DitWidth,
     DitText(Vec<f32>),
     DitStep(DitStep),
     Tensor { values: Vec<f32>, dims: [usize; 3] },
@@ -138,6 +142,7 @@ fn open_stage(g: &LtxGpu, kind: &str, path: &str, o: &Options) -> Result<Stage> 
 
 fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Output> {
     Ok(match (stage, input) {
+        (Stage::Dit(m), Input::DitWidth) => Output { shape: [m.borrow().config().dim, 1, 1, 1], ..Default::default() },
         (Stage::Dit(m), Input::DitText(states)) => {
             let out = g.minimax_text(&mut m.borrow_mut(), &states)?;
             let d = m.borrow().config().dim;
@@ -163,6 +168,7 @@ fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Output> {
                 cond_audio: &[],
                 visual_aug: ojas_diffusion::minimax::VISUAL_COND_TIMESTEP,
                 audio_aug: ojas_diffusion::minimax::AUDIO_COND_TIMESTEP,
+                schedule: &s.schedule,
             };
             let (mut v, a) = g.minimax_step(&mut m.borrow_mut(), &step)?;
             ensure!(v.len() == 24 * t * h * w, "a video velocity of {} values", v.len());
@@ -217,6 +223,10 @@ pub struct OjasMmStage {
     jobs: Option<mpsc::Sender<Job>>,
     worker: Option<JoinHandle<()>>,
     out: Output,
+    /// what `ojas_mm_dit_set_schedule` was given
+    schedule: Vec<f32>,
+    /// the transformer's width, once asked for
+    width: usize,
 }
 
 impl OjasMmStage {
@@ -243,7 +253,7 @@ impl OjasMmStage {
             let _ = gpu.release_pool_memory();
         })?;
         opened.recv().map_err(|_| anyhow!("the ojas thread ended while opening"))??;
-        Ok(OjasMmStage { jobs: Some(jobs), worker: Some(worker), out: Output::default() })
+        Ok(OjasMmStage { jobs: Some(jobs), worker: Some(worker), out: Output::default(), schedule: Vec::new(), width: 0 })
     }
 
     fn run(&mut self, input: Input) -> Result<i64> {
@@ -401,7 +411,7 @@ pub unsafe extern "C" fn ojas_mm_dit_text(p: *mut OjasMmStage, states: *const f3
 
 /// One step of the transformer stage: the video latent `[24][t][h][w]` and the audio latent `[32][2][audio_tokens]`
 /// at noise level `sigma` (the video's; the audio's follows from the two shifts), the refined text
-/// `[text_rows][5376]` with one adaLN tag a row (`tags` null: all text). The result holds the video velocity,
+/// `[text_rows][width]` (5376 for the released model) with one adaLN tag a row (`tags` null: all text). The result holds the video velocity,
 /// then the audio velocity; `ojas_mm_stage_shape` gives their lengths in `out[0]` and `out[1]`.
 ///
 /// # Safety
@@ -413,19 +423,40 @@ pub unsafe extern "C" fn ojas_mm_dit_step(
 ) -> i64 {
     guard(-1, || {
         let s = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
-        ensure!(text_rows > 0 && t * h * w > 0 && audio_tokens > 0, "an empty step");
+        ensure!(text_rows > 0 && t * h * w > 0, "an empty step");
+        ensure!(audio_tokens == 0 || !audio.is_null(), "an audio latent that is null");
         let tags = if tags.is_null() { None } else { Some(std::slice::from_raw_parts(tags, text_rows).to_vec()) };
-        let text = copy(text, text_rows * 5376)?;
+        if s.width == 0 {
+            s.run(Input::DitWidth)?;
+            s.width = s.out.shape[0];
+        }
+        let text = copy(text, text_rows * s.width)?;
         s.run(Input::DitStep(DitStep {
             video: copy(video, 24 * t * h * w)?,
             shape: [t, h, w],
-            audio: copy(audio, 64 * audio_tokens)?,
+            audio: if audio_tokens == 0 { Vec::new() } else { copy(audio, 64 * audio_tokens)? },
             audio_tokens,
             sigma,
             shift_video,
             shift_audio,
             text,
             tags,
+            schedule: s.schedule.clone(),
         }))
+    })
+}
+
+/// The sampler's whole noise schedule (`n` sigmas, decreasing, as the reference implementation's `sample_sigmas`), for the stage of a model whose
+/// output heads are stacked (MiniMax-H3-Image): each step reads which of the heads' grid intervals it spans from it.
+/// `n` 0 clears it. A stage of a single-head model ignores it.
+///
+/// # Safety
+/// `sigmas` holds `n` values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_mm_dit_set_schedule(p: *mut OjasMmStage, sigmas: *const f32, n: usize) -> c_int {
+    guard(-1, || {
+        let s = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
+        s.schedule = if n == 0 { Vec::new() } else { copy(sigmas, n)? };
+        Ok(0)
     })
 }

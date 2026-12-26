@@ -20,12 +20,12 @@ pub struct Connector {
     qk_eps: f32,
 }
 
-/// The sequence a connector reads: the text, then the learnt registers tiled out to at least
-/// 1024 positions, each position taking its own.
+/// The sequence a connector reads: the text, then the learnt registers tiled out to at least 1024 positions and to a
+/// whole number of tilings (a text of 2341 rows with 128 registers is read as 2432), each position taking its own.
 pub fn padded(text: &[f32], registers: &[f32], d: usize) -> Vec<f32> {
     let (n, regs) = (text.len() / d, registers.len() / d);
     let mut x = text.to_vec();
-    for i in n..MIN_LEN.max(n) {
+    for i in n..MIN_LEN.max(n).div_ceil(regs) * regs {
         let r = i % regs;
         x.extend_from_slice(&registers[r * d..(r + 1) * d]);
     }
@@ -60,13 +60,13 @@ impl Connector {
         Ok(Connector { blocks, registers, width, theta, norm_eps, qk_eps })
     }
 
-    /// `text` is `[tokens][width]`; the result is `[max(1024, tokens)][width]`.
+    /// `text` is `[tokens][width]`; the result has as many rows as [`padded`] makes (1024 for up to 1024 tokens).
     pub fn forward(&self, text: &[f32]) -> Result<Vec<f32>> {
         let d = self.width;
         let n = text.len() / d;
         let mut x = padded(text, &self.registers, d);
         let pe = positions_table(x.len() / d, self.theta, d)?;
-        debug_assert_eq!(x.len() / d, MIN_LEN.max(n));
+        debug_assert!(x.len() / d >= MIN_LEN.max(n));
         for (attn, ff) in &self.blocks {
             let h = rms(&x, d, self.norm_eps);
             let o = attn.forward(&h, &h, Some(&pe), Some(&pe), self.qk_eps);

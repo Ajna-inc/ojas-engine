@@ -229,8 +229,8 @@ pub extern "C" fn ojas_version() -> *const c_char {
 /// removed or its arguments or structures changed). A caller built against another number must
 /// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of the first lanes (ControlNet's control calls,
 /// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`); 4 adds the Real-ESRGAN upscaler and detector calls, the SD
-/// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes.
-pub const ABI_VERSION: c_int = 6;
+/// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes; 5 adds the stage interface of MiniMax-H3; 6 adds `ojas_text_encode_pictures` (reference pictures through the Qwen2.5-VL tower); 7 adds `ojas_text_set_projection` (LTX 2.3's feature extractor) and `ojas_mm_dit_set_schedule` (the stacked output heads of MiniMax-H3-Image).
+pub const ABI_VERSION: c_int = 7;
 
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> c_int {

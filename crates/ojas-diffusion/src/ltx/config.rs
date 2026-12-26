@@ -48,6 +48,10 @@ pub struct LtxConfig {
     pub av_ca_timestep_scale: f32,
     pub connector_layers: usize,
     pub connector_registers: usize,
+    /// The two text connectors' attention (`connector_*` and `audio_connector_*` keys: 32 of 128 and 32 of 64 in the
+    /// released 2.3 and 2.5 files, whose widths are the projections' outputs).
+    pub connector_video: Stream,
+    pub connector_audio: Stream,
 }
 
 fn get<'a>(v: &'a Value, k: &str) -> Result<&'a Value> {
@@ -119,6 +123,11 @@ impl LtxConfig {
             av_ca_timestep_scale: float_or(v, "av_ca_timestep_scale_multiplier", 1000.0) as f32,
             connector_layers: uint_or(v, "connector_num_layers", 8),
             connector_registers: uint_or(v, "connector_num_learnable_registers", 128),
+            connector_video: Stream { heads: uint_or(v, "connector_num_attention_heads", 32), head_dim: uint_or(v, "connector_attention_head_dim", 128) },
+            connector_audio: Stream {
+                heads: uint_or(v, "audio_connector_num_attention_heads", uint_or(v, "connector_num_attention_heads", 32)),
+                head_dim: uint_or(v, "audio_connector_attention_head_dim", 64),
+            },
         };
         ensure!(cfg.max_pos.len() == 3, "video positions need 3 axes, config has {}", cfg.max_pos.len());
         Ok(cfg)
@@ -187,6 +196,7 @@ mod tests {
         assert!(c.ff_bias && !c.keyframes_abs_pos, "2.3: feed-forward biases, no keyframe embedding");
         assert!(c.rope_split && c.gated_attention && c.cross_attention_adaln && c.av_cross_ada_norm && c.causal_temporal_positioning && c.middle_indices_grid);
         assert_eq!((c.connector_layers, c.connector_registers), (8, 128));
+        assert_eq!((c.connector_video.width(), c.connector_audio.width()), (c.video_width(), c.audio.width()));
         assert_eq!((c.timestep_scale, c.av_ca_timestep_scale), (1000.0, 1000.0));
     }
 

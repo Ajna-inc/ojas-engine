@@ -256,9 +256,18 @@ impl Prepared {
     }
 }
 
+/// The connectors read the text encoder's projections as they are: LTX 2.0's checkpoints, whose transformer projects the
+/// caption first (`caption_projection`), are not read.
+pub fn check_connectors(g: &Gguf, c: &LtxConfig) -> Result<()> {
+    ensure!(!g.tensors.contains_key("caption_projection.linear_1.weight") && !g.tensors.contains_key("audio_caption_projection.linear_1.weight"), "this checkpoint projects the caption inside the transformer (LTX 2.0): not supported");
+    ensure!(c.connector_video.width() == c.video.width() && c.connector_audio.width() == c.audio.width(), "the connectors are {} and {} wide, the streams {} and {}", c.connector_video.width(), c.connector_audio.width(), c.video.width(), c.audio.width());
+    Ok(())
+}
+
 /// The text encoder's features `[tokens][video width + audio width]` through the two
 /// connectors: the context every step reads.
 pub fn connect(g: &mut Gguf, c: &LtxConfig, features: &[f32]) -> Result<Vec<f32>> {
+    check_connectors(g, c)?;
     let (vd, ad) = (c.video.width(), c.audio.width());
     ensure!(!features.is_empty() && features.len().is_multiple_of(vd + ad), "text features are not {}-wide", vd + ad);
     let mut run = |prefix: &str, heads: usize, head_dim: usize, from: usize, width: usize| -> Result<Vec<f32>> {
@@ -266,8 +275,9 @@ pub fn connect(g: &mut Gguf, c: &LtxConfig, features: &[f32]) -> Result<Vec<f32>
         let part: Vec<f32> = features.chunks_exact(vd + ad).flat_map(|r| r[from..from + width].iter().copied()).collect();
         con.forward(&part)
     };
-    let v = run("video_embeddings_connector", 32, 128, 0, vd)?;
-    let a = run("audio_embeddings_connector", 32, 64, vd, ad)?;
+    let (cv, ca) = (&c.connector_video, &c.connector_audio);
+    let v = run("video_embeddings_connector", cv.heads, cv.head_dim, 0, vd)?;
+    let a = run("audio_embeddings_connector", ca.heads, ca.head_dim, vd, ad)?;
     Ok(v.chunks_exact(vd).zip(a.chunks_exact(ad)).flat_map(|(x, y)| x.iter().chain(y).copied()).collect())
 }
 

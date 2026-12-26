@@ -374,6 +374,79 @@ impl LtxGpu<'_> {
     }
 }
 
+/// A file that holds LTX 2.3's two feature projections (`text_embedding_projection.*_aggregate_embed`): the one-file
+/// checkpoint or a text-encoder file that carries them. The weights go to the device from the mapping for each prompt, so
+/// none of them is held in process memory.
+pub struct ProjectionFile {
+    st: SafeIndex,
+    file: memmap2::Mmap,
+    /// the video width, the audio width, the inputs
+    pub widths: (usize, usize, usize),
+}
+
+impl ProjectionFile {
+    pub fn open(path: &str) -> Result<ProjectionFile> {
+        let st = SafeIndex::open_file(path).with_context(|| format!("opening {path}"))?;
+        let widths = ojas_diffusion::textenc::ltx::shapes(&st)?;
+        // SAFETY: a model file, read only, that nothing rewrites while it is in use
+        let file = unsafe { memmap2::Mmap::map(&std::fs::File::open(path)?) }.with_context(|| format!("mapping {path}"))?;
+        Ok(ProjectionFile { st, file, widths })
+    }
+
+    fn mapped(&self, name: &str) -> Result<&[u8]> {
+        let (_, span) = self.st.span(name)?;
+        self.file.get(span).with_context(|| format!("{name} ends past the file"))
+    }
+
+    fn floats(&self, name: &str) -> Result<Vec<f32>> {
+        self.st.read_f32(name)
+    }
+}
+
+impl LtxGpu<'_> {
+    /// A `[n][k]` matrix of the projection file as half, from BF16, F16 or F32.
+    fn projection_lin(&self, p: &ProjectionFile, name: &str, n: usize, k: usize) -> Result<GpuLin> {
+        let weight = format!("{name}.weight");
+        ensure!(p.st.shape(&weight)? == [n, k], "{weight}: not {n}x{k}");
+        let out = match p.st.dtype(&weight)? {
+            "BF16" => {
+                let raw = self.gpu.upload_bytes(p.mapped(&weight)?)?;
+                let out = self.gpu.alloc_bytes(n * k * 2)?;
+                self.k("na_bf16_half", &[(&raw, 0), (&out, 0)], &[(n * k) as u32], [blocks(n * k, 256), 1, 1], [256, 1, 1])?;
+                out
+            }
+            "F16" => self.gpu.upload_bytes(p.mapped(&weight)?)?,
+            "F32" => {
+                let half: Vec<u8> = p.floats(&weight)?.iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect();
+                self.gpu.upload_bytes(&half)?
+            }
+            other => anyhow::bail!("{weight} is {other}: only BF16, F16 and F32 projections are read"),
+        };
+        let mut lin = GpuLin { w: Lin { w: Repr::F16(out), n, k }, bias: None, lora: vec![] };
+        lin.bias = Some(self.f32(&p.floats(&format!("{name}.bias"))?)?);
+        Ok(lin)
+    }
+
+    /// LTX 2.3's feature extractor on the device: `states` `[rows][layers][width]` (the Gemma 3 states of the attended rows)
+    /// to `[rows][video + audio]`, see `ojas_diffusion::textenc::ltx`.
+    pub fn project_ltx(&self, p: &ProjectionFile, states: &[f32], rows: usize, layers: usize, width: usize) -> Result<Vec<f32>> {
+        let (video, audio, k) = p.widths;
+        ensure!(k == layers * width, "the projections read {k} values, the encoder gives {layers} states of {width}");
+        ensure!(states.len() == rows * k && rows > 0, "{} values for {rows} rows of {k}", states.len());
+        let x = ojas_diffusion::textenc::ltx::normalised(states, rows, layers, width);
+        let mut parts = Vec::new();
+        for (key, n) in [(ojas_diffusion::textenc::ltx::VIDEO_KEY, video), (ojas_diffusion::textenc::ltx::AUDIO_KEY, audio)] {
+            let lin = self.projection_lin(p, key, n, k)?;
+            let gain = ojas_diffusion::textenc::ltx::gain(n, width);
+            let input: Vec<f32> = x.iter().map(|v| v * gain).collect();
+            let y = self.alloc(rows * n)?;
+            self.mm(&self.f32(&input)?, &lin, &y, rows)?;
+            parts.push(self.download(&y, rows * n)?);
+        }
+        Ok(parts[0].chunks_exact(video).zip(parts[1].chunks_exact(audio)).flat_map(|(v, a)| v.iter().chain(a).copied()).collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,6 +474,49 @@ mod tests {
             };
             let e = rel(&got, &want);
             eprintln!("{tag}: rel-L2 {e:.5}");
+        }
+    }
+
+    /// LTX 2.3's feature extractor and connectors on the card against the reference implementation's (`tools/ltx/text23_reference.py`: its folder
+    /// is `OJAS_LTX23_TEXT_REF`, the one of `tools/gemma/reference.py` `OJAS_GEMMA_REF`); the Gemma states are the host
+    /// reference's (checked against the reference implementation in `ojas-diffusion`, and on the card in `textenc`):
+    /// `cargo test -p ojas-cuda --release --lib -- --ignored ltx23_text --nocapture`
+    #[test]
+    #[ignore]
+    fn ltx23_text_features_and_connectors_match_reference_on_the_card() {
+        use ojas_diffusion::ltx::LtxConfig;
+        use ojas_diffusion::textenc::{prompt, reference, weights::Weights, Target, Tokenizer};
+        let (Ok(dir), Ok(gemma)) = (std::env::var("OJAS_LTX23_TEXT_REF"), std::env::var("OJAS_GEMMA_REF")) else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let w = Weights::open(&format!("{gemma}/gemma3-all.safetensors")).unwrap();
+        let tokenizer = w.gemma_spiece().unwrap();
+        let checkpoint = format!("{dir}/ltx23_checkpoint.safetensors");
+        let file = ProjectionFile::open(&checkpoint).unwrap();
+        let mut g = LtxConfig::open_weights(&checkpoint).unwrap();
+        let c = LtxConfig::from_gguf(&g).unwrap();
+        let connectors = ltx.load_connectors(&mut g, &c).unwrap();
+        let io = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        let prompts: Vec<String> = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/prompts.json")).unwrap()).unwrap();
+        let rel = |a: &[f32], b: &[f32]| {
+            assert_eq!(a.len(), b.len());
+            let (n, d) = a.iter().zip(b).fold((0.0f64, 0.0f64), |(n, d), (a, b)| (n + ((a - b) as f64).powi(2), d + (*b as f64).powi(2)));
+            (n / d).sqrt()
+        };
+        let d = w.shape.d;
+        for (i, text) in prompts.iter().enumerate() {
+            let p = prompt(Target::Gemma3All, &Tokenizer::Gemma(&tokenizer), text).unwrap();
+            let states = reference::encode(&w, Target::Gemma3All, &p).unwrap();
+            let attended = p.real - p.start;
+            let tail = ojas_diffusion::textenc::ltx::attended_rows(&states, p.rows, attended);
+            let clock = std::time::Instant::now();
+            let got = ltx.project_ltx(&file, tail, attended, states.len() / p.rows / d, d).unwrap();
+            let want = io.f32(&format!("proj{i}")).unwrap();
+            let (e, took) = (rel(&got, &want), clock.elapsed());
+            let connected = ltx.connect_with(&connectors, &c, &got).unwrap();
+            let ec = rel(&connected, &io.f32(&format!("conn{i}")).unwrap());
+            eprintln!("prompt {i}: {attended} rows, projections rel-L2 {e:.2e} ({took:.1?}), connectors {ec:.2e}");
+            assert!(e < 2e-2 && ec < 2e-2, "prompt {i}: {e} {ec}");
         }
     }
 }

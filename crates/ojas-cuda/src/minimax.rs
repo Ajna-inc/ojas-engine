@@ -37,15 +37,27 @@ struct Norms {
     adaln: Matrix,
 }
 
+/// `pdd_steps` output heads in one matrix, and the grid they were distilled on.
+struct Stack {
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    grid: Vec<f32>,
+    heads: usize,
+    k: usize,
+}
+
 pub struct MiniMax {
     config: Config,
     file: Gguf,
     inv_freq: Vec<f32>,
     table: Vec<f32>,
     video_in: Dense,
-    audio_in: Dense,
-    video_out: Dense,
-    audio_out: Dense,
+    audio_in: Option<Dense>,
+    /// the one output head of a video checkpoint; none where the heads are stacked
+    video_out: Option<Dense>,
+    /// the stacked heads of an image checkpoint, merged on the host for each step
+    stack: Option<Stack>,
+    audio_out: Option<Dense>,
     final_norm: CuBuf,
     final_adaln: Matrix,
     norms: Vec<Norms>,
@@ -183,9 +195,17 @@ impl LtxGpu<'_> {
             inv_freq: g.read_f32("rope.inv_freq")?,
             table: g.read_f32("adaln_t_table")?,
             video_in: self.matrix_dense(&mut g, "video_patch_proj")?,
-            audio_in: self.matrix_dense(&mut g, "audio_patch_proj")?,
-            video_out: self.matrix_dense(&mut g, "final_layer.video_out")?,
-            audio_out: self.matrix_dense(&mut g, "final_layer.audio_out")?,
+            audio_in: if config.audio { Some(self.matrix_dense(&mut g, "audio_patch_proj")?) } else { None },
+            video_out: if config.pdd_steps == 1 { Some(self.matrix_dense(&mut g, "final_layer.video_out")?) } else { None },
+            stack: if config.pdd_steps == 1 {
+                None
+            } else {
+                let m = Matrix::load(&mut g, "final_layer.video_out")?;
+                let (k, n) = (m.k, m.n);
+                let bias = m.bias.clone().unwrap_or_else(|| vec![0.0; n]);
+                Some(Stack { weight: m.dense(), bias, grid: host::pdd_grid(&g, config.pdd_steps)?, heads: config.pdd_steps, k })
+            },
+            audio_out: if config.audio { Some(self.matrix_dense(&mut g, "final_layer.audio_out")?) } else { None },
             final_norm: vector(&mut g, "final_layer.norm.weight")?,
             final_adaln: Matrix::load(&mut g, "final_layer.adaln_proj.linear")?,
             norms,
@@ -454,7 +474,7 @@ impl LtxGpu<'_> {
         let mut h = self.alloc(rows * d)?;
         self.gpu.write_bytes(&mut h, 0, &f32_bytes(x.text))?;
         let video = self.f32(&host::patchify(x.video, x.shape))?;
-        let audio = self.f32(&host::pack_audio(x.audio))?;
+        let audio = if c.audio { Some(self.f32(&host::pack_audio(x.audio))?) } else { None };
         let cond_video = (!x.cond_video.is_empty()).then(|| self.f32(x.cond_video)).transpose()?;
         let cond_audio = (!x.cond_audio.is_empty()).then(|| self.f32(x.cond_audio)).transpose()?;
         let (mut vat, mut aat) = (0, 0);
@@ -462,15 +482,16 @@ impl LtxGpu<'_> {
             match kind {
                 Kind::Text => {}
                 Kind::Video => self.dense_at(&video, 0, &m.video_in, &h, first, count)?,
-                Kind::Audio => self.dense_at(&audio, 0, &m.audio_in, &h, first, count)?,
+                Kind::Audio => self.dense_at(audio.as_ref().context("no audio stream")?, 0, m.audio_in.as_ref().context("no audio stream")?, &h, first, count)?,
                 Kind::CondVideo => {
                     ensure!(m.video_in.k == VIDEO_TOKEN, "the video embedding takes {} values", m.video_in.k);
                     self.dense_at(cond_video.as_ref().context("no conditioning pictures")?, vat, &m.video_in, &h, first, count)?;
                     vat += count;
                 }
                 Kind::CondAudio => {
-                    ensure!(m.audio_in.k == AUDIO_CHANNELS, "the audio embedding takes {} values", m.audio_in.k);
-                    self.dense_at(cond_audio.as_ref().context("no conditioning sounds")?, aat, &m.audio_in, &h, first, count)?;
+                    let audio_in = m.audio_in.as_ref().context("no audio stream")?;
+                    ensure!(audio_in.k == AUDIO_CHANNELS, "the audio embedding takes {} values", audio_in.k);
+                    self.dense_at(cond_audio.as_ref().context("no conditioning sounds")?, aat, audio_in, &h, first, count)?;
                     aat += count;
                 }
             }
@@ -508,8 +529,22 @@ impl LtxGpu<'_> {
             // the model predicts the direction towards the data; the velocity is its opposite
             Ok(self.download(&self.dense(&n, to, count)?, count * to.n)?.iter().map(|v| -v).collect())
         };
-        let v = head(Kind::Video, joint.levels.video, &m.video_out)?;
-        let a = head(Kind::Audio, joint.levels.audio, &m.audio_out)?;
+        let v = match (&m.video_out, &m.stack) {
+            (Some(single), _) => head(Kind::Video, joint.levels.video, single)?,
+            (None, Some(s)) => {
+                // the head this step reads: the first plus the weighted offsets of the intervals it spans
+                let span = host::pdd_span(&s.grid, x.schedule, x.sigma.max(1e-6))?;
+                let (weight, bias) = host::merge_heads(&s.weight, &s.bias, s.heads, &s.grid, span);
+                let n = bias.len();
+                let merged = Dense { w: self.f32(&weight)?, bias: self.f32(&bias)?, n, k: s.k, lora: vec![] };
+                head(Kind::Video, joint.levels.video, &merged)?
+            }
+            (None, None) => anyhow::bail!("no output head"),
+        };
+        let a = match &m.audio_out {
+            Some(out) => head(Kind::Audio, joint.levels.audio, out)?,
+            None => Vec::new(),
+        };
         self.sync()?;
         self.gpu.release_pool_memory()?;
         Ok((host::unpatchify(&v, x.shape), host::unpack_audio(&a)))
@@ -568,6 +603,7 @@ mod tests {
                 cond_audio: &cond_audio,
                 visual_aug: VISUAL_COND_TIMESTEP,
                 audio_aug: AUDIO_COND_TIMESTEP,
+                schedule: &[],
             };
             for budget in [None, Some(0)] {
                 m.set_budget(budget);
@@ -576,6 +612,53 @@ mod tests {
                 eprintln!("{case}, {} blocks resident: rel-L2 text {refined:.5}, video {ev:.5}, audio {ea:.5}", m.resident());
                 // int8 rows: see the CPU test for why the two sides are no closer
                 assert!(refined < 1e-2 && ev < 3e-2 && ea < 3e-2, "{case}");
+            }
+        }
+    }
+
+    /// The image checkpoint (stacked heads, no audio) on the device against the reference implementation's (`OJAS_MINIMAX_IMAGE_REF`, written by
+    /// `scripts/minimax_h3_image_reference.py`): `cargo test -p ojas-cuda --release -- --ignored minimax_image --nocapture`
+    #[test]
+    #[ignore]
+    fn minimax_image_step_matches_the_reference() {
+        let Ok(dir) = std::env::var("OJAS_MINIMAX_IMAGE_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::new(&mut gpu).unwrap();
+        let mut m = ltx.open_minimax(&format!("{dir}/weights.safetensors")).unwrap();
+        assert!(!m.config().audio && m.config().pdd_steps == 6);
+        let st = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        for case in ["interval2", "first", "last", "coarse", "coarse_mid", "ref"] {
+            let get = |n: &str| st.f32(&format!("{case}.{n}")).unwrap();
+            let video = get("video");
+            let s = st.shape(&format!("{case}.video")).unwrap().to_vec();
+            let text = ltx.minimax_text(&mut m, &get("states")).unwrap();
+            let refined = rel_l2(&text, &get("text"));
+            let (cond_video, schedule) = (st.f32(&format!("{case}.cond_video")).unwrap_or_default(), get("schedule"));
+            let references = if case == "ref" { vec![host::Reference::Image { height: 6, width: 8 }] } else { vec![] };
+            let step = Step {
+                video: &video,
+                shape: [s[1], s[2], s[3]],
+                audio: &[],
+                audio_tokens: 0,
+                sigma: get("sigma")[0],
+                shift_video: 1.0,
+                shift_audio: 1.0,
+                text: &text,
+                text_tags: None,
+                keyframes: &[],
+                references: &references,
+                cond_video: &cond_video,
+                cond_audio: &[],
+                visual_aug: VISUAL_COND_TIMESTEP,
+                audio_aug: AUDIO_COND_TIMESTEP,
+                schedule: &schedule,
+            };
+            for budget in [None, Some(0)] {
+                m.set_budget(budget);
+                let (v, a) = ltx.minimax_step(&mut m, &step).unwrap();
+                let ev = rel_l2(&v, &get("out_video"));
+                eprintln!("{case}, {} blocks resident: rel-L2 text {refined:.5}, video {ev:.5}", m.resident());
+                assert!(a.is_empty() && refined < 1e-2 && ev < 2e-2, "{case}");
             }
         }
     }
@@ -611,6 +694,7 @@ mod tests {
             cond_audio: &[],
             visual_aug: VISUAL_COND_TIMESTEP,
             audio_aug: AUDIO_COND_TIMESTEP,
+            schedule: &[],
         };
         for _ in 0..3 {
             let t = std::time::Instant::now();

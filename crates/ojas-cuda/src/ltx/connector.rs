@@ -53,9 +53,10 @@ impl LtxGpu<'_> {
     }
 
     pub(crate) fn load_connectors(&self, g: &mut Gguf, c: &LtxConfig) -> Result<Connectors> {
+        ojas_diffusion::ltx::model::check_connectors(g, c)?;
         Ok(Connectors {
-            video: self.load_connector(g, c, "video_embeddings_connector", 32, 128)?,
-            audio: self.load_connector(g, c, "audio_embeddings_connector", 32, 64)?,
+            video: self.load_connector(g, c, "video_embeddings_connector", c.connector_video.heads, c.connector_video.head_dim)?,
+            audio: self.load_connector(g, c, "audio_embeddings_connector", c.connector_audio.heads, c.connector_audio.head_dim)?,
         })
     }
 

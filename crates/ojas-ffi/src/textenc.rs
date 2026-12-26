@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use ojas_cuda::ltx::LtxGpu;
+use ojas_cuda::ltx::{LtxGpu, ProjectionFile};
 use ojas_cuda::textenc::TextEncoder;
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::textenc::gemma::GemmaTokenizer;
@@ -21,6 +21,8 @@ struct Loaded {
     qwen: Option<QwenTokenizer>,
     spiece: Option<Unigram>,
     gemma: Option<GemmaTokenizer>,
+    /// LTX 2.3's feature projections: what `gemma3-all` returns is then their output
+    projection: Option<ProjectionFile>,
 }
 
 type Job = Box<dyn FnOnce(&LtxGpu, &mut Loaded) + Send>;
@@ -44,7 +46,7 @@ impl OjasText {
                     // the file carries its SentencePiece model
                     ensure!(target.runs_on(&encoder.shape()), "{} does not run on this encoder: it is not the stack that model is trained on", target.name());
                     let gemma = Some(encoder.gemma_spiece()?);
-                    return Ok(Loaded { encoder, target, qwen: None, spiece: None, gemma });
+                    return Ok(Loaded { encoder, target, qwen: None, spiece: None, gemma, projection: None });
                 }
                 ensure!(encoder.is_umt5() || target.runs_on(&encoder.shape()), "{} does not run on this encoder: it is not the stack that model is trained on", target.name());
                 // a T5-XXL file has no SentencePiece model of its own: the tokenizer argument is
@@ -61,7 +63,7 @@ impl OjasText {
                     Some(_) => None,
                     None => Some(QwenTokenizer::open(&tokenizer.context("a Qwen encoder needs a tokenizer directory")?)?),
                 };
-                Ok(Loaded { encoder, target, qwen, spiece, gemma: None })
+                Ok(Loaded { encoder, target, qwen, spiece, gemma: None, projection: None })
             };
             let mut gpu = match CudaGpu::new(device) {
                 Ok(g) => g,
@@ -171,11 +173,43 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
             };
             let made = prompt(l.target, &tokenizer, &words)?;
             let (features, width) = ltx.encode_prompt(&l.encoder, l.target, &made)?;
-            Ok((features, (made.rows, width, made.real.saturating_sub(made.from.max(made.start)).min(made.rows))))
+            let attended = made.real.saturating_sub(made.from.max(made.start)).min(made.rows);
+            if let (Target::Gemma3All, Some(projection)) = (l.target, &l.projection) {
+                // LTX 2.3: the feature extractor over the rows the attention mask lets through (the trailing ones), as
+                // The reference implementation's LTXAVTEModel keeps them; the padding rows are not read further
+                let d = l.encoder.shape().d;
+                ensure!(width % d == 0 && attended > 0, "{} values a row, {attended} rows attended", width);
+                let tail = &features[(made.rows - attended) * width..];
+                let out = ltx.project_ltx(projection, tail, attended, width / d, d)?;
+                return Ok((out, (attended, projection.widths.0 + projection.widths.1, attended)));
+            }
+            Ok((features, (made.rows, width, attended)))
         })?;
         h.features = features;
         (*rows, *width, *attended) = shape;
         Ok(h.features.len() as i64)
+    })
+}
+
+/// Gives a `gemma3-all` encoder LTX 2.3's two feature projections, read from `path` (the one-file checkpoint, or a text
+/// encoder file that holds `text_embedding_projection.*`): ojas_text_encode then returns the attended rows only,
+/// `[rows][video + audio]` (4096 + 2048 for the released model), what the reference implementation's text encoder hands the connectors.
+///
+/// # Safety
+/// `p` is an open handle, `path` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_set_projection(p: *mut OjasText, path: *const c_char) -> c_int {
+    guard(-1, || {
+        let path = text(path)?;
+        handle(p)?.call(move |_, l| {
+            ensure!(l.target == Target::Gemma3All, "feature projections belong to the gemma3-all target, not {}", l.target.name());
+            let projection = ProjectionFile::open(&path)?;
+            let d = l.encoder.shape().d;
+            ensure!(projection.widths.2 % d == 0, "the projections read {} values, the encoder's states are {d} wide", projection.widths.2);
+            l.projection = Some(projection);
+            Ok(())
+        })?;
+        Ok(0)
     })
 }
 

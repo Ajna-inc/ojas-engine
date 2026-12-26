@@ -7,6 +7,7 @@
 pub mod cache;
 pub mod clip;
 pub mod gemma;
+pub mod ltx;
 pub mod reference;
 pub mod tokens;
 pub mod vision;
