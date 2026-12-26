@@ -31,6 +31,28 @@ impl std::ops::Deref for Backing {
     }
 }
 
+/// The weight of an int8 "convrot" tensor (`[n][k]` codes, one scale a row, every run of 256 columns turned by a
+/// normalised Hadamard matrix before it was quantised) as float32, turned back. The turn is its own inverse.
+pub fn convrot_dense(name: &str, codes: &[u8], scale: &[f32]) -> Result<Vec<f32>> {
+    const RUN: usize = 256;
+    ensure!(!scale.is_empty() && codes.len() % scale.len() == 0, "{name}: {} codes for {} scales", codes.len(), scale.len());
+    let k = codes.len() / scale.len();
+    ensure!(k % RUN == 0, "{name}: int8 weights {k} wide, not in runs of {RUN}");
+    let mut w: Vec<f32> = codes.chunks_exact(k).zip(scale).flat_map(|(row, s)| row.iter().map(move |&c| f32::from(c as i8) * s)).collect();
+    for v in w.chunks_exact_mut(RUN) {
+        for stride in [1, 4, 16, 64] {
+            for group in (0..RUN).step_by(4 * stride) {
+                for f in group..group + stride {
+                    let [a, b, c, d] = [v[f], v[f + stride], v[f + 2 * stride], v[f + 3 * stride]];
+                    let h = 0.5 * (a + b + c + d);
+                    (v[f], v[f + stride], v[f + 2 * stride], v[f + 3 * stride]) = (h - d, h - c, h - b, h - a);
+                }
+            }
+        }
+    }
+    Ok(w)
+}
+
 impl SafeTensors {
     pub fn open(path: &str) -> Result<SafeTensors> {
         let file = std::fs::File::open(path)?;
@@ -73,6 +95,8 @@ impl SafeTensors {
             "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
             "BF16" => b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect(),
             "F16" => b.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
+            // an int8 weight with its row scales beside it (`x.weight` and `x.weight_scale`)
+            "I8" => convrot_dense(name, b, &self.f32(&format!("{name}_scale"))?)?,
             t => bail!("{name}: unsupported dtype {t}"),
         })
     }
@@ -354,6 +378,7 @@ impl SafeIndex {
             "F32" => b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect(),
             "F16" => b.chunks_exact(2).map(|c| half::f16::from_le_bytes([c[0], c[1]]).to_f32()).collect(),
             "BF16" => b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect(),
+            "I8" if self.tensors.contains_key(&format!("{name}_scale")) => convrot_dense(name, &b, &self.read_f32(&format!("{name}_scale"))?)?,
             t => bail!("{name}: read_f32 does not handle dtype {t}"),
         })
     }

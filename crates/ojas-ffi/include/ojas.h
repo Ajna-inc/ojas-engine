@@ -403,6 +403,15 @@ int64_t ojas_mm_stage_text(OjasMmStage *stage, const uint32_t *ids, size_t n, si
 int ojas_mm_stage_shape(OjasMmStage *stage, size_t out[4]);
 int ojas_mm_stage_take(OjasMmStage *stage, float *out, size_t len);
 int ojas_mm_stage_tags(OjasMmStage *stage, uint8_t *out, size_t len, int *cached);
+/* The transformer as a stage of kind "dit" (option budget_bytes: device bytes for its blocks, the rest wait in pinned
+ * memory). ojas_mm_dit_text: the text encoder's rows [n][5120] through the projection and token refiner, out
+ * [n][5376]. ojas_mm_dit_step: video [24][t][h][w], audio [32][2][audio_tokens], the video's noise level sigma,
+ * refined text [text_rows][5376] and one adaLN tag a row (null: all text); out the video velocity then the audio
+ * velocity (their lengths in ojas_mm_stage_shape's first two values). Both return the length in values, or -1. */
+int64_t ojas_mm_dit_text(OjasMmStage *stage, const float *states, size_t len);
+int64_t ojas_mm_dit_step(OjasMmStage *stage, const float *video, size_t t, size_t h, size_t w, const float *audio,
+                         size_t audio_tokens, float sigma, float shift_video, float shift_audio, const float *text,
+                         size_t text_rows, const uint8_t *tags);
 
 
 /* The library version (static string). */

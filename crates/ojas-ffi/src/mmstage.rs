@@ -3,6 +3,7 @@
 //! non-causal "Sol" one) and the audio encoder and decoder. One thread per handle owns the stage's
 //! device state until the handle is closed. `include/ojas.h` is the contract.
 
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc;
@@ -10,11 +11,13 @@ use std::thread::JoinHandle;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ojas_cuda::ltx::{LtxGpu, MinimaxAudioDecoder, MinimaxAudioEncoder};
+use ojas_cuda::minimax::MiniMax;
 use ojas_cuda::minimax_video::MinimaxVideoDecoder;
 use ojas_cuda::minimax_video_enc::MinimaxVideoEncoder;
 use ojas_cuda::minimax_video_sol::MinimaxSolDecoder;
 use ojas_cuda::textenc::TextEncoder;
 use ojas_cuda::CudaGpu;
+use ojas_diffusion::minimax::Step;
 use ojas_diffusion::minimax_audio::AudioVae;
 use ojas_diffusion::minimax_video::{Config, Video, VideoDecoder};
 use ojas_diffusion::minimax_video_enc::VideoEncoder;
@@ -31,6 +34,8 @@ enum Stage {
     VideoEncoder(VideoEncoder, MinimaxVideoEncoder),
     AudioDecoder(MinimaxAudioDecoder),
     AudioEncoder(AudioVae, MinimaxAudioEncoder),
+    /// The transformer: its blocks stay on the card or wait in pinned memory between steps.
+    Dit(RefCell<MiniMax>),
     Text { encoder: TextEncoder, vision: Option<Vision>, cache: Option<PromptCache>, file: String },
 }
 
@@ -40,7 +45,22 @@ struct PictureIn {
     patches: Vec<f32>,
 }
 
+/// One denoising step of the transformer without conditioning pictures or sounds.
+struct DitStep {
+    video: Vec<f32>,
+    shape: [usize; 3],
+    audio: Vec<f32>,
+    audio_tokens: usize,
+    sigma: f32,
+    shift_video: f32,
+    shift_audio: f32,
+    text: Vec<f32>,
+    tags: Option<Vec<u8>>,
+}
+
 enum Input {
+    DitText(Vec<f32>),
+    DitStep(DitStep),
     Tensor { values: Vec<f32>, dims: [usize; 3] },
     Text { ids: Vec<u32>, pictures: Vec<PictureIn> },
 }
@@ -85,6 +105,13 @@ fn open_stage(g: &LtxGpu, kind: &str, path: &str, o: &Options) -> Result<Stage> 
         "video_encoder" => Stage::VideoEncoder(VideoEncoder::tiling(path, o.number("tile", 256)?, o.number("overlap", 64)?)?, g.load_minimax_video_encoder(path)?),
         "audio_decoder" => Stage::AudioDecoder(g.load_minimax_audio_decoder(path)?),
         "audio_encoder" => Stage::AudioEncoder(AudioVae::open(path)?, g.load_minimax_audio_encoder(path)?),
+        "dit" => {
+            let mut m = g.open_minimax(path)?;
+            if let Some(bytes) = o.get("budget_bytes") {
+                m.set_budget(Some(bytes.parse().context("budget_bytes")?));
+            }
+            Stage::Dit(RefCell::new(m))
+        }
         "text" => {
             let mut encoder = TextEncoder::open(path)?;
             ensure!(!encoder.is_umt5(), "{path} is not a Qwen encoder");
@@ -111,6 +138,38 @@ fn open_stage(g: &LtxGpu, kind: &str, path: &str, o: &Options) -> Result<Stage> 
 
 fn run_stage(g: &LtxGpu, stage: &Stage, input: Input) -> Result<Output> {
     Ok(match (stage, input) {
+        (Stage::Dit(m), Input::DitText(states)) => {
+            let out = g.minimax_text(&mut m.borrow_mut(), &states)?;
+            let d = m.borrow().config().dim;
+            Output { shape: [out.len() / d, d, 1, 1], values: out, ..Default::default() }
+        }
+        (Stage::Dit(m), Input::DitStep(s)) => {
+            let [t, h, w] = s.shape;
+            let tags = s.tags.as_deref();
+            ensure!(tags.map_or(true, |t| t.len() * m.borrow().config().dim == s.text.len()), "a tag for every text row");
+            let step = Step {
+                video: &s.video,
+                shape: s.shape,
+                audio: &s.audio,
+                audio_tokens: s.audio_tokens,
+                sigma: s.sigma,
+                shift_video: s.shift_video,
+                shift_audio: s.shift_audio,
+                text: &s.text,
+                text_tags: tags,
+                keyframes: &[],
+                references: &[],
+                cond_video: &[],
+                cond_audio: &[],
+                visual_aug: ojas_diffusion::minimax::VISUAL_COND_TIMESTEP,
+                audio_aug: ojas_diffusion::minimax::AUDIO_COND_TIMESTEP,
+            };
+            let (mut v, a) = g.minimax_step(&mut m.borrow_mut(), &step)?;
+            ensure!(v.len() == 24 * t * h * w, "a video velocity of {} values", v.len());
+            let (nv, na) = (v.len(), a.len());
+            v.extend(a);
+            Output { shape: [nv, na, 1, 1], values: v, ..Default::default() }
+        }
         (Stage::VideoDecoder(host, net), Input::Tensor { values, dims: [t, h, w] }) => {
             ensure!(values.len() == 24 * t * h * w && t > 0, "a latent of another size");
             let out = host.decode_with(&Video { shape: [24, t, h, w], data: values }, &mut |tile| g.minimax_video_tile(net, tile))?;
@@ -324,5 +383,49 @@ pub unsafe extern "C" fn ojas_mm_stage_tags(p: *mut OjasMmStage, out: *mut u8, l
             *cached = c_int::from(h.out.cached);
         }
         Ok(0)
+    })
+}
+
+/// The transformer stage ("dit"; options `budget_bytes`): the token refiner on `rows` rows of the text encoder's
+/// states (`rows * 5120` values); returns `rows * 5376` values.
+///
+/// # Safety
+/// `states` holds `len` values.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_mm_dit_text(p: *mut OjasMmStage, states: *const f32, len: usize) -> i64 {
+    guard(-1, || {
+        let h = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
+        h.run(Input::DitText(copy(states, len)?))
+    })
+}
+
+/// One step of the transformer stage: the video latent `[24][t][h][w]` and the audio latent `[32][2][audio_tokens]`
+/// at noise level `sigma` (the video's; the audio's follows from the two shifts), the refined text
+/// `[text_rows][5376]` with one adaLN tag a row (`tags` null: all text). The result holds the video velocity,
+/// then the audio velocity; `ojas_mm_stage_shape` gives their lengths in `out[0]` and `out[1]`.
+///
+/// # Safety
+/// All arrays hold what the sizes say.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_mm_dit_step(
+    p: *mut OjasMmStage, video: *const f32, t: usize, h: usize, w: usize, audio: *const f32, audio_tokens: usize, sigma: f32, shift_video: f32, shift_audio: f32,
+    text: *const f32, text_rows: usize, tags: *const u8,
+) -> i64 {
+    guard(-1, || {
+        let s = p.as_mut().ok_or_else(|| anyhow!("no stage"))?;
+        ensure!(text_rows > 0 && t * h * w > 0 && audio_tokens > 0, "an empty step");
+        let tags = if tags.is_null() { None } else { Some(std::slice::from_raw_parts(tags, text_rows).to_vec()) };
+        let text = copy(text, text_rows * 5376)?;
+        s.run(Input::DitStep(DitStep {
+            video: copy(video, 24 * t * h * w)?,
+            shape: [t, h, w],
+            audio: copy(audio, 64 * audio_tokens)?,
+            audio_tokens,
+            sigma,
+            shift_video,
+            shift_audio,
+            text,
+            tags,
+        }))
     })
 }

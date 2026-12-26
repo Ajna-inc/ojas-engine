@@ -208,6 +208,18 @@ mod tests {
         assert!(w.iter().zip(&back).all(|(a, b)| (a - b).abs() < 0.02));
     }
 
+    /// The safetensors reader turns an int8 weight back as `Matrix::dense` does.
+    #[test]
+    fn the_file_reader_dequantises_like_the_matrix() {
+        let w = rnd(3 * 512, 9);
+        let m = int8_from(&w, 3, 512);
+        let Weights::Int8 { codes, scale } = &m.weights else { unreachable!() };
+        let (codes, scale) = (codes.clone(), scale.clone());
+        let read = ojas_formats::safetensors::convrot_dense("w", &codes, &scale).unwrap();
+        assert_eq!(read, m.dense());
+        assert!(ojas_formats::safetensors::convrot_dense("w", &codes[..300], &scale[..1]).is_err());
+    }
+
     #[test]
     fn float_merge_is_exact_addition() {
         let (n, k) = (3, 4);
