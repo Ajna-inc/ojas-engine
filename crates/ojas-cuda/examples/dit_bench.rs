@@ -50,7 +50,7 @@ fn main() -> Result<()> {
         // a different noise level at each step, as a sampler has it
         let s = [sigma * (1.0 - 0.05 * i as f32)];
         let t = Instant::now();
-        last = dit.step(&StepIn { latent: &latent, frames, height, width, sigmas: &s, caption: &caption, id: 1, references: &[], clean: false })?;
+        last = dit.step(&StepIn { latent: &latent, frames, height, width, sigmas: &s, caption: &caption, id: 1, pooled: &[], guidance: None, references: &[], controls: &[], clean: false })?;
         let d = t.elapsed().as_secs_f64();
         eprintln!("step {i}: {d:.3} s");
         times.push(d);

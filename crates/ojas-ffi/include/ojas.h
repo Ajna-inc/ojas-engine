@@ -94,8 +94,10 @@ OjasDetector *ojas_detector_open(const char *onnx_path, int cuda_device, float c
 void ojas_detector_close(OjasDetector *det);
 int64_t ojas_detector_run(OjasDetector *det, const uint8_t *rgb, size_t height, size_t width, float *out, size_t capacity);
 /* The text encoders of picture and video models. target is one of "z-image", "flux2-klein",
- * "krea2", "qwen-image-2.1", "wan", "minimax-h3"; tokenizer_dir holds vocab.json, merges.txt
- * and tokenizer_config.json for the Qwen encoders and is NULL for Wan (UMT5). */
+ * "krea2", "qwen-image-2.1", "wan", "minimax-h3", "flux1", "moss-image" (Qwen3.5), "qwen-image" and
+ * "qwen-image-edit" (Qwen2.5-VL, text only); tokenizer_dir holds vocab.json, merges.txt
+ * and tokenizer_config.json for the Qwen encoders (the reference implementation's qwen35_tokenizer folder for "moss-image")
+ * and is NULL for Wan (UMT5). The file must be the stack the target's model is trained on. */
 typedef struct OjasText OjasText;
 
 OjasText *ojas_text_open(const char *encoder_path, const char *tokenizer_dir, const char *target,
@@ -108,6 +110,12 @@ int64_t ojas_text_hold(OjasText *encoder, uint64_t bytes);
 int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, size_t *width,
                          size_t *attended);
 int ojas_text_take(OjasText *encoder, float *out, size_t len);
+/* ojas_text_encode for "qwen-image" and "qwen-image-edit" with pictures: patches holds the count pictures'
+ * flattened patches one after the other (the reference implementation's process_qwen2vl_images: t*h*w rows of 1176 values each) and
+ * grids their [t, h, w], three sizes a picture. The picture's rows come from the vision tower in the encoder
+ * file. "qwen-image" reads the first picture only. */
+int64_t ojas_text_encode_pictures(OjasText *encoder, const char *prompt, size_t count, const float *patches,
+                                  const size_t *grids, size_t *rows, size_t *width, size_t *attended);
 
 /* The Z-Image transformer. It holds its weights on the device until closed. A step writes the
  * velocity of latent [16, height, width] (even sizes) at noise level sigma in [0, 1], for the

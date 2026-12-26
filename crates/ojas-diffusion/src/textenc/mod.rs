@@ -9,6 +9,7 @@ pub mod clip;
 pub mod reference;
 pub mod tokens;
 pub mod vision;
+pub mod vision25;
 pub mod weights;
 
 use anyhow::{ensure, Result};
@@ -24,6 +25,8 @@ const IM_START: u32 = 151644;
 const USER: u32 = 872;
 const NEWLINE: u32 = 198;
 pub(crate) const PAD: u32 = 151643;
+/// `<|endoftext|>` of Qwen3.5's vocabulary.
+pub const MOSS_PAD: u32 = 248044;
 pub const T5_EOS: u32 = 1;
 
 /// The model a prompt conditions; it fixes the encoder, the template and the layers read.
@@ -46,10 +49,18 @@ pub enum Target {
     Flux1,
     /// T5-XXL (Chroma): the last layer, the prompt's own tokens only, with no padding.
     Chroma,
+    /// Qwen3.5 9B (MOSS-Image): the last layer after the final norm, every row of the chat
+    /// template, whose assistant turn is left open in a think block.
+    Moss,
+    /// Qwen2.5-VL 7B (Qwen-Image), text only: the last layer after the final norm, from after the
+    /// user turn's opening.
+    QwenImage,
+    /// The same encoder under the instruction of Qwen-Image-Edit Plus, text only.
+    QwenImageEdit,
 }
 
 impl Target {
-    pub const ALL: [Target; 7] = [Target::ZImage, Target::Klein, Target::Krea2, Target::QwenImage21, Target::Wan, Target::MiniMaxH3, Target::Flux1];
+    pub const ALL: [Target; 10] = [Target::ZImage, Target::Klein, Target::Krea2, Target::QwenImage21, Target::Wan, Target::MiniMaxH3, Target::Flux1, Target::Moss, Target::QwenImage, Target::QwenImageEdit];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -61,6 +72,9 @@ impl Target {
             Target::MiniMaxH3 => "minimax-h3",
             Target::Flux1 => "flux1",
             Target::Chroma => "chroma",
+            Target::Moss => "moss-image",
+            Target::QwenImage => "qwen-image",
+            Target::QwenImageEdit => "qwen-image-edit",
         }
     }
 
@@ -71,8 +85,34 @@ impl Target {
     /// The rotary base of its Qwen encoder.
     pub fn rope_theta(self) -> f64 {
         match self {
-            Target::ZImage | Target::Klein => 1e6,
+            Target::ZImage | Target::Klein | Target::QwenImage | Target::QwenImageEdit => 1e6,
+            Target::Moss => 1e7,
             _ => 5e6,
+        }
+    }
+
+    /// Whether an encoder of this shape is the one the target's model is trained on: Qwen3.5 for MOSS-Image,
+    /// Qwen2 (biases, no head norms) for the Qwen-Image pair, Qwen3 for the other Qwen targets.
+    pub fn runs_on(self, shape: &weights::Shape) -> bool {
+        match self {
+            Target::Moss => shape.hybrid.is_some(),
+            Target::QwenImage | Target::QwenImageEdit => shape.hybrid.is_none() && shape.qkv_bias,
+            Target::Wan | Target::Flux1 => false,
+            _ => shape.hybrid.is_none() && !shape.qkv_bias,
+        }
+    }
+
+    /// Whether the last layer's state is read after the stack's final norm (the reference implementation's `layer="last"`).
+    pub fn final_norm(self) -> bool {
+        matches!(self, Target::Moss | Target::QwenImage | Target::QwenImageEdit)
+    }
+
+    /// The token the reference implementation pads with and ends the attended rows at.
+    pub fn pad_id(self) -> u32 {
+        if self == Target::Moss {
+            MOSS_PAD
+        } else {
+            PAD
         }
     }
 
@@ -83,7 +123,7 @@ impl Target {
             Target::ZImage => vec![layers.saturating_sub(1)],
             Target::Klein => vec![9, 18, 27],
             Target::Krea2 => (0..12).map(|i| 2 + 3 * i).collect(),
-            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Chroma => vec![layers],
+            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Chroma | Target::Moss | Target::QwenImage | Target::QwenImageEdit => vec![layers],
         };
         ensure!(taps.iter().all(|&t| t <= layers), "{} reads layer states {taps:?}, the encoder has {layers} layers", self.name());
         Ok(taps)
@@ -126,6 +166,7 @@ pub fn prompt(target: Target, tokenizer: &Tokenizer, text: &str) -> Result<Promp
 }
 
 const DESCRIBE: &str = "<|im_start|>system\nDescribe the image by detailing the color, shape, size, texture, quantity, text, spatial relationships of the objects and background:<|im_end|>\n";
+const KEY_FEATURES: &str = "<|im_start|>system\nDescribe the key features of the input image (color, shape, size, texture, objects, background), then explain how the user's text instruction should alter or modify the image. Generate a new image that meets the user's requirements while maintaining consistency with the original input where appropriate.<|im_end|>\n";
 const COMPREHEND: &str = "<|im_start|>system\nComprehend and analyze the provided prompt.<|im_end|>\n";
 
 fn user_turn(text: &str) -> String {
@@ -140,8 +181,11 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
     Ok(match target {
         Target::ZImage => user_turn(&text),
         Target::Klein => user_turn(&text) + "<think>\n\n</think>\n\n",
-        Target::Krea2 | Target::QwenImage21 if own => text,
-        Target::Krea2 => format!("{DESCRIBE}{}", user_turn(&text)),
+        Target::Krea2 | Target::QwenImage21 | Target::QwenImage | Target::QwenImageEdit | Target::Moss if own => text,
+        Target::Krea2 | Target::QwenImage => format!("{DESCRIBE}{}", user_turn(&text)),
+        Target::QwenImageEdit => format!("{KEY_FEATURES}{}", user_turn(&text)),
+        // the chat template with thinking on: the user turn trimmed, a think block left open
+        Target::Moss => format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", text.trim()),
         Target::QwenImage21 => format!("{COMPREHEND}{}", user_turn(&text)),
         Target::MiniMaxH3 => text,
         Target::Wan | Target::Flux1 | Target::Chroma => anyhow::bail!("{} has no chat template", target.name()),
@@ -150,19 +194,25 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
 
 fn qwen_prompt(target: Target, tokenizer: &QwenTokenizer, text: &str) -> Result<Prompt> {
     let extra: &[(&str, u32)] = if target == Target::MiniMaxH3 { &tokens::MINIMAX_TOKENS } else { &[] };
-    let mut ids = tokenizer.encode_with(&templated(target, text)?, extra);
+    let ids = tokenizer.encode_with(&templated(target, text)?, extra);
+    Ok(qwen_rows(target, ids))
+}
+
+/// Which of a prompt's tokens attention reads and which the model is given, for the ids of a Qwen target.
+fn qwen_rows(target: Target, mut ids: Vec<u32>) -> Prompt {
     if ids.is_empty() {
-        ids.push(PAD);
+        ids.push(target.pad_id());
     }
     // The reference implementation masks everything after the first end-of-text token, which is also its padding
-    let real = ids.iter().skip(1).position(|&i| i == PAD).map_or(ids.len(), |p| p + 1);
+    let pad = target.pad_id();
+    let real = ids.iter().skip(1).position(|&i| i == pad).map_or(ids.len(), |p| p + 1);
     if target == Target::Klein && ids.len() < 512 {
         ids.resize(512, PAD);
     }
     let turns: Vec<usize> = ids.iter().enumerate().filter(|(_, &i)| i == IM_START).map(|(at, _)| at).take(2).collect();
     let from = match target {
         // the system turn and the user turn's opening
-        Target::Krea2 => match turns.last() {
+        Target::Krea2 | Target::QwenImage | Target::QwenImageEdit => match turns.last() {
             Some(&at) if ids.len() > at + 3 && ids[at + 1] == USER && ids[at + 2] == NEWLINE => at + 3,
             Some(&at) => at,
             None => ids.len() - 1,
@@ -172,7 +222,57 @@ fn qwen_prompt(target: Target, tokenizer: &QwenTokenizer, text: &str) -> Result<
         _ => 0,
     };
     let rows = ids.len() - from;
-    Ok(Prompt { ids, real, from, rows, weights: None })
+    Prompt { ids, real, from, rows, weights: None }
+}
+
+/// `<|image_pad|>`: one in the prompt for each picture, replaced by the picture's rows.
+pub const IMAGE_PAD: u32 = 151655;
+const VISION_BLOCK: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
+/// The prompt of a Qwen-Image target with pictures. `sizes` are the rows each picture's tower made, in order.
+/// Qwen-Image takes one picture, in its user turn; Qwen-Image-Edit numbers its pictures ("Picture 1: ...") before
+/// the text. Each picture's place in the ids (the index of its first row) is returned with them, and the ids hold
+/// its rows' places as padding.
+pub fn prompt_with_pictures(target: Target, tokenizer: &QwenTokenizer, text: &str, sizes: &[usize]) -> Result<(Prompt, Vec<usize>)> {
+    ensure!(matches!(target, Target::QwenImage | Target::QwenImageEdit), "{} does not take pictures", target.name());
+    let text = tokens::plain(text)?;
+    let used = if target == Target::QwenImage { &sizes[..sizes.len().min(1)] } else { sizes };
+    let own = text.starts_with("<|im_start|>");
+    let full = if own {
+        text
+    } else if target == Target::QwenImage {
+        match used.len() {
+            0 => format!("{DESCRIBE}{}", user_turn(&text)),
+            _ => format!("{KEY_FEATURES}{}", user_turn(&format!("{VISION_BLOCK}{text}"))),
+        }
+    } else {
+        let numbered: String = (1..=used.len()).map(|i| format!("Picture {i}: {VISION_BLOCK}")).collect();
+        format!("{KEY_FEATURES}{}", user_turn(&format!("{numbered}{text}")))
+    };
+    let mut p = qwen_rows(target, tokenizer.encode(&full));
+    // the places of the pictures: each image pad, in order, becomes its picture's rows
+    let (mut ids, mut places, mut grown) = (Vec::with_capacity(p.ids.len()), Vec::new(), 0usize);
+    let real_before = p.real;
+    let mut real = p.real;
+    for (at, &id) in p.ids.iter().enumerate() {
+        if id == IMAGE_PAD && places.len() < used.len() {
+            let size = used[places.len()];
+            places.push(ids.len());
+            ids.extend(std::iter::repeat_n(PAD, size));
+            grown += size - 1;
+            if at < real_before {
+                real += size - 1;
+            }
+        } else {
+            ids.push(id);
+        }
+    }
+    ensure!(places.len() == used.len(), "{} pictures but {} places for them in the prompt", used.len(), places.len());
+    p.rows = ids.len() - p.from;
+    p.ids = ids;
+    p.real = real;
+    let _ = grown;
+    Ok((p, places))
 }
 
 /// The states of the tapped layers, `[tokens][d]` each, as the model takes them:
@@ -332,6 +432,46 @@ pub fn rotary_mrope(pos: &[Vec<i64>; 3], hd: usize, theta: f64, sections: [usize
         .flat_map(|r| freq.iter().enumerate().map(move |(j, f)| (pos[axis_of(j)][r] as f32 * f).sin_cos()))
         .map(|(s, c)| (c, s))
         .unzip()
+}
+
+/// Rotary dimensions of the time, row and column axes of Qwen2.5-VL's three-axis positions.
+pub const MROPE_SECTIONS_QWEN2: [usize; 3] = [16, 24, 24];
+
+/// Split-half rotary angles for three-axis positions in Qwen2.5-VL's layout: the first `sections[0]` angles of a
+/// head's half follow the time axis, the next `sections[1]` the row axis and the last the column axis.
+pub fn rotary_mrope_sectioned(pos: &[Vec<i64>; 3], hd: usize, theta: f64, sections: [usize; 3]) -> (Vec<f32>, Vec<f32>) {
+    let freq: Vec<f32> = (0..hd / 2).map(|j| 1.0 / (theta as f32).powf((2 * j) as f32 / hd as f32)).collect();
+    let axis_of = |j: usize| -> usize {
+        if j < sections[0] {
+            0
+        } else if j < sections[0] + sections[1] {
+            1
+        } else {
+            2
+        }
+    };
+    (0..pos[0].len())
+        .flat_map(|r| freq.iter().enumerate().map(move |(j, f)| (pos[axis_of(j)][r] as f32 * f).sin_cos()))
+        .map(|(s, c)| (c, s))
+        .unzip()
+}
+
+impl Target {
+    /// Whether the encoder lays its three-axis positions out as Qwen2.5-VL does (sections in order) and not as
+    /// Qwen3-VL (interleaved).
+    pub fn sectioned_positions(self) -> bool {
+        matches!(self, Target::QwenImage | Target::QwenImageEdit)
+    }
+
+    /// The three-axis rotary angles of `pictures` in `seq` rows, as this target's encoder reads them.
+    pub fn picture_rotary(self, pictures: &[Picture], seq: usize, hd: usize) -> (Vec<f32>, Vec<f32>) {
+        let pos = mrope_positions(pictures, seq);
+        if self.sectioned_positions() {
+            rotary_mrope_sectioned(&pos, hd, self.rope_theta(), MROPE_SECTIONS_QWEN2)
+        } else {
+            rotary_mrope(&pos, hd, self.rope_theta(), MROPE_SECTIONS)
+        }
+    }
 }
 
 /// The adaLN tags of MiniMax-H3's tokens: 0 over a vision block and the tokens flanking it, 1 elsewhere.

@@ -82,8 +82,10 @@ mod tests {
         let known = [
             ("src/conv.rs", "kept_pipeline(intern(matmul_int8_source())", 1),
             // for a shape, then the general one
-            ("src/conv.rs", "kept_pipeline(intern(source), &entry)", 4),
+            ("src/conv.rs", "kept_pipeline(intern(source), &entry)", 5),
             ("src/conv.rs", "kept_pipeline(intern(general), &entry)", 1),
+            // the transposed-weight multiply of the Qwen-Image speed work: made by the compiler, not in a pack yet
+            ("src/conv.rs", "kept_pipeline(intern(format!(\"#define OJAS_TN_MATMUL", 1),
             ("src/conv.rs", "kept_pipeline(intern(crate::kernels::q8::source())", 2),
             // the 128-row tile stands in
             ("src/vae.rs", "kept_pipeline(&source, &entry)", 1),

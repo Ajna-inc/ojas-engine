@@ -27,6 +27,36 @@ pub struct Shape {
     pub hd: usize,
     /// Feed-forward width.
     pub ffn: usize,
+    /// Qwen2 has a bias on Q, K and V, and no norm of either's heads.
+    pub qkv_bias: bool,
+    /// Qwen3.5's linear-attention layers, when the stack has them.
+    pub hybrid: Option<Hybrid>,
+}
+
+/// What Qwen3.5's gated delta-rule layers are made of, read from the tensors of the first one.
+/// Every `interval`-th layer (the last of each run) is full attention instead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hybrid {
+    pub interval: usize,
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+    pub conv_kernel: usize,
+}
+
+impl Hybrid {
+    /// Rows of the fused convolution input: q, k and v.
+    pub fn conv_channels(&self) -> usize {
+        2 * self.key_heads * self.key_dim + self.value_heads * self.value_dim
+    }
+}
+
+impl Shape {
+    /// Whether layer `i` is a linear-attention layer.
+    pub fn is_linear(&self, i: usize) -> bool {
+        self.hybrid.is_some_and(|h| (i + 1) % h.interval != 0)
+    }
 }
 
 pub struct Weights {
@@ -89,27 +119,60 @@ impl Weights {
             "model."
         };
         let shared_bias = umt5 && !st.contains("encoder.block.1.layer.0.SelfAttention.relative_attention_bias.weight");
-        let mut w = Weights { st, umt5, shared_bias, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0 } };
+        let mut w = Weights { st, umt5, shared_bias, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0, qkv_bias: false, hybrid: None } };
+        let hybrid = !umt5 && w.st.contains(&format!("{prefix}layers.0.linear_attn.A_log"));
         let mut layers = 0;
-        while w.st.contains(&format!("{}.weight", w.linear(layers, "q"))) {
-            layers += 1;
+        if hybrid {
+            while w.st.contains(&format!("{prefix}layers.{layers}.input_layernorm.weight")) {
+                layers += 1;
+            }
+        } else {
+            while w.st.contains(&format!("{}.weight", w.linear(layers, "q"))) {
+                layers += 1;
+            }
         }
         ensure!(layers > 0, "{path}: no text encoder layers");
-        let dims = |name: String| -> Result<Vec<usize>> { Ok(w.st.shape(&name)?.to_vec()) };
-        let q = dims(format!("{}.weight", w.linear(0, "q")))?;
-        let k = dims(format!("{}.weight", w.linear(0, "k")))?;
-        let up = dims(format!("{}.weight", w.linear(0, "up")))?;
+        let dims = |w: &Weights, name: String| -> Result<Vec<usize>> { Ok(w.st.shape(&name)?.to_vec()) };
+        // the first full-attention layer: 0 in a plain stack, the last of the first run in Qwen3.5
+        let first = if hybrid {
+            (0..layers).find(|i| w.st.contains(&format!("{}.weight", w.linear(*i, "q")))).context("a hybrid stack with no full-attention layer")?
+        } else {
+            0
+        };
+        let q = dims(&w, format!("{}.weight", w.linear(first, "q")))?;
+        let k = dims(&w, format!("{}.weight", w.linear(first, "k")))?;
+        let up = dims(&w, format!("{}.weight", w.linear(first, "up")))?;
+        let qkv_bias = !umt5 && w.st.contains(&format!("{}.bias", w.linear(first, "q")));
         let (heads, kv_heads, hd) = if umt5 {
-            let table = dims(w.relative_bias(0))?;
+            let table = dims(&w, w.relative_bias(0))?;
             ensure!(table[0] == 32 && q[0] % table[1] == 0, "a relative bias of {table:?}");
             (table[1], table[1], q[0] / table[1])
         } else {
-            let hd = dims(format!("{}layers.0.self_attn.q_norm.weight", w.prefix))?[0];
-            ensure!(q[0] % hd == 0 && k[0] % hd == 0, "projections of {} and {} rows with heads {hd} wide", q[0], k[0]);
-            (q[0] / hd, k[0] / hd, hd)
+            // Qwen3 norms each head; Qwen2 does not, and its heads are 128 wide
+            let norm = format!("{}layers.{first}.self_attn.q_norm.weight", w.prefix);
+            let hd = if w.st.contains(&norm) { dims(&w, norm)?[0] } else { 128 };
+            // Qwen3.5's query projection holds a gate beside each head
+            let q_rows = if hybrid { q[0] / 2 } else { q[0] };
+            ensure!(q_rows % hd == 0 && k[0] % hd == 0, "projections of {} and {} rows with heads {hd} wide", q[0], k[0]);
+            (q_rows / hd, k[0] / hd, hd)
         };
         ensure!(heads % kv_heads == 0 && k[0] == kv_heads * hd, "{heads} heads over {kv_heads} key heads");
-        w.shape = Shape { layers, d: q[1], heads, kv_heads, hd, ffn: up[0] };
+        let hybrid = if hybrid {
+            let conv = dims(&w, format!("{prefix}layers.0.linear_attn.conv1d.weight"))?;
+            let z = dims(&w, format!("{prefix}layers.0.linear_attn.in_proj_z.weight"))?;
+            let b = dims(&w, format!("{prefix}layers.0.linear_attn.in_proj_b.weight"))?;
+            let a = dims(&w, format!("{prefix}layers.0.linear_attn.A_log"))?;
+            let value_heads = b[0];
+            ensure!(a == [value_heads] && z[0] % value_heads == 0 && conv.len() == 3 && conv[1] == 1, "linear attention tensors z {z:?}, b {b:?}, A_log {a:?}, conv {conv:?}");
+            // Qwen3.5 keeps key and value heads of one width
+            let (value_dim, key_dim) = (z[0] / value_heads, z[0] / value_heads);
+            let key_heads = conv[0].checked_sub(z[0]).filter(|r| r % (2 * key_dim) == 0).map(|r| r / (2 * key_dim)).context("a convolution that is not q, k and v wide")?;
+            ensure!(key_heads > 0 && value_heads % key_heads == 0, "{value_heads} value heads over {key_heads} key heads");
+            Some(Hybrid { interval: first + 1, key_heads, value_heads, key_dim, value_dim, conv_kernel: conv[2] })
+        } else {
+            None
+        };
+        w.shape = Shape { layers, d: q[1], heads, kv_heads, hd, ffn: up[0], qkv_bias, hybrid };
         Ok(w)
     }
 
@@ -129,6 +192,16 @@ impl Weights {
                 "gate" | "up" | "down" => format!("{p}.mlp.{which}_proj"),
                 _ => format!("{p}.self_attn.{which}_proj"),
             }
+        }
+    }
+
+    /// The names (without `.weight`) of every matrix layer `i` multiplies by: attention's, then the feed-forward's.
+    pub fn matrices(&self, i: usize) -> Vec<String> {
+        if self.shape.is_linear(i) {
+            let a = |n: &str| format!("{}layers.{i}.linear_attn.{n}", self.prefix);
+            vec![a("in_proj_qkv"), a("in_proj_z"), a("out_proj"), self.linear(i, "gate"), self.linear(i, "up"), self.linear(i, "down")]
+        } else {
+            ["q", "k", "v", "o", "gate", "up", "down"].map(|which| self.linear(i, which)).to_vec()
         }
     }
 

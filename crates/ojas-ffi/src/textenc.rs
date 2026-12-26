@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ojas_cuda::ltx::LtxGpu;
 use ojas_cuda::textenc::TextEncoder;
 use ojas_cuda::CudaGpu;
-use ojas_diffusion::textenc::{prompt, QwenTokenizer, Target, Tokenizer};
+use ojas_diffusion::textenc::{prompt, prompt_with_pictures, vision25, Picture, QwenTokenizer, Target, Tokenizer};
 use ojas_tokenize::Unigram;
 
 use crate::guard;
@@ -38,6 +38,7 @@ impl OjasText {
             let loaded = || -> Result<Loaded> {
                 let encoder = TextEncoder::open(&path)?;
                 ensure!(encoder.is_umt5() == target.is_t5(), "{} does not run on this encoder", target.name());
+                ensure!(encoder.is_umt5() || target.runs_on(&encoder.shape()), "{} does not run on this encoder: it is not the stack that model is trained on", target.name());
                 // a T5-XXL file has no SentencePiece model of its own: the tokenizer argument is
                 // a `spiece.model` file then
                 let spiece = if !encoder.is_umt5() {
@@ -160,6 +161,46 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
             };
             let made = prompt(l.target, &tokenizer, &words)?;
             let (features, width) = ltx.encode_prompt(&l.encoder, l.target, &made)?;
+            Ok((features, (made.rows, width, made.real.saturating_sub(made.from).min(made.rows))))
+        })?;
+        h.features = features;
+        (*rows, *width, *attended) = shape;
+        Ok(h.features.len() as i64)
+    })
+}
+
+/// Encodes a prompt with pictures (Qwen-Image-Edit): `patches` holds each picture's flattened patches one after the
+/// other (`process_qwen2vl_images`: `t * h * w` rows of 1176 values) and `grids` its `[t, h, w]`, three numbers a
+/// picture. Returns the number of values, or -1; the outputs are as for [`ojas_text_encode`].
+///
+/// # Safety
+/// `p` is an open handle, `prompt_text` a NUL-terminated string, `grids` holds `3 * count` numbers and `patches` the
+/// values they name, the outputs writable.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_text_encode_pictures(p: *mut OjasText, prompt_text: *const c_char, count: usize, patches: *const f32, grids: *const usize,
+                                                   rows: *mut usize, width: *mut usize, attended: *mut usize) -> i64 {
+    guard(-1, || {
+        ensure!(!rows.is_null() && !width.is_null() && !attended.is_null() && (count == 0 || (!patches.is_null() && !grids.is_null())), "a null output");
+        let words = text(prompt_text)?;
+        let grids: Vec<[usize; 3]> = (0..count).map(|i| [*grids.add(3 * i), *grids.add(3 * i + 1), *grids.add(3 * i + 2)]).collect();
+        let sizes: Vec<usize> = grids.iter().map(|g| g.iter().product::<usize>() * vision25::PATCH_VALUES).collect();
+        let patches: Vec<f32> = std::slice::from_raw_parts(patches, sizes.iter().sum()).to_vec();
+        let h = handle(p)?;
+        let (features, shape) = h.call(move |ltx, l| {
+            let Some(tokenizer) = &l.qwen else { bail!("no tokenizer") };
+            ensure!(l.target.sectioned_positions(), "{} does not take pictures", l.target.name());
+            let d = l.encoder.shape().d;
+            let (mut at, mut tower) = (0, Vec::new());
+            for (grid, size) in grids.iter().zip(&sizes) {
+                let rows = ltx.encode_vision25(&l.encoder, &patches[at..at + size], *grid)?;
+                tower.push((rows, *grid));
+                at += size;
+            }
+            let rows_of: Vec<usize> = tower.iter().map(|(r, _)| r.len() / d).collect();
+            let (made, places) = prompt_with_pictures(l.target, tokenizer, &words, &rows_of)?;
+            // Qwen-Image reads one picture; the others are left unused
+            let pictures: Vec<Picture> = tower.into_iter().zip(places).map(|((rows, grid), index)| Picture { index, rows, grid, deepstack: Vec::new() }).collect();
+            let (features, width) = ltx.encode_prompt_pictures(&l.encoder, l.target, &made, &pictures)?;
             Ok((features, (made.rows, width, made.real.saturating_sub(made.from).min(made.rows))))
         })?;
         h.features = features;

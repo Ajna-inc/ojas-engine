@@ -78,7 +78,7 @@ fn gelu_tanh(x: f32) -> f32 {
 }
 
 /// The exact GELU, `x Φ(x)`.
-fn gelu(x: f32) -> f32 {
+pub(super) fn gelu(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(f64::from(x) / std::f64::consts::SQRT_2) as f32)
 }
 
