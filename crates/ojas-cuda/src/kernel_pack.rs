@@ -36,6 +36,14 @@ pub fn sources() -> Vec<(String, String)> {
     all
 }
 
+/// Whether the source called `name` is made for cards of `arch` ("sm_86"). The NVFP4 kernels use
+/// instructions of compute capability 12.0 and refuse to compile for anything older; a card without
+/// them runs none of the models that need them.
+pub fn suits(name: &str, arch: &str) -> bool {
+    let capability: u32 = arch.trim_start_matches("sm_").trim_end_matches(|c: char| c.is_ascii_alphabetic()).parse().unwrap_or(0);
+    capability >= 120 || !name.starts_with("family nv4")
+}
+
 /// Compiles what the pack in `dir` lacks of `sources` for `arch` ("sm_86"), or takes it from the cache.
 pub fn write(dir: &Path, sources: &[(String, String)], arch: &str) -> Result<()> {
     let include = crate::device::include_paths();
@@ -53,6 +61,13 @@ pub fn missing<'a>(dir: &Path, sources: &'a [(String, String)], arch: &str) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_nvfp4_kernels_are_for_sm_120_only() {
+        assert!(!suits("family nv4", "sm_86") && !suits("family nv4_step", "sm_89") && !suits("family nv4", "sm_90"));
+        assert!(suits("family nv4", "sm_120") && suits("family nv4", "sm_120a"));
+        assert!(suits("family gemv", "sm_86") && suits("int8 matmul", "sm_89"));
+    }
 
     /// The crate's files, without their tests.
     fn code() -> Vec<(String, String)> {

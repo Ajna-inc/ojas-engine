@@ -7,6 +7,7 @@
 //!   cargo run --release -p ojas-cuda --example kernel_pack -- <dir> [--arch sm_86,sm_89] [--check]
 //! ```
 //!
+//! Kernels that need a newer card than `arch` (the NVFP4 ones, sm_120) are left out of its part of the pack.
 //! `--arch` takes one architecture or several, separated by commas; the pack holds a kernel for each,
 //! and a run uses the one that matches its card.
 //!
@@ -38,11 +39,12 @@ fn main() -> Result<()> {
     let mut sources = kernel_pack::sources();
     sources.push(("the driver's zeroing kernel".into(), zeroing()?));
     for arch in arches.split(',').filter(|a| !a.is_empty()) {
+        let wanted: Vec<_> = sources.iter().filter(|(name, _)| kernel_pack::suits(name, arch)).cloned().collect();
         if !check {
-            kernel_pack::write(&dir, &sources, arch)?;
+            kernel_pack::write(&dir, &wanted, arch)?;
         }
-        let missing = kernel_pack::missing(&dir, &sources, arch);
-        ensure!(missing.is_empty(), "{} lacks {} of {} kernels for {arch}: {}", dir.display(), missing.len(), sources.len(), missing.join(", "));
+        let missing = kernel_pack::missing(&dir, &wanted, arch);
+        ensure!(missing.is_empty(), "{} lacks {} of {} kernels for {arch}: {}", dir.display(), missing.len(), wanted.len(), missing.join(", "));
     }
     let bytes: u64 = std::fs::read_dir(&dir)?.filter_map(|e| Some(e.ok()?.metadata().ok()?.len())).sum();
     println!("{}: {} sources for {arches}, {:.1} MB", dir.display(), sources.len(), bytes as f64 / 1e6);

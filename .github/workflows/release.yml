@@ -1,0 +1,94 @@
+name: Release
+# Runs when a version tag is pushed, and by hand for a trial build. Ordinary pushes and pull
+# requests do not start it; `ci.yml` covers those.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  # Architectures the kernel pack holds machine code for.
+  KERNEL_ARCHS: sm_86,sm_89
+jobs:
+  linux-x64:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.0 --profile minimal --no-self-update
+      # NVRTC and the CUDA headers are needed on this machine only, to make the kernel pack.
+      - name: Install the CUDA compiler library
+        run: |
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y cuda-nvrtc-dev-12-8 cuda-cudart-dev-12-8
+      - run: cargo build --release --locked -p ojas-cli --features cuda
+      - name: Kernel pack
+        env:
+          CUDA_PATH: /usr/local/cuda-12.8
+        run: |
+          export LD_LIBRARY_PATH=$CUDA_PATH/lib64:${LD_LIBRARY_PATH:-}
+          scripts/release/kernel_pack.sh dist/kernels "$KERNEL_ARCHS"
+      - name: Package
+        run: scripts/release/package.sh "ojas-${GITHUB_REF_NAME//\//-}-linux-x64" target/release/ojas --kernels dist/kernels --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  windows-x64:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.0 --profile minimal --no-self-update
+      - run: cargo build --release --locked -p ojas-cli
+      - name: Package
+        shell: bash
+        run: scripts/release/package.sh "ojas-${GITHUB_REF_NAME//\//-}-windows-x64" target/release/ojas.exe --zip --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  macos-arm64:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.98.0 --profile minimal --no-self-update
+      # On macOS the Metal decoders are part of the default build.
+      - run: cargo build --release --locked -p ojas-cli
+      - name: Package
+        run: scripts/release/package.sh "ojas-${GITHUB_REF_NAME//\//-}-macos-arm64" target/release/ojas --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    # Only for a tag: a trial run by hand stops after the archives are built.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-x64, windows-x64, macos-arm64]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz *.zip > SHA256SUMS
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*.tar.gz dist/*.zip dist/SHA256SUMS
