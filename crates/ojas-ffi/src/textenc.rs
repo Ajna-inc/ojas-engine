@@ -9,6 +9,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use ojas_cuda::ltx::LtxGpu;
 use ojas_cuda::textenc::TextEncoder;
 use ojas_cuda::CudaGpu;
+use ojas_diffusion::textenc::gemma::GemmaTokenizer;
 use ojas_diffusion::textenc::{prompt, prompt_with_pictures, vision25, Picture, QwenTokenizer, Target, Tokenizer};
 use ojas_tokenize::Unigram;
 
@@ -19,6 +20,7 @@ struct Loaded {
     target: Target,
     qwen: Option<QwenTokenizer>,
     spiece: Option<Unigram>,
+    gemma: Option<GemmaTokenizer>,
 }
 
 type Job = Box<dyn FnOnce(&LtxGpu, &mut Loaded) + Send>;
@@ -37,7 +39,13 @@ impl OjasText {
         let worker = std::thread::Builder::new().name("ojas-text".into()).spawn(move || {
             let loaded = || -> Result<Loaded> {
                 let encoder = TextEncoder::open(&path)?;
-                ensure!(encoder.is_umt5() == target.is_t5(), "{} does not run on this encoder", target.name());
+                ensure!(encoder.is_umt5() == target.is_t5() && encoder.is_gemma() == target.is_gemma(), "{} does not run on this encoder", target.name());
+                if encoder.is_gemma() {
+                    // the file carries its SentencePiece model
+                    ensure!(target.runs_on(&encoder.shape()), "{} does not run on this encoder: it is not the stack that model is trained on", target.name());
+                    let gemma = Some(encoder.gemma_spiece()?);
+                    return Ok(Loaded { encoder, target, qwen: None, spiece: None, gemma });
+                }
                 ensure!(encoder.is_umt5() || target.runs_on(&encoder.shape()), "{} does not run on this encoder: it is not the stack that model is trained on", target.name());
                 // a T5-XXL file has no SentencePiece model of its own: the tokenizer argument is
                 // a `spiece.model` file then
@@ -53,7 +61,7 @@ impl OjasText {
                     Some(_) => None,
                     None => Some(QwenTokenizer::open(&tokenizer.context("a Qwen encoder needs a tokenizer directory")?)?),
                 };
-                Ok(Loaded { encoder, target, qwen, spiece })
+                Ok(Loaded { encoder, target, qwen, spiece, gemma: None })
             };
             let mut gpu = match CudaGpu::new(device) {
                 Ok(g) => g,
@@ -142,7 +150,8 @@ pub unsafe extern "C" fn ojas_text_hold(p: *mut OjasText, bytes: u64) -> i64 {
     guard(-1, || Ok(handle(p)?.call(move |ltx, l| ltx.hold_text_layers(&mut l.encoder, bytes))? as i64))
 }
 
-/// Encodes a prompt; returns the number of values, or -1. `attended` is the leading rows
+/// Encodes a prompt; returns the number of values, or -1. `attended` is the rows (the leading ones, or for a
+/// left-padded Gemma 3 read the trailing ones)
 /// that are not padding.
 ///
 /// # Safety
@@ -154,14 +163,15 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
         let words = text(prompt_text)?;
         let h = handle(p)?;
         let (features, shape) = h.call(move |ltx, l| {
-            let tokenizer = match (&l.spiece, &l.qwen) {
-                (Some(t), _) => Tokenizer::Umt5(t),
-                (None, Some(t)) => Tokenizer::Qwen(t),
-                (None, None) => bail!("no tokenizer"),
+            let tokenizer = match (&l.spiece, &l.qwen, &l.gemma) {
+                (Some(t), _, _) => Tokenizer::Umt5(t),
+                (None, Some(t), _) => Tokenizer::Qwen(t),
+                (None, None, Some(t)) => Tokenizer::Gemma(t),
+                (None, None, None) => bail!("no tokenizer"),
             };
             let made = prompt(l.target, &tokenizer, &words)?;
             let (features, width) = ltx.encode_prompt(&l.encoder, l.target, &made)?;
-            Ok((features, (made.rows, width, made.real.saturating_sub(made.from).min(made.rows))))
+            Ok((features, (made.rows, width, made.real.saturating_sub(made.from.max(made.start)).min(made.rows))))
         })?;
         h.features = features;
         (*rows, *width, *attended) = shape;

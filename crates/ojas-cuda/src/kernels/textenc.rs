@@ -48,6 +48,60 @@ extern "C" __global__ void __launch_bounds__(256) te_attention(const float* q, c
     }
 }
 
+// Gemma's attention: q is [rows][heads][hd] (rotated), k and v [rows][kv_heads][hd]. Query
+// `row` reads keys lo..hi: up to its own position and below `real` (the rows from `real` on are
+// masked, which is the reference implementation's end of the prompt), from `start` (the rows before it are left
+// padding, whose own queries read the padding before them) and, with `window`, at most the
+// last `window` of them. The logits are scaled by `scale`. One block per (row, head).
+extern "C" __global__ void __launch_bounds__(256) te_gemma_attention(const float* q, const float* k,
+    const float* v, float* out, unsigned hd, unsigned heads, unsigned kv_heads, unsigned rows,
+    unsigned start, unsigned real, unsigned window, float scale) {
+    __shared__ float prob[4096];
+    __shared__ float part[8];
+    const unsigned row = blockIdx.x, head = blockIdx.y, kvh = head / (heads / kv_heads);
+    const unsigned hi = real < row + 1 ? real : row + 1;
+    unsigned lo = 0;
+    if (row >= start) {
+        lo = start;
+        if (window > 0 && row + 1 > window && row + 1 - window > lo) lo = row + 1 - window;
+    }
+    const unsigned tid = threadIdx.x, ts = blockDim.x;
+    float* to = out + ((unsigned long long)row * heads + head) * hd;
+    if (lo >= hi) {
+        for (unsigned d = tid; d < hd; d += ts) to[d] = 0.0f;
+        return;
+    }
+    const float* qr = q + ((unsigned long long)row * heads + head) * hd;
+    for (unsigned j = lo + tid; j < hi; j += ts) {
+        const float* kr = k + ((unsigned long long)j * kv_heads + kvh) * hd;
+        float s = 0.0f;
+        for (unsigned d = 0; d < hd; d++) s += qr[d] * kr[d];
+        prob[j - lo] = s * scale;
+    }
+    __syncthreads();
+    float mx = -3.4e38f;
+    for (unsigned j = tid; j < hi - lo; j += ts) mx = fmaxf(mx, prob[j]);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) part[tid >> 5] = mx;
+    __syncthreads();
+    for (unsigned w = 0; w < (ts >> 5); w++) mx = fmaxf(mx, part[w]);
+    __syncthreads();
+    float sum = 0.0f;
+    for (unsigned j = tid; j < hi - lo; j += ts) { float p = expf(prob[j] - mx); prob[j] = p; sum += p; }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((tid & 31) == 0) part[tid >> 5] = sum;
+    __syncthreads();
+    sum = 0.0f;
+    for (unsigned w = 0; w < (ts >> 5); w++) sum += part[w];
+    for (unsigned d = tid; d < hd; d += ts) {
+        float acc = 0.0f;
+        for (unsigned j = lo; j < hi; j++) acc += prob[j - lo] * v[((unsigned long long)j * kv_heads + kvh) * hd + d];
+        to[d] = acc / sum;
+    }
+}
+
 extern "C" __global__ void te_scale(float* x, unsigned total, float by) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) x[i] *= by;
@@ -255,4 +309,4 @@ extern "C" __global__ void __launch_bounds__(256) mm_layernorm(const float* x, c
 }
 "#;
 
-pub const NAMES: &[&str] = &["te_attention", "te_scale", "te_quick_gelu", "mm_rope_part", "mm_addcmul", "mm_layernorm", "te_split_gate", "te_sigmoid_mul", "te_small_mm", "te_gdn_conv", "te_gdn_delta", "te_gated_rms", "te_attention_seg"];
+pub const NAMES: &[&str] = &["te_attention", "te_gemma_attention", "te_scale", "te_quick_gelu", "mm_rope_part", "mm_addcmul", "mm_layernorm", "te_split_gate", "te_sigmoid_mul", "te_small_mm", "te_gdn_conv", "te_gdn_delta", "te_gated_rms", "te_attention_seg"];

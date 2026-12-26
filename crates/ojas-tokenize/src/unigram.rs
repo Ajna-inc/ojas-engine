@@ -22,14 +22,14 @@ const T_UNKNOWN: i64 = 2;
 const T_BYTE: i64 = 6;
 
 /// A protobuf field's value, of the wire types a SentencePiece model uses.
-enum Field<'a> {
+pub(crate) enum Field<'a> {
     Varint(u64),
     Fixed32(u32),
     Bytes(&'a [u8]),
 }
 
 /// `(field number, value)` of a message; `None` when it is cut short.
-fn fields(mut b: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
+pub(crate) fn fields(mut b: &[u8]) -> Option<Vec<(u64, Field<'_>)>> {
     fn varint(b: &mut &[u8]) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -70,7 +70,7 @@ const UNK_PENALTY: f32 = 10.0;
 /// The compiled normalization rules: longest-prefix replacement over a double-array
 /// trie, then whitespace handling.
 #[derive(Default)]
-struct Normalizer {
+pub(crate) struct Normalizer {
     /// Double-array units; empty when the file carries no rules.
     trie: Vec<u32>,
     /// Replacement strings, each NUL-terminated, addressed by a trie value.
@@ -83,7 +83,7 @@ struct Normalizer {
 
 impl Normalizer {
     /// `blob` is `[u32 trie bytes][trie units][replacement strings]`, little-endian.
-    fn new(blob: &[u8], prefix: bool, squeeze: bool) -> Normalizer {
+    pub(crate) fn new(blob: &[u8], prefix: bool, squeeze: bool) -> Normalizer {
         let split = blob.first_chunk::<4>().map(|n| u32::from_le_bytes(*n) as usize)
             .filter(|n| n % 4 == 0 && blob.len() >= 4 + n);
         let Some(n) = split else { return Normalizer { prefix, squeeze, ..Default::default() } };
@@ -113,7 +113,7 @@ impl Normalizer {
     }
 
     /// `text` with the rules applied and every space written as `▁`.
-    fn normalize(&self, text: &str) -> String {
+    pub(crate) fn normalize(&self, text: &str) -> String {
         let mut input = text.as_bytes();
         let mut out: Vec<u8> = Vec::with_capacity(input.len() + 3);
         let mut started = false;

@@ -96,7 +96,7 @@ pub(super) fn plain(text: &str) -> Result<String> {
 }
 
 /// The reference implementation's `(text)` and `(text:1.3)` weighting: runs of text with their weights.
-fn weighted(text: &str, weight: f64, out: &mut Vec<(String, f64)>) {
+pub(super) fn weighted(text: &str, weight: f64, out: &mut Vec<(String, f64)>) {
     let mut groups = Vec::new();
     let (mut current, mut depth) = (String::new(), 0i32);
     for c in text.chars() {
@@ -196,7 +196,7 @@ fn spm_prompt(tokenizer: &Unigram, text: &str, t5: bool) -> Result<Prompt> {
     let weighted = weights.iter().any(|&w| w != 1.0);
     let rows = real.max(512);
     weights.resize(rows, 1.0);
-    Ok(Prompt { ids, real, from: 0, rows, weights: weighted.then_some(weights) })
+    Ok(Prompt { ids, real, from: 0, rows, weights: weighted.then_some(weights), start: 0 })
 }
 
 /// T5-XXL's prompt as Flux.1 runs it: each weighted run tokenized on its own, one end token,

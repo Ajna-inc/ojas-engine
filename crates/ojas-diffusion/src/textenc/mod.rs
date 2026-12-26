@@ -6,6 +6,7 @@
 
 pub mod cache;
 pub mod clip;
+pub mod gemma;
 pub mod reference;
 pub mod tokens;
 pub mod vision;
@@ -57,6 +58,13 @@ pub enum Target {
     QwenImage,
     /// The same encoder under the instruction of Qwen-Image-Edit Plus, text only.
     QwenImageEdit,
+    /// Gemma-2 2B (Lumina-Image 2): the next-to-last layer, the prompt's own tokens.
+    Lumina2,
+    /// Gemma 3 (4B, 12B), as the reference implementation's text-to-image encoders read it: the next-to-last layer.
+    Gemma3,
+    /// Gemma 3 12B as LTX reads it: every layer's state (the last one normalized), the prompt
+    /// padded on the left to 1024 rows.
+    Gemma3All,
 }
 
 impl Target {
@@ -75,11 +83,19 @@ impl Target {
             Target::Moss => "moss-image",
             Target::QwenImage => "qwen-image",
             Target::QwenImageEdit => "qwen-image-edit",
+            Target::Lumina2 => "lumina2",
+            Target::Gemma3 => "gemma3",
+            Target::Gemma3All => "gemma3-all",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Target> {
-        Target::ALL.into_iter().chain([Target::Chroma]).find(|t| t.name() == name)
+        Target::ALL.into_iter().chain([Target::Chroma, Target::Lumina2, Target::Gemma3, Target::Gemma3All]).find(|t| t.name() == name)
+    }
+
+    /// Whether the encoder is a Gemma stack.
+    pub fn is_gemma(self) -> bool {
+        matches!(self, Target::Lumina2 | Target::Gemma3 | Target::Gemma3All)
     }
 
     /// The rotary base of its Qwen encoder.
@@ -120,7 +136,8 @@ impl Target {
     /// state `layers` the last layer's output. No final norm is applied to any of them.
     pub fn taps(self, layers: usize) -> Result<Vec<usize>> {
         let taps = match self {
-            Target::ZImage => vec![layers.saturating_sub(1)],
+            Target::ZImage | Target::Lumina2 | Target::Gemma3 => vec![layers.saturating_sub(1)],
+            Target::Gemma3All => (0..=layers).collect(),
             Target::Klein => vec![9, 18, 27],
             Target::Krea2 => (0..12).map(|i| 2 + 3 * i).collect(),
             Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Chroma | Target::Moss | Target::QwenImage | Target::QwenImageEdit => vec![layers],
@@ -142,14 +159,17 @@ pub struct Prompt {
     /// Rows the model is given (more than `ids.len() - from` only for UMT5, whose padded
     /// rows are zero).
     pub rows: usize,
-    /// Per-token weights of a `(text:1.2)` prompt, when any differs from one (Wan only).
+    /// Per-token weights of a `(text:1.2)` prompt, when any differs from one (Wan and Gemma).
     pub weights: Option<Vec<f32>>,
+    /// Leading rows that are padding: attention reads none of them (Gemma 3 for LTX).
+    pub start: usize,
 }
 
 /// The tokenizers a target may need.
 pub enum Tokenizer<'a> {
     Qwen(&'a QwenTokenizer),
     Umt5(&'a ojas_tokenize::Unigram),
+    Gemma(&'a gemma::GemmaTokenizer),
 }
 
 /// What `text` becomes for `target`.
@@ -158,7 +178,9 @@ pub fn prompt(target: Target, tokenizer: &Tokenizer, text: &str) -> Result<Promp
         (Target::Wan, Tokenizer::Umt5(t)) => tokens::umt5_prompt(t, text)?,
         (Target::Flux1, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 256)?,
         (Target::Chroma, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 1)?,
-        (Target::Wan | Target::Flux1 | Target::Chroma, _) | (_, Tokenizer::Umt5(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
+        (t, Tokenizer::Gemma(g)) if t.is_gemma() => g.prompt(target, text)?,
+        (Target::Wan | Target::Flux1 | Target::Chroma, _) | (_, Tokenizer::Umt5(_)) | (_, Tokenizer::Gemma(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
+        (t, Tokenizer::Qwen(_)) if t.is_gemma() => anyhow::bail!("{} does not use this tokenizer", target.name()),
         (_, Tokenizer::Qwen(t)) => qwen_prompt(target, t, text)?,
     };
     ensure!(p.real <= MAX_TOKENS && p.ids.len() <= MAX_TOKENS, "a prompt of {} tokens is longer than {MAX_TOKENS}", p.ids.len());
@@ -188,7 +210,7 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
         Target::Moss => format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", text.trim()),
         Target::QwenImage21 => format!("{COMPREHEND}{}", user_turn(&text)),
         Target::MiniMaxH3 => text,
-        Target::Wan | Target::Flux1 | Target::Chroma => anyhow::bail!("{} has no chat template", target.name()),
+        Target::Wan | Target::Flux1 | Target::Chroma | Target::Lumina2 | Target::Gemma3 | Target::Gemma3All => anyhow::bail!("{} has no chat template", target.name()),
     })
 }
 
@@ -222,7 +244,7 @@ fn qwen_rows(target: Target, mut ids: Vec<u32>) -> Prompt {
         _ => 0,
     };
     let rows = ids.len() - from;
-    Prompt { ids, real, from, rows, weights: None }
+    Prompt { ids, real, from, rows, weights: None, start: 0 }
 }
 
 /// `<|image_pad|>`: one in the prompt for each picture, replaced by the picture's rows.
@@ -308,7 +330,7 @@ pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
 /// `weigh` for `target`: `empty` is what the encoder made of `empty_ids`, `[rows][d]`. T5-XXL
 /// (Flux.1) reads a whole empty prompt, so every row moves from its own row of it.
 pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32], d: usize) {
-    if matches!(target, Target::Flux1 | Target::Chroma) {
+    if matches!(target, Target::Flux1 | Target::Chroma) || target.is_gemma() {
         for (row, (values, &w)) in out.chunks_exact_mut(d).zip(weights).enumerate() {
             if w != 1.0 {
                 for (v, &e) in values.iter_mut().zip(&empty[row * d..]) {
@@ -332,7 +354,12 @@ impl Target {
 /// UMT5 (Wan) is given one end token; T5-XXL (Flux.1) an end token and the padding,
 /// every row of it read.
 pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
-    if target == Target::Chroma {
+    if target.is_gemma() {
+        // a start token and padding, of which only the start token is read
+        let mut ids = vec![0; p.ids.len()];
+        ids[0] = gemma::BOS;
+        (ids, 1)
+    } else if target == Target::Chroma {
         // PixArt's and Chroma's empty prompt is all padding
         (vec![0; p.ids.len()], p.ids.len())
     } else if target == Target::Flux1 {
@@ -518,7 +545,7 @@ mod tests {
 
     #[test]
     fn rows_take_each_layer_side_by_side_and_pad_with_zero() {
-        let p = Prompt { ids: vec![5, 6, 7], real: 3, from: 1, rows: 3, weights: None };
+        let p = Prompt { ids: vec![5, 6, 7], real: 3, from: 1, rows: 3, weights: None, start: 0 };
         let taps = [vec![1.0, 2.0, 3.0], vec![4.0, 5.0, 6.0]];
         assert_eq!(arrange(&p, &taps, 1), [2.0, 5.0, 3.0, 6.0, 0.0, 0.0]);
     }

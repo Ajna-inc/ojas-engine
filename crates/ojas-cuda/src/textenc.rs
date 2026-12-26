@@ -10,7 +10,7 @@
 //! prompts.
 
 use anyhow::{ensure, Context, Result};
-use ojas_diffusion::textenc::weights::{Kind, Weights};
+use ojas_diffusion::textenc::weights::{Gemma, Kind, Weights};
 use ojas_diffusion::textenc::cache::{Entry, Key, PromptCache};
 use ojas_diffusion::textenc::{arrange, relative_bias, rotary, token_tags, vision25, Picture, Prompt, Target, EPS, MAX_TOKENS};
 use ojas_tokenize::Unigram;
@@ -40,6 +40,8 @@ struct Layer {
     linear: Option<LinearMixer>,
     /// UMT5's relative position table, `[32][heads]`.
     bias: Option<Vec<f32>>,
+    /// Gemma's norms after attention and after the feed-forward.
+    after: Option<(CuBuf, CuBuf)>,
 }
 
 /// What a Qwen3.5 gated delta-rule layer holds besides its feed-forward.
@@ -82,6 +84,15 @@ impl TextEncoder {
 
     pub fn is_umt5(&self) -> bool {
         self.weights.umt5
+    }
+
+    pub fn is_gemma(&self) -> bool {
+        self.weights.gemma.is_some()
+    }
+
+    /// Gemma's tokenizer, which the file carries.
+    pub fn gemma_spiece(&self) -> Result<ojas_diffusion::textenc::gemma::GemmaTokenizer> {
+        self.weights.gemma_spiece()
     }
 
     pub fn has_spiece(&self) -> bool {
@@ -231,8 +242,34 @@ impl LtxGpu<'_> {
         Ok(Matrix { lin: GpuLin { w: Lin { w, n, k }, bias, lora: vec![] }, rotated })
     }
 
+    /// A Gemma block: norms with their `+1` folded in, and on Gemma 3 the head norms.
+    fn te_layer_gemma(&self, e: &TextEncoder, i: usize) -> Result<Layer> {
+        let w = &e.weights;
+        let plus = |name: &String| -> Result<CuBuf> { self.f32(&w.plus_one(name)?) };
+        let [n_in, n_post_attn, n_pre_ff, n_post_ff] = w.gemma_norms(i);
+        let head_norms = (w.gemma == Some(Gemma::Three))
+            .then(|| -> Result<(CuBuf, CuBuf)> {
+                let norm = |which: &str| plus(&format!("{}layers.{i}.self_attn.{which}_norm.weight", w.prefix));
+                Ok((norm("q")?, norm("k")?))
+            })
+            .transpose()?;
+        let m = |which: &str| self.te_matrix(e, &w.linear(i, which));
+        Ok(Layer {
+            before_attention: plus(&n_in)?,
+            before_ff: plus(&n_pre_ff)?,
+            head_norms,
+            lin: vec![m("q")?, m("k")?, m("v")?, m("o")?, m("gate")?, m("up")?, m("down")?],
+            linear: None,
+            bias: None,
+            after: Some((plus(&n_post_attn)?, plus(&n_post_ff)?)),
+        })
+    }
+
     fn te_layer(&self, e: &TextEncoder, i: usize) -> Result<Layer> {
         let w = &e.weights;
+        if w.gemma.is_some() {
+            return self.te_layer_gemma(e, i);
+        }
         let hybrid = w.shape.hybrid;
         // Qwen3.5 stores its norms zero-centred: the scale is `1 + w`
         let float = |name: &str| -> Result<CuBuf> {
@@ -281,6 +318,7 @@ impl LtxGpu<'_> {
             lin,
             linear,
             bias: w.umt5.then(|| w.floats(&w.relative_bias(i))).transpose()?,
+            after: None,
         })
     }
 
@@ -523,16 +561,99 @@ impl LtxGpu<'_> {
         Ok(states)
     }
 
+    /// The states numbered in `taps` of a Gemma stack over `ids` (see [`Self::te_run`]); the state
+    /// `layers` is the last output after the final norm.
+    fn te_run_gemma(&self, e: &TextEncoder, target: Target, ids: &[u32], start: usize, real: usize, taps: &[usize]) -> Result<Vec<Vec<f32>>> {
+        use ojas_diffusion::textenc::gemma::{layer_plan, rotary as gemma_rotary, PATTERN, WINDOW};
+        let s = e.weights.shape;
+        let (rows, d, inner) = (ids.len(), s.d, s.heads * s.hd);
+        ensure!(rows <= MAX_TOKENS && real <= rows && start <= rows, "{rows} tokens");
+        ensure!(target.is_gemma() && e.weights.gemma.is_some(), "{} does not run on this encoder", target.name());
+        let three = e.weights.gemma == Some(Gemma::Three);
+        let x = self.f32(&e.weights.embed_scaled(ids)?)?;
+        // rotary tables for each kind of layer, repeated for each query head and each key head
+        let mut tables: Vec<((u64, u64), [(CuBuf, CuBuf); 2])> = Vec::new();
+        let scale = 1.0 / (s.hd as f32).sqrt();
+        let mut states = Vec::with_capacity(taps.len());
+        for i in 0..s.layers {
+            if taps.contains(&i) {
+                states.push(self.download(&x, rows * d)?);
+            }
+            let plan = layer_plan(three, i, WINDOW, PATTERN);
+            let key = (plan.theta.to_bits(), plan.scale.to_bits());
+            if !tables.iter().any(|(k, _)| *k == key) {
+                let (cos, sin) = gemma_rotary(rows, s.hd, plan.theta, plan.scale);
+                let table = |heads: usize| -> Result<(CuBuf, CuBuf)> {
+                    let tile = |t: &[f32]| -> Vec<f32> { t.chunks_exact(s.hd / 2).flat_map(|row| row.repeat(heads)).collect() };
+                    Ok((self.f32(&tile(&cos))?, self.f32(&tile(&sin))?))
+                };
+                tables.push((key, [table(s.heads)?, table(s.kv_heads)?]));
+            }
+            let pe = &tables.iter().find(|(k, _)| *k == key).context("rotary table")?.1;
+            let made;
+            let l = match e.held.get(i) {
+                Some(l) => l,
+                None => {
+                    if i + 1 < s.layers && e.held.get(i + 1).is_none() {
+                        e.advise_layer(i + 1, true);
+                    }
+                    made = self.te_layer(e, i)?;
+                    e.advise_layer(i, false);
+                    &made
+                }
+            };
+            let [to_q, to_k, to_v, to_o, to_gate, to_up, to_down] = l.lin.as_slice() else { anyhow::bail!("a Gemma layer holds {} matrices", l.lin.len()) };
+            let (after_attention, after_ff) = l.after.as_ref().context("a Gemma layer without its post norms")?;
+            let h = self.te_rms(&x, &l.before_attention, d, rows)?;
+            let mut q = self.te_mm(&h, to_q, rows)?;
+            let mut k = self.te_mm(&h, to_k, rows)?;
+            let v = self.te_mm(&h, to_v, rows)?;
+            if let Some((qn, kn)) = &l.head_norms {
+                q = self.te_rms(&q, qn, s.hd, rows * s.heads)?;
+                k = self.te_rms(&k, kn, s.hd, rows * s.kv_heads)?;
+            }
+            for (buf, (cos, sin), heads) in [(&q, &pe[0], s.heads), (&k, &pe[1], s.kv_heads)] {
+                let total = rows * heads * s.hd / 2;
+                self.k("dit_rope_split", &[(buf, 0), (cos, 0), (sin, 0)], &[heads as u32, s.hd as u32, rows as u32], [blocks(total, 256), 1, 1], [256, 1, 1])?;
+            }
+            let out = self.alloc(rows * inner)?;
+            let consts = [s.hd as u32, s.heads as u32, s.kv_heads as u32, rows as u32, start as u32, real as u32, plan.window as u32, scale.to_bits()];
+            self.k("te_gemma_attention", &[(&q, 0), (&k, 0), (&v, 0), (&out, 0)], &consts, [rows as u32, s.heads as u32, 1], [256, 1, 1])?;
+            let o = self.te_mm(&out, to_o, rows)?;
+            let o = self.te_rms(&o, after_attention, d, rows)?;
+            self.te_add(&x, &o, rows * d)?;
+
+            let h = self.te_rms(&x, &l.before_ff, d, rows)?;
+            let gate = self.te_mm(&h, to_gate, rows)?;
+            let up = self.te_mm(&h, to_up, rows)?;
+            let total = rows * s.ffn;
+            let hidden = self.alloc(total)?;
+            let grid = [blocks(total, 256), 1, 1];
+            self.k("act_m", &[(&gate, 0), (&gate, 0)], &[total as u32, GELU_TANH], grid, [256, 1, 1])?;
+            self.k("dit_mul", &[(&gate, 0), (&up, 0), (&hidden, 0)], &[total as u32], grid, [256, 1, 1])?;
+            let y = self.te_mm(&hidden, to_down, rows)?;
+            let y = self.te_rms(&y, after_ff, d, rows)?;
+            self.te_add(&x, &y, rows * d)?;
+        }
+        if taps.contains(&s.layers) {
+            let w = self.f32(&e.weights.plus_one(&format!("{}norm.weight", e.weights.prefix))?)?;
+            let last = self.te_rms(&x, &w, d, rows)?;
+            states.push(self.download(&last, rows * d)?);
+        }
+        Ok(states)
+    }
+
     /// What `target`'s model is given for `p`: `[p.rows][width]`, and the width.
     pub fn encode_prompt(&self, e: &TextEncoder, target: Target, p: &Prompt) -> Result<(Vec<f32>, usize)> {
-        ensure!(e.weights.umt5 == target.is_t5(), "{} does not run on this encoder", target.name());
+        ensure!(e.weights.umt5 == target.is_t5() && e.weights.gemma.is_some() == target.is_gemma(), "{} does not run on this encoder", target.name());
         let taps = target.taps(e.weights.shape.layers)?;
-        let states = self.te_run(e, target, &p.ids, p.real, &taps, &[])?;
+        let run = |ids: &[u32], start: usize, real: usize| if target.is_gemma() { self.te_run_gemma(e, target, ids, start, real, &taps) } else { self.te_run(e, target, ids, real, &taps, &[]) };
+        let states = run(&p.ids, p.start, p.real)?;
         let d = e.weights.shape.d;
         let mut out = arrange(p, &states, d);
         if let Some(weights) = &p.weights {
             let (ids, real) = ojas_diffusion::textenc::empty_ids(target, p);
-            let empty = self.te_run(e, target, &ids, real, &taps, &[])?;
+            let empty = run(&ids, 0, real)?;
             ojas_diffusion::textenc::weigh_for(target, &mut out, weights, &empty[0], d);
         }
         Ok((out, taps.len() * d))
@@ -718,6 +839,48 @@ mod tests {
     fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
         let (n, d) = got.iter().zip(want).fold((0.0f64, 0.0f64), |(n, d), (&a, &b)| (n + f64::from(a - b).powi(2), d + f64::from(b).powi(2)));
         (n / d.max(1e-30)).sqrt()
+    }
+
+    /// Device against the reference implementation on the files of `tools/gemma/reference.py` (`OJAS_GEMMA_REF`), streamed
+    /// and with the layers held: Gemma-2 in bf16 and int8, Gemma 3 with local layers, and Gemma 3
+    /// read at every layer with its prompt padded on the left.
+    #[test]
+    #[ignore = "needs a CUDA device and OJAS_GEMMA_REF"]
+    fn gemma_encoders_match_reference() {
+        use ojas_diffusion::textenc::gemma::GemmaTokenizer;
+        let Ok(dir) = std::env::var("OJAS_GEMMA_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let mut wrong = Vec::new();
+        for (name, target) in [("lumina2", Target::Lumina2), ("lumina2-int8", Target::Lumina2), ("gemma3", Target::Gemma3), ("gemma3-all", Target::Gemma3All)] {
+            let mut e = TextEncoder::open(&format!("{dir}/{name}.safetensors")).unwrap();
+            let tokenizer: GemmaTokenizer = e.gemma_spiece().unwrap();
+            let cases: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/{name}.json")).unwrap()).unwrap();
+            let outputs = SafeTensors::open(&format!("{dir}/{name}.out.safetensors")).unwrap();
+            for held in [false, true] {
+                if held {
+                    let layers = ltx.hold_text_layers(&mut e, u64::MAX).unwrap();
+                    eprintln!("{name}: {layers} layers held");
+                }
+                let mut kept = 0;
+                for (i, case) in cases.as_array().unwrap().iter().enumerate() {
+                    if case.get("encoded").is_none() {
+                        continue;
+                    }
+                    let want = outputs.f32(&format!("out{kept}")).unwrap();
+                    kept += 1;
+                    let p = prompt(target, &Tokenizer::Gemma(&tokenizer), case["prompt"].as_str().unwrap()).unwrap();
+                    let (got, width) = ltx.encode_prompt(&e, target, &p).unwrap();
+                    assert_eq!(got.len(), want.len(), "{name} prompt {i}");
+                    let err = rel_l2(&got[p.start * width..], &want[p.start * width..]);
+                    eprintln!("{name} prompt {i} (held {held}): {} tokens, rel-L2 {err:.2e}", p.ids.len());
+                    if !(err < 2e-2) {
+                        wrong.push(format!("{name} prompt {i} (held {held}): rel-L2 {err}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// Device against the reference implementation on the files of `scripts/textenc_reference.py`

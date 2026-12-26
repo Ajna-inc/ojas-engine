@@ -230,7 +230,7 @@ pub extern "C" fn ojas_version() -> *const c_char {
 /// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of the first lanes (ControlNet's control calls,
 /// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`); 4 adds the Real-ESRGAN upscaler and detector calls, the SD
 /// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes.
-pub const ABI_VERSION: c_int = 5;
+pub const ABI_VERSION: c_int = 6;
 
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> c_int {

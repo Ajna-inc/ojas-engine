@@ -5,6 +5,7 @@ pub mod clip;
 pub mod pattern;
 pub mod script;
 pub mod sentencepiece;
+pub mod spm_bpe;
 pub mod subword;
 pub mod tokenizer;
 pub mod translation;
@@ -12,6 +13,7 @@ pub mod unigram;
 
 pub use clip::ClipTokenizer;
 pub use sentencepiece::Sp;
+pub use spm_bpe::SpmBpe;
 pub use subword::Subword;
 pub use translation::TranslationText;
 pub use unigram::Unigram;

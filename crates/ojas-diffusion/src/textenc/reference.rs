@@ -301,6 +301,77 @@ pub fn qwen35(w: &Weights, target: Target, ids: &[u32], real: usize) -> Result<V
     Ok(states)
 }
 
+/// The tapped states of a Gemma stack over `p`, `[tokens][d]` each. `window` and `pattern` are
+/// the local layers' window and the period of the global ones of a Gemma 3 stack.
+pub fn gemma(w: &Weights, target: Target, ids: &[u32], start: usize, real: usize, window: usize, pattern: usize) -> Result<Vec<Vec<f32>>> {
+    use super::gemma::{layer_plan, rotary as gemma_rotary};
+    let s = w.shape;
+    let three = w.gemma == Some(super::weights::Gemma::Three);
+    ensure!(w.gemma.is_some(), "this file is not a Gemma stack");
+    let taps = target.taps(s.layers)?;
+    let n = ids.len();
+    let mut x = w.embed_scaled(ids)?;
+    let mut states = Vec::new();
+    let scale = 1.0 / (s.hd as f32).sqrt();
+    for i in 0..s.layers {
+        if taps.contains(&i) {
+            states.push(x.clone());
+        }
+        let plan = layer_plan(three, i, window, pattern);
+        let (cos, sin) = gemma_rotary(n, s.hd, plan.theta, plan.scale);
+        let linear = |which: &str| w.matrix(&w.linear(i, which));
+        let [n_in, n_post_attn, n_pre_ff, n_post_ff] = w.gemma_norms(i);
+        let h = rms(&x, &w.plus_one(&n_in)?);
+        let mut q = mm(&h, &linear("q")?, s.d);
+        let mut k = mm(&h, &linear("k")?, s.d);
+        let v = mm(&h, &linear("v")?, s.d);
+        if three {
+            let head = |which: &str| w.plus_one(&format!("{}layers.{i}.self_attn.{which}_norm.weight", w.prefix));
+            q = rms(&q, &head("q")?);
+            k = rms(&k, &head("k")?);
+        }
+        rotate(&mut q, &cos, &sin, s.heads, s.hd);
+        rotate(&mut k, &cos, &sin, s.kv_heads, s.hd);
+        // keys of query `row`: `lo..hi`
+        let mut a = vec![0.0f32; n * s.heads * s.hd];
+        for row in 0..n {
+            let hi = real.min(row + 1);
+            let lo = if row < start { 0 } else { start.max(if plan.window > 0 { (row + 1).saturating_sub(plan.window) } else { 0 }) };
+            if lo >= hi {
+                continue;
+            }
+            for head in 0..s.heads {
+                let kv = head / (s.heads / s.kv_heads);
+                let at = |j: usize| (j * s.kv_heads + kv) * s.hd;
+                let query = &q[(row * s.heads + head) * s.hd..][..s.hd];
+                let mut score: Vec<f32> = (lo..hi).map(|j| query.iter().zip(&k[at(j)..at(j) + s.hd]).map(|(a, b)| a * b).sum::<f32>() * scale).collect();
+                let max = score.iter().copied().fold(f32::MIN, f32::max);
+                score.iter_mut().for_each(|p| *p = (*p - max).exp());
+                let sum: f32 = score.iter().sum();
+                let to = &mut a[(row * s.heads + head) * s.hd..][..s.hd];
+                for (j, p) in (lo..hi).zip(&score) {
+                    for (o, v) in to.iter_mut().zip(&v[at(j)..at(j) + s.hd]) {
+                        *o += p / sum * v;
+                    }
+                }
+            }
+        }
+        let o = rms(&mm(&a, &linear("o")?, s.heads * s.hd), &w.plus_one(&n_post_attn)?);
+        add(&mut x, &o);
+        let h = rms(&x, &w.plus_one(&n_pre_ff)?);
+        let gate = mm(&h, &linear("gate")?, s.d);
+        let up = mm(&h, &linear("up")?, s.d);
+        let hidden: Vec<f32> = gate.iter().zip(&up).map(|(&g, u)| 0.5 * g * (1.0 + (0.797_884_6 * (g + 0.044715 * g * g * g)).tanh()) * u).collect();
+        let y = rms(&mm(&hidden, &linear("down")?, s.ffn), &w.plus_one(&n_post_ff)?);
+        add(&mut x, &y);
+    }
+    if taps.contains(&s.layers) {
+        // the state `layers` of an all-layer read is the normalized output
+        states.push(rms(&x, &w.plus_one(&format!("{}norm.weight", w.prefix))?));
+    }
+    Ok(states)
+}
+
 /// UMT5's output over `ids`, `[tokens][d]`.
 pub fn umt5(w: &Weights, ids: &[u32]) -> Result<Vec<f32>> {
     let s = w.shape;
@@ -332,10 +403,18 @@ pub fn encode_with_pictures(w: &Weights, target: Target, p: &Prompt, pictures: &
 /// What the target's model is given for `p`: `[p.rows][width]`.
 pub fn encode(w: &Weights, target: Target, p: &Prompt) -> Result<Vec<f32>> {
     let d = w.shape.d;
-    let states = if w.umt5 { vec![umt5(w, &p.ids)?] } else { qwen(w, target, p)? };
+    use super::gemma::{PATTERN, WINDOW};
+    let states = if w.umt5 {
+        vec![umt5(w, &p.ids)?]
+    } else if target.is_gemma() {
+        gemma(w, target, &p.ids, p.start, p.real, WINDOW, PATTERN)?
+    } else {
+        qwen(w, target, p)?
+    };
     let mut out = arrange(p, &states, d);
     if let Some(weights) = &p.weights {
-        let empty = umt5(w, &empty_ids(target, p).0)?;
+        let (ids, real) = empty_ids(target, p);
+        let empty = if target.is_gemma() { gemma(w, target, &ids, 0, real, WINDOW, PATTERN)?.swap_remove(0) } else { umt5(w, &ids)? };
         weigh_for(target, &mut out, weights, &empty, d);
     }
     Ok(out)

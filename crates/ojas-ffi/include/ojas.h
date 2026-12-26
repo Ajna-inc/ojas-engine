@@ -95,9 +95,11 @@ void ojas_detector_close(OjasDetector *det);
 int64_t ojas_detector_run(OjasDetector *det, const uint8_t *rgb, size_t height, size_t width, float *out, size_t capacity);
 /* The text encoders of picture and video models. target is one of "z-image", "flux2-klein",
  * "krea2", "qwen-image-2.1", "wan", "minimax-h3", "flux1", "moss-image" (Qwen3.5), "qwen-image" and
- * "qwen-image-edit" (Qwen2.5-VL, text only); tokenizer_dir holds vocab.json, merges.txt
- * and tokenizer_config.json for the Qwen encoders (the reference implementation's qwen35_tokenizer folder for "moss-image")
- * and is NULL for Wan (UMT5). The file must be the stack the target's model is trained on. */
+ * "qwen-image-edit" (Qwen2.5-VL, text only), and for Gemma stacks "lumina2" (Gemma-2 2B), "gemma3"
+ * and "gemma3-all" (every layer's state, the prompt left-padded to 1024 rows); tokenizer_dir holds
+ * vocab.json, merges.txt and tokenizer_config.json for the Qwen encoders (the reference implementation's qwen35_tokenizer
+ * folder for "moss-image") and is NULL for Wan (UMT5) and the Gemma stacks, whose files carry their
+ * own SentencePiece model. The file must be the stack the target's model is trained on. */
 typedef struct OjasText OjasText;
 
 OjasText *ojas_text_open(const char *encoder_path, const char *tokenizer_dir, const char *target,
@@ -106,7 +108,8 @@ void ojas_text_close(OjasText *encoder);
 /* Keep the layers that fit in bytes of device memory between prompts; 0 gives them back. */
 int64_t ojas_text_hold(OjasText *encoder, uint64_t bytes);
 /* Returns the number of values (rows * width), then ojas_text_take copies them out. attended
- * is the leading rows that are not padding (the reference implementation's attention_mask). */
+ * is the leading rows that are not padding (the reference implementation's attention_mask); for "gemma3-all", whose
+ * padding is on the left, it is the trailing rows. */
 int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, size_t *width,
                          size_t *attended);
 int ojas_text_take(OjasText *encoder, float *out, size_t len);

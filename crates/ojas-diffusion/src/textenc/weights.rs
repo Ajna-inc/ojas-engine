@@ -69,6 +69,17 @@ pub struct Weights {
     /// What the language model's tensor names start with (Qwen).
     pub prefix: &'static str,
     pub shape: Shape,
+    /// A Gemma stack: which generation.
+    pub gemma: Option<Gemma>,
+}
+
+/// The generations of Gemma stack the encoders run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gemma {
+    /// Four norms a block, no norms on queries and keys.
+    Two,
+    /// Norms on queries and keys, local and global layers.
+    Three,
 }
 
 fn widen(dtype: &str, b: &[u8]) -> Result<Vec<f32>> {
@@ -119,8 +130,10 @@ impl Weights {
             "model."
         };
         let shared_bias = umt5 && !st.contains("encoder.block.1.layer.0.SelfAttention.relative_attention_bias.weight");
-        let mut w = Weights { st, umt5, shared_bias, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0, qkv_bias: false, hybrid: None } };
-        let hybrid = !umt5 && w.st.contains(&format!("{prefix}layers.0.linear_attn.A_log"));
+        let gemma = (!umt5 && st.contains(&format!("{prefix}layers.0.pre_feedforward_layernorm.weight")))
+            .then(|| if st.contains(&format!("{prefix}layers.0.self_attn.q_norm.weight")) { Gemma::Three } else { Gemma::Two });
+        let mut w = Weights { st, umt5, shared_bias, prefix, shape: Shape { layers: 0, d: 0, heads: 0, kv_heads: 0, hd: 0, ffn: 0, qkv_bias: false, hybrid: None }, gemma };
+        let hybrid = !umt5 && gemma.is_none() && w.st.contains(&format!("{prefix}layers.0.linear_attn.A_log"));
         let mut layers = 0;
         if hybrid {
             while w.st.contains(&format!("{prefix}layers.{layers}.input_layernorm.weight")) {
@@ -147,6 +160,10 @@ impl Weights {
             let table = dims(&w, w.relative_bias(0))?;
             ensure!(table[0] == 32 && q[0] % table[1] == 0, "a relative bias of {table:?}");
             (table[1], table[1], q[0] / table[1])
+        } else if gemma == Some(Gemma::Two) {
+            // The reference implementation's Gemma-2 configuration: heads of 256
+            ensure!(q[0] % 256 == 0 && k[0] % 256 == 0, "projections of {} and {} rows with heads 256 wide", q[0], k[0]);
+            (q[0] / 256, k[0] / 256, 256)
         } else {
             // Qwen3 norms each head; Qwen2 does not, and its heads are 128 wide
             let norm = format!("{}layers.{first}.self_attn.q_norm.weight", w.prefix);
@@ -214,6 +231,22 @@ impl Weights {
         }
     }
 
+    /// A Gemma block's four norms, in the order they act: before attention, after it (before
+    /// the residual add), before the feed-forward, after it.
+    pub fn gemma_norms(&self, i: usize) -> [String; 4] {
+        ["input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"].map(|n| format!("{}layers.{i}.{n}.weight", self.prefix))
+    }
+
+    /// A weight of a norm with its `+1` (Gemma's RMSNorm scales by `1 + w`).
+    pub fn plus_one(&self, name: &str) -> Result<Vec<f32>> {
+        Ok(self.floats(name)?.into_iter().map(|v| v + 1.0).collect())
+    }
+
+    /// Gemma's tokenizer, which the file carries.
+    pub fn gemma_spiece(&self) -> Result<crate::textenc::gemma::GemmaTokenizer> {
+        crate::textenc::gemma::GemmaTokenizer::from_model(&self.st.read_raw("spiece_model")?)
+    }
+
     pub fn relative_bias(&self, i: usize) -> String {
         let i = if self.shared_bias { 0 } else { i };
         format!("encoder.block.{i}.layer.0.SelfAttention.relative_attention_bias.weight")
@@ -263,6 +296,14 @@ impl Weights {
     /// Whether the file carries its SentencePiece model (UMT5's do, T5-XXL's do not).
     pub fn has_spiece(&self) -> bool {
         self.st.contains("spiece_model")
+    }
+
+    /// The embeddings of `ids` times `sqrt(d)`, as Gemma takes them in.
+    pub fn embed_scaled(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        let mut out = self.embed(ids)?;
+        let scale = (self.shape.d as f32).sqrt();
+        out.iter_mut().for_each(|v| *v *= scale);
+        Ok(out)
     }
 
     /// A SentencePiece model file (`spiece.model`).
