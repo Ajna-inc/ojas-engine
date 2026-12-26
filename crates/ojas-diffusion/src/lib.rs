@@ -21,6 +21,7 @@ pub mod minimax_video_enc;
 pub mod minimax_video_sol;
 pub mod mmdit;
 pub mod moss;
+pub mod pixart;
 pub mod placing;
 pub mod qwen_image;
 pub mod qwen_image_v1;

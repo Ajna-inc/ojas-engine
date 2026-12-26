@@ -174,7 +174,7 @@ impl<'a> LtxGpu<'a> {
         Ok(Self::shared(gpu))
     }
 
-    pub const FAMILIES: [&'static str; 12] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "moss", "na", "textenc", "minimax"];
+    pub const FAMILIES: [&'static str; 13] = ["ops", "gemm_f16", "gemm_q", "vision", "bert", "attn_bidir", "dit", "mmdit", "moss", "pixart", "na", "textenc", "minimax"];
 
     /// Over a device others use too, whose [`Self::FAMILIES`] are compiled.
     pub(crate) fn shared(gpu: &'a CudaGpu) -> Self {

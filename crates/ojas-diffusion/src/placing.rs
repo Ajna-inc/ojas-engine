@@ -71,7 +71,17 @@ fn between<'s>(sites: &'s Sites, before: &'s str, after: &'s str) -> impl Iterat
 pub fn zimage_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
     for block in between(sites, "", ".attention.qkv") {
-        to.thirds(&format!("{block}.attention"), ["to_q", "to_k", "to_v"], &format!("{block}.attention.qkv"));
+        let (qkv, out) = (format!("{block}.attention.qkv"), format!("{block}.attention.out"));
+        match (sites.get(&qkv), sites.get(&out)) {
+            // Lumina-Image 2: fewer key/value heads than query heads, so the three parts differ in size
+            (Some(&(rows, _)), Some(&(_, query))) if rows != 3 * query && rows > query && (rows - query) % 2 == 0 => {
+                let kv = (rows - query) / 2;
+                for (name, first, size) in [("to_q", 0, query), ("to_k", query, kv), ("to_v", query + kv, kv)] {
+                    to.out.push(Alias { name: format!("{block}.attention.{name}"), weight: qkv.clone(), first, rows: size, swap: false });
+                }
+            }
+            _ => to.thirds(&format!("{block}.attention"), ["to_q", "to_k", "to_v"], &qkv),
+        }
         to.whole(format!("{block}.attention.to_out.0"), &format!("{block}.attention.out"));
         to.whole(format!("{block}.attention.to_out"), &format!("{block}.attention.out"));
     }
@@ -295,6 +305,19 @@ mod tests {
         placed.sort();
         let (qkv, out) = ("layers.0.attention.qkv".to_string(), "layers.0.attention.out".to_string());
         assert_eq!(placed, [(out, 0, 4), (qkv.clone(), 0, 12), (qkv.clone(), 4, 4), (qkv, 8, 4)]);
+    }
+
+    #[test]
+    fn grouped_key_value_heads_split_the_joined_weight_unevenly() {
+        // Lumina-Image 2: 24 query heads and 8 key/value heads of 96: 2304 + 768 + 768 rows
+        let s: Sites = [("layers.0.attention.qkv".to_string(), (3840, 2304)), ("layers.0.attention.out".to_string(), (2304, 2304))].into();
+        let mut parts: Vec<_> = zimage_names(&s).into_iter().filter(|a| a.weight.ends_with("qkv")).map(|a| (a.name, a.first, a.rows)).collect();
+        parts.sort();
+        assert_eq!(parts, [
+            ("layers.0.attention.to_k".to_string(), 2304, 768),
+            ("layers.0.attention.to_q".to_string(), 0, 2304),
+            ("layers.0.attention.to_v".to_string(), 3072, 768),
+        ]);
     }
 
     #[test]

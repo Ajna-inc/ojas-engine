@@ -21,6 +21,7 @@ use crate::guard;
 pub const IMPLEMENTED: &[&str] = &[
     "diffusion:ltx",
     "diffusion:zimage",
+    "diffusion:lumina2",
     "diffusion:flux1",
     "diffusion:chroma",
     "diffusion:moss",
@@ -29,6 +30,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:qwen_image21",
     "diffusion:qwen_image",
     "diffusion:sd3",
+    "diffusion:pixart",
     "diffusion:wan",
     "diffusion:sd15",
     "diffusion:sdxl",
@@ -90,7 +92,8 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
     } else if n.starts("txtfusion.layerwise_blocks.") && n.starts("txtfusion.refiner_blocks.") {
         "diffusion:krea2"
     } else if n.starts("noise_refiner.") && n.starts("context_refiner.") && n.starts("cap_embedder.") {
-        "diffusion:zimage"
+        // Lumina-Image 2 modulates after a SiLU (`adaLN_modulation.1`), Z-Image straight from its embedding (`.0`)
+        if n.has("noise_refiner.0.adaLN_modulation.1.") { "diffusion:lumina2" } else { "diffusion:zimage" }
     } else if n.starts("patch_embedding.") && n.starts("blocks.") && n.starts("head.head.") {
         "diffusion:wan"
     } else if n.starts("transformer_blocks.") && n.has("audio_") {
@@ -101,6 +104,8 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "diffusion:qwen_image"
     } else if n.starts("joint_blocks.") && n.has(".x_block.") && n.has(".context_block.") {
         "diffusion:sd3"
+    } else if n.starts("t_block.1.") && n.starts("y_embedder.y_proj.") && n.has("cross_attn.q_linear") {
+        "diffusion:pixart"
     } else if n.starts("input_blocks.") && n.starts("output_blocks.") {
         // whole checkpoints, told apart by their text encoders; a UNet alone is not opened
         if n.starts("conditioner.embedders.0.transformer.") && n.starts("conditioner.embedders.1.model.") {
@@ -141,7 +146,8 @@ fn probe_gguf_arch(arch: &str) -> Option<&'static str> {
     let a = arch.to_ascii_lowercase();
     Some(match a.as_str() {
         "ltx" | "ltxv" | "ltx2" => "diffusion:ltx",
-        "zimage" | "z-image" | "lumina2" => "diffusion:zimage",
+        "zimage" | "z-image" => "diffusion:zimage",
+        "lumina2" => "diffusion:lumina2",
         "flux2" => "diffusion:flux2",
         "flux" => "unsupported:flux1",
         "krea2" => "diffusion:krea2",
@@ -275,6 +281,7 @@ mod tests {
             "diffusion:ltx"
         );
         assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:zimage");
+        assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "noise_refiner.0.adaLN_modulation.1.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:lumina2");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "double_stream_modulation_img.lin.weight"]), "diffusion:flux2");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "diffusion:flux1");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "distilled_guidance_layer.in_proj.weight"]), "diffusion:chroma");
@@ -283,6 +290,7 @@ mod tests {
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");
         assert_eq!(of(&["joint_blocks.0.x_block.attn.qkv.weight", "joint_blocks.0.context_block.attn.qkv.weight", "x_embedder.proj.weight"]), "diffusion:sd3");
+        assert_eq!(of(&["x_embedder.proj.weight", "t_block.1.weight", "y_embedder.y_proj.fc1.weight", "blocks.0.cross_attn.q_linear.weight", "blocks.0.attn.qkv.weight"]), "diffusion:pixart");
         // the first Qwen-Image and its edit models are another architecture
         assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "transformer_blocks.0.txt_mlp.net.2.weight", "img_in.weight"]), "diffusion:qwen_image");
     }

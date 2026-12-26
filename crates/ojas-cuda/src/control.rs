@@ -103,9 +103,11 @@ impl LtxGpu<'_> {
         let norm = |g: &mut Gguf, n: &str| -> Result<CuBuf> { self.f32(&g.read_f32(&format!("{p}.{n}.weight"))?) };
         // the file keeps query, key and value apart; the model's blocks hold them joined
         let qkv = Lin::load(self.gpu, g, &["to_q", "to_k", "to_v"].map(|n| format!("{p}.attention.{n}.weight")))?;
+        let out = self.lin(g, &format!("{p}.attention.to_out.0"))?;
+        let out_k = out.w.k;
         let block = ZBlock {
             qkv: GpuLin { w: qkv, bias: None, lora: vec![] },
-            out: self.lin(g, &format!("{p}.attention.to_out.0"))?,
+            out,
             q_norm: norm(g, "attention.norm_q")?,
             k_norm: norm(g, "attention.norm_k")?,
             w1: self.lin(g, &format!("{p}.feed_forward.w1"))?,
@@ -116,6 +118,9 @@ impl LtxGpu<'_> {
             ffn_norm1: norm(g, "ffn_norm1")?,
             ffn_norm2: norm(g, "ffn_norm2")?,
             modulation: Some(self.lin(g, &format!("{p}.adaLN_modulation.0"))?),
+            // Z-Image's controls: heads of 128, one key/value head to a query head
+            head: 128,
+            kv_heads: out_k / 128,
         };
         Ok(ZcBlock {
             block,

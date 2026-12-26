@@ -14,6 +14,7 @@ use ojas_diffusion::placing::{self, Alias, Placed, Sites};
 use ojas_diffusion::update::Base;
 use ojas_diffusion::qwen_image::{Picture, Step};
 use ojas_diffusion::qwen_image_v1 as qv1;
+use ojas_diffusion::pixart::{self, Step as PixArtStep};
 use ojas_diffusion::sd3::{self, Step as Sd3Step};
 use ojas_diffusion::wan::WanConfig;
 use ojas_diffusion::{chroma as chroma_host, flux1, flux2, krea2, moss as moss_host, qwen_image, zimage as zhost};
@@ -30,6 +31,7 @@ use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
 use crate::ltx::LtxGpu;
 use crate::qwen_image::QwenImage;
+use crate::pixart::PixArt;
 use crate::sd3::Sd3;
 use crate::qwen_image_v1::QwenImage1;
 use crate::wan::Wan;
@@ -118,6 +120,8 @@ fn blocks_in(time: Duration, each: Duration) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     ZImage,
+    /// Lumina-Image 2: the blocks of Z-Image with heads of 96, grouped key/value heads and no padding.
+    Lumina2,
     Flux1,
     /// Chroma: FLUX.1 with its modulations made by a small network; no pooled vector.
     Chroma,
@@ -129,15 +133,18 @@ pub enum Kind {
     /// The original Qwen-Image and its Edit variants.
     QwenImage,
     Sd3,
+    /// PixArt-Alpha and PixArt-Sigma: epsilon prediction, a T5 caption, 4 latent channels.
+    PixArt,
     Wan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::ZImage, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::Wan];
+    pub const ALL: [Kind; 12] = [Kind::ZImage, Kind::Lumina2, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::PixArt, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::ZImage => "zimage",
+            Kind::Lumina2 => "lumina2",
             Kind::Flux1 => "flux1",
             Kind::Chroma => "chroma",
             Kind::Moss => "moss",
@@ -146,6 +153,7 @@ impl Kind {
             Kind::QwenImage21 => "qwen_image21",
             Kind::QwenImage => "qwen_image",
             Kind::Sd3 => "sd3",
+            Kind::PixArt => "pixart",
             Kind::Wan => "wan",
         }
     }
@@ -157,12 +165,12 @@ impl Kind {
     /// The other names adapter files have for a model's weights.
     fn names(self, sites: &Sites) -> Vec<Alias> {
         match self {
-            Kind::ZImage => placing::zimage_names(sites),
+            Kind::ZImage | Kind::Lumina2 => placing::zimage_names(sites),
             Kind::Flux2 => placing::flux2_names(sites),
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
             Kind::Flux1 | Kind::Chroma => placing::flux1_names(sites),
-            Kind::QwenImage | Kind::Sd3 | Kind::Wan | Kind::Moss => vec![],
+            Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::Wan | Kind::Moss => vec![],
         }
     }
 }
@@ -211,7 +219,7 @@ impl Info {
         let g = || Gguf::open_safetensors(path, prefix);
         let (mut pooled, mut guided) = (0, false);
         let (channels, out_channels, patch, context) = match kind {
-            Kind::ZImage => {
+            Kind::ZImage | Kind::Lumina2 => {
                 let (context, _) = ojas_diffusion::convrot::shape(&g()?, "cap_embedder.1")?;
                 (zhost::CHANNELS, zhost::CHANNELS, 2, context)
             }
@@ -248,6 +256,12 @@ impl Info {
                 let c = qv1::Config::read(&qv1::Named { ix: &ix, prefix })?;
                 (c.channels, c.channels, qv1::PATCH, c.text)
             }
+            Kind::PixArt => {
+                let c = pixart::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                // Alpha takes the picture's size and aspect ratio beside the caption
+                pooled = if c.micro { 3 } else { 0 };
+                (c.channels, c.channels, pixart::PATCH, c.context)
+            }
             Kind::Sd3 => {
                 let c = sd3::Config::read(&qv1::Named { ix: &ix, prefix })?;
                 pooled = c.pooled;
@@ -273,7 +287,7 @@ impl Info {
         // the transformer's own tensors: a whole checkpoint also holds the text encoders and the autoencoder
         let bytes = if prefix.is_empty() { std::fs::metadata(path)?.len() } else { ix.names().filter(|n| n.starts_with(prefix)).filter_map(|n| ix.get(n)).map(|t| t.nbytes() as u64).sum() };
         let (dim, layers) = match kind {
-            Kind::ZImage => (ix.shape(&format!("{prefix}x_embedder.weight"))?[0], (0..).take_while(|i| ix.contains(&format!("{prefix}layers.{i}.attention.qkv.weight"))).count()),
+            Kind::ZImage | Kind::Lumina2 => (ix.shape(&format!("{prefix}x_embedder.weight"))?[0], (0..).take_while(|i| ix.contains(&format!("{prefix}layers.{i}.attention.qkv.weight"))).count()),
             Kind::QwenImage21 => {
                 let c = qwen_image::Config::read(&g()?)?;
                 (c.dim, c.layers)
@@ -291,7 +305,7 @@ impl Info {
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
         }
-        if matches!(self.kind, Kind::QwenImage | Kind::Sd3) {
+        if matches!(self.kind, Kind::QwenImage | Kind::Sd3 | Kind::PixArt) {
             let ix = SafeIndex::open_file(&self.path)?;
             let f = qv1::Named { ix: &ix, prefix: self.prefix };
             let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
@@ -403,6 +417,7 @@ enum Model {
     QwenImage21(QwenImage),
     QwenImage(QwenImage1),
     Sd3(Sd3),
+    PixArt(PixArt),
     Wan(Wan),
 }
 
@@ -418,6 +433,7 @@ impl Model {
             Model::QwenImage21(m) => m.parts(),
             Model::QwenImage(m) => m.parts(),
             Model::Sd3(m) => m.parts(),
+            Model::PixArt(m) => m.parts(),
             Model::Wan(m) => m.parts(),
         }
     }
@@ -430,6 +446,7 @@ impl Model {
             Model::QwenImage21(m) => m.small(),
             Model::QwenImage(m) => m.small(),
             Model::Sd3(m) => m.small(),
+            Model::PixArt(m) => m.small(),
             Model::Flux1(_) | Model::Chroma(_) | Model::Moss(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
@@ -460,10 +477,10 @@ impl<'a> Dit<'a> {
         crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
         // the fp8 kernels are in the Wan family's
-        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3 | Kind::PixArt) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
-            Kind::ZImage => Model::ZImage(g.load_zimage(&mut file()?)?),
+            Kind::ZImage | Kind::Lumina2 => Model::ZImage(g.load_zimage(&mut file()?)?),
             Kind::Flux1 => Model::Flux1(g.load_flux1(&info.path)?),
             Kind::Chroma => Model::Chroma(g.load_chroma(&info.path)?),
             Kind::Moss => Model::Moss(g.load_moss(&mut file()?)?),
@@ -472,6 +489,7 @@ impl<'a> Dit<'a> {
             Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
             Kind::QwenImage => Model::QwenImage(g.load_qwen_image_v1(&info.path)?),
             Kind::Sd3 => Model::Sd3(g.load_sd3(&info.path)?),
+            Kind::PixArt => Model::PixArt(g.load_pixart(&info.path)?),
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
@@ -579,6 +597,7 @@ impl<'a> Dit<'a> {
                 let references: Vec<qv1::Picture> = x.references.iter().map(|r| qv1::Picture { latent: r.picture.latent, height: r.picture.height, width: r.picture.width, at: r.picture.at.map(|v| v as i32) }).collect();
                 g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
             }
+            (Model::PixArt(m), _) => g.pixart_step(m, &PixArtStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, size: x.pooled }),
             (Model::Sd3(m), _) => g.sd3_step(m, &Sd3Step { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
             (Model::Wan(m), _) => g.wan_step_with(m, x.latent, x.frames, h, w, x.sigmas, x.caption, x.pooled),
             _ => anyhow::bail!("a caption made for another model"),

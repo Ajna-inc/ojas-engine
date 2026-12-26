@@ -277,6 +277,11 @@ fn golden(file: &str) -> Inputs {
         // a model with a picture encoder is given the CLIP vision features as its pooled vector
         let extra = r.shape("clip").is_ok().then(|| (f("clip"), None));
         Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra }
+    } else if file.contains("/pixart/") {
+        let s = r.shape("0.x").unwrap();
+        // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which the reference implementation fills in from the latent when no conditioning names them
+        let extra = file.contains("alpha").then(|| (vec![(s[1] * 8) as f32, (s[2] * 8) as f32, s[1] as f32 / s[2] as f32], None));
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra }
     } else if file.contains("/qwen/") {
         let s = r.shape("t2i.x").unwrap();
         Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out"), extra: None }
@@ -294,7 +299,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 19] = [
+const TINY: [(&str, &str, f32); 22] = [
     ("moss/moss", "moss/moss_golden", 0.02),
     ("moss/moss_fused", "moss/moss_fused_golden", 0.02),
     ("moss/moss_int8", "moss/moss_int8_golden", 0.05),
@@ -307,6 +312,9 @@ const TINY: [(&str, &str, f32); 19] = [
     ("mmdit/krea2_int8_model", "mmdit/krea2_int8_golden", 0.05),
     ("mmdit/zimage_model", "mmdit/zimage_golden", 0.02),
     ("mmdit/zimage_int8_model", "mmdit/zimage_int8_golden", 0.05),
+    ("mmdit/lumina2_model", "mmdit/lumina2_golden", 0.02),
+    ("pixart/pixart_sigma", "pixart/pixart_sigma_io", 0.02),
+    ("pixart/pixart_alpha", "pixart/pixart_alpha_io", 0.02),
     ("wan/wan_f16", "wan/wan_f16.ref", 0.02),
     ("wan/wan_fp8", "wan/wan_fp8.ref", 0.02),
     ("wan/wan_i2v", "wan/wan_i2v.ref", 0.02),
@@ -315,6 +323,11 @@ const TINY: [(&str, &str, f32); 19] = [
     ("wan/wan_flf", "wan/wan_flf.ref", 0.02),
     ("qwen/weights", "qwen/io", 0.02),
 ];
+
+/// Models whose path has `OJAS_DIT_ONLY` in it (all without it): a directory may hold the files of some.
+fn selected(model: &str) -> bool {
+    std::env::var("OJAS_DIT_ONLY").map_or(true, |only| model.contains(&only))
+}
 
 fn tiny() -> Option<String> {
     std::env::var("OJAS_DIT_TINY").ok()
@@ -325,7 +338,7 @@ fn tiny() -> Option<String> {
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
 fn dit_steps_match_reference() {
     let Some(dir) = tiny() else { return };
-    for (model, reference, limit) in TINY {
+    for (model, reference, limit) in TINY.into_iter().filter(|m| selected(m.0)) {
         let x = golden(&format!("{dir}/{reference}.safetensors"));
         let m = Open::new(&format!("{dir}/{model}.safetensors"));
         let first = m.step(&x);
@@ -379,7 +392,7 @@ fn dit_steps_with_references_match_reference() {
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
 fn dit_loras_do_what_merged_weights_do() {
     let Some(dir) = tiny() else { return };
-    for (model, reference, _) in TINY {
+    for (model, reference, _) in TINY.into_iter().filter(|m| selected(m.0)) {
         let x = golden(&format!("{dir}/{reference}.safetensors"));
         let at = format!("{dir}/{model}");
         let run = |file: &str| Open::new(&format!("{at}.{file}")).step(&x);
@@ -417,7 +430,13 @@ fn dit_loras_do_what_merged_weights_do() {
         let slack = if model.ends_with("moss_int8") { 4e-3 } else { 2e-3 };
         assert!(apart < 3.0 * floor.max(slack), "{model}: halves {apart}, rounding {floor}");
         assert_eq!(m.loras(&[(&lora, 0.0), (&lora, 0.0)]), 0);
-        assert_eq!(m.step(&x), base, "{model}: strength 0");
+        // PixArt's feed-forward (the shared one of the Qwen-Image path) runs another way of rounding its up product's sums once an adapter
+        // sits beside it, one that fuses the GELU into the product when none does: strength 0 is the base to within f16's rounding there
+        if model.contains("pixart") {
+            assert!(rel_l2(&m.step(&x), &base) < 2e-3, "{model}: strength 0");
+        } else {
+            assert_eq!(m.step(&x), base, "{model}: strength 0");
+        }
         assert_eq!(m.loras(&[(&lora, 1.0), (&lora, 0.0)]), 0);
         assert!(rel_l2(&m.step(&x), &with) < 1e-6);
         // a model that is loaded with its adapters

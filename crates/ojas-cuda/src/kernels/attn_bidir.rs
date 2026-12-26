@@ -450,6 +450,22 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64(const 
     mma_bidir_core<64, 64, 4, true, true>(q, kc, vc, out, tiles, span, kvdim, total, group, scale, n_head, mtok);
 }
 
+// hd 80 (PixArt's heads of 72, filled up with zeros): 32-key tiles, 4 warps (64 query rows / block).
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_80(const float* q,
+    const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
+    unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<80, 32, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
+}
+
+// hd 96 (Lumina-Image 2): 32-key tiles, 4 warps (64 query rows / block).
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_96(const float* q,
+    const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
+    unsigned total, unsigned group, float scale, unsigned n_head, unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<96, 32, 4, false, false>(q, kc, vc, out, nullptr, nullptr, kvdim, total, group, scale, n_head, mtok);
+}
+
 // hd 128: 32-key tiles, 4 warps (64 query rows / block), 34.8 KB static shared.
 extern "C" __global__ void __launch_bounds__(128) attention_m_mma_bidir_128(const float* q,
     const __half* kc, const __half* vc, float* out, unsigned hd, unsigned kvdim,
@@ -491,6 +507,8 @@ pub const NAMES: &[&str] = &[
     "attention_m_mma_batch_48",
     "attention_m_mma_batch_80",
     "attention_m_mma_batch_160",
+    "attention_m_mma_bidir_80",
+    "attention_m_mma_bidir_96",
     "attention_m_mma_bidir_128",
     "attention_m_mma_bidir_128_pv",
     "attention_m_mma_bidir_128_hh",
