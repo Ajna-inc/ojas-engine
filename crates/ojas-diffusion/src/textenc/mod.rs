@@ -44,6 +44,8 @@ pub enum Target {
     /// T5-XXL (Flux.1): the last layer, at least 256 rows, padding included (every row is
     /// read by attention, as the reference implementation runs it).
     Flux1,
+    /// T5-XXL (Chroma): the last layer, the prompt's own tokens only, with no padding.
+    Chroma,
 }
 
 impl Target {
@@ -58,11 +60,12 @@ impl Target {
             Target::Wan => "wan",
             Target::MiniMaxH3 => "minimax-h3",
             Target::Flux1 => "flux1",
+            Target::Chroma => "chroma",
         }
     }
 
     pub fn from_name(name: &str) -> Option<Target> {
-        Target::ALL.into_iter().find(|t| t.name() == name)
+        Target::ALL.into_iter().chain([Target::Chroma]).find(|t| t.name() == name)
     }
 
     /// The rotary base of its Qwen encoder.
@@ -80,7 +83,7 @@ impl Target {
             Target::ZImage => vec![layers.saturating_sub(1)],
             Target::Klein => vec![9, 18, 27],
             Target::Krea2 => (0..12).map(|i| 2 + 3 * i).collect(),
-            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 => vec![layers],
+            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Chroma => vec![layers],
         };
         ensure!(taps.iter().all(|&t| t <= layers), "{} reads layer states {taps:?}, the encoder has {layers} layers", self.name());
         Ok(taps)
@@ -113,8 +116,9 @@ pub enum Tokenizer<'a> {
 pub fn prompt(target: Target, tokenizer: &Tokenizer, text: &str) -> Result<Prompt> {
     let p = match (target, tokenizer) {
         (Target::Wan, Tokenizer::Umt5(t)) => tokens::umt5_prompt(t, text)?,
-        (Target::Flux1, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text)?,
-        (Target::Wan | Target::Flux1, _) | (_, Tokenizer::Umt5(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
+        (Target::Flux1, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 256)?,
+        (Target::Chroma, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 1)?,
+        (Target::Wan | Target::Flux1 | Target::Chroma, _) | (_, Tokenizer::Umt5(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
         (_, Tokenizer::Qwen(t)) => qwen_prompt(target, t, text)?,
     };
     ensure!(p.real <= MAX_TOKENS && p.ids.len() <= MAX_TOKENS, "a prompt of {} tokens is longer than {MAX_TOKENS}", p.ids.len());
@@ -140,7 +144,7 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
         Target::Krea2 => format!("{DESCRIBE}{}", user_turn(&text)),
         Target::QwenImage21 => format!("{COMPREHEND}{}", user_turn(&text)),
         Target::MiniMaxH3 => text,
-        Target::Wan | Target::Flux1 => anyhow::bail!("{} has no chat template", target.name()),
+        Target::Wan | Target::Flux1 | Target::Chroma => anyhow::bail!("{} has no chat template", target.name()),
     })
 }
 
@@ -204,7 +208,7 @@ pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
 /// `weigh` for `target`: `empty` is what the encoder made of `empty_ids`, `[rows][d]`. T5-XXL
 /// (Flux.1) reads a whole empty prompt, so every row moves from its own row of it.
 pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32], d: usize) {
-    if target == Target::Flux1 {
+    if matches!(target, Target::Flux1 | Target::Chroma) {
         for (row, (values, &w)) in out.chunks_exact_mut(d).zip(weights).enumerate() {
             if w != 1.0 {
                 for (v, &e) in values.iter_mut().zip(&empty[row * d..]) {
@@ -220,7 +224,7 @@ pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32]
 impl Target {
     /// Whether the encoder is T5-family (names `encoder.block.*`).
     pub fn is_t5(self) -> bool {
-        matches!(self, Target::Wan | Target::Flux1)
+        matches!(self, Target::Wan | Target::Flux1 | Target::Chroma)
     }
 }
 
@@ -228,7 +232,10 @@ impl Target {
 /// UMT5 (Wan) is given one end token; T5-XXL (Flux.1) an end token and the padding,
 /// every row of it read.
 pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
-    if target == Target::Flux1 {
+    if target == Target::Chroma {
+        // PixArt's and Chroma's empty prompt is all padding
+        (vec![0; p.ids.len()], p.ids.len())
+    } else if target == Target::Flux1 {
         let mut ids = vec![0; p.ids.len()];
         ids[0] = T5_EOS;
         (ids, p.ids.len())

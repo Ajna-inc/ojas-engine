@@ -6,6 +6,7 @@
 
 pub mod avi;
 pub mod control;
+pub mod chroma;
 pub mod convrot;
 pub mod flux1;
 pub mod esrgan;
@@ -19,6 +20,7 @@ pub mod minimax_video;
 pub mod minimax_video_enc;
 pub mod minimax_video_sol;
 pub mod mmdit;
+pub mod moss;
 pub mod placing;
 pub mod qwen_image;
 pub mod qwen_image_v1;

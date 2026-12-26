@@ -21,17 +21,17 @@ use crate::CuBuf;
 
 const ACT_GELU_TANH: u32 = 1;
 
-enum Held {
+pub(crate) enum Held {
     F16(CuBuf),
     E4m3 { bytes: CuBuf, scale: f32 },
 }
 
 /// A `[n][k]` product and its bias.
-struct Lin {
+pub(crate) struct Lin {
     w: Held,
     bias: CuBuf,
-    n: usize,
-    k: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
     /// The product keeps its sums in f32.
     exact: bool,
     /// Adapters beside the weight (see `crate::adapt`).
@@ -119,7 +119,7 @@ pub struct Flux1Text {
 }
 
 impl LtxGpu<'_> {
-    fn f1_lin(&self, ix: &SafeIndex, stem: &str, exact: bool) -> Result<Lin> {
+    pub(crate) fn f1_lin(&self, ix: &SafeIndex, stem: &str, exact: bool) -> Result<Lin> {
         let name = format!("{stem}.weight");
         let &[n, k] = ix.shape(&name)? else { anyhow::bail!("{name} is not a matrix") };
         ensure!(n % 4 == 0 && k % 32 == 0, "{name} is {n}x{k}");
@@ -184,7 +184,7 @@ impl LtxGpu<'_> {
     }
 
     /// `x[rows][k] · Wᵀ + bias`, `x` f32 from its start.
-    fn f1_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+    pub(crate) fn f1_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
         let (n, k) = (l.n, l.k);
         let xh = self.alloc((rows * k).div_ceil(2))?;
         self.k("copy_f32_half", &[(x, 0), (&xh, 0)], &[(rows * k) as u32], [blocks(rows * k, 256), 1, 1], [256, 1, 1])?;
@@ -204,13 +204,13 @@ impl LtxGpu<'_> {
         Ok(y)
     }
 
-    fn f1_silu(&self, v: &CuBuf, len: usize) -> Result<()> {
+    pub(crate) fn f1_silu(&self, v: &CuBuf, len: usize) -> Result<()> {
         self.k("dit_add_silu", &[(v, 0), (v, 0), (v, 0)], &[0, len as u32], [blocks(len, 256), 1, 1], [256, 1, 1])
     }
 
     /// `layernorm(x) * (1 + scale) + shift` of `rows` rows of `d` from byte `at` of `x`, with
     /// shift and scale the parts `[shift, scale]` of the modulation `m`.
-    fn f1_norm(&self, (x, at): (&CuBuf, u64), rows: usize, d: usize, m: &CuBuf, [shift, scale]: [usize; 2]) -> Result<CuBuf> {
+    pub(crate) fn f1_norm(&self, (x, at): (&CuBuf, u64), rows: usize, d: usize, m: &CuBuf, [shift, scale]: [usize; 2]) -> Result<CuBuf> {
         let out = self.alloc(rows * d)?;
         let part = |i: usize| (i * d * 4) as u64;
         self.k("dit_norm_adaln", &[(x, at), (m, part(scale)), (m, part(shift)), (&out, 0)], &[d as u32, rows as u32, NORM_EPS.to_bits()], [rows as u32, 1, 1], [256, 1, 1])?;
@@ -218,7 +218,7 @@ impl LtxGpu<'_> {
     }
 
     /// `x += y * gate` for the rows from byte `at` of `x`, the gate being part `gate` of `m`.
-    fn f1_gated(&self, (x, at): (&CuBuf, u64), y: &CuBuf, rows: usize, d: usize, m: &CuBuf, gate: usize) -> Result<()> {
+    pub(crate) fn f1_gated(&self, (x, at): (&CuBuf, u64), y: &CuBuf, rows: usize, d: usize, m: &CuBuf, gate: usize) -> Result<()> {
         let total = rows * d;
         self.k("dit_addcmul", &[(x, at), (y, 0), (m, (gate * d * 4) as u64)], &[d as u32, rows as u32, total as u32], [blocks(total, 256), 1, 1], [256, 1, 1])
     }

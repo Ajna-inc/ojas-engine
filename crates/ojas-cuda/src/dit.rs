@@ -16,13 +16,15 @@ use ojas_diffusion::qwen_image::{Picture, Step};
 use ojas_diffusion::qwen_image_v1 as qv1;
 use ojas_diffusion::sd3::{self, Step as Sd3Step};
 use ojas_diffusion::wan::WanConfig;
-use ojas_diffusion::{flux1, flux2, krea2, qwen_image, zimage as zhost};
+use ojas_diffusion::{chroma as chroma_host, flux1, flux2, krea2, moss as moss_host, qwen_image, zimage as zhost};
 use ojas_formats::gguf::Gguf;
 use ojas_formats::safetensors::SafeIndex;
 
 use crate::adapt::{self, Attached, Part, Small};
 use crate::control::{Control, QRun, ZRun};
+use crate::chroma::{Chroma, ChromaText};
 use crate::flux1::{Flux1, Flux1Text};
+use crate::moss::{Moss, MossText};
 use crate::flux2::{Flux2, Flux2Text};
 use crate::krea2::{Krea2, Krea2Text};
 use crate::lora::LoraSlot;
@@ -117,6 +119,10 @@ fn blocks_in(time: Duration, each: Duration) -> usize {
 pub enum Kind {
     ZImage,
     Flux1,
+    /// Chroma: FLUX.1 with its modulations made by a small network; no pooled vector.
+    Chroma,
+    /// MOSS-Image: one stream of blocks, a shared modulation, FLUX.2's autoencoder.
+    Moss,
     Flux2,
     Krea2,
     QwenImage21,
@@ -127,12 +133,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [Kind::ZImage, Kind::Flux1, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::Wan];
+    pub const ALL: [Kind; 10] = [Kind::ZImage, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
             Kind::ZImage => "zimage",
             Kind::Flux1 => "flux1",
+            Kind::Chroma => "chroma",
+            Kind::Moss => "moss",
             Kind::Flux2 => "flux2",
             Kind::Krea2 => "krea2",
             Kind::QwenImage21 => "qwen_image21",
@@ -153,8 +161,8 @@ impl Kind {
             Kind::Flux2 => placing::flux2_names(sites),
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
-            Kind::Flux1 => placing::flux1_names(sites),
-            Kind::QwenImage | Kind::Sd3 | Kind::Wan => vec![],
+            Kind::Flux1 | Kind::Chroma => placing::flux1_names(sites),
+            Kind::QwenImage | Kind::Sd3 | Kind::Wan | Kind::Moss => vec![],
         }
     }
 }
@@ -211,6 +219,16 @@ impl Info {
                 let c = flux1::Config::read(&ix)?;
                 (pooled, guided) = (c.pooled, c.guidance);
                 (c.channels, c.channels, flux1::PATCH, c.context)
+            }
+            Kind::Chroma => {
+                let c = chroma_host::Config::read(&ix)?;
+                // a guidance scale goes through the approximator (0 in practice)
+                guided = true;
+                (c.channels, c.channels, flux1::PATCH, c.context)
+            }
+            Kind::Moss => {
+                let c = moss_host::Config::from_weights(&g()?)?;
+                (c.channels, c.channels, 1, c.text)
             }
             Kind::Flux2 => {
                 let c = flux2::Config::from_weights(&g()?)?;
@@ -279,7 +297,7 @@ impl Info {
             let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
             return Ok(Base { values: f.f32(&format!("{name}.weight"))?, bias });
         }
-        if self.kind == Kind::Flux1 {
+        if matches!(self.kind, Kind::Flux1 | Kind::Chroma) {
             // fp8 weights are read with their scales; the file may be a whole checkpoint
             let ix = SafeIndex::open_file(&self.path)?;
             let bias = format!("{}{name}.bias", self.prefix);
@@ -305,7 +323,8 @@ impl Info {
         ensure!(self.references || x.references.is_empty(), "{name} takes no reference pictures");
         ensure!(x.pooled.len() == self.pooled, "{name}: a pooled vector of {} values, {} wanted", x.pooled.len(), self.pooled);
         ensure!(self.guided || x.guidance.is_none(), "{name} has no guidance embedding: it takes no guidance scale");
-        ensure!(!self.guided || x.guidance.is_some_and(f32::is_finite), "{name} is guidance-distilled: it needs a guidance scale");
+        // Chroma takes a guidance scale too but is trained with none: 0 when it is not given
+        ensure!(!self.guided || (self.kind == Kind::Chroma && x.guidance.is_none()) || x.guidance.is_some_and(f32::is_finite), "{name} is guidance-distilled: it needs a guidance scale");
         for (i, r) in x.references.iter().map(|r| &r.picture).enumerate() {
             let len = [r.height, r.width].iter().try_fold(self.channels, |a, &b| a.checked_mul(b)).context("a reference of that size")?;
             ensure!(len > 0 && r.latent.len() == len, "{name}: reference {i} has {} values, not {}x{}x{}", r.latent.len(), self.channels, r.height, r.width);
@@ -377,6 +396,8 @@ pub struct Beside<'a> {
 enum Model {
     ZImage(ZImage),
     Flux1(Flux1),
+    Chroma(Chroma),
+    Moss(Moss),
     Flux2(Flux2),
     Krea2(Krea2),
     QwenImage21(QwenImage),
@@ -390,6 +411,8 @@ impl Model {
         match self {
             Model::ZImage(m) => m.parts(),
             Model::Flux1(m) => m.parts(),
+            Model::Chroma(m) => m.parts(),
+            Model::Moss(m) => m.parts(),
             Model::Flux2(m) => m.parts(),
             Model::Krea2(m) => m.parts(),
             Model::QwenImage21(m) => m.parts(),
@@ -407,7 +430,7 @@ impl Model {
             Model::QwenImage21(m) => m.small(),
             Model::QwenImage(m) => m.small(),
             Model::Sd3(m) => m.small(),
-            Model::Flux1(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
+            Model::Flux1(_) | Model::Chroma(_) | Model::Moss(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
 }
@@ -415,6 +438,8 @@ impl Model {
 /// What is made of a caption once for all steps.
 enum Ready {
     Flux1(Flux1Text),
+    Chroma(ChromaText),
+    Moss(MossText),
     Flux2(Flux2Text),
     Krea2(Krea2Text),
 }
@@ -435,11 +460,13 @@ impl<'a> Dit<'a> {
         crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
         // the fp8 kernels are in the Wan family's
-        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::QwenImage | Kind::Sd3) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
             Kind::ZImage => Model::ZImage(g.load_zimage(&mut file()?)?),
             Kind::Flux1 => Model::Flux1(g.load_flux1(&info.path)?),
+            Kind::Chroma => Model::Chroma(g.load_chroma(&info.path)?),
+            Kind::Moss => Model::Moss(g.load_moss(&mut file()?)?),
             Kind::Flux2 => Model::Flux2(g.load_flux2(&mut file()?)?),
             Kind::Krea2 => Model::Krea2(g.load_krea2(&mut file()?)?),
             Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
@@ -532,6 +559,8 @@ impl<'a> Dit<'a> {
                 g.zimage_step_with(m, x.latent, h, w, sigma, x.caption, &runs)
             }
             (Model::Flux1(m), Some(Ready::Flux1(text))) => g.flux1_step(m, x.latent, h, w, sigma, x.guidance, x.pooled, text),
+            (Model::Chroma(m), Some(Ready::Chroma(text))) => g.chroma_step(m, x.latent, h, w, sigma, x.guidance.unwrap_or(0.0), text),
+            (Model::Moss(m), Some(Ready::Moss(text))) => g.moss_step(m, x.latent, h, w, sigma, text),
             (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step_guided(m, x.latent, h, w, sigma, x.guidance, text, &beside, x.clean),
             (Model::Krea2(m), Some(Ready::Krea2(text))) => g.krea2_step_beside(m, x.latent, h, w, sigma, text, &beside, x.clean),
             (Model::QwenImage21(m), _) => {
@@ -564,6 +593,8 @@ impl<'a> Dit<'a> {
         }
         let made = match &self.model {
             Model::Flux1(m) => Ready::Flux1(self.gpu.flux1_text(m, x.caption)?),
+            Model::Chroma(m) => Ready::Chroma(self.gpu.chroma_text(m, x.caption)?),
+            Model::Moss(m) => Ready::Moss(self.gpu.moss_text(m, x.caption)?),
             Model::Flux2(m) => Ready::Flux2(self.gpu.flux2_text(m, x.caption)?),
             Model::Krea2(m) => Ready::Krea2(self.gpu.krea2_text(m, x.caption)?),
             _ => return Ok(None),

@@ -26,6 +26,7 @@ pub mod inkling2;
 pub mod learn;
 pub mod lora;
 pub mod mmdit;
+pub mod moss;
 pub mod minimax;
 pub mod moe;
 pub mod moe_iq;
@@ -98,6 +99,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("cnn", cnn::BODY, cnn::NAMES),
     ("dit", dit::BODY, dit::NAMES),
     ("mmdit", mmdit::BODY, mmdit::NAMES),
+    ("moss", moss::BODY, moss::NAMES),
     ("na", na::BODY, na::NAMES),
     ("learn", learn::BODY, learn::NAMES),
     ("moe", moe::BODY, moe::NAMES),

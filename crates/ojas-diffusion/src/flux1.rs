@@ -144,7 +144,7 @@ pub struct Lin {
 }
 
 impl Lin {
-    fn load(ix: &SafeIndex, p: &str, stem: &str) -> Result<Lin> {
+    pub(crate) fn load(ix: &SafeIndex, p: &str, stem: &str) -> Result<Lin> {
         let name = format!("{p}{stem}.weight");
         let &[n, k] = ix.shape(&name)? else { anyhow::bail!("{name} is not a matrix") };
         let bias = read(ix, &format!("{p}{stem}.bias"))?;
@@ -152,7 +152,7 @@ impl Lin {
         Ok(Lin { w: read(ix, &name)?, bias, k, n })
     }
 
-    fn apply(&self, x: &[f32]) -> Vec<f32> {
+    pub(crate) fn apply(&self, x: &[f32]) -> Vec<f32> {
         let m = x.len() / self.k;
         let mut out = vec![0.0; m * self.n];
         gemm_nt(x, &self.w, Some(&self.bias), m, self.k, self.n, Act::None, threads(), &mut out);
@@ -192,11 +192,11 @@ pub struct Model {
 }
 
 /// `[rows][from .. from + count]` of rows `width` wide.
-fn columns(x: &[f32], width: usize, from: usize, count: usize) -> Vec<f32> {
+pub(crate) fn columns(x: &[f32], width: usize, from: usize, count: usize) -> Vec<f32> {
     x.chunks_exact(width).flat_map(|r| r[from..from + count].iter().copied()).collect()
 }
 
-fn gelu_tanh(x: &mut [f32]) {
+pub(crate) fn gelu_tanh(x: &mut [f32]) {
     for v in x {
         *v = 0.5 * *v * (1.0 + (0.797_884_56 * (*v + 0.044715 * *v * *v * *v)).tanh());
     }

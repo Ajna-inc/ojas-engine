@@ -22,6 +22,8 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:ltx",
     "diffusion:zimage",
     "diffusion:flux1",
+    "diffusion:chroma",
+    "diffusion:moss",
     "diffusion:flux2",
     "diffusion:krea2",
     "diffusion:qwen_image21",
@@ -74,13 +76,17 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         // ESRGAN, Real-ESRGAN, UltraSharp and the other residual-in-residual dense networks
         "upscaler:rrdb"
     } else if n.starts("double_blocks.") && n.starts("single_blocks.") {
-        if n.starts("vector_in.") {
+        if n.starts("distilled_guidance_layer.") {
+            "diffusion:chroma"
+        } else if n.starts("vector_in.") {
             "diffusion:flux1"
         } else if n.starts("double_stream_modulation_img.") {
             "diffusion:flux2"
         } else {
             "unknown"
         }
+    } else if n.starts("shared_block_modulation.") && n.starts("video_embedder.") && n.has(".proj.ffn_up_gate.") {
+        "diffusion:moss"
     } else if n.starts("txtfusion.layerwise_blocks.") && n.starts("txtfusion.refiner_blocks.") {
         "diffusion:krea2"
     } else if n.starts("noise_refiner.") && n.starts("context_refiner.") && n.starts("cap_embedder.") {
@@ -271,6 +277,8 @@ mod tests {
         assert_eq!(of(&["cap_embedder.0.weight", "noise_refiner.0.attention.qkv.weight", "context_refiner.0.attention.qkv.weight", "layers.0.attention.qkv.weight"]), "diffusion:zimage");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "double_stream_modulation_img.lin.weight"]), "diffusion:flux2");
         assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "vector_in.in_layer.weight"]), "diffusion:flux1");
+        assert_eq!(of(&["double_blocks.0.img_attn.qkv.weight", "single_blocks.0.linear1.weight", "distilled_guidance_layer.in_proj.weight"]), "diffusion:chroma");
+        assert_eq!(of(&["shared_block_modulation.weight", "video_embedder.weight", "layers.0.proj.ffn_up_gate.weight", "layers.0.proj.q.weight"]), "diffusion:moss");
         assert_eq!(of(&["txtfusion.layerwise_blocks.0.attn.wq.weight", "txtfusion.refiner_blocks.0.attn.wq.weight", "blocks.0.mod.lin"]), "diffusion:krea2");
         assert_eq!(of(&["patch_embedding.weight", "blocks.0.cross_attn.q.weight", "head.head.weight"]), "diffusion:wan");
         assert_eq!(of(&["transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.img_mlp.gate_up.weight", "txt_in.text_norm.weight", "modulation.1.weight"]), "diffusion:qwen_image21");

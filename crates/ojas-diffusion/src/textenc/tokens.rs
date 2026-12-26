@@ -200,10 +200,10 @@ fn spm_prompt(tokenizer: &Unigram, text: &str, t5: bool) -> Result<Prompt> {
 }
 
 /// T5-XXL's prompt as Flux.1 runs it: each weighted run tokenized on its own, one end token,
-/// then padding (id 0) to 256 tokens. Attention reads all of them.
-pub(super) fn t5_prompt(tokenizer: &Unigram, text: &str) -> Result<Prompt> {
+/// then padding (id 0) to `at_least` tokens (256 for Flux.1, 1: none, for Chroma). Attention reads all of them.
+pub(super) fn t5_prompt(tokenizer: &Unigram, text: &str, at_least: usize) -> Result<Prompt> {
     let mut p = spm_prompt(tokenizer, text, true)?;
-    let rows = p.ids.len().max(256);
+    let rows = p.ids.len().max(at_least);
     p.ids.resize(rows, 0);
     p.real = rows;
     p.rows = rows;
