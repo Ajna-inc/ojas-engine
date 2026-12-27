@@ -192,6 +192,10 @@ fn par_rows(out: &mut [f32], chunk: usize, f: impl Fn(usize, &mut [f32]) + Sync)
 /// `y[t][n] = x[t][:] . w[n][:] + b[n]` for `x` `[t][k]`.
 pub fn linear(x: &[f32], t: usize, k: usize, w: &[f32], b: Option<&[f32]>, n: usize) -> Vec<f32> {
     let mut y = vec![0f32; t * n];
+    if t >= 4 && n >= 3 {
+        crate::tts_simd::linear(x, t, k, w, b, n, &mut y);
+        return y;
+    }
     par_rows(&mut y, n, |ti, row| {
         let xr = &x[ti * k..(ti + 1) * k];
         for (ni, o) in row.iter_mut().enumerate() {
@@ -237,6 +241,15 @@ pub fn conv1d(x: &[f32], t: usize, w: &[f32], b: Option<&[f32]>, s: ConvSpec) ->
     let tout = (t + 2 * s.pad - s.dil * (s.k - 1) - 1) / s.stride + 1;
     let (cg, og) = (s.cin / s.groups, s.cout / s.groups);
     let mut y = vec![0f32; s.cout * tout];
+    if s.groups == 1 && s.stride == 1 {
+        // implicit product: the zero-padded input rows are the right operand
+        let ldp = t + 2 * s.pad + 16;
+        let mut xp = vec![0f32; s.cin * ldp];
+        par_rows(&mut xp, ldp, |ci, row| row[s.pad..s.pad + t].copy_from_slice(&x[ci * t..(ci + 1) * t]));
+        let boff: Vec<usize> = (0..s.cin).flat_map(|ci| (0..s.k).map(move |kk| ci * ldp + kk * s.dil)).collect();
+        crate::tts_simd::gemm_b(w, s.cin * s.k, s.cout, s.cin * s.k, &boff, &xp, tout, &mut y, tout, b);
+        return (y, tout);
+    }
     par_rows(&mut y, tout, |co, row| {
         let g = co / og;
         if let Some(b) = b {
@@ -268,6 +281,40 @@ pub fn conv_transpose1d(x: &[f32], t: usize, w: &[f32], b: Option<&[f32]>, s: Co
     let tout = (t - 1) * s.stride + s.dil * (s.k - 1) + out_pad + 1 - 2 * s.pad;
     let (cg, og) = (s.cin / s.groups, s.cout / s.groups);
     let mut y = vec![0f32; s.cout * tout];
+    if s.groups == 1 && s.dil == 1 {
+        // one product of the repacked weights [(co, kk)][ci] with x, then the columns are added
+        // into place
+        let (cin, cout, kk) = (s.cin, s.cout, s.k);
+        let mut a = vec![0f32; cout * kk * cin];
+        par_rows(&mut a, kk * cin, |co, blk| {
+            for ci in 0..cin {
+                for q in 0..kk {
+                    blk[q * cin + ci] = w[(ci * cout + co) * kk + q];
+                }
+            }
+        });
+        let ldb = t + 16;
+        let mut xp = vec![0f32; cin * ldb];
+        par_rows(&mut xp, ldb, |ci, row| row[..t].copy_from_slice(&x[ci * t..(ci + 1) * t]));
+        let boff: Vec<usize> = (0..cin).map(|ci| ci * ldb).collect();
+        let mut cols = vec![0f32; cout * kk * t];
+        crate::tts_simd::gemm_b(&a, cin, cout * kk, cin, &boff, &xp, t, &mut cols, t, None);
+        par_rows(&mut y, tout, |co, row| {
+            if let Some(b) = b {
+                row.fill(b[co]);
+            }
+            for q in 0..kk {
+                let src = &cols[(co * kk + q) * t..(co * kk + q + 1) * t];
+                for (ti, &v) in src.iter().enumerate() {
+                    let p = ti * s.stride + q;
+                    if p >= s.pad && p - s.pad < tout {
+                        row[p - s.pad] += v;
+                    }
+                }
+            }
+        });
+        return (y, tout);
+    }
     par_rows(&mut y, tout, |co, row| {
         let g = co / og;
         let col = co % og;
