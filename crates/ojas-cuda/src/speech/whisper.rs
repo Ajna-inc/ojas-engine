@@ -636,8 +636,14 @@ impl CudaWhisper {
         let f16b = &self.r16.ffn;
         let scale = 1.0 / (hd as f32).sqrt();
         // x + (the last product) -> LayerNorm -> int8 rows; the first of all has nothing to add
-        let ln = |n: &Norm, add: bool| self.k("wh_ln_q", &[(&r.x, 0), (&r.h, 0), (&n.w, 0), (&n.b, 0), (&r8.h, 0), (&r8.hs, 0)],
-            &[d32, 1e-5f32.to_bits(), add as u32], [m32, 1, 1], [256, 1, 1]);
+        let warp_rows = d <= 1280 && d % 4 == 0 && ffn <= 5120 && ffn % 8 == 0;
+        let ln = |n: &Norm, add: bool| if warp_rows {
+            self.k("wh_ln_qw", &[(&r.x, 0), (&r.h, 0), (&n.w, 0), (&n.b, 0), (&r8.h, 0), (&r8.hs, 0)],
+                &[d32, 1e-5f32.to_bits(), add as u32, m32], [blocks(m, 8), 1, 1], [256, 1, 1])
+        } else {
+            self.k("wh_ln_q", &[(&r.x, 0), (&r.h, 0), (&n.w, 0), (&n.b, 0), (&r8.h, 0), (&r8.hs, 0)],
+                &[d32, 1e-5f32.to_bits(), add as u32], [m32, 1, 1], [256, 1, 1])
+        };
         for (i, (b, q)) in e.blocks.iter().zip(qb).enumerate().skip(layers.start).take(layers.len()) {
             ln(&b.attn_norm, i > 0)?;
             // keys and values: the shared scratch, or this layer's slabs of the silence-backed buffer
@@ -653,12 +659,14 @@ impl CudaWhisper {
                 None => self.k("attention_m_bidir_span", &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (&r.span, 0)],
                     &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32], [(m * n_head) as u32, 1, 1], [256, 1, 1])?,
             }
-            self.k("wh_quant_f", &[(&r.h, 0), (&r8.h, 0), (&r8.hs, 0)], &[d32], [m32, 1, 1], [256, 1, 1])?;
+            if warp_rows { self.k("wh_quant_fw", &[(&r.h, 0), (&r8.h, 0), (&r8.hs, 0)], &[d32, m32], [blocks(m, 8), 1, 1], [256, 1, 1])?; }
+            else { self.k("wh_quant_f", &[(&r.h, 0), (&r8.h, 0), (&r8.hs, 0)], &[d32], [m32, 1, 1], [256, 1, 1])?; }
             // the products land in r.h, which the next LayerNorm adds to x
             self.gemm8("wh_gemm8_f32", &r8.h, &r8.hs, &q.out, [(&r.h, 0); 3], &b.out_b, m)?;
             ln(&b.mlp_norm, true)?;
             self.gemm8("wh_gemm8_gelu_h", &r8.h, &r8.hs, &q.up, [(f16b, 0); 3], &b.up_b, m)?;
-            self.k("wh_quant_h", &[(f16b, 0), (&r8.f, 0), (&r8.fs, 0)], &[ffn as u32], [m32, 1, 1], [256, 1, 1])?;
+            if warp_rows { self.k("wh_quant_hw", &[(f16b, 0), (&r8.f, 0), (&r8.fs, 0)], &[ffn as u32, m32], [blocks(m, 8), 1, 1], [256, 1, 1])?; }
+            else { self.k("wh_quant_h", &[(f16b, 0), (&r8.f, 0), (&r8.fs, 0)], &[ffn as u32], [m32, 1, 1], [256, 1, 1])?; }
             self.gemm8("wh_gemm8_f32", &r8.f, &r8.fs, &q.down, [(&r.h, 0); 3], &b.down_b, m)?;
         }
         if !last { return Ok(()); }

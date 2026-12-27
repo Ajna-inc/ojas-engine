@@ -23,7 +23,7 @@ pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
-    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
+    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_ln_qw", "wh_quant_fw", "wh_quant_hw", "wh_restore", "wh_attn_part", "wh_attn_merge",
     "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
@@ -793,6 +793,133 @@ extern "C" __global__ void __launch_bounds__(256) wh_ln_q(float* x, const float*
     for (unsigned i = lid; i < d; i += ts)
         out[(unsigned long long)m * d + i] = (signed char)__float2int_rn(((xm[i] - mean) * inv * w[i] + b[i]) / sc);
     if (lid == 0) scale[m] = sc;
+}
+
+// The rows below are one warp each, held in registers: no block barriers, one read of the row.
+// wh_ln_qw: wh_ln_q for rows of at most 1280. 8 rows a block.
+extern "C" __global__ void __launch_bounds__(256) wh_ln_qw(float* x, const float* add, const float* w, const float* b,
+    signed char* out, float* scale, unsigned d, float eps, unsigned has_add, unsigned rows) {
+    const unsigned m = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (m >= rows) return;
+    float4* xm = (float4*)(x + (unsigned long long)m * d);
+    const float4* am = (const float4*)(add + (unsigned long long)m * d);
+    const unsigned d4 = d >> 2;
+    float4 v[10];
+    float s = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < d4) {
+            float4 t = xm[c];
+            if (has_add) { float4 a = am[c]; t.x += a.x; t.y += a.y; t.z += a.z; t.w += a.w; xm[c] = t; }
+            v[j] = t;
+            s += t.x + t.y + t.z + t.w;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mean = s / (float)d;
+    float s2 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        if (lane + 32 * j < d4) {
+            float a = v[j].x - mean, bb = v[j].y - mean, c2 = v[j].z - mean, e = v[j].w - mean;
+            s2 += a * a + bb * bb + c2 * c2 + e * e;
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) s2 += __shfl_xor_sync(0xffffffffu, s2, o);
+    const float inv = rsqrtf(s2 / (float)d + eps);
+    float mx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < d4) {
+            float4 wv = ((const float4*)w)[c], bv = ((const float4*)b)[c];
+            v[j].x = (v[j].x - mean) * inv * wv.x + bv.x; v[j].y = (v[j].y - mean) * inv * wv.y + bv.y;
+            v[j].z = (v[j].z - mean) * inv * wv.z + bv.z; v[j].w = (v[j].w - mean) * inv * wv.w + bv.w;
+            mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[j].x), fabsf(v[j].y)), fmaxf(fabsf(v[j].z), fabsf(v[j].w))));
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    char4* op = (char4*)(out + (unsigned long long)m * d);
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < d4) {
+            char4 q;
+            q.x = (signed char)__float2int_rn(v[j].x / sc); q.y = (signed char)__float2int_rn(v[j].y / sc);
+            q.z = (signed char)__float2int_rn(v[j].z / sc); q.w = (signed char)__float2int_rn(v[j].w / sc);
+            op[c] = q;
+        }
+    }
+    if (lane == 0) scale[m] = sc;
+}
+
+// wh_quant_f for rows of at most 1280 (n a multiple of 4), a warp a row.
+extern "C" __global__ void __launch_bounds__(256) wh_quant_fw(const float* x, signed char* out, float* scale, unsigned n, unsigned rows) {
+    const unsigned m = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (m >= rows) return;
+    const float4* xm = (const float4*)(x + (unsigned long long)m * n);
+    const unsigned n4 = n >> 2;
+    float4 v[10];
+    float mx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < n4) { v[j] = xm[c]; mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[j].x), fabsf(v[j].y)), fmaxf(fabsf(v[j].z), fabsf(v[j].w)))); }
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    char4* op = (char4*)(out + (unsigned long long)m * n);
+    #pragma unroll
+    for (int j = 0; j < 10; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < n4) {
+            char4 q;
+            q.x = (signed char)__float2int_rn(v[j].x / sc); q.y = (signed char)__float2int_rn(v[j].y / sc);
+            q.z = (signed char)__float2int_rn(v[j].z / sc); q.w = (signed char)__float2int_rn(v[j].w / sc);
+            op[c] = q;
+        }
+    }
+    if (lane == 0) scale[m] = sc;
+}
+
+// wh_quant_h for rows of at most 5120 halves (n a multiple of 8), a warp a row.
+extern "C" __global__ void __launch_bounds__(256) wh_quant_hw(const __half* x, signed char* out, float* scale, unsigned n, unsigned rows) {
+    const unsigned m = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (m >= rows) return;
+    const uint4* xm = (const uint4*)(x + (unsigned long long)m * n);
+    const unsigned n8 = n >> 3;
+    uint4 v[20];
+    float mx = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 20; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < n8) {
+            v[j] = xm[c];
+            const __half2* hp = (const __half2*)&v[j];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) { float2 f = __half22float2(hp[i]); mx = fmaxf(mx, fmaxf(fabsf(f.x), fabsf(f.y))); }
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    uint2* op = (uint2*)(out + (unsigned long long)m * n);
+    #pragma unroll
+    for (int j = 0; j < 20; j++) {
+        const unsigned c = lane + 32 * j;
+        if (c < n8) {
+            const __half2* hp = (const __half2*)&v[j];
+            signed char q[8];
+            #pragma unroll
+            for (int i = 0; i < 4; i++) {
+                float2 f = __half22float2(hp[i]);
+                q[2 * i] = (signed char)__float2int_rn(f.x / sc); q[2 * i + 1] = (signed char)__float2int_rn(f.y / sc);
+            }
+            op[c] = *(uint2*)q;
+        }
+    }
+    if (lane == 0) scale[m] = sc;
 }
 
 // Rows [lo, hi) of every slab (blocks of `slab` rows of `row` halves, `row` a multiple of 8)
