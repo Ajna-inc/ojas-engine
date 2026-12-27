@@ -375,7 +375,8 @@ impl Gguf {
         g.synthetic.insert("mel_filters".into(), (vec![201, n_mels as u64],
             0, wd::mel_filters(n_mels, 16000, 400).iter().flat_map(|v| v.to_le_bytes()).collect()));
         let v = wd::read_vocab(d, vocab_size)?;
-        let id = |t: &str| v.tokens.iter().position(|x| x == t).map(|i| i as u32);
+        // the last match: a tokenizer with its own copies of the control strings among ordinary ids has the model's at the end
+        let id = |t: &str| v.tokens.iter().rposition(|x| x == t).map(|i| i as u32);
         g.meta.clear();
         g.meta.insert("general.architecture".into(), Meta::Str("whisper".into()));
         for (k, n) in &dims { g.meta.insert(format!("whisper.{k}"), Meta::U32(*n as u32)); }

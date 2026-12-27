@@ -77,6 +77,7 @@ fn main() -> Result<()> {
         std::env::remove_var("OJAS_WHISPER_F32");
         Some(m)
     } else { None };
+    eprintln!("ids: sot {} eot {} transcribe {} no_timestamps {} ts_begin {} language {:?} vocab {}", mt.sot, mt.eot, mt.transcribe, mt.no_timestamps, mt.ts_begin, language, mt.vocab);
     println!("{{\"event\":\"loaded\",\"vram_bytes\":{},\"ctx\":{}}}", cuda.vram_bytes(), ctx);
     for clip in &clips {
         let bytes = std::fs::read(clip).with_context(|| format!("reading {clip}"))?;

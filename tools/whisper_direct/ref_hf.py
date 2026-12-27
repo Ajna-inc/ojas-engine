@@ -25,6 +25,12 @@ model = WhisperForConditionalGeneration.from_pretrained(src, torch_dtype=torch.f
 tid = tk.convert_tokens_to_ids
 sot, trn, nts, eot = tid("<|startoftranscript|>"), tid("<|transcribe|>"), tid("<|notimestamps|>"), tid("<|endoftext|>")
 mc = tid("<|mixedcode|>")
+# a tokenizer with its own control strings among the ordinary ids (BuzzASR) disagrees with the model: added_tokens.json agrees with it
+import os
+if os.path.exists(os.path.join(src, "added_tokens.json")):
+    _added = json.load(open(os.path.join(src, "added_tokens.json")))
+    tid = lambda t, _f=tid: _added.get(t, _f(t))  # noqa: E731
+    sot, trn, nts, eot = tid("<|startoftranscript|>"), tid("<|transcribe|>"), tid("<|notimestamps|>"), tid("<|endoftext|>")
 
 
 def timed(f):
