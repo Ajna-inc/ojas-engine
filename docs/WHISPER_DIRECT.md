@@ -43,3 +43,18 @@ launch, and offers an L2 warm-up of the next matrix (`OJAS_STT_PREFETCH=1`, no m
   28 of 28 Hindi clips of the subset, and the f16 settings give the same tokens at 1.45x the time.
 * Draft probe (turbo decoder teacher-forced on Tara's tokens, 40 Hindi clips, 1710 tokens): 88.8% agreement; simulated tokens per
   target pass 2.6 (k=2), 3.6 (k=4), 4.5 (k=6). This is an upper bound on a speculative verifier; not built.
+
+## Decoder step: launch-overlap and one-launch experiments (not kept)
+
+Measured on a shared RTX 3090 Ti (sm_86), Tara, 8-token clip, step about 2.7 ms.
+
+- Programmatic dependent launch (`griddepcontrol`) does not compile for sm_86 (it needs sm_90), so the
+  kernel-to-kernel overlap it gives on newer cards is not available here.
+- A persistent kernel running the whole 32-layer step with software grid barriers was built and checked
+  for equal tokens. It was slower: 6.9 ms per step at 84 blocks, 8.1 ms at 168 blocks, against 2.7 ms for the
+  recorded graph of about 290 kernels. Timing the stages inside the kernel gave about 235 us a layer;
+  with the barriers removed the stages alone still summed to about 117 us a layer (3.7 ms a step), so the
+  stage work itself, not the launches between stages, is the latency. The graph path stays the default.
+- Consequence: the step is bound by the dependent chain of small matrix-vector products, not by bytes
+  (about 416 GB/s achieved against a 936 GB/s floor), so fewer bytes per token (int4) helps less than
+  doing several tokens per pass over the weights (speculative verification), which is the open lever.
