@@ -315,7 +315,7 @@ mod run {
         let mut g = ojas_formats::gguf::Gguf::open(path).with_context(|| format!("opening {path}"))?;
         let bpe = ojas_tokenize::Bpe::from_gguf(&g);
         let model = ojas_cuda::CudaWhisper::load(0, &mut g).with_context(|| format!("loading {path} as a speech model on the card"))?;
-        model.set_short_context(true);
+        model.set_context_step(2);
         let mt = model.meta();
         let langs: Vec<u32> = (mt.sot + 1..mt.transcribe).collect();
         let lang_ids = langs.iter().filter_map(|&id| {

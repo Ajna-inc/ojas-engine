@@ -125,7 +125,12 @@ stage; with early start the stages run during the silence, so they do not add up
 | Whisper large-v3-turbo | Kokoro | Qwen3 0.6B | off | 1024 (847 to 1310) | 350 | 240 | 45 |
 | Whisper large-v3-turbo | Veena int8, `1,3,8,2` | Qwen3 0.6B | 200 ms | 724 (701 to 1462) | 202 | 138 | 180 |
 | Whisper large-v3-turbo | Veena int8, `1,3,8,2` | Qwen3 0.6B | off | 976 (952 to 2204) | 247 | 150 | 183 |
-| Whisper large-v3-turbo | Veena int8, `1,3,8,2` | **Qwen3.8 27B Q4_K_M** | 200 ms | 1044 (953 to 1183, 6 turns) | 293 | 250 | 318 |
+| Whisper large-v3-turbo, speech and Kokoro lanes merged (latest) | Kokoro | Qwen3 0.6B | 200 ms | **478** (475 to 481, 6 turns) | 155 | 113 | 14 |
+| Whisper large-v3-turbo, speech lane merged (latest) | Veena int8, `1,3,8,2` | Qwen3 0.6B | 200 ms | **625** (623 to 626) | 155 | 113 | 160 |
+| Whisper large-v3-turbo (before the merge) | Veena int8, `1,3,8,2` | **Qwen3.8 27B Q4_K_M** | 200 ms | 1044 (953 to 1183, 6 turns) | 293 | 250 | 318 |
+
+The first nine rows ran before the speech and Kokoro lanes' later commits were merged; the two marked latest ran after (the
+speech stage fell from about 260 to 155 ms and the Kokoro first audio from about 42 to 14 ms). The 27B row also predates them.
 
 Reading it: 400 ms of the total is the wait that decides the caller has stopped. With early start the speech,
 chat and voice stages (about 180 ms in the first row) finish inside that wait and the first byte leaves the moment
@@ -167,8 +172,8 @@ once, in the first stage; the card has 24564 MiB):
 | stage | MiB |
 | --- | --- |
 | Whisper small (f32 file) | 906 (including the context) |
-| Whisper large-v3-turbo (f32 file) | 1994 (including the context) |
-| Kokoro | 320 to 350 |
+| Whisper large-v3-turbo (f32 file) | 1994 (including the context); 1356 after the speech lane's later changes |
+| Kokoro | 320 to 350; 582 after the Kokoro lane's later changes |
 | Veena int8 with SNAC | 3554 |
 | Qwen3 0.6B Q8_0, context 2048 | 806 |
 | Qwen3.8 27B UD-Q4_K_M, context 2048 (its vision tower attached by itself, as an `mmproj` file sits beside it) | 16806 |
@@ -176,9 +181,9 @@ once, in the first stage; the card has 24564 MiB):
 | stack | card MiB | host RSS MiB |
 | --- | --- | --- |
 | small + Kokoro + 0.6B | 2032 | 805 |
-| turbo + Kokoro + 0.6B | 3152 | 907 |
+| turbo + Kokoro + 0.6B | 3152 (2714 with the later speech and Kokoro changes) | 907 |
 | small + Veena + 0.6B | 5268 | 467 |
-| turbo + Veena + 0.6B | 6354 | 525 |
+| turbo + Veena + 0.6B | 6354 (5716 with the later speech changes) | 525 |
 | **turbo + Veena + Qwen3.8 27B Q4_K_M** | **22354** | 1333 |
 
 The last stack fits and ran (conversation, six timed turns): 22354 of 24564 MiB, about 2.2 GB free at a
