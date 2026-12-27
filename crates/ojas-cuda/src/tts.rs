@@ -77,6 +77,10 @@ pub struct CudaKokoro {
     cv: bool,
     /// products without a split of K write their output from the tile's epilogue (`OJAS_TTS_CV=split` goes through the parts)
     direct: bool,
+    /// the product tiles add the products of every 128 inputs in f16 before they join the f32 sums (`OJAS_TTS_HSUM=off` keeps f32 throughout)
+    hsum: bool,
+    /// the weights of matrix products as `[hi | hi | lo]` f16 rows (3 x k), keyed by the address of the f32 copy
+    w3: std::cell::RefCell<HashMap<usize, CuBuf>>,
     /// f16 weights in tap-major order (`[cout][tap][cin padded to 8]`, rows padded to 32) and the padded input channels
     w16t: HashMap<usize, (CuBuf, usize)>,
     /// offset tables of the `cnn_cv` tiles: per output row `row * stride * cp`, per tap `tap * dil * cp`
@@ -101,11 +105,11 @@ pub struct ConvKey {
     w: usize,
 }
 
-const ENTRIES: [&str; 35] = [
+const ENTRIES: [&str; 41] = [
     "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_stats_prep", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
-    "tts_prep_t", "tts_cv_fin", "tts_cv64x64s4", "tts_cv64x128s3", "tts_cv128x64s3", "tts_cv128x128s3", "tts_stats_fin",
+    "tts_prep_t", "tts_cv_fin", "tts_cv64x64s4", "tts_cv64x128s3", "tts_cv128x64s3", "tts_cv128x128s3", "tts_cv64x64s4h", "tts_cv64x128s3h", "tts_cv128x64s3h", "tts_cv128x128s3h", "tts_stats_fin", "tts_split3", "tts_dense_fin",
 ];
 
 fn bits(v: f32) -> u32 {
@@ -143,6 +147,8 @@ impl CudaKokoro {
             seen: std::cell::RefCell::new(None),
             cv: std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "off"),
             direct: std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "split"),
+            hsum: std::env::var("OJAS_TTS_HSUM").map_or(true, |v| v != "off"),
+            w3: std::cell::RefCell::new(HashMap::new()),
             w16t: HashMap::new(),
             offs: std::cell::RefCell::new(HashMap::new()),
         };
@@ -356,7 +362,89 @@ impl CudaKokoro {
     fn linear(&self, x: &Dev, w: &str, bias: Option<&str>, t: usize, k: usize, n: usize, y: &Dev, y_col: usize, ldy: usize, act: u32) -> Result<()> {
         let wb = self.wt(w)?;
         let bb = bias.map(|b| self.wt(b)).transpose()?;
+        if self.tensor && self.cv && self.split && k % 32 == 0 && n >= 64 {
+            return self.linear_cv(x, wb, bb, t, k, n, y, y_col, ldy, act);
+        }
         self.gemm(&x.buf, 0, wb, 0, &y.buf, y_col as u64 * 4, bb, t, n, k, (k, 1), (1, k), ldy, if bias.is_some() { 2 } else { 0 }, act, 1.0)
+    }
+
+    /// `linear` on the product tiles with every operand carried as a high and a low f16 part: one product of
+    /// 3k inputs, `[hi | lo | hi]` against `[hi | hi | lo]`, with f32 sums (about 20 bits of each factor).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_cv(&self, x: &Dev, w: &CuBuf, bias: Option<&CuBuf>, t: usize, k: usize, n: usize, y: &Dev, y_col: usize, ldy: usize, act: u32) -> Result<()> {
+        let key = w as *const CuBuf as usize;
+        if !self.w3.borrow().contains_key(&key) {
+            let mut raw = vec![0u8; n * k * 4];
+            self.gpu.read_bytes(w, 0, &mut raw)?;
+            let mut out = vec![0u8; n * 3 * k * 2];
+            for r in 0..n {
+                for c in 0..k {
+                    let v = f32::from_le_bytes(raw[(r * k + c) * 4..(r * k + c) * 4 + 4].try_into().expect("four bytes"));
+                    let hi = half::f16::from_f32(v);
+                    let lo = half::f16::from_f32(v - hi.to_f32());
+                    let o = (r * 3 * k + c) * 2;
+                    out[o..o + 2].copy_from_slice(&hi.to_le_bytes());
+                    out[o + 2 * k..o + 2 * k + 2].copy_from_slice(&hi.to_le_bytes());
+                    out[o + 4 * k..o + 4 * k + 2].copy_from_slice(&lo.to_le_bytes());
+                }
+            }
+            let b = self.gpu.upload_bytes(&out)?;
+            self.w3.borrow_mut().insert(key, b);
+        }
+        let w3m = self.w3.borrow();
+        let w3 = &w3m[&key];
+        let kk = 3 * k;
+        let xh = self.dev((t * kk).div_ceil(2))?;
+        self.launch("tts_split3", &[(&x.buf, 0), (&xh.buf, 0)], &[t as u32, k as u32], [blocks(t * k, 256), 1, 1], 256, 0)?;
+        let (_, (bm, bn, stages, parts)) = cv_search(t, n, kk, false, &[(64, 64, 4), (64, 128, 3), (128, 64, 3), (128, 128, 3)]).unwrap_or((0.0, (64, 64, 4, 1)));
+        let flags = u32::from(bias.is_some()) | 64 | if act == 1 { 128 } else { 0 };
+        let splits = usize::from(parts);
+        let out_at = (&y.buf, y_col as u64 * 4);
+        let grid_of = |parts: usize| {
+            let mut g = cnn::igemm_grid(t, n, bm, bn);
+            g[2] = parts as u32;
+            g
+        };
+        if splits == 1 {
+            let key: &'static str = match (bm, bn) {
+                (64, 64) => "tts_cv64x64s4",
+                (64, 128) => "tts_cv64x128s3",
+                (128, 64) => "tts_cv128x64s3",
+                _ => "tts_cv128x128s3",
+            };
+            let shared = (u32::from(stages) * u32::from(bm + bn) * 64).max(u32::from(bn) * (u32::from(bm) + 4) * 4);
+            let consts = [0, 0, t, n, kk, kk, kk, 1, ldy, 0, 1, flags as usize].map(|v| v as u32);
+            let mut consts = consts.to_vec();
+            consts.push(bits(1.0));
+            return self.launch(
+                key,
+                &[(&xh.buf, 0), (w3, 0), out_at, (bias.unwrap_or(&self.dummy), 0), (&self.dummy, 0), (&self.dummy, 0)],
+                &consts,
+                grid_of(1),
+                u32::from(bm / 32 * bn / 64 * 32),
+                shared,
+            );
+        }
+        let part = self.gpu.alloc_uninit(splits * t * n)?;
+        let name = cnn::cv_entry(bm, bn, stages, false, true);
+        let shared = u32::from(stages) * u32::from(bm + bn) * 64;
+        let consts = [t, n, kk, kk, 1, kk, 0, kk, 1, 0, 0, splits].map(|v| v as u32);
+        self.gpu.dispatch_dyn_shared(
+            &name,
+            &[(&xh.buf, 0), (w3, 0), (&part, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0)],
+            &consts,
+            grid_of(splits),
+            [u32::from(bm / 32 * bn / 64 * 32), 1, 1],
+            shared,
+        )?;
+        self.launch(
+            "tts_dense_fin",
+            &[(&part, 0), (bias.unwrap_or(&self.dummy), 0), out_at],
+            &[t as u32, n as u32, splits as u32, ldy as u32, flags],
+            [blocks(t * n, 256), 1, 1],
+            256,
+            0,
+        )
     }
 
     fn conv(&self, c: &Cv) -> Result<()> {
@@ -484,7 +572,7 @@ impl CudaKokoro {
             "tts_prep_t",
             &[(&c.x.buf, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0), (&xh.buf, 0)],
             &[c.cin as u32, c.tin as u32, cp as u32, c.pad as u32, c.affine.is_some() as u32, c.act, bits(c.slope)],
-            [cp.div_ceil(64) as u32, rows.div_ceil(32) as u32, 1],
+            [cp.div_ceil(64) as u32, rows.div_ceil(64) as u32, 1],
             256,
             0,
         )?;
@@ -505,11 +593,16 @@ impl CudaKokoro {
             let mut consts = consts.to_vec();
             consts.push(bits(c.oscale));
             let st = sums.as_ref().unwrap_or(&self.dummy);
-            let key: &'static str = match (bm, bn) {
-                (64, 64) => "tts_cv64x64s4",
-                (64, 128) => "tts_cv64x128s3",
-                (128, 64) => "tts_cv128x64s3",
-                _ => "tts_cv128x128s3",
+            let h = self.hsum && k >= 256;
+            let key: &'static str = match (bm, bn, h) {
+                (64, 64, false) => "tts_cv64x64s4",
+                (64, 128, false) => "tts_cv64x128s3",
+                (128, 64, false) => "tts_cv128x64s3",
+                (128, 128, false) => "tts_cv128x128s3",
+                (64, 64, true) => "tts_cv64x64s4h",
+                (64, 128, true) => "tts_cv64x128s3h",
+                (128, 64, true) => "tts_cv128x64s3h",
+                _ => "tts_cv128x128s3h",
             };
             let _ = name;
             self.launch(
@@ -695,7 +788,7 @@ impl CudaKokoro {
     /// A bidirectional layer of `p` over `x [t][input]`; `[t][512]` rows, or `[512][t]` when `cm`.
     fn bilstm(&self, p: &str, x: &Dev, t: usize, input: usize, cm: bool) -> Result<Dev> {
         let gx = self.dev(t * 2048)?;
-        self.gemm(&x.buf, 0, self.wt(&format!("{p}.wih"))?, 0, &gx.buf, 0, Some(self.wt(&format!("{p}.bg"))?), t, 2048, input, (input, 1), (1, input), 2048, 2, 0, 1.0)?;
+        self.linear(x, &format!("{p}.wih"), Some(&format!("{p}.bg")), t, input, 2048, &gx, 0, 2048, 0)?;
         let out = self.dev(t * 512)?;
         if self.tensor {
             let sync = self.dev(2048)?;

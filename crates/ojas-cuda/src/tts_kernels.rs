@@ -319,7 +319,7 @@ extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __
 // memory so that the f32 output `out [cout][M]` is written in rows (bias, residual `R [n][m / rdiv]`, scale,
 // accumulate into out), and, when asked, the per-channel sums of the values and of their squares go to
 // `stats` (two f64 per channel) for the normalisation that follows.
-template <int BM, int BN, int ST, bool MT>
+template <int BM, int BN, int ST, bool MT, bool H>
 __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w,
     float* __restrict__ out, const float* __restrict__ bias,
     const float* __restrict__ R, double* __restrict__ stats, int xstride, int dtap, int M, int N, int K, int kpad, int cin,
@@ -365,12 +365,15 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         asm volatile("cp.async.commit_group;\n" ::); \
     } while (0)
     float acc[MI][NI][4];
+    unsigned hac[MI][NI][2];
     #pragma unroll
     for (int a = 0; a < MI; a++)
         #pragma unroll
-        for (int b = 0; b < NI; b++)
+        for (int b = 0; b < NI; b++) {
             #pragma unroll
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
+            hac[a][b][0] = 0u; hac[a][b][1] = 0u;
+        }
     #pragma unroll
     for (int s = 0; s < ST - 1; s++) { if (s < nk) { CV_LOAD(s, s * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
     const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
@@ -411,12 +414,32 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
             #pragma unroll
             for (int mi = 0; mi < MI; mi++)
                 #pragma unroll
-                for (int ni = 0; ni < NI; ni++)
-                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                        : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
-                        : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                for (int ni = 0; ni < NI; ni++) {
+                    if (H) {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                            : "+r"(hac[mi][ni][0]), "+r"(hac[mi][ni][1])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    } else {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    }
+                }
         }
         cur = cur + 1 == ST ? 0 : cur + 1;
+        if (H && ((kt & 3) == 3 || kt + 1 == nk)) {
+            // the sums of up to 128 inputs, in f16, join the f32 sums
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++)
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        acc[mi][ni][hh * 2] += tts_h2f((unsigned short)(hac[mi][ni][hh] & 0xffffu));
+                        acc[mi][ni][hh * 2 + 1] += tts_h2f((unsigned short)(hac[mi][ni][hh] >> 16));
+                        hac[mi][ni][hh] = 0u;
+                    }
+        }
     }
     #undef CV_LOAD
     #undef CV_FRAGS
@@ -435,6 +458,30 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
                 for (int e = 0; e < 2; e++)
                     et[(wn * 64 + ni * 8 + 2 * Q + e) * EP + wm * 32 + mi * 16 + hh * 8 + Rr] = acc[mi][ni][hh * 2 + e];
     __syncthreads();
+    if (flags & 64) {
+        // a matrix product: out[m][n] row-major, with bias and the tanh GELU (flag 128)
+        constexpr int NG = BN / 4;
+        for (int idx = tid; idx < BM * NG; idx += TH) {
+            const int lm = idx % BM, ng = idx / BM, mm = m0 + lm, nn = n0 + ng * 4;
+            if (mm >= M || nn >= N) continue;
+            float vv[4];
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float t = et[(ng * 4 + j) * EP + lm];
+                if (nn + j < N) {
+                    if (flags & 1) t += bias[nn + j];
+                    if (flags & 128) t = 0.5f * t * (1.0f + tanhf(0.7978845608f * (t + 0.044715f * t * t * t)));
+                }
+                vv[j] = t;
+            }
+            float* o = out + (long long)mm * ldc + nn;
+            if (nn + 3 < N && (ldc & 3) == 0) *(float4*)o = make_float4(vv[0], vv[1], vv[2], vv[3]);
+            else
+                #pragma unroll
+                for (int j = 0; j < 4; j++) if (nn + j < N) o[j] = vv[j];
+        }
+        return;
+    }
     constexpr int CPR = BM / 4, RP = TH / CPR;
     const int ml = (tid % CPR) * 4, m = m0 + ml;
     const bool vec = (ldc & 3) == 0 && m + 3 < M;
@@ -446,15 +493,27 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         if (n < N) {
             const float b = (flags & 1) ? bias[n] : 0.f;
             long long o = (long long)n * ldc + m;
+            float rv[4] = {0.f, 0.f, 0.f, 0.f}, ov[4] = {0.f, 0.f, 0.f, 0.f};
+            if (flags & 2) {
+                const float* rp = R + (long long)n * rld;
+                if (vec && rdiv == 1 && (rld & 3) == 0) { float4 q = *(const float4*)(rp + m); rv[0] = q.x; rv[1] = q.y; rv[2] = q.z; rv[3] = q.w; }
+                else if (vec && rdiv == 2 && (rld & 1) == 0) { float2 q = *(const float2*)(rp + (m >> 1)); rv[0] = q.x; rv[1] = q.x; rv[2] = q.y; rv[3] = q.y; }
+                else
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) if (m + j < M) rv[j] = rp[(m + j) / rdiv];
+            }
+            if (flags & 16) {
+                if (vec) { float4 q = *(const float4*)(out + o); ov[0] = q.x; ov[1] = q.y; ov[2] = q.z; ov[3] = q.w; }
+                else
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) if (m + j < M) ov[j] = out[o + j];
+            }
             #pragma unroll
             for (int j = 0; j < 4; j++) {
                 if (m + j < M) {
-                    float t = vv[j] + b;
-                    if (flags & 2) t += R[(long long)n * rld + (m + j) / rdiv];
-                    t *= oscale;
+                    float t = (vv[j] + b + rv[j]) * oscale;
                     s1 += t; s2 += t * t;
-                    if (flags & 16) t += out[o + j];
-                    vv[j] = t;
+                    vv[j] = t + ov[j];
                 }
             }
             if (vec) *(float4*)(out + o) = make_float4(vv[0], vv[1], vv[2], vv[3]);
@@ -469,17 +528,21 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         }
     }
 }
-#define TTS_CV_ENTRY(BM, BN, ST, NAME) \
+#define TTS_CV_ENTRY(BM, BN, ST, H, NAME) \
 extern "C" __global__ void __launch_bounds__((BM / 32) * (BN / 64) * 32, 1) NAME(const unsigned short* x, const unsigned short* w, \
     float* out, const float* bias, const float* R, double* stats, int xstride, int dtap, int M, int N, int K, int kpad, \
     int cin, int ntaps, int ldc, int rld, int rdiv, int flags, float oscale) { \
-    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
-    else tts_cv_impl<BM, BN, ST, true>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false, H>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    else tts_cv_impl<BM, BN, ST, true, H>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
 }
-TTS_CV_ENTRY(64, 64, 4, tts_cv64x64s4)
-TTS_CV_ENTRY(64, 128, 3, tts_cv64x128s3)
-TTS_CV_ENTRY(128, 64, 3, tts_cv128x64s3)
-TTS_CV_ENTRY(128, 128, 3, tts_cv128x128s3)
+TTS_CV_ENTRY(64, 64, 4, false, tts_cv64x64s4)
+TTS_CV_ENTRY(64, 128, 3, false, tts_cv64x128s3)
+TTS_CV_ENTRY(128, 64, 3, false, tts_cv128x64s3)
+TTS_CV_ENTRY(128, 128, 3, false, tts_cv128x128s3)
+TTS_CV_ENTRY(64, 64, 4, true, tts_cv64x64s4h)
+TTS_CV_ENTRY(64, 128, 3, true, tts_cv64x128s3h)
+TTS_CV_ENTRY(128, 64, 3, true, tts_cv128x64s3h)
+TTS_CV_ENTRY(128, 128, 3, true, tts_cv128x128s3h)
 
 // Per-channel scale and shift of an instance norm from the sums of a convolution's epilogue: `sums` holds C
 // sums then C sums of squares (f64) over T values, `fc[goff + c]`, `fc[goff + C + c]` the style's gamma and beta.
@@ -494,32 +557,74 @@ extern "C" __global__ void tts_stats_fin(const double* __restrict__ sums, const 
     scsh[C + c] = fc[goff + C + c] - (float)mean * g;
 }
 
+// x f32 [t][k] as the f16 operand of a product carried at about 20 bits: xh [t][3k] = [hi | lo | hi] where
+// hi = f16(x) and lo = f16(x - hi); against the weights' [hi | hi | lo] the sum over 3k gives
+// hi*hi + lo*hi + hi*lo of every pair, in f32 sums.
+extern "C" __global__ void tts_split3(const float* __restrict__ x, unsigned short* xh, int rows, int k) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)rows * k) return;
+    int r = (int)(i / k), c = (int)(i - (long long)r * k);
+    float v = x[i];
+    unsigned short hi = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
+    unsigned short lo = (unsigned short)(tts_pk(v - tts_h2f(hi), 0.f) & 0xffffu);
+    unsigned short* o = xh + (long long)r * 3 * k + c;
+    o[0] = hi; o[k] = lo; o[2 * k] = hi;
+}
+
+// The parts of a split K of a matrix product (part [z][m][n]) added, plus bias and the tanh GELU (act 1).
+extern "C" __global__ void tts_dense_fin(const float* __restrict__ part, const float* __restrict__ bias, float* out,
+                                         int M, int N, int splits, int ldc, int flags) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)M * N) return;
+    int m = (int)(i / N), n = (int)(i - (long long)m * N);
+    float v = 0.f;
+    for (int z = 0; z < splits; z++) v += part[(long long)z * M * N + i];
+    if (flags & 1) v += bias[n];
+    if (flags & 128) v = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+    out[(long long)m * ldc + n] = v;
+}
+
 // The input of an `tts_cv` convolution: x [c][t] through the affine map and activation of `tts_conv`,
 // rounded to f16 and written channel-last, xh[(pad + t) * cp + c], with `pad` rows of zeros on either side
 // and zeros for the channels from `C` to `cp`. Blocks: 64 channels x 32 rows of the padded volume.
 extern "C" __global__ void __launch_bounds__(256) tts_prep_t(const float* __restrict__ x, const float* __restrict__ sc,
                                     const float* __restrict__ sh, const float* __restrict__ alpha,
                                     unsigned short* xh, int C, int T, int cp, int pad, int affine, int act, float slope) {
-    __shared__ float tile[64][33];
-    int c0 = blockIdx.x * 64, r0 = blockIdx.y * 32;
-    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
-    int t = r0 + tx - pad;
-    for (int i = ty; i < 64; i += 8) {
+    __shared__ float tile[64][65];   // [row][channel]
+    int c0 = blockIdx.x * 64, r0 = blockIdx.y * 64;
+    int tid = threadIdx.x;
+    // read: a warp takes one channel, 32 lanes x 4 rows (float4 where the row is aligned)
+    int lane = tid & 31, w = tid >> 5;
+    for (int i = w; i < 64; i += 8) {
         int c = c0 + i;
-        float v = 0.f;
-        if (c < C && t >= 0 && t < T) {
-            v = x[(long long)c * T + t];
-            if (affine) v = v * sc[c] + sh[c];
-            if (act == 1) { if (v < 0.f) v *= slope; }
-            else if (act == 2) { float al = alpha[c]; float s = sinf(al * v); v += s * s / al; }
+        int t = r0 + lane * 2 - pad;
+        float v0 = 0.f, v1 = 0.f;
+        if (c < C) {
+            const float* rowp = x + (long long)c * T;
+            float s = 1.f, b = 0.f, al = 1.f;
+            if (affine) { s = sc[c]; b = sh[c]; }
+            if (act == 2) al = alpha[c];
+            if (t >= 0 && t < T) { v0 = rowp[t]; if (affine) v0 = v0 * s + b;
+                if (act == 1) { if (v0 < 0.f) v0 *= slope; } else if (act == 2) { float q = sinf(al * v0); v0 += q * q / al; } }
+            if (t + 1 >= 0 && t + 1 < T) { v1 = rowp[t + 1]; if (affine) v1 = v1 * s + b;
+                if (act == 1) { if (v1 < 0.f) v1 *= slope; } else if (act == 2) { float q = sinf(al * v1); v1 += q * q / al; } }
         }
-        tile[i][tx] = v;
+        tile[lane * 2][i] = v0;
+        tile[lane * 2 + 1][i] = v1;
     }
     __syncthreads();
-    for (int j = ty; j < 32; j += 8) {
-        int r = r0 + j, c = c0 + 2 * tx;
-        if (r < T + 2 * pad && c < cp)
-            *(unsigned*)(xh + (long long)r * cp + c) = tts_pk(tile[2 * tx][j], tile[2 * tx + 1][j]);
+    // write: 8 channels (16 bytes) of one row per thread
+    int cg = tid & 7, rw = tid >> 3;
+    for (int j = rw; j < 64; j += 32) {
+        int r = r0 + j, c = c0 + cg * 8;
+        if (r < T + 2 * pad && c < cp) {
+            uint4 o;
+            o.x = tts_pk(tile[j][cg * 8], tile[j][cg * 8 + 1]);
+            o.y = tts_pk(tile[j][cg * 8 + 2], tile[j][cg * 8 + 3]);
+            o.z = tts_pk(tile[j][cg * 8 + 4], tile[j][cg * 8 + 5]);
+            o.w = tts_pk(tile[j][cg * 8 + 6], tile[j][cg * 8 + 7]);
+            *(uint4*)(xh + (long long)r * cp + c) = o;
+        }
     }
 }
 
