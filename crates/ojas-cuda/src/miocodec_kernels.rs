@@ -157,33 +157,56 @@ extern "C" __global__ void mio_im2col3(const float* x, float* out, int T, int C)
     out[e] = (s >= 0 && s < T) ? x[(long long)s * C + c] : 0.f;
 }
 
-// Group norm over x [t][C] in G groups (statistics over the rows and the group's channels, or the given ones),
-// then SiLU, in place. grid G, 256 threads.
-extern "C" __global__ void __launch_bounds__(256) mio_gn(float* x, const float* w, const float* b, const float* fmean, const float* fvar,
-        int T, int C, int G, int fixed) {
-    __shared__ double red[8];
+// Group norm over x [t][C] in G groups, then SiLU, in place. grid G, 256 threads. `mode` 0: statistics over all the rows and the
+// group's channels; 1: the given fixed ones; 2: running statistics: the fixed ones as a prior of `n0` rows, plus the rows
+// [lo, hi) of this call merged into the (count, mean, squared deviations) kept in `st` for each group from the earlier calls.
+// In mode 0 the statistics used are left in `st` (count, mean, variance).
+extern "C" __global__ void __launch_bounds__(256) mio_gn(float* x, const float* w, const float* b, const float* fmean, const float* fvar, double* st,
+        int T, int C, int G, int mode, int lo, int hi, float n0) {
+    __shared__ double red[16];
     __shared__ float stat[2];
-    int g = blockIdx.x, gs = C / G, n = T * gs;
-    if (!fixed) {
+    int g = blockIdx.x, gs = C / G;
+    if (mode == 1) {
+        if (threadIdx.x == 0) { stat[0] = fmean[g]; stat[1] = fvar[g]; }
+    } else {
+        int r0 = mode == 2 ? lo : 0, r1 = mode == 2 ? hi : T;
+        int n = (r1 - r0) * gs;
         double s = 0.0;
-        for (int e = threadIdx.x; e < n; e += 256) s += x[(long long)(e / gs) * C + g * gs + e % gs];
+        for (int e = threadIdx.x; e < n; e += 256) s += x[(long long)(r0 + e / gs) * C + g * gs + e % gs];
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
         if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
         __syncthreads();
-        if (threadIdx.x == 0) { double t = 0.0; for (int i = 0; i < 8; i++) t += red[i]; stat[0] = (float)(t / n); }
+        double s1 = 0.0;
+        for (int i = 0; i < 8; i++) s1 += red[i];
         __syncthreads();
-        float mean = stat[0];
-        double v = 0.0;
-        for (int e = threadIdx.x; e < n; e += 256) { float d = x[(long long)(e / gs) * C + g * gs + e % gs] - mean; v += (double)d * d; }
+        double m0 = n > 0 ? s1 / n : 0.0, v = 0.0;
+        for (int e = threadIdx.x; e < n; e += 256) { double d = x[(long long)(r0 + e / gs) * C + g * gs + e % gs] - m0; v += d * d; }
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if ((threadIdx.x & 31) == 0) red[8 + (threadIdx.x >> 5)] = v;
         __syncthreads();
-        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
-        __syncthreads();
-        if (threadIdx.x == 0) { double t = 0.0; for (int i = 0; i < 8; i++) t += red[i]; stat[1] = (float)(t / n); }
-        __syncthreads();
-    } else if (threadIdx.x == 0) { stat[0] = fmean[g]; stat[1] = fvar[g]; }
+        if (threadIdx.x == 0) {
+            double s2 = 0.0;
+            for (int i = 0; i < 8; i++) s2 += red[8 + i];
+            if (mode == 0) { stat[0] = (float)(s1 / n); stat[1] = (float)(s2 / n); st[3 * g] = n; st[3 * g + 1] = stat[0]; st[3 * g + 2] = stat[1]; }
+            else {
+                // centred sums of this call, merged with the earlier calls' (count, mean, squared deviations) and the prior
+                double* q = st + 3 * g;
+                double na = q[0], ma = q[1], ma2 = q[2], nb = n;
+                double nt = na + nb, d = m0 - ma;
+                double mt = nt > 0 ? ma + d * nb / nt : 0.0;
+                double m2 = ma2 + s2 + d * d * na * nb / (nt > 0 ? nt : 1.0);
+                q[0] = nt; q[1] = mt; q[2] = m2;
+                double wp = (double)n0 * gs, pm = fmean[g], dp = pm - mt;
+                double nn = nt + wp;
+                double mean = (wp * pm + nt * mt) / nn;
+                double var = (wp * fvar[g] + m2 + wp * nt / nn * dp * dp) / nn;
+                stat[0] = (float)mean; stat[1] = (float)var;
+            }
+        }
+    }
     __syncthreads();
     float mean = stat[0], inv = 1.f / sqrtf(stat[1] + 1e-6f);
+    int n = T * gs;
     for (int e = threadIdx.x; e < n; e += 256) {
         long long at = (long long)(e / gs) * C + g * gs + e % gs;
         int ch = g * gs + e % gs;

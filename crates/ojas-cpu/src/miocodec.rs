@@ -436,11 +436,17 @@ pub enum Norm {
     Fixed,
 }
 
-/// The fixed group-norm statistics: eight layers (prior and post stacks, two blocks of two norms each), a mean and a
+/// The group-norm statistics pooled over generated speech of several languages and voices: eight layers (prior and post stacks, two blocks of two norms each), a mean and a
 /// variance for each of the 32 groups.
 pub fn fixed_stats() -> Vec<(Vec<f32>, Vec<f32>)> {
     let nums: Vec<Vec<f32>> = include_str!("miocodec_gn.txt").lines().map(|l| l.split_whitespace().filter_map(|v| v.parse().ok()).collect()).collect();
     nums.chunks(2).map(|p| (p[0].clone(), p[1].clone())).collect()
+}
+
+/// Codes of a few spoken sentences (several languages) that a voice is primed with: decoding them as one utterance gives
+/// the group-norm statistics that voice produces, which streaming starts from.
+pub fn priming_codes() -> Vec<u32> {
+    include_str!("miocodec_prime.txt").split_whitespace().filter_map(|v| v.parse().ok()).collect()
 }
 
 /// The built-in voice vectors: `en_female`, `en_male`, `jp_female`, `jp_male` (the presets of the codec's reference

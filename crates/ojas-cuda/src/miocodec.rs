@@ -7,7 +7,7 @@ use crate::qwen35::{blocks, f32_bytes};
 use crate::miocodec_kernels::SRC;
 use crate::{CuBuf, CudaGpu};
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_cpu::miocodec::{fixed_stats, MioCodec, Norm, StackCfg, SAMPLES_PER_CODE};
+use ojas_cpu::miocodec::{fixed_stats, priming_codes, MioCodec, Norm, StackCfg, SAMPLES_PER_CODE};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
@@ -36,6 +36,18 @@ struct Work {
     out: CuBuf,
 }
 
+/// Where the residual blocks' group norms take their statistics from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GnMode {
+    /// The rows being decoded (the reference decoder's behaviour for a whole utterance).
+    Own,
+    /// The fixed statistics shipped with the engine.
+    Fixed,
+    /// Statistics of the piece so far: the fixed ones as a prior worth `prior` codes, plus the codes `[lo, hi)` of this window
+    /// added to those of the earlier windows of the utterance (see `reset_running`).
+    Running { lo: usize, hi: usize, prior: f32 },
+}
+
 pub struct CudaMio {
     gpu: CudaGpu,
     host: MioCodec,
@@ -45,6 +57,8 @@ pub struct CudaMio {
     cond: RefCell<Vec<CuBuf>>,
     fixed_mean: CuBuf,
     fixed_var: CuBuf,
+    /// Running group-norm sums (count, mean, squared deviations; three doubles per group of each of the eight norms).
+    gn_state: CuBuf,
     inv_freq: CuBuf,
     tc: CuBuf,
     ts: CuBuf,
@@ -71,6 +85,7 @@ impl CudaMio {
             cond: RefCell::new(vec![]),
             fixed_mean: gpu.alloc_bytes(8 * 32 * 4)?,
             fixed_var: gpu.alloc_bytes(8 * 32 * 4)?,
+            gn_state: gpu.alloc_bytes(8 * 32 * 3 * 8)?,
             inv_freq: gpu.alloc_bytes(256)?,
             tc: gpu.alloc_bytes(4)?,
             ts: gpu.alloc_bytes(4)?,
@@ -189,10 +204,7 @@ impl CudaMio {
                 }
             }
         }
-        let fx = fixed_stats();
-        let (m, v): (Vec<f32>, Vec<f32>) = (fx.iter().flat_map(|p| p.0.clone()).collect(), fx.iter().flat_map(|p| p.1.clone()).collect());
-        self.fixed_mean = self.gpu.upload_bytes(f32_bytes(&m))?;
-        self.fixed_var = self.gpu.upload_bytes(f32_bytes(&v))?;
+        self.set_fixed(&fixed_stats())?;
         let hd = pre_hd(&self.host.cfg.prenet);
         let inv: Vec<f32> = (0..hd / 2).map(|i| (1.0 / self.host.cfg.prenet.theta.powf(2.0 * i as f64 / hd as f64)) as f32).collect();
         self.inv_freq = self.gpu.upload_bytes(f32_bytes(&inv))?;
@@ -206,8 +218,17 @@ impl CudaMio {
         Ok(())
     }
 
-    /// Takes the voice: the decoder's modulation vectors for it are computed and uploaded.
-    pub fn set_voice(&self, voice: &[f32]) -> Result<()> {
+    /// Takes the voice: the decoder's modulation vectors for it are computed and uploaded, and the fixed group-norm
+    /// statistics become those the voice gives on a few spoken sentences (`priming_codes`), since the later norms see
+    /// activations that depend on the voice.
+    pub fn set_voice(&mut self, voice: &[f32]) -> Result<()> {
+        self.set_voice_only(voice)?;
+        let stats = self.own_stats(&priming_codes())?;
+        self.set_fixed(&stats)
+    }
+
+    /// Takes the voice without priming: the fixed statistics stay as they are.
+    pub fn set_voice_only(&self, voice: &[f32]) -> Result<()> {
         let v = self.host.cond_vectors(voice)?;
         let mut bufs = vec![];
         for c in &v {
@@ -315,9 +336,15 @@ impl CudaMio {
         )
     }
 
-    fn res_stack(&self, p: &str, fixed_from: usize, norm: Norm, x: &CuBuf, wk: &Work, t: usize) -> Result<()> {
+    fn res_stack(&self, p: &str, fixed_from: usize, norm: GnMode, x: &CuBuf, wk: &Work, t: usize) -> Result<()> {
         let c = 512usize;
         let g = self.host.cfg.groups as u32;
+        // the rows are twice the codes (the transposed convolution doubles them)
+        let (mode, lo, hi, n0) = match norm {
+            GnMode::Own => (0u32, 0u32, t as u32, 0u32),
+            GnMode::Fixed => (1, 0, t as u32, 0),
+            GnMode::Running { lo, hi, prior } => (2, 2 * lo as u32, 2 * hi as u32, (2.0 * prior).to_bits()),
+        };
         for i in 0..self.host.cfg.res_blocks {
             let bp = format!("{p}.blocks.{i}");
             // h1 = conv1(silu(gn1(x))); x += conv2(silu(gn2(h1)))
@@ -326,8 +353,8 @@ impl CudaMio {
                 let off = ((fixed_from + 2 * i + which) * 32 * 4) as u64;
                 self.launch(
                     "mio_gn",
-                    &[(&wk.h1, 0), (self.wt(&format!("{bp}.norm{n}.weight"))?, 0), (self.wt(&format!("{bp}.norm{n}.bias"))?, 0), (&self.fixed_mean, off), (&self.fixed_var, off)],
-                    &[t as u32, c as u32, g, u32::from(norm == Norm::Fixed)],
+                    &[(&wk.h1, 0), (self.wt(&format!("{bp}.norm{n}.weight"))?, 0), (self.wt(&format!("{bp}.norm{n}.bias"))?, 0), (&self.fixed_mean, off), (&self.fixed_var, off), (&self.gn_state, 6 * off)],
+                    &[t as u32, c as u32, g, mode, lo, hi, n0],
                     [g, 1, 1],
                     256,
                 )?;
@@ -346,6 +373,38 @@ impl CudaMio {
 
     /// Codes to samples (`960 * codes.len()`).
     pub fn decode(&self, codes: &[u32], norm: Norm) -> Result<Vec<f32>> {
+        self.decode_with(codes, match norm {
+            Norm::Own => GnMode::Own,
+            Norm::Fixed => GnMode::Fixed,
+        })
+    }
+
+    /// Replace the fixed group-norm statistics: eight (mean, variance) pairs of 32 numbers each.
+    pub fn set_fixed(&mut self, fx: &[(Vec<f32>, Vec<f32>)]) -> Result<()> {
+        ensure!(fx.len() == 8 && fx.iter().all(|p| p.0.len() == 32 && p.1.len() == 32), "eight norms of 32 groups");
+        let (m, v): (Vec<f32>, Vec<f32>) = (fx.iter().flat_map(|p| p.0.clone()).collect(), fx.iter().flat_map(|p| p.1.clone()).collect());
+        self.fixed_mean = self.gpu.upload_bytes(f32_bytes(&m))?;
+        self.fixed_var = self.gpu.upload_bytes(f32_bytes(&v))?;
+        Ok(())
+    }
+
+    /// The group-norm statistics a whole-utterance decode of `codes` (this voice) uses: eight (mean, variance) pairs of 32 numbers.
+    pub fn own_stats(&mut self, codes: &[u32]) -> Result<Vec<(Vec<f32>, Vec<f32>)>> {
+        self.decode_dev(codes, GnMode::Own)?;
+        let mut raw = vec![0u8; 8 * 32 * 3 * 8];
+        self.gpu.read_bytes(&self.gn_state, 0, &mut raw)?;
+        let d: Vec<f64> = raw.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().expect("8 bytes"))).collect();
+        self.reset_running()?;
+        Ok((0..8).map(|l| ((0..32).map(|g| d[(l * 32 + g) * 3 + 1] as f32).collect(), (0..32).map(|g| d[(l * 32 + g) * 3 + 2] as f32).collect())).collect())
+    }
+
+    /// Forget the running group-norm sums: the next piece decoded with `GnMode::Running` starts a new utterance.
+    pub fn reset_running(&mut self) -> Result<()> {
+        self.gpu.write_bytes(&mut self.gn_state, 0, &[0u8; 8 * 32 * 3 * 8])
+    }
+
+    /// Codes to samples with the group-norm statistics given by `mode`.
+    pub fn decode_with(&self, codes: &[u32], norm: GnMode) -> Result<Vec<f32>> {
         self.decode_dev(codes, norm)?;
         let n = codes.len() * SAMPLES_PER_CODE;
         let mut out = vec![0u8; n * 4];
@@ -354,7 +413,7 @@ impl CudaMio {
         Ok(out.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
-    fn decode_dev(&self, codes: &[u32], norm: Norm) -> Result<()> {
+    fn decode_dev(&self, codes: &[u32], norm: GnMode) -> Result<()> {
         ensure!(!codes.is_empty(), "no codes");
         ensure!(self.cond.borrow().len() == 2 * self.host.cfg.decoder.layers + 1, "no voice was set");
         ensure!(codes.iter().all(|&c| c < 12800), "a code outside the codebook of 12800");

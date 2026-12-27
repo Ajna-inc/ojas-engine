@@ -28,8 +28,8 @@ fn mio_on_the_card_matches_the_reference() {
     let si = SafeIndex::open_file(&gold).unwrap();
     let (codes, voice, want) = (codes_of(&si), si.read_f32("voice").unwrap(), si.read_f32("wave").unwrap());
     let t0 = std::time::Instant::now();
-    let m = CudaMio::new(Path::new(&dir)).unwrap();
-    m.set_voice(&voice).unwrap();
+    let mut m = CudaMio::new(Path::new(&dir)).unwrap();
+    m.set_voice_only(&voice).unwrap();
     eprintln!("codec loaded in {:.2} s, {:.0} MB of weights", t0.elapsed().as_secs_f64(), m.weight_bytes as f64 / 1e6);
     let got = m.decode(&codes, Norm::Own).unwrap();
     let (rel, mx) = errors(&got, &want);
@@ -55,8 +55,8 @@ fn pieces_on_the_card_join_the_whole() {
     let (Ok(dir), Ok(gold)) = (std::env::var("OJAS_MIO_CODEC"), std::env::var("OJAS_MIO_CODEC_GOLDEN_FULL")) else { return };
     let si = SafeIndex::open_file(&gold).unwrap();
     let (codes, voice) = (codes_of(&si), si.read_f32("voice").unwrap());
-    let m = CudaMio::new(Path::new(&dir)).unwrap();
-    m.set_voice(&voice).unwrap();
+    let mut m = CudaMio::new(Path::new(&dir)).unwrap();
+    m.set_voice_only(&voice).unwrap();
     let whole = m.decode(&codes, Norm::Fixed).unwrap();
     for plan in [Plan::default(), Plan { first: 4, chunk: 8, left: 32, right: 16, first_right: 8 }, Plan { first: 8, chunk: 25, left: 64, right: 32, first_right: 16 }] {
         let mut j = Joiner::new(plan);
