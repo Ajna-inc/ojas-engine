@@ -2,7 +2,7 @@
 //! Needs a GPU and `OJAS_LLM_DIR` (checkpoint), `OJAS_LLM_PROMPT` (json `{"ids": [...]}`),
 //! `OJAS_LLM_LOGITS` (raw f32 logits of the last prompt position over the whole vocabulary) and,
 //! optionally, `OJAS_LLM_TOKENS` (json `{"gen": [...]}`, the reference's greedy tokens);
-//! `OJAS_LLM_QUANT=int8` runs the int8 weights. Otherwise the test returns.
+//! `OJAS_LLM_QUANT=int8` or `int4` runs the quantised weights. Otherwise the test returns.
 
 use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
 use std::path::Path;
@@ -13,7 +13,11 @@ fn llm_matches_the_reference() {
     let ids: Vec<usize> = serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(prompt).unwrap()).unwrap()["ids"]
         .as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
     let want: Vec<f32> = std::fs::read(logits).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    let quant = if std::env::var("OJAS_LLM_QUANT").is_ok_and(|v| v == "int8") { Quant::Int8 } else { Quant::Bf16 };
+    let quant = match std::env::var("OJAS_LLM_QUANT").as_deref() {
+        Ok("int8") => Quant::Int8,
+        Ok("int4") => Quant::Int4,
+        _ => Quant::Bf16,
+    };
     let (lo, rows) = (128257usize, 156938usize - 128257);
     let mut m = TtsLlm::new(Path::new(&dir), quant, lo, rows, 1024).unwrap();
     let sp = Sampling { temp: 0.0, top_p: 1.0, rep: 1.0, seed: 1 };
