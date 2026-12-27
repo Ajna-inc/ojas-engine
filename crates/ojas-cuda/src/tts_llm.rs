@@ -874,11 +874,11 @@ impl TtsLlm {
         if let Some((from, to)) = self.mask {
             self.launch("rumik_mask", &[(&self.logits, 0), (&self.state, 0)], &[self.range.lo as u32, self.range.rows as u32, from as u32, to as u32, 0, 0], [blocks(self.range.rows, 256), 1, 1], 256, 0)?;
         }
-        if self.exact_pick && sp.temp > 0.0 && self.top_k == 0 && self.range.rows <= 16 * 1024 {
+        if self.exact_pick && sp.temp > 0.0 && self.range.rows <= 16 * 1024 {
             self.launch(
                 "llm_pick_exact",
                 &[(&self.logits, 0), (&self.seen, 0), (&self.state, 0), (&self.out_tokens, 0)],
-                &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep), bits(sp.temp), bits(sp.top_p), 1],
+                &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep), bits(sp.temp), bits(sp.top_p), 1, self.top_k as u32],
                 [1, 1, 1],
                 1024,
                 0,
@@ -899,7 +899,7 @@ impl TtsLlm {
         *self.graph.borrow_mut() = None;
     }
 
-    /// Choose among every row of the head, not a short candidate list (when sampling with a temperature and no top-k cut): the
+    /// Choose among every row of the head, not a short candidate list (when sampling with a temperature; a top-k cut applies to the ids by value, exactly): the
     /// nucleus and the draw are then those of the model's own sampler even when the distribution is flat over thousands of ids.
     pub fn set_exact_pick(&mut self, on: bool) {
         if self.exact_pick != on {

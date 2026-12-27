@@ -25,7 +25,8 @@ SNAC = TTS_DIR / "snac_24khz"
 SVARA_VOICE = {"en": "English (Indian) (Female)", "hi": "Hindi (Female)", "hinglish": "Hindi (Female)", "mr": "Marathi (Female)",
                "bn": "Bengali (Female)", "ta": "Tamil (Female)", "te": "Telugu (Female)"}
 REF_SEEDS = [1, 2, 3, 4]
-TEST_SEEDS = [1, 2, 3]
+# OJAS_TEST_SEEDS=11,12,13 draws the engine's clips with other seeds (how much a verdict moves with the draw)
+TEST_SEEDS = [int(x) for x in os.environ.get("OJAS_TEST_SEEDS", "1,2,3").split(",")]
 
 
 def target_dir():

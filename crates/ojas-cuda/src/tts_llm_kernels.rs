@@ -749,7 +749,7 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
 // draw walks the kept rows in id order. For distributions that are flat over thousands of rows, as audio codes are, a short
 // candidate list would change the distribution.
 extern "C" __global__ void __launch_bounds__(1024) llm_pick_exact(const float* logits, unsigned char* seen, St* st, int* out_tokens,
-                                                                 int rows, int lo, float rep, float temp, float top_p, int advance) {
+                                                                 int rows, int lo, float rep, float temp, float top_p, int advance, int top_k) {
     __shared__ float red[32];
     __shared__ float bc;
     __shared__ int pick_s, best_id;
@@ -777,12 +777,33 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick_exact(const float* l
     BLOCK_REDUCE(vmin, 3.4e38f, min, fminf(x_, y_))
     #pragma unroll
     for (int j = 0; j < 16; j++) if (v[j] == m) atomicMin(&best_id, lo + r0 + j);
+    if (top_k > 0) {
+        // only the `top_k` highest values (all of those tied with the last) stay: bisection on the value that leaves that many at or above it
+        float klo = vmin, khi = m;
+        for (int it = 0; it < 30; it++) {
+            float mid = 0.5f * (klo + khi);
+            float cnt = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 16; j++) cnt += v[j] >= mid ? 1.f : 0.f;
+            BLOCK_REDUCE(cnt, 0.f, add, x_ + y_)
+            if (cnt >= (float)top_k) klo = mid; else khi = mid;
+        }
+        #pragma unroll
+        for (int j = 0; j < 16; j++) if (v[j] < klo) v[j] = -3.4e38f;
+    }
     float ssum = 0.f;
     #pragma unroll
     for (int j = 0; j < 16; j++) { w[j] = v[j] > -1e38f ? expf((v[j] - m) / temp) : 0.f; ssum += w[j]; }
     BLOCK_REDUCE(ssum, 0.f, add, x_ + y_)
     float target = top_p * ssum;
     float lo_v = vmin, hi_v = m;
+    if (top_k > 0) {
+        float cut = 3.4e38f;
+        #pragma unroll
+        for (int j = 0; j < 16; j++) if (v[j] > -1e38f) cut = fminf(cut, v[j]);
+        BLOCK_REDUCE(cut, 3.4e38f, min, fminf(x_, y_))
+        lo_v = cut;
+    }
     if (temp > 0.f && top_p < 1.f) {
         for (int it = 0; it < 30; it++) {
             float mid = 0.5f * (lo_v + hi_v);

@@ -29,7 +29,9 @@ QUALIFY = {
     "veena": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "svara": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "rumik": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
-    "indic-mio": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
+    "indic-mio": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")]
+    + [{"name": "bf16-k50", "quant": "bf16", "extra": ["--tts-top-k", "50"]}, {"name": "bf16-live", "quant": "bf16", "extra": ["--tts-stream"]},
+       {"name": "int4e-k50", "quant": "int4e", "extra": ["--tts-top-k", "50"]}],
 }
 QUICK_CAP = 10
 REF_VIA_OJAS = {"svara", "rumik"}
