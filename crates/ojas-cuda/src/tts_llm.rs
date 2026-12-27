@@ -279,27 +279,27 @@ impl TtsLlm {
         let kvd = self.cfg.kv_heads * self.cfg.head_dim;
         for l in 0..self.cfg.layers {
             let p = format!("model.layers.{l}");
-            let mut qkv = self.index.read_raw(&format!("{p}.self_attn.q_proj.weight"))?;
-            qkv.extend(self.index.read_raw(&format!("{p}.self_attn.k_proj.weight"))?);
-            qkv.extend(self.index.read_raw(&format!("{p}.self_attn.v_proj.weight"))?);
+            let mut qkv = self.raw_bf16(&format!("{p}.self_attn.q_proj.weight"))?;
+            qkv.extend(self.raw_bf16(&format!("{p}.self_attn.k_proj.weight"))?);
+            qkv.extend(self.raw_bf16(&format!("{p}.self_attn.v_proj.weight"))?);
             let layer = Layer {
                 in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
                 post_norm: self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))?,
                 qkv: self.upload_w(&qkv, d + 2 * kvd, d)?,
                 o: {
-                    let r = self.index.read_raw(&format!("{p}.self_attn.o_proj.weight"))?;
+                    let r = self.raw_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
                     self.upload_w(&r, d, d)?
                 },
                 gate: {
-                    let r = self.index.read_raw(&format!("{p}.mlp.gate_proj.weight"))?;
+                    let r = self.raw_bf16(&format!("{p}.mlp.gate_proj.weight"))?;
                     self.upload_w(&r, inter, d)?
                 },
                 up: {
-                    let r = self.index.read_raw(&format!("{p}.mlp.up_proj.weight"))?;
+                    let r = self.raw_bf16(&format!("{p}.mlp.up_proj.weight"))?;
                     self.upload_w(&r, inter, d)?
                 },
                 down: {
-                    let r = self.index.read_raw(&format!("{p}.mlp.down_proj.weight"))?;
+                    let r = self.raw_bf16(&format!("{p}.mlp.down_proj.weight"))?;
                     self.upload_w(&r, d, inter)?
                 },
             };
@@ -310,12 +310,32 @@ impl TtsLlm {
         }
         self.final_norm = self.norm_vec("model.norm.weight")?;
         let (lo, rows) = (self.range.lo, self.range.rows);
-        let head = self.index.read_slice("lm_head.weight", lo * d * 2, rows * d * 2)?;
+        let head_name = if self.index.contains("lm_head.weight") { "lm_head.weight".to_string() } else { self.embed_name.clone() };
+        let head = self.rows_bf16(&head_name, lo, rows, d)?;
         self.head = self.upload_w(&head, rows, d)?;
-        let emb = self.index.read_slice(&self.embed_name, lo * d * 2, rows * d * 2)?;
+        let emb = self.rows_bf16(&self.embed_name.clone(), lo, rows, d)?;
         self.weight_bytes += emb.len();
         self.embed = self.gpu.upload_bytes(&emb)?;
         Ok(())
+    }
+
+    /// A tensor's bytes as bfloat16: stored as such, or rounded from float32 (some checkpoints
+    /// ship float32 under a bfloat16 config).
+    fn raw_bf16(&self, name: &str) -> Result<Vec<u8>> {
+        match self.index.dtype(name)? {
+            "BF16" => self.index.read_raw(name),
+            "F32" => Ok(f32_to_bf16(&self.index.read_raw(name)?)),
+            other => bail!("{name}: {other} weights are not supported"),
+        }
+    }
+
+    /// `rows` rows of width `d`, from row `lo`, as bfloat16 bytes.
+    fn rows_bf16(&self, name: &str, lo: usize, rows: usize, d: usize) -> Result<Vec<u8>> {
+        match self.index.dtype(name)? {
+            "BF16" => self.index.read_slice(name, lo * d * 2, rows * d * 2),
+            "F32" => Ok(f32_to_bf16(&self.index.read_slice(name, lo * d * 4, rows * d * 4)?)),
+            other => bail!("{name}: {other} weights are not supported"),
+        }
     }
 
     /// Embedding rows of arbitrary token ids, from the checkpoint (the prompt).
@@ -324,7 +344,7 @@ impl TtsLlm {
         let mut out = Vec::with_capacity(ids.len() * d);
         for &id in ids {
             ensure!(id < self.cfg.vocab, "token {id} outside the vocabulary");
-            let b = self.index.read_slice(&self.embed_name, id * d * 2, d * 2)?;
+            let b = self.rows_bf16(&self.embed_name, id, 1, d)?;
             out.extend(b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)));
         }
         Ok(out)
@@ -467,4 +487,15 @@ impl TtsLlm {
         self.decode_body(sp)?;
         self.logits()
     }
+}
+
+/// Round float32 values (little-endian bytes) to bfloat16, to nearest even.
+fn f32_to_bf16(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for c in b.chunks_exact(4) {
+        let bits = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        let r = if bits & 0x7fff_ffff > 0x7f80_0000 { bits | 0x0040_0000 } else { bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) };
+        out.extend_from_slice(&((r >> 16) as u16).to_le_bytes());
+    }
+    out
 }

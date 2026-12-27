@@ -34,6 +34,7 @@ mod conn;
 mod embed;
 mod images;
 mod logprobs;
+mod speech;
 mod metrics;
 mod ocr_route;
 mod tools;
@@ -491,6 +492,9 @@ pub fn serve(model: &str, opts: &RunOpts, context: usize) -> Result<()> {
     // Listening starts before the model loads, so a probe gets an answer from the first moment.
     let front = Front::bind(opts, "this model")?;
     let loading = front.answer_while_loading()?;
+    if speech::is_speech_synth_dir(model) {
+        return speech::serve(model, opts, front, loading);
+    }
     let hashing = Identity::start(model);
     if crate::decide::is_decision_model(model) {
         return crate::decide::serve(model, opts, front, loading, hashing);

@@ -9,7 +9,7 @@ use ojas_tokenize::Bpe;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const SOS: usize = 128257;
+pub(crate) const SOS: usize = 128257;
 const EOS: usize = 128258;
 const SOH: usize = 128259;
 const EOH: usize = 128260;
@@ -17,8 +17,8 @@ const SOA: usize = 128261;
 const EOA: usize = 128262;
 const EOT: usize = 128009;
 const BOS: usize = 128000;
-const AUDIO_BASE: usize = 128266;
-const BOOK: usize = 4096;
+pub(crate) const AUDIO_BASE: usize = 128266;
+pub(crate) const BOOK: usize = 4096;
 /// Samples of audio in one frame of seven tokens (the coarsest level steps 4 times 512 samples).
 const FRAME_SAMPLES: usize = 2048;
 
@@ -146,9 +146,82 @@ fn rss_peak_mb() -> f64 {
         .map_or(0.0, |kb| kb / 1024.0)
 }
 
+/// What one streamed utterance took.
+pub struct StreamStats {
+    pub prefill: f64,
+    pub tokens: usize,
+    pub first_audio: Option<f64>,
+    /// True when the caller stopped it (the cancel flag, or the sink returning false).
+    pub stopped: bool,
+}
+
+/// Speak `ids`: generate the audio tokens and hand the waveform to `sink` in pieces, the first
+/// after `chunk0` frames and later ones every `chunk` frames, each decoded with `left` frames of
+/// context before and `right` after. `cancel` is read after every token and `sink` returning
+/// false also ends the run, so a stop takes effect within one token step and one decode.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+pub fn stream_speech(
+    llm: &mut ojas_cuda::tts_llm::TtsLlm,
+    snac: &ojas_cuda::snac::CudaSnac,
+    ids: &[usize],
+    sp: &ojas_cuda::tts_llm::Sampling,
+    max_new: usize,
+    frames_cfg: (usize, usize, usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+    sink: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<StreamStats> {
+    use ojas_cpu::snac::Noise;
+    use std::sync::atomic::Ordering;
+    let (chunk0, chunk, left, right) = frames_cfg;
+    let t1 = Instant::now();
+    llm.prefill(ids, sp)?;
+    let prefill = t1.elapsed().as_secs_f64();
+    let mut toks: Vec<usize> = vec![];
+    let (mut emitted, mut first, mut n_tok, mut stopped) = (0usize, None, 0usize, false);
+    // frames [emitted, upto) are final; decode from `emitted - left` to `end`
+    let mut decode = |emitted: usize, upto: usize, end: usize, toks: &[usize]| -> Result<bool> {
+        let a = emitted.saturating_sub(left);
+        let lv = levels(&toks[a * 7..end * 7])?;
+        let pcm = snac.decode(&lv, &Noise::Seed(u64::from(sp.seed)), a)?;
+        Ok(sink(&pcm[(emitted - a) * FRAME_SAMPLES..(upto - a) * FRAME_SAMPLES]))
+    };
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+        let tok = llm.step(sp)? as usize;
+        n_tok += 1;
+        let end = tok == EOS || tok == EOA || n_tok >= max_new;
+        if (AUDIO_BASE..AUDIO_BASE + 7 * BOOK).contains(&tok) {
+            toks.push(tok);
+        }
+        let frames = toks.len() / 7;
+        let c = if emitted == 0 { chunk0 } else { chunk };
+        if !end && frames >= emitted + c + right {
+            let keep = decode(emitted, emitted + c, emitted + c + right, &toks)?;
+            emitted += c;
+            first.get_or_insert(t1.elapsed().as_secs_f64());
+            if !keep {
+                stopped = true;
+                break;
+            }
+        }
+        if end {
+            break;
+        }
+    }
+    let frames = toks.len() / 7;
+    if !stopped && frames > emitted {
+        decode(emitted, frames, frames, &toks)?;
+        first.get_or_insert(t1.elapsed().as_secs_f64());
+    }
+    Ok(StreamStats { prefill, tokens: n_tok, first_audio: first, stopped })
+}
+
 #[cfg(feature = "cuda")]
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
-    use ojas_cpu::snac::Noise;
     use ojas_cuda::snac::CudaSnac;
     use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
     let dir = Path::new(dir);
@@ -195,42 +268,27 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let mut audio: Vec<f32> = vec![];
     for run in 0..=rep {
         let t1 = Instant::now();
-        llm.prefill(&ids, &sp)?;
-        let prefill = t1.elapsed().as_secs_f64();
-        let mut audio_tokens: Vec<usize> = vec![];
-        let (mut emitted, mut first) = (0usize, None);
-        audio = vec![];
-        let mut n_tok = 0usize;
-        let decode = |emitted: usize, upto: usize, end: usize, audio: &mut Vec<f32>, toks: &[usize]| -> Result<()> {
-            // frames [emitted, upto) are final; decode from `emitted - left` to `end`
-            let a = emitted.saturating_sub(left);
-            let lv = levels(&toks[a * 7..end * 7])?;
-            let pcm = snac.decode(&lv, &Noise::Seed(u64::from(sp.seed)), a)?;
-            audio.extend_from_slice(&pcm[(emitted - a) * FRAME_SAMPLES..(upto - a) * FRAME_SAMPLES]);
-            Ok(())
-        };
-        loop {
-            let tok = llm.step(&sp)? as usize;
-            n_tok += 1;
-            let stop = tok == EOS || tok == EOA || n_tok >= max_new;
-            if (AUDIO_BASE..AUDIO_BASE + 7 * BOOK).contains(&tok) {
-                audio_tokens.push(tok);
-            }
-            let frames = audio_tokens.len() / 7;
-            let c = if emitted == 0 { chunk0 } else { chunk };
-            if !stop && frames >= emitted + c + right {
-                decode(emitted, emitted + c, emitted + c + right, &mut audio, &audio_tokens)?;
-                emitted += c;
-                first.get_or_insert(t1.elapsed().as_secs_f64());
-            }
-            if stop {
-                break;
-            }
+        // OJAS_TTS_CANCEL_AT_MS=n raises the stop flag n ms into each run, to time how fast a stop lands.
+        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let raised: std::sync::Arc<std::sync::Mutex<Option<Instant>>> = Default::default();
+        if let Some(ms) = std::env::var("OJAS_TTS_CANCEL_AT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+            let (flag, at) = (never.clone(), raised.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                *at.lock().unwrap() = Some(Instant::now());
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
         }
-        let frames = audio_tokens.len() / 7;
-        if frames > emitted {
-            decode(emitted, frames, frames, &mut audio, &audio_tokens)?;
-            first.get_or_insert(t1.elapsed().as_secs_f64());
+        audio = vec![];
+        let st = stream_speech(&mut llm, &snac, &ids, &sp, max_new, (chunk0, chunk, left, right), &never, &mut |pcm| {
+            audio.extend_from_slice(pcm);
+            true
+        })?;
+        let (prefill, n_tok, first) = (st.prefill, st.tokens, st.first_audio);
+        if st.stopped {
+            if let Some(at) = *raised.lock().unwrap() {
+                eprintln!("stopped {:.1} ms after the stop was raised, after {} tokens and {:.2} s of audio sent", at.elapsed().as_secs_f64() * 1e3, st.tokens, audio.len() as f64 / 24000.0);
+            }
         }
         let total = t1.elapsed().as_secs_f64();
         let secs = audio.len() as f64 / 24000.0;
