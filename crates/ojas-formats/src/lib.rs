@@ -2,6 +2,7 @@
 pub mod gguf;
 pub mod gguf_adapter;
 pub mod gguf_write;
+pub mod flat;
 pub mod safetensors;
 pub mod mxfp4;
 pub mod quant;

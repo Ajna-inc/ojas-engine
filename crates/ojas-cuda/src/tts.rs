@@ -14,7 +14,7 @@ use crate::kernels::cnn;
 use crate::vae::cv_search;
 use crate::{CuBuf, CudaGpu};
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_cpu::cpu_tts::{round_even, Config, Noise, Stages, Weights};
+use ojas_cpu::cpu_tts::{round_even, Config, Noise, Stages, Weights, T};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -239,38 +239,61 @@ impl CudaKokoro {
         }
         self.up("qkv.weight", &qkv)?;
         self.up("qkv.bias", &qkvb)?;
-        let mut half_rows: Vec<(String, Vec<u8>)> = vec![];
-        let mut tap_rows: Vec<(String, Vec<u8>, usize)> = vec![];
+        let skip: std::collections::HashSet<&String> = skip.iter().collect();
+        let mut convs: Vec<(&String, &T)> = vec![];
         for (n, t) in &hw.map {
             if !skip.contains(n) && n != "bert.pooler.weight" && n != "bert.pooler.bias" {
                 self.up(n, &t.data)?;
-                if n.ends_with(".weight") && hw.shape(n)?.len() == 3 {
-                    let sh = hw.shape(n)?;
-                    let (rows, k) = (sh[0], sh[1] * sh[2]);
-                    let kp = k.div_ceil(32) * 32;
-                    let mut bytes = vec![0u8; rows * kp * 2];
-                    for r in 0..rows {
-                        for (i, v) in t.data[r * k..(r + 1) * k].iter().enumerate() {
-                            bytes[(r * kp + i) * 2..(r * kp + i) * 2 + 2].copy_from_slice(&half::f16::from_f32(*v).to_le_bytes());
-                        }
-                    }
-                    half_rows.push((n.clone(), bytes));
-                    // the same weights for the product tiles: taps outermost, channels padded to 8
-                    let (cin, kw) = (sh[1], sh[2]);
-                    let cp = cin.div_ceil(8) * 8;
-                    let kt = (kw * cp).div_ceil(32) * 32;
-                    let mut tb = vec![0u8; rows * kt * 2];
-                    for r in 0..rows {
-                        for ci in 0..cin {
-                            for tap in 0..kw {
-                                let o = (r * kt + tap * cp + ci) * 2;
-                                tb[o..o + 2].copy_from_slice(&half::f16::from_f32(t.data[(r * cin + ci) * kw + tap]).to_le_bytes());
-                            }
-                        }
-                    }
-                    tap_rows.push((n.clone(), tb, cp));
+                if n.ends_with(".weight") && t.shape.len() == 3 {
+                    convs.push((n, t));
                 }
             }
+        }
+        // the f16 copies of the convolution weights (rows, and taps outermost for the product tiles), made on every core
+        let made = |&(n, t): &(&String, &T)| -> (String, Vec<u8>, Vec<u8>, usize) {
+            let sh = &t.shape;
+            let (rows, k) = (sh[0], sh[1] * sh[2]);
+            let kp = k.div_ceil(32) * 32;
+            let mut bytes = vec![0u8; rows * kp * 2];
+            for r in 0..rows {
+                for (i, v) in t.data[r * k..(r + 1) * k].iter().enumerate() {
+                    bytes[(r * kp + i) * 2..(r * kp + i) * 2 + 2].copy_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                }
+            }
+            let (cin, kw) = (sh[1], sh[2]);
+            let cp = cin.div_ceil(8) * 8;
+            let kt = (kw * cp).div_ceil(32) * 32;
+            let mut tb = vec![0u8; rows * kt * 2];
+            for r in 0..rows {
+                for ci in 0..cin {
+                    for tap in 0..kw {
+                        let o = (r * kt + tap * cp + ci) * 2;
+                        tb[o..o + 2].copy_from_slice(&half::f16::from_f32(t.data[(r * cin + ci) * kw + tap]).to_le_bytes());
+                    }
+                }
+            }
+            (n.clone(), bytes, tb, cp)
+        };
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut done: Vec<(String, Vec<u8>, Vec<u8>, usize)> = std::thread::scope(|sc| {
+            let workers: Vec<_> = (0..threads).map(|_| sc.spawn(|| {
+                let mut mine = vec![];
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(c) = convs.get(i) else { break };
+                    mine.push((i, made(c)));
+                }
+                mine
+            })).collect();
+            let mut all: Vec<(usize, (String, Vec<u8>, Vec<u8>, usize))> = workers.into_iter().flat_map(|w| w.join().unwrap()).collect();
+            all.sort_by_key(|(i, _)| *i);
+            all.into_iter().map(|(_, v)| v).collect()
+        });
+        let (mut half_rows, mut tap_rows) = (vec![], vec![]);
+        for (n, bytes, tb, cp) in done.drain(..) {
+            half_rows.push((n.clone(), bytes));
+            tap_rows.push((n, tb, cp));
         }
         for (n, bytes) in half_rows {
             let b = self.gpu.upload_bytes(&bytes)?;

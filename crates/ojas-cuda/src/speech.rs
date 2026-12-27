@@ -118,10 +118,14 @@ impl CudaSpeechEncoder {
         let lin = |g: &mut Gguf, names: &[String], k: usize| -> Result<Lin> {
             let (mut w, mut n) = (Vec::new(), 0usize);
             for name in names {
-                let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
+                // a pack keeps the encoder's matrices in 8 bits only, under `<name>#q8`
+                let info = g.tensors.get(name).or_else(|| g.tensors.get(&format!("{name}#q8"))).with_context(|| format!("missing tensor {name}"))?;
                 ensure!(info.dims.first().copied() == Some(k as u64), "{name} is {:?}, expected [{k}, n]", info.dims);
                 n += info.dims.iter().skip(1).product::<u64>() as usize;
-                if f16_weights { w.extend(read_f32_tensor(g, name)?); }
+                if f16_weights {
+                    ensure!(g.tensors.contains_key(name), "{name}: this model file holds its encoder in 8 bits only; OJAS_STT_F16 needs the original file");
+                    w.extend(read_f32_tensor(g, name)?);
+                }
             }
             if !f16_weights { return Lin::f16(&gpu, &[0u8; 2], n, k); }
             Lin::f16(&gpu, &f16_bytes(&w), w.len() / k, k)

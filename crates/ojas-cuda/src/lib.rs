@@ -63,6 +63,7 @@ pub mod tts;
 pub mod tts_llm;
 mod tts_llm_kernels;
 mod tts_kernels;
+pub mod model_pack;
 pub mod unet;
 pub mod vae;
 pub mod esrgan;

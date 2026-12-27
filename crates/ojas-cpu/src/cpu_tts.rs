@@ -107,7 +107,50 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// The weights of the checkpoint at `path`, from its flat pack (`ojas pack-model`, found by
+    /// `ojas_formats::flat::locate` as `kokoro.ojpk`, or `path` itself when it is one) when there is one for this
+    /// checkpoint, else read from the pickle.
     pub fn load(path: &Path) -> Result<Weights> {
+        if path.extension().is_some_and(|e| e == "ojpk") {
+            return Self::from_pack(path);
+        }
+        if let Some(pack) = ojas_formats::flat::locate(path, "kokoro") {
+            let flat = ojas_formats::flat::Flat::open(&pack)?;
+            let len = std::fs::metadata(path).map(|m| m.len().to_string()).ok();
+            if len.is_none() || flat.meta("source_bytes") == len.as_deref() {
+                return Self::from_flat(&flat);
+            }
+            tracing::warn!("{} is not the pack of {}: reading the checkpoint", pack.display(), path.display());
+        }
+        Self::from_pickle(path)
+    }
+
+    fn from_pack(path: &Path) -> Result<Weights> { Self::from_flat(&ojas_formats::flat::Flat::open(path)?) }
+
+    fn from_flat(flat: &ojas_formats::flat::Flat) -> Result<Weights> {
+        flat.read_ahead();
+        let mut map = HashMap::new();
+        for name in flat.names() {
+            map.insert(name.clone(), T { shape: flat.entry(name)?.shape.clone(), data: flat.f32(name)? });
+        }
+        Ok(Weights { map })
+    }
+
+    /// Writes the weights, folded as they are used, to a flat pack of the checkpoint at `source`.
+    pub fn write_pack(&self, source: &Path, out: &Path) -> Result<()> {
+        let mut w = ojas_formats::flat::FlatWriter::create(out)?;
+        w.meta("kind", "kokoro");
+        w.meta("source_bytes", &std::fs::metadata(source)?.len().to_string());
+        let mut names: Vec<&String> = self.map.keys().collect();
+        names.sort();
+        for n in names {
+            let t = &self.map[n];
+            w.f32(n, &t.shape, &t.data)?;
+        }
+        w.finish()
+    }
+
+    pub fn from_pickle(path: &Path) -> Result<Weights> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let mut map: HashMap<String, T> = HashMap::new();
         for (name, t) in ojas_formats::pth::load(&bytes)? {

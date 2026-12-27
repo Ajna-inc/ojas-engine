@@ -10,6 +10,7 @@ use crate::qwen35::{blocks, f32_bytes};
 use crate::tts_llm_kernels::SRC;
 use crate::{CuBuf, CudaGpu, Recorded};
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use ojas_formats::flat::{Dtype, Flat, FlatWriter};
 use ojas_formats::safetensors::SafeIndex;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -183,7 +184,9 @@ pub struct TtsLlm {
     pub max_steps: usize,
     pub weight_bytes: usize,
     graph: RefCell<Option<(Sampling, Recorded)>>,
-    index: SafeIndex,
+    /// the checkpoint, or none when the weights come from a pack
+    index: Option<SafeIndex>,
+    pack: Option<Flat>,
     embed_name: String,
     pub rounding: bool,
 }
@@ -285,6 +288,103 @@ fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
     (q, sc)
 }
 
+fn kind_of(quant: Quant, head: bool) -> Kind {
+    match (quant, head) {
+        (Quant::Bf16, _) => Kind::Bf,
+        (Quant::Int8, _) | (Quant::Int4 | Quant::Int4Edges, true) => Kind::I8,
+        (Quant::Int4 | Quant::Int4Edges, false) => Kind::Q4,
+    }
+}
+
+/// The bytes the card holds for `rows` x `k` bfloat16 values `raw` of this kind: the weights and their scales (float32
+/// per row for int8, bfloat16 per 64 inputs for four bits; none for bfloat16).
+fn quantise(kind: Kind, raw: &[u8], rows: usize, k: usize) -> Result<(Vec<u8>, Vec<u8>)> {
+    Ok(match kind {
+        Kind::Bf => (raw.to_vec(), Vec::new()),
+        Kind::I8 => {
+            let (q, s) = bf16_rows_to_i8(raw, rows, k);
+            (q, f32_bytes(&s).to_vec())
+        }
+        Kind::Q4 => {
+            ensure!(k % 1024 == 0, "4-bit weights need inputs in multiples of 1024");
+            bf16_rows_to_q4(raw, rows, k)
+        }
+    })
+}
+
+/// The tag a quantisation has in a pack's name; none for the one that needs no pack.
+fn quant_tag(quant: Quant) -> Option<&'static str> {
+    match quant {
+        Quant::Bf16 => None,
+        Quant::Int8 => Some("int8"),
+        Quant::Int4 => Some("int4"),
+        Quant::Int4Edges => Some("int4e"),
+    }
+}
+
+fn index_raw_bf16(index: &SafeIndex, name: &str) -> Result<Vec<u8>> {
+    match index.dtype(name)? {
+        "BF16" => index.read_raw(name),
+        "F32" => Ok(f32_to_bf16(&index.read_raw(name)?)),
+        other => bail!("{name}: {other} weights are not supported"),
+    }
+}
+
+fn index_rows_bf16(index: &SafeIndex, name: &str, lo: usize, rows: usize, d: usize) -> Result<Vec<u8>> {
+    match index.dtype(name)? {
+        "BF16" => index.read_slice(name, lo * d * 2, rows * d * 2),
+        "F32" => Ok(f32_to_bf16(&index.read_slice(name, lo * d * 4, rows * d * 4)?)),
+        other => bail!("{name}: {other} weights are not supported"),
+    }
+}
+
+/// Writes the pack of the checkpoint in `dir` for `quant` and the head rows `lo .. lo + rows` to `out`: every
+/// weight as the card holds it (see [`TtsLlm::new`]), the norms, and the whole token table in bfloat16 (the
+/// prompt reads its rows from it). The numbers are those the load computes, so a run on the pack is the
+/// same run.
+pub fn pack_checkpoint(dir: &Path, quant: Quant, lo: usize, rows: usize, out: &Path) -> Result<()> {
+    let tag = quant_tag(quant).context("a bfloat16 model needs no pack: the checkpoint is what the card holds")?;
+    let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
+    ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
+    let index = SafeIndex::open(dir)?;
+    let (d, inter) = (cfg.hidden, cfg.inter);
+    let kvd = cfg.kv_heads * cfg.head_dim;
+    let mut w = FlatWriter::create(out)?;
+    for (k, v) in [("kind", "tts_llm".to_string()), ("quant", tag.to_string()), ("lo", lo.to_string()), ("rows", rows.to_string()),
+        ("hidden", d.to_string()), ("layers", cfg.layers.to_string()), ("vocab", cfg.vocab.to_string())] {
+        w.meta(k, &v);
+    }
+    let norm = |w: &mut FlatWriter, name: &str, to: &str| -> Result<()> {
+        let v = index.read_f32(name)?;
+        w.f32(to, &[v.len()], &v)
+    };
+    let mut put = |w: &mut FlatWriter, name: &str, kind: Kind, raw: &[u8], rows: usize, k: usize| -> Result<()> {
+        let (q, s) = quantise(kind, raw, rows, k)?;
+        w.tensor(&format!("{name}.w"), Dtype::U8, &[q.len()], &q)?;
+        w.tensor(&format!("{name}.s"), Dtype::U8, &[s.len()], &s)
+    };
+    for l in 0..cfg.layers {
+        let p = format!("model.layers.{l}");
+        let kind = kind_of(quant, quant == Quant::Int4Edges && (l < 2 || l + 2 >= cfg.layers));
+        norm(&mut w, &format!("{p}.input_layernorm.weight"), &format!("l{l}.in_norm"))?;
+        norm(&mut w, &format!("{p}.post_attention_layernorm.weight"), &format!("l{l}.post_norm"))?;
+        let mut qkv = index_raw_bf16(&index, &format!("{p}.self_attn.q_proj.weight"))?;
+        qkv.extend(index_raw_bf16(&index, &format!("{p}.self_attn.k_proj.weight"))?);
+        qkv.extend(index_raw_bf16(&index, &format!("{p}.self_attn.v_proj.weight"))?);
+        put(&mut w, &format!("l{l}.qkv"), kind, &qkv, d + 2 * kvd, d)?;
+        for (to, from, n, k) in [("o", "self_attn.o_proj", d, d), ("gate", "mlp.gate_proj", inter, d), ("up", "mlp.up_proj", inter, d), ("down", "mlp.down_proj", d, inter)] {
+            put(&mut w, &format!("l{l}.{to}"), kind, &index_raw_bf16(&index, &format!("{p}.{from}.weight"))?, n, k)?;
+        }
+    }
+    norm(&mut w, "model.norm.weight", "final_norm")?;
+    let embed_name = "model.embed_tokens.weight";
+    let head_name = if index.contains("lm_head.weight") { "lm_head.weight" } else { embed_name };
+    put(&mut w, "head", Kind::I8, &index_rows_bf16(&index, head_name, lo, rows, d)?, rows, d)?;
+    let table = index_rows_bf16(&index, embed_name, 0, cfg.vocab, d)?;
+    w.tensor("embed", Dtype::Bf16, &[cfg.vocab, d], &table)?;
+    w.finish()
+}
+
 impl TtsLlm {
     /// Load `dir` (config.json and safetensors) with the head restricted to token ids
     /// `lo .. lo + rows`. `maxlen` is the longest sequence (prompt and speech).
@@ -292,7 +392,8 @@ impl TtsLlm {
         let gpu = CudaGpu::new(0)?;
         let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
-        let index = SafeIndex::open(dir)?;
+        let pack = Self::find_pack(dir, quant, lo, rows, &cfg);
+        let index = if pack.is_some() { None } else { Some(SafeIndex::open(dir)?) };
         let mut pipes = HashMap::new();
         for e in ENTRIES.iter().filter(|e| !e.is_empty()) {
             pipes.insert(*e, gpu.kept_pipeline(SRC, e).with_context(|| format!("compiling {e}"))?);
@@ -331,6 +432,7 @@ impl TtsLlm {
             graph: RefCell::new(None),
             embed_name: "model.embed_tokens.weight".into(),
             index,
+            pack,
             cfg,
             rounding: true,
         };
@@ -343,36 +445,73 @@ impl TtsLlm {
     }
 
     fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize, head: bool) -> Result<Wt> {
-        let kind = match (self.quant, head) {
-            (Quant::Bf16, _) => Kind::Bf,
-            (Quant::Int8, _) | (Quant::Int4 | Quant::Int4Edges, true) => Kind::I8,
-            (Quant::Int4 | Quant::Int4Edges, false) => Kind::Q4,
-        };
-        match kind {
-            Kind::Bf => {
-                self.weight_bytes += raw.len();
-                Ok(Wt { w: self.gpu.upload_bytes(raw)?, s: None, kind })
-            }
-            Kind::I8 => {
-                let (q, s) = bf16_rows_to_i8(raw, rows, k);
-                self.weight_bytes += q.len() + s.len() * 4;
-                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(f32_bytes(&s))?), kind })
-            }
-            Kind::Q4 => {
-                ensure!(k % 1024 == 0, "4-bit weights need inputs in multiples of 1024");
-                let (q, s) = bf16_rows_to_q4(raw, rows, k);
-                self.weight_bytes += q.len() + s.len();
-                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(&s)?), kind })
-            }
+        let kind = kind_of(self.quant, head);
+        let (q, s) = quantise(kind, raw, rows, k)?;
+        self.weight_bytes += q.len() + s.len();
+        Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: if kind == Kind::Bf { None } else { Some(self.gpu.upload_bytes(&s)?) }, kind })
+    }
+
+    /// A weight of the pack: its bytes and scales as the card holds them.
+    fn packed_w(&mut self, p: &Flat, name: &str, head: bool) -> Result<Wt> {
+        let kind = kind_of(self.quant, head);
+        let (w, s) = (p.bytes(&format!("{name}.w"))?, p.bytes(&format!("{name}.s"))?);
+        self.weight_bytes += w.len() + s.len();
+        Ok(Wt { w: self.gpu.upload_bytes(w)?, s: Some(self.gpu.upload_bytes(s)?), kind })
+    }
+
+    /// The pack for this model and quantisation, if there is one made for the same shapes.
+    fn find_pack(dir: &Path, quant: Quant, lo: usize, rows: usize, cfg: &LlmConfig) -> Option<Flat> {
+        let tag = quant_tag(quant)?;
+        let stem = format!("{}.{tag}", dir.file_name()?.to_string_lossy());
+        let path = ojas_formats::flat::locate(dir, &stem)?;
+        let flat = Flat::open(&path).map_err(|e| tracing::warn!("{}: {e:#}", path.display())).ok()?;
+        let want = [("kind", "tts_llm".to_string()), ("quant", tag.to_string()), ("lo", lo.to_string()), ("rows", rows.to_string()),
+            ("hidden", cfg.hidden.to_string()), ("layers", cfg.layers.to_string()), ("vocab", cfg.vocab.to_string())];
+        if let Some((k, v)) = want.iter().find(|(k, v)| flat.meta(k) != Some(v.as_str())) {
+            tracing::warn!("{} was made for another model or quantisation ({k} is not {v}): reading the checkpoint", path.display());
+            return None;
         }
+        Some(flat)
     }
 
     fn norm_vec(&self, name: &str) -> Result<CuBuf> {
-        let v = self.index.read_f32(name)?;
+        let v = self.index.as_ref().context("no checkpoint")?.read_f32(name)?;
         self.gpu.upload_bytes(f32_bytes(&v))
     }
 
+    fn load_packed(&mut self, p: &Flat) -> Result<()> {
+        p.read_ahead();
+        for l in 0..self.cfg.layers {
+            let edge = self.quant == Quant::Int4Edges && (l < 2 || l + 2 >= self.cfg.layers);
+            let layer = Layer {
+                in_norm: self.gpu.upload_bytes(f32_bytes(&p.f32(&format!("l{l}.in_norm"))?))?,
+                post_norm: self.gpu.upload_bytes(f32_bytes(&p.f32(&format!("l{l}.post_norm"))?))?,
+                qkv: self.packed_w(p, &format!("l{l}.qkv"), edge)?,
+                o: self.packed_w(p, &format!("l{l}.o"), edge)?,
+                gate: self.packed_w(p, &format!("l{l}.gate"), edge)?,
+                up: self.packed_w(p, &format!("l{l}.up"), edge)?,
+                down: self.packed_w(p, &format!("l{l}.down"), edge)?,
+            };
+            self.layers.push(layer);
+            let kv_bytes = self.cfg.kv_heads * self.maxlen * self.cfg.head_dim * 2;
+            self.kc.push(self.gpu.alloc_bytes(kv_bytes)?);
+            self.vc.push(self.gpu.alloc_bytes(kv_bytes)?);
+        }
+        self.final_norm = self.gpu.upload_bytes(f32_bytes(&p.f32("final_norm")?))?;
+        self.head = self.packed_w(p, "head", true)?;
+        let (lo, d) = (self.range.lo, self.cfg.hidden);
+        let emb = p.slice("embed", lo * d * 2, self.range.rows * d * 2)?;
+        self.weight_bytes += emb.len();
+        self.embed = self.gpu.upload_bytes(emb)?;
+        Ok(())
+    }
+
     fn load(&mut self) -> Result<()> {
+        if let Some(p) = self.pack.take() {
+            let loaded = self.load_packed(&p);
+            self.pack = Some(p);
+            return loaded;
+        }
         let (d, inter) = (self.cfg.hidden, self.cfg.inter);
         let kvd = self.cfg.kv_heads * self.cfg.head_dim;
         for l in 0..self.cfg.layers {
@@ -409,7 +548,7 @@ impl TtsLlm {
         }
         self.final_norm = self.norm_vec("model.norm.weight")?;
         let (lo, rows) = (self.range.lo, self.range.rows);
-        let head_name = if self.index.contains("lm_head.weight") { "lm_head.weight".to_string() } else { self.embed_name.clone() };
+        let head_name = if self.index.as_ref().is_some_and(|i| i.contains("lm_head.weight")) { "lm_head.weight".to_string() } else { self.embed_name.clone() };
         let head = self.rows_bf16(&head_name, lo, rows, d)?;
         self.head = self.upload_w(&head, rows, d, true)?;
         let emb = self.rows_bf16(&self.embed_name.clone(), lo, rows, d)?;
@@ -420,21 +559,14 @@ impl TtsLlm {
 
     /// A tensor's bytes as bfloat16: stored as such, or rounded from float32 (some checkpoints
     /// ship float32 under a bfloat16 config).
-    fn raw_bf16(&self, name: &str) -> Result<Vec<u8>> {
-        match self.index.dtype(name)? {
-            "BF16" => self.index.read_raw(name),
-            "F32" => Ok(f32_to_bf16(&self.index.read_raw(name)?)),
-            other => bail!("{name}: {other} weights are not supported"),
-        }
-    }
+    fn raw_bf16(&self, name: &str) -> Result<Vec<u8>> { index_raw_bf16(self.index.as_ref().context("no checkpoint")?, name) }
 
     /// `rows` rows of width `d`, from row `lo`, as bfloat16 bytes.
     fn rows_bf16(&self, name: &str, lo: usize, rows: usize, d: usize) -> Result<Vec<u8>> {
-        match self.index.dtype(name)? {
-            "BF16" => self.index.read_slice(name, lo * d * 2, rows * d * 2),
-            "F32" => Ok(f32_to_bf16(&self.index.read_slice(name, lo * d * 4, rows * d * 4)?)),
-            other => bail!("{name}: {other} weights are not supported"),
+        if let Some(p) = &self.pack {
+            return Ok(p.slice("embed", lo * d * 2, rows * d * 2)?.to_vec());
         }
+        index_rows_bf16(self.index.as_ref().context("no checkpoint")?, name, lo, rows, d)
     }
 
     /// Embedding rows of arbitrary token ids, from the checkpoint (the prompt).

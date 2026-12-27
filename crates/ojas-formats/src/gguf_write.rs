@@ -40,6 +40,32 @@ pub enum MetaValue {
 /// `tensors` in the order given. Every key in `set` must exist in `src` with a type
 /// its value fits.
 pub fn write_gguf(src: &Path, dst: &Path, set: &[(&str, MetaValue)], tensors: &[TensorOut<'_>]) -> Result<()> {
+    let specs: Vec<TensorSpec> = tensors.iter().map(|t| {
+        ensure!(t.dims.iter().product::<u64>() as usize == t.data.len(), "{}: {} values for dims {:?}", t.name, t.data.len(), t.dims);
+        Ok(TensorSpec { name: t.name.to_string(), dims: t.dims.clone(), ggml_type: if t.f16 { GGUF_F16 } else { GGUF_F32 } })
+    }).collect::<Result<_>>()?;
+    write_gguf_with(src, dst, set, &specs, |i| {
+        let t = &tensors[i];
+        let mut bytes = Vec::with_capacity(t.data.len() * 4);
+        if t.f16 {
+            for &v in t.data { bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes()); }
+        } else {
+            for &v in t.data { bytes.extend_from_slice(&v.to_le_bytes()); }
+        }
+        Ok(bytes)
+    })
+}
+
+/// A tensor to write whose bytes come later: `ggml_type` is the GGUF type id (0 F32, 1 F16, 24 I8).
+pub struct TensorSpec {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ggml_type: u32,
+}
+
+/// [`write_gguf`] for tensors of any of those types, made one at a time: `bytes(i)` returns the stored bytes of
+/// `specs[i]`, so a file larger than memory can be written.
+pub fn write_gguf_with(src: &Path, dst: &Path, set: &[(&str, MetaValue)], specs: &[TensorSpec], mut bytes: impl FnMut(usize) -> Result<Vec<u8>>) -> Result<()> {
     let mut f = File::open(src).with_context(|| format!("opening {}", src.display()))?;
     let mut head = [0u8; 24];
     f.read_exact(&mut head)?;
@@ -84,35 +110,32 @@ pub fn write_gguf(src: &Path, dst: &Path, set: &[(&str, MetaValue)], tensors: &[
     let mut out = BufWriter::new(File::create(dst).with_context(|| format!("creating {}", dst.display()))?);
     out.write_all(b"GGUF")?;
     out.write_all(&version.to_le_bytes())?;
-    out.write_all(&(tensors.len() as u64).to_le_bytes())?;
+    out.write_all(&(specs.len() as u64).to_le_bytes())?;
     out.write_all(&n_kv.to_le_bytes())?;
     out.write_all(&kv)?;
     let mut offset = 0u64;
-    for t in tensors {
+    for t in specs {
         let elements: u64 = t.dims.iter().product();
-        ensure!(elements as usize == t.data.len(), "{}: {} values for dims {:?}", t.name, t.data.len(), t.dims);
         ensure!((1..=4).contains(&t.dims.len()), "{}: rank {} is not 1 to 4", t.name, t.dims.len());
-        write_str(&mut out, t.name)?;
+        write_str(&mut out, &t.name)?;
         out.write_all(&(t.dims.len() as u32).to_le_bytes())?;
         for d in &t.dims { out.write_all(&d.to_le_bytes())?; }
-        out.write_all(&if t.f16 { GGUF_F16 } else { GGUF_F32 }.to_le_bytes())?;
+        out.write_all(&t.ggml_type.to_le_bytes())?;
         out.write_all(&offset.to_le_bytes())?;
-        let bytes = elements * if t.f16 { 2 } else { 4 };
-        offset = (offset + bytes + align - 1) & !(align - 1);
+        let size = elements * match t.ggml_type { GGUF_F32 => 4, GGUF_F16 => 2, 24 => 1, o => bail!("{}: GGUF type {o} cannot be written", t.name) };
+        offset = (offset + size + align - 1) & !(align - 1);
     }
     let here = out.stream_position()?;
     let data_start = (here + align - 1) & !(align - 1);
     out.write_all(&vec![0u8; (data_start - here) as usize])?;
     let mut written = 0u64;
-    for t in tensors {
-        let mut bytes = Vec::with_capacity(t.data.len() * 4);
-        if t.f16 {
-            for &v in t.data { bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes()); }
-        } else {
-            for &v in t.data { bytes.extend_from_slice(&v.to_le_bytes()); }
-        }
-        out.write_all(&bytes)?;
-        written += bytes.len() as u64;
+    for (i, t) in specs.iter().enumerate() {
+        let data = bytes(i)?;
+        let elements: u64 = t.dims.iter().product();
+        let size = elements * match t.ggml_type { GGUF_F32 => 4, GGUF_F16 => 2, _ => 1 };
+        ensure!(data.len() as u64 == size, "{}: {} bytes for dims {:?}", t.name, data.len(), t.dims);
+        out.write_all(&data)?;
+        written += data.len() as u64;
         let padded = (written + align - 1) & !(align - 1);
         out.write_all(&vec![0u8; (padded - written) as usize])?;
         written = padded;

@@ -111,7 +111,41 @@ pub struct SnacWeights {
 }
 
 impl SnacWeights {
+    /// From the codec's flat pack (`snac_24khz.ojpk`, beside the checkpoint or in `OJAS_PACK_DIR`) when there is one
+    /// for this checkpoint, else from the pickle.
     pub fn load(dir: &Path) -> Result<SnacWeights> {
+        let path = dir.join("pytorch_model.bin");
+        if let Some(pack) = ojas_formats::flat::locate(dir, "snac_24khz") {
+            let flat = ojas_formats::flat::Flat::open(&pack)?;
+            let len = std::fs::metadata(&path).map(|m| m.len().to_string()).ok();
+            if len.is_none() || flat.meta("source_bytes") == len.as_deref() {
+                flat.read_ahead();
+                let mut map = HashMap::new();
+                for name in flat.names() {
+                    map.insert(name.clone(), (flat.entry(name)?.shape.clone(), flat.f32(name)?));
+                }
+                return Ok(SnacWeights { map });
+            }
+            tracing::warn!("{} is not the pack of {}: reading the checkpoint", pack.display(), path.display());
+        }
+        Self::from_pickle(dir)
+    }
+
+    /// Writes the weights, folded as they are used, to a flat pack of the checkpoint in `dir`.
+    pub fn write_pack(&self, dir: &Path, out: &Path) -> Result<()> {
+        let mut w = ojas_formats::flat::FlatWriter::create(out)?;
+        w.meta("kind", "snac");
+        w.meta("source_bytes", &std::fs::metadata(dir.join("pytorch_model.bin"))?.len().to_string());
+        let mut names: Vec<&String> = self.map.keys().collect();
+        names.sort();
+        for n in names {
+            let (shape, data) = &self.map[n];
+            w.f32(n, shape, data)?;
+        }
+        w.finish()
+    }
+
+    pub fn from_pickle(dir: &Path) -> Result<SnacWeights> {
         let path = dir.join("pytorch_model.bin");
         let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
         let mut map: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();

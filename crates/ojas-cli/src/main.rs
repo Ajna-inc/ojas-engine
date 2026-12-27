@@ -16,6 +16,7 @@ mod decide;
 mod detok;
 mod flags;
 mod ocr;
+mod pack_model;
 mod sched;
 mod serve;
 mod tts;
@@ -41,6 +42,7 @@ usage:
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
   ojas tts    <model dir> <text>        text to speech, 24 kHz WAV (--voice --out --tts-device --tts-speed --raw)
   ojas tts-llm <model dir> <text>       audio-token text to speech (Veena, Svara), 24 kHz WAV (--voice --lang --snac --tts-quant --out)
+  ojas pack-model <kokoro|snac|whisper|tts-llm> <model> <out>  write a speech model as the card loads it fastest (--tts-quant)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata
   ojas detect <model.onnx> <image|dir>  object detection (CPU; --conf --iou --json)
@@ -156,6 +158,7 @@ fn main() -> Result<()> {
         Some("video-serve") => video::video_serve(need(2)?, &opts),
         Some("tts") => tts::tts(need(2)?, positional(3), &opts),
         Some("tts-llm") => tts_llm::tts_llm(need(2)?, positional(3), &opts),
+        Some("pack-model") => pack_model::pack_model(need(2)?, need(3)?, need(4)?, &opts),
         Some("ocr") => ocr::ocr(need(2)?, need(3)?, &opts, ctx_flag.unwrap_or(ocr::DEFAULT_CTX)),
         Some("info") => cmds::info(need(2)?),
         Some("detect") => vision::detect(need(2)?, need(3)?, &opts),

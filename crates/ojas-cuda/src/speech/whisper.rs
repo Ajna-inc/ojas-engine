@@ -208,6 +208,8 @@ pub struct CudaWhisper {
 impl CudaWhisper {
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaWhisper> {
         ensure!(g.arch() == "whisper", "CudaWhisper needs arch=whisper (got {})", g.arch());
+        // the file is read from front to back: let a cold disk stream while the first tensors are made
+        ojas_formats::flat::read_ahead_file(std::path::Path::new(&g.path));
         // Activations rounded to f16 into the tensor cores with f32 sums, as the reference runs
         // its half-precision model; `OJAS_CUDA_GEMM=split` keeps the f32 value of each activation.
         let gemm = if std::env::var("OJAS_CUDA_GEMM").is_ok() { crate::qwen35::GemmMode::from_env() } else { crate::qwen35::GemmMode::Fast };
@@ -274,31 +276,19 @@ impl CudaWhisper {
         let (conv1_b, conv2_b) = (up(&vf(g, "enc.conv1.bias", d)?)?, up(&vf(g, "enc.conv2.bias", d)?)?);
         let enc_pos = up(&vf(g, "enc.pos", enc.frames * d)?)?;
         let quant = |g: &mut Gguf, names: &[String], k: usize| -> Result<Q8> {
-            let mut w = Vec::new();
-            for name in names { w.extend(read_f32_tensor(g, name)?); }
-            let n = w.len() / k;
-            let (mut q, mut sc) = (Vec::with_capacity(w.len()), Vec::with_capacity(n));
-            for row in w.chunks_exact(k) {
-                let mx = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-                sc.push(s);
-                q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8 as u8));
-            }
+            let (q, sc) = crate::model_pack::q8_weights(g, names, k)?;
+            let n = sc.len();
             Ok(Q8 { w: gpu.upload_bytes(&q)?, s: gpu.upload_bytes(&f32_bytes(&sc))?, n, k })
         };
         let dec8 = int8 && d <= 1280 && !ojas_core::config::flag("OJAS_STT_DEC16");
         let emb_f = vf(g, "dec.tok_embd", vocab * d)?;
         let cross8 = int8 && !ojas_core::config::flag("OJAS_STT_CROSS16");
-        let head8 = if dec8 {
-            let (mut q, mut sc) = (Vec::with_capacity(emb_f.len()), Vec::with_capacity(vocab));
-            for row in emb_f.chunks_exact(d) {
-                let mx = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-                sc.push(s);
-                q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8 as u8));
-            }
+        let head8 = if !dec8 { None } else if g.tensors.contains_key("dec.tok_embd#q8") {
+            Some(quant(g, &["dec.tok_embd".to_string()], d)?)
+        } else {
+            let (q, sc) = crate::model_pack::q8_rows(&emb_f, d);
             Some(Q8 { w: gpu.upload_bytes(&q)?, s: gpu.upload_bytes(&f32_bytes(&sc))?, n: vocab, k: d })
-        } else { None };
+        };
         let emb = gpu.upload_bytes(&f16_bytes(&emb_f))?;
         drop(emb_f);
         let dec_pos = up(&vf(g, "dec.pos", n_text * d)?)?;
