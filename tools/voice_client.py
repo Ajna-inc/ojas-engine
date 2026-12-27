@@ -291,7 +291,10 @@ def main():
                 res["interrupt"]["server_stop_ms"] = sev[0][1]["stop_ms"]
                 res["interrupt"]["interrupted_event_after_first_frame_ms"] = round((sev[0][0] - sent_int) * 1e3)
                 res["interrupt"]["last_reply_byte_before_event_ms"] = round((sev[0][0] - max([t for t, _ in au if t <= sev[0][0]] or [sev[0][0]])) * 1e3)
-                res["interrupt"]["reply_bytes_after_event"] = sum(len(d) for t, d in au if t > sev[0][0])
+                nxt = [t for t, e in ev if e["type"] == "speaking_start" and t > sev[0][0]]
+                stop_at = nxt[0] if nxt else float("inf")
+                # audio after the event and before the answer to the interrupting speech begins
+                res["interrupt"]["reply_bytes_after_event"] = sum(len(d) for t, d in au if sev[0][0] < t < stop_at)
         if a.out:
             os.makedirs(a.out, exist_ok=True)
             save_wav(os.path.join(a.out, f"reply_{turn}.wav"), b"".join(d for _, d in au))

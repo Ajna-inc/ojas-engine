@@ -265,6 +265,8 @@ mod run {
         active: AtomicBool,
         /// Interrupts so far; an utterance that ended before the latest one is stale.
         epoch: AtomicU64,
+        /// Reply audio made but not yet sent, ms.
+        queued_ms: AtomicU64,
     }
 
     impl Shared {
@@ -277,7 +279,8 @@ mod run {
             let stopped = frame_at.elapsed();
             let last = *self.out.last_audio.lock().unwrap_or_else(|e| e.into_inner());
             let tail = last.map_or(0.0, |l| ms(l.saturating_duration_since(frame_at)));
-            let msg = json!({"type": "interrupted", "stop_ms": ms(stopped), "last_audio_after_frame_ms": tail, "detect_speech_ms": detect_ms});
+            let msg = json!({"type": "interrupted", "stop_ms": (stopped.as_secs_f64() * 1e6).round() / 1e3, "last_audio_after_frame_ms": tail, "detect_speech_ms": detect_ms,
+                "discarded_audio_ms": self.queued_ms.swap(0, Ordering::AcqRel)});
             let _ = c.write_all(&ws::frame(ws::TEXT, msg.to_string().as_bytes())).and_then(|_| c.flush());
         }
     }
@@ -329,8 +332,10 @@ mod run {
             let language = language.and_then(|l| self.lang_ids.iter().find(|(c, _)| c == l).map(|(_, id)| *id));
             let languages: &[u32] = if language.is_none() && !self.langs.is_empty() { &self.langs } else { &[] };
             let o = DecodeOpts { language, languages, prompt: &[], sot_prev: None, no_speech: None, timestamps: false,
-                temperature: 0.0, deadline: Some(Instant::now() + Duration::from_secs(20)) };
-            let t = transcribe_on(&self.model, pcm, &o)?.context("the transcription ran out of time")?;
+                temperature: 0.0,
+                deadline: Some(Instant::now() + Duration::from_millis(2500) + Duration::from_secs_f32(pcm.len() as f32 / STT_RATE as f32 * 0.5)) };
+            // A decode that is looping on noise runs out of time and counts as no speech.
+            let Some(t) = transcribe_on(&self.model, pcm, &o)? else { return Ok(String::new()) };
             let bytes: Vec<u8> = t.segments.iter().flat_map(|s| s.tokens.iter().filter(|&&t| t < mt.eot))
                 .flat_map(|&t| self.bpe.decode_bytes(t as usize)).collect();
             Ok(String::from_utf8_lossy(&bytes).trim().to_string())
@@ -442,6 +447,12 @@ mod run {
         next_turn: u64,
         reset_llm: bool,
         served: u64,
+        /// Reply audio waiting to be sent at the pace of playback.
+        queue: std::collections::VecDeque<Vec<u8>>,
+        queued: usize,
+        clock: Option<Instant>,
+        sent_bytes: usize,
+        lead_ms: u32,
     }
 
     impl Session<'_> {
@@ -487,18 +498,68 @@ mod run {
             t.t_confirm = Some(at);
             self.shared.active.store(true, Ordering::Release);
             let held = std::mem::take(&mut t.held);
-            let mut first_audio = false;
             for h in held {
                 match h {
                     Held::Text(v) => drop(self.shared.out.text(&v)),
-                    Held::Audio(a) => {
-                        first_audio |= self.shared.out.audio(&t.cancel, &a);
-                    }
+                    Held::Audio(a) => self.enqueue(a),
                 }
             }
-            if first_audio && t.first_byte_ms.is_none() {
-                t.first_byte_ms = Some(ms(at.elapsed()));
+            self.pump();
+        }
+
+        fn enqueue(&mut self, a: Vec<u8>) {
+            self.queued += a.len();
+            self.queue.push_back(a);
+            self.shared.queued_ms.store((self.queued / 48) as u64, Ordering::Release);
+        }
+
+        /// Send queued audio while it is less than the lead ahead of playback.
+        fn pump(&mut self) {
+            const SLICE: usize = 4800;
+            let Some(t) = self.turn.as_ref() else { return };
+            if !t.confirmed {
+                return;
             }
+            let (cancel, at) = (t.cancel.clone(), t.t_confirm);
+            while let Some(front) = self.queue.front_mut() {
+                let ahead = match self.clock {
+                    Some(c) => (self.sent_bytes as f64 / 48.0) - c.elapsed().as_secs_f64() * 1000.0,
+                    None => 0.0,
+                };
+                if self.lead_ms > 0 && ahead >= f64::from(self.lead_ms) {
+                    break;
+                }
+                let n = if self.lead_ms == 0 { front.len() } else { front.len().min(SLICE) };
+                let slice: Vec<u8> = front.drain(..n).collect();
+                if front.is_empty() {
+                    self.queue.pop_front();
+                }
+                self.queued -= slice.len();
+                if !self.shared.out.audio(&cancel, &slice) {
+                    self.queue.clear();
+                    self.queued = 0;
+                    break;
+                }
+                if self.clock.is_none() {
+                    self.clock = Some(Instant::now());
+                    if let (Some(t), Some(at)) = (self.turn.as_mut(), at) {
+                        t.first_byte_ms = Some(ms(at.elapsed()));
+                    }
+                }
+                self.sent_bytes += slice.len();
+            }
+            self.shared.queued_ms.store((self.queued / 48) as u64, Ordering::Release);
+        }
+
+        /// How long until the queue may send again.
+        fn wake(&self) -> Option<Duration> {
+            if self.queue.is_empty() {
+                return None;
+            }
+            let c = self.clock?;
+            let due = (self.sent_bytes as f64 / 48.0 - f64::from(self.lead_ms) + 100.0).max(0.0);
+            let ms_left = due - c.elapsed().as_secs_f64() * 1000.0;
+            Some(Duration::from_secs_f64(ms_left.max(1.0) / 1000.0))
         }
 
         /// Drop the turn. A confirmed turn that said something stays in the conversation.
@@ -506,6 +567,11 @@ mod run {
             let Some(t) = self.turn.take() else { return };
             t.cancel.store(true, Ordering::Release);
             self.shared.active.store(false, Ordering::Release);
+            self.queue.clear();
+            self.queued = 0;
+            self.clock = None;
+            self.sent_bytes = 0;
+            self.shared.queued_ms.store(0, Ordering::Release);
             if !t.confirmed || t.user.is_empty() {
                 return;
             }
@@ -522,7 +588,7 @@ mod run {
 
         fn finish_if_done(&mut self) {
             let Some(t) = self.turn.as_ref() else { return };
-            if !(t.llm_done && t.tts_done >= t.clauses.len() && t.confirmed) {
+            if !(t.llm_done && t.tts_done >= t.clauses.len() && t.confirmed && self.queue.is_empty()) {
                 return;
             }
             let t = self.turn.as_ref().unwrap();
@@ -624,16 +690,11 @@ mod run {
                         return true;
                     }
                     let first = t.audio_bytes == pcm.len();
-                    let cancel = t.cancel.clone();
-                    let at = t.t_confirm;
                     if first {
                         self.shared.out.text(&json!({"type": "speaking_start", "turn": turn}));
                     }
-                    if self.shared.out.audio(&cancel, &pcm) && first {
-                        if let (Some(t), Some(at)) = (self.turn.as_mut(), at) {
-                            t.first_byte_ms = Some(ms(at.elapsed()));
-                        }
-                    }
+                    self.enqueue(pcm);
+                    self.pump();
                 }
                 Ev::TtsDone { turn, idx: _, error } => {
                     let Some(t) = self.turn.as_mut().filter(|t| t.id == turn) else { return true };
@@ -827,7 +888,7 @@ mod run {
     }
 
     fn session(mut conn: Conn, key: &str, defaults: (u32, u32, u32), stt: &Sender<SttJob>, llm: &Sender<LlmJob>, tts: &Sender<TtsJob>,
-               opts_language: Option<String>, served: u64) {
+               opts_language: Option<String>, served: u64, lead_ms: u32) {
         if conn.write_all(&ws::handshake_response(key)).and_then(|_| conn.flush()).is_err() {
             return;
         }
@@ -839,6 +900,7 @@ mod run {
             cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
             active: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
+            queued_ms: AtomicU64::new(0),
         });
         let (tx, rx) = channel::<Ev>();
         let reader = {
@@ -849,13 +911,29 @@ mod run {
             shared: shared.clone(), stt, llm, tts, tx,
             set: Settings { system: DEFAULT_SYSTEM.into(), voice: None, language: None, stt_language: opts_language, speed: 1.0 },
             history: Vec::new(), turn: None, next_turn: 0, reset_llm: true, served,
+            queue: Default::default(), queued: 0, clock: None, sent_bytes: 0, lead_ms,
         };
         let _ = s.served;
         shared.out.text(&json!({"type": "ready", "input_rate": 16000, "output_rate": OUT_RATE, "format": "pcm_s16le"}));
-        while let Ok(ev) = rx.recv() {
-            if !s.event(ev) {
-                break;
+        loop {
+            let ev = match s.wake() {
+                Some(d) => match rx.recv_timeout(d) {
+                    Ok(ev) => Some(ev),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(_) => break,
+                },
+                None => match rx.recv() {
+                    Ok(ev) => Some(ev),
+                    Err(_) => break,
+                },
+            };
+            if let Some(ev) = ev {
+                if !s.event(ev) {
+                    break;
+                }
             }
+            s.pump();
+            s.finish_if_done();
         }
         s.end_turn(true);
         closer.shutdown();
@@ -961,6 +1039,7 @@ mod run {
         let (llm_tx, llm_rx) = channel::<LlmJob>();
         let defaults = (opts.voice_silence_ms, opts.voice_early_ms, opts.voice_start_ms);
         let max_tokens = opts.voice_max_tokens.max(8);
+        let lead = opts.voice_lead_ms;
         let language = opts.voice_language.clone();
         with_model(model, opts.device, context, opts.precision, |m, bpe, info| {
             // One short answer first: records the decode graph and fills the caches.
@@ -993,6 +1072,7 @@ mod run {
                 scope.spawn(move || super::super::accept_each(front, scope, Some, tx));
                 let (stt, tts) = (&stt_tx, &tts_tx);
                 let (busy, served, props, language) = (&busy, &served, &props, &language);
+                let lead = lead;
                 scope.spawn(move || {
                     for ((mut conn, req, path), _ticket) in rx {
                         route(&mut conn, &req, &path, props);
@@ -1010,7 +1090,7 @@ mod run {
                         let (stt, tts, llm, language) = (stt.clone(), tts.clone(), llm_tx.clone(), language.clone());
                         scope.spawn(move || {
                             let n = served.fetch_add(1, Ordering::AcqRel) + 1;
-                            session(conn, &key, defaults, &stt, &llm, &tts, language, n);
+                            session(conn, &key, defaults, &stt, &llm, &tts, language, n, lead);
                             busy.store(false, Ordering::Release);
                         });
                     }
