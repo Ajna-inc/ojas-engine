@@ -283,7 +283,7 @@ __device__ __forceinline__ void mma16(float* c, unsigned a0, unsigned a1, unsign
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 #ifndef MU
-#define MU 6
+#define MU 4
 #endif
 
 // EPI 0: y = round(acc)   1: res += round(acc) (rounded)   2: y = silu(gate) * up
