@@ -62,12 +62,14 @@ pub struct CudaKokoro {
     pub weight_bytes: usize,
     /// convolutions on the tensor cores (f16 operands, f32 sums); `OJAS_TTS_SUMS=f32` turns it off
     tensor: bool,
+    /// f16 copies of the convolution weights (rows padded to 32), keyed by the address of the f32 copy
+    w16: HashMap<usize, CuBuf>,
     /// products of the dense layers carry both halves of each f16-split operand (`OJAS_TTS_SUMS=f16` drops it)
     split: bool,
 }
 
-const ENTRIES: [&str; 26] = [
-    "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
+const ENTRIES: [&str; 27] = [
+    "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
 ];
@@ -93,6 +95,7 @@ impl CudaKokoro {
             cfg,
             w: HashMap::new(),
             pipes,
+            w16: HashMap::new(),
             fc_w: vec![],
             fc_b: vec![],
             fc_rows: [0, 0],
@@ -170,10 +173,29 @@ impl CudaKokoro {
         }
         self.up("qkv.weight", &qkv)?;
         self.up("qkv.bias", &qkvb)?;
+        let mut half_rows: Vec<(String, Vec<u8>)> = vec![];
         for (n, t) in &hw.map {
             if !skip.contains(n) && n != "bert.pooler.weight" && n != "bert.pooler.bias" {
                 self.up(n, &t.data)?;
+                if n.ends_with(".weight") && hw.shape(n)?.len() == 3 {
+                    let sh = hw.shape(n)?;
+                    let (rows, k) = (sh[0], sh[1] * sh[2]);
+                    let kp = k.div_ceil(32) * 32;
+                    let mut bytes = vec![0u8; rows * kp * 2];
+                    for r in 0..rows {
+                        for (i, v) in t.data[r * k..(r + 1) * k].iter().enumerate() {
+                            bytes[(r * kp + i) * 2..(r * kp + i) * 2 + 2].copy_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                        }
+                    }
+                    half_rows.push((n.clone(), bytes));
+                }
             }
+        }
+        for (n, bytes) in half_rows {
+            let b = self.gpu.upload_bytes(&bytes)?;
+            self.weight_bytes += bytes.len();
+            let addr = self.w.get(&n).map(|b| b as *const CuBuf as usize).ok_or_else(|| anyhow!("weight {n} missing"))?;
+            self.w16.insert(addr, b);
         }
         Ok(())
     }
@@ -271,6 +293,18 @@ impl CudaKokoro {
                 c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
                 c.tout as u32, rld as u32, rdiv as u32, flags, bits(c.oscale),
             ];
+            if let Some(w16) = self.w16.get(&(c.w as *const CuBuf as usize)) {
+                let mut consts = consts.to_vec();
+                consts.push((c.cin * c.kw).div_ceil(32) as u32 * 32);
+                return self.launch(
+                    "tts_conv_mma2",
+                    &[(&xh.buf, 0), (w16, 0), (&c.out.buf, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0)],
+                    &consts,
+                    [blocks(c.tout, 64), blocks(c.cout, 128), 1],
+                    256,
+                    0,
+                );
+            }
             return self.launch(
                 "tts_conv_mma",
                 &[(&xh.buf, 0), (c.w, 0), (&c.out.buf, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0)],

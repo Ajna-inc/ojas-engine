@@ -399,6 +399,101 @@ extern "C" __global__ void __launch_bounds__(128) tts_conv_mma(const unsigned sh
             }
 }
 
+// `tts_conv_mma` with a 128 x 64 tile, the weights ready as f16 rows of `kp` (a multiple of 32,
+// zero padded), and the next slab's global loads in flight while the current one is multiplied.
+extern "C" __global__ void __launch_bounds__(256) tts_conv_mma2(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w, float* out,
+                                    const float* __restrict__ bias, const float* __restrict__ R,
+                                    int cin, int cout, int kw, int stride,
+                                    int pad, int dil, int tin, int tout, int ldc, int rld, int rdiv,
+                                    int flags, float oscale, int kp) {
+    __shared__ __align__(16) unsigned short As[128][40];
+    __shared__ __align__(16) unsigned short Bs[64][40];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
+    int g = lane >> 2, tq = lane & 3;
+    int bm = blockIdx.y * 128, bn = blockIdx.x * 64;
+    int K = cin * kw;
+    unsigned long long magic = (0x100000000ull + kw - 1) / kw;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+    uint4 ra[2];
+    unsigned short rb[8];
+    int an = tid & 63, akb = tid >> 6;
+    #define TTS_LOAD(k0) { \
+        _Pragma("unroll") for (int r = 0; r < 2; r++) { \
+            int e = tid + r * 256; int m = e >> 2, q = e & 3; int gm = bm + m; \
+            ra[r] = make_uint4(0, 0, 0, 0); \
+            if (gm < cout) ra[r] = *(const uint4*)(w + (long long)gm * kp + (k0) + q * 8); } \
+        _Pragma("unroll") for (int r = 0; r < 8; r++) { \
+            int gn = bn + an, gkb = (k0) + akb + 4 * r; \
+            unsigned short v = 0; \
+            if (gn < tout && gkb < K) { \
+                int ci = (int)(((unsigned long long)gkb * magic) >> 32), tap = gkb - ci * kw; \
+                int ti = gn * stride + tap * dil - pad; \
+                if (ti >= 0 && ti < tin) v = x[(long long)ci * tin + ti]; } \
+            rb[r] = v; } }
+    TTS_LOAD(0)
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            int e = tid + r * 256; int m = e >> 2, q = e & 3;
+            *(uint4*)(&As[m][q * 8]) = ra[r];
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; r++) Bs[an][akb + 4 * r] = rb[r];
+        __syncthreads();
+        if (k0 + 32 < K) TTS_LOAD(k0 + 32)
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            unsigned af[2][4], bf[4][2];
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const unsigned short* ap = &As[wm + i * 16 + g][ks + 2 * tq];
+                af[i][0] = *(const unsigned*)(ap);
+                af[i][1] = *(const unsigned*)(ap + 8 * 40);
+                af[i][2] = *(const unsigned*)(ap + 8);
+                af[i][3] = *(const unsigned*)(ap + 8 * 40 + 8);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const unsigned short* bp = &Bs[wn + j * 8 + g][ks + 2 * tq];
+                bf[j][0] = *(const unsigned*)(bp);
+                bf[j][1] = *(const unsigned*)(bp + 8);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int m = bm + wm + i * 16 + g + (e >> 1) * 8, n = bn + wn + j * 8 + 2 * tq + (e & 1);
+                if (m < cout && n < tout) {
+                    float v = acc[i][j][e];
+                    if (flags & 1) v += bias[m];
+                    if (flags & 2) v += R[(long long)m * rld + n / rdiv];
+                    v *= oscale;
+                    long long o = (long long)m * ldc + n;
+                    if (flags & 16) v += out[o];
+                    out[o] = v;
+                }
+            }
+}
+
 // Instance-norm statistics of every channel of x [C][T] with the style's scale and shift folded in:
 // sc[c] = (1+gamma) / sqrt(var+eps), sh[c] = beta - mean*sc[c]; gamma and beta are fc[goff+c], fc[goff+C+c].
 extern "C" __global__ void tts_stats(const float* __restrict__ x, const float* __restrict__ fc, float* scsh,
