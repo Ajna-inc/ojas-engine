@@ -1,7 +1,8 @@
 //! What a kernel pack holds: every source a model can ask Ojas's own driver for, so that a run
 //! needs no compiler (see `kernel_cache`, `OJAS_KERNEL_PACK`).
 //!
-//! Sources come from three places. The families are fixed. The matrix multiplies joined to the
+//! Sources come from three places. The families are fixed (the speech models' Whisper kernels are one of them; the
+//! text-to-speech, audio-codec and audio-token kernels are one source each, added below). The matrix multiplies joined to the
 //! convolution kernels are one fixed int8 source, and a half source for each shape with a general one
 //! behind it, which is what a pack has. The driver's zeroing kernel is `own.rs`'s, and whoever
 //! makes the pack passes it. Not in a pack, because they are made for one shape and nothing stands
@@ -33,6 +34,11 @@ pub fn sources() -> Vec<(String, String)> {
         all.push((format!("half matmul {n} x {k}, bias {bias}"), conv::matmul_half_source(Some((n, k, bias)), false).0));
     }
     all.push(("half matmul, f32 sums".into(), conv::matmul_half_source(None, true).0));
+    // the speech models: one source each, whatever the shape (the Whisper kernels are the `whisper`
+    // family above)
+    all.push(("text to speech".into(), crate::tts_kernels::SRC.to_string()));
+    all.push(("audio codec".into(), crate::snac_kernels::SRC.to_string()));
+    all.push(("audio-token language model".into(), crate::tts_llm_kernels::SRC.to_string()));
     all
 }
 
@@ -103,7 +109,7 @@ mod tests {
             ("src/conv.rs", "kept_pipeline(intern(format!(\"#define OJAS_TN_MATMUL", 1),
             ("src/conv.rs", "kept_pipeline(intern(crate::kernels::q8::source())", 2),
             // the speech models' own kernels (text to speech, the audio codec, the audio-token language
-            // model): made by the compiler, not in a pack yet
+            // model): one source each, in `sources`
             ("src/snac.rs", "kept_pipeline(SRC, e)", 1),
             ("src/tts.rs", "kept_pipeline(SRC, e)", 1),
             ("src/tts_llm.rs", "kept_pipeline(SRC, e)", 1),
