@@ -38,7 +38,7 @@ greedy, same clip, same language.
 | 30 s window | 257 ms | 116 ms | 2.2x | 323 ms | about 2 ms |
 | 5 minutes | 3480 ms | 1185 ms | 2.9x | 7345 ms | 63 ms |
 
-A CTranslate2 int8_float16 model measured the same way took 98 to 220 ms and 720 to 1150 ms of CPU.
+A third-party int8 float16 runtime measured the same way took 98 to 220 ms per clip and 720 to 1150 ms of CPU time.
 
 Time in this path: the encoder is 29 ms of every clip (a 30 s window is always encoded), the
 decoder costs 0.9 ms per token. The first token is ready 0.9 ms after the encoder.
