@@ -19,163 +19,7 @@ use std::path::Path;
 
 type Pipe = crate::CuPipeline;
 
-#[derive(Clone, Debug)]
-pub struct LlmConfig {
-    pub hidden: usize,
-    pub layers: usize,
-    pub heads: usize,
-    pub kv_heads: usize,
-    pub head_dim: usize,
-    pub inter: usize,
-    pub vocab: usize,
-    pub eps: f32,
-    pub rope_theta: f64,
-    pub rope_scaling: Option<(f64, f64, f64, f64)>,
-    /// Set for the Cohere-style models (LayerNorm, attention and MLP side by side, some layers without rotation).
-    pub rumik: Option<RumikSpec>,
-    /// Qwen3-style blocks: an RMS norm of every query and key head before the rotation, and a query width
-    /// (heads times head width) that may differ from the model width.
-    pub qk_norm: bool,
-}
-
-/// What the Rumik-OSS-1 checkpoint (CC BY-NC 4.0, non-commercial; a research model: keep it replaceable) adds to the
-/// Llama layout: one LayerNorm per block feeding attention and MLP in parallel, rotary positions on the
-/// sliding-window layers only (the full-attention layers carry none), tied embeddings, and a stop predictor.
-#[derive(Clone, Debug)]
-pub struct RumikSpec {
-    /// per layer: whether it rotates its queries and keys
-    pub layer_rope: Vec<bool>,
-    /// the sliding-window layers' window; the cache is not trimmed, so contexts stay within it
-    pub window: usize,
-    pub first_unit: usize,
-    pub text_start: usize,
-    pub audio_start: usize,
-    pub audio_end: usize,
-    /// tokens before the end token (or the stop predictor) may end the speech
-    pub min_new: usize,
-}
-
-impl LlmConfig {
-    pub fn from_json(text: &str) -> Result<LlmConfig> {
-        let v: serde_json::Value = serde_json::from_str(text)?;
-        let n = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| anyhow!("config: {k} missing"));
-        let rs = &v["rope_scaling"];
-        let rope_scaling = if rs.is_object() && rs["rope_type"].as_str() == Some("llama3") {
-            let f = |k: &str| rs[k].as_f64().ok_or_else(|| anyhow!("rope_scaling.{k} missing"));
-            Some((f("factor")?, f("low_freq_factor")?, f("high_freq_factor")?, f("original_max_position_embeddings")?))
-        } else if rs.is_object() {
-            bail!("rope scaling {} is not supported", rs["rope_type"]);
-        } else {
-            None
-        };
-        if v["model_type"].as_str() == Some("rumik_oss") {
-            return Self::from_rumik(&v);
-        }
-        let c = LlmConfig {
-            hidden: n("hidden_size")?,
-            layers: n("num_hidden_layers")?,
-            heads: n("num_attention_heads")?,
-            kv_heads: n("num_key_value_heads")?,
-            head_dim: v["head_dim"].as_u64().map_or_else(|| n("hidden_size").unwrap() / n("num_attention_heads").unwrap(), |x| x as usize),
-            inter: n("intermediate_size")?,
-            vocab: n("vocab_size")?,
-            eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
-            rope_theta: v["rope_theta"].as_f64().unwrap_or(10000.0),
-            rope_scaling,
-            rumik: None,
-            qk_norm: v["model_type"].as_str() == Some("qwen3"),
-        };
-        ensure!(c.head_dim == 128, "the attention kernel takes 128-wide heads");
-        ensure!(c.hidden % 256 == 0 && c.inter % 256 == 0, "widths must be multiples of 256");
-        ensure!(v["hidden_act"].as_str().unwrap_or("silu") == "silu", "only SiLU is supported");
-        Ok(c)
-    }
-
-    fn from_rumik(v: &serde_json::Value) -> Result<LlmConfig> {
-        let n = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| anyhow!("config: {k} missing"));
-        ensure!(v["use_parallel_block"].as_bool() == Some(true), "only the parallel attention and MLP block is supported");
-        ensure!(v["use_qk_norm"].as_bool() != Some(true), "query/key norms are not supported");
-        ensure!(v["attention_bias"].as_bool() != Some(true), "attention biases are not supported");
-        ensure!(v["tie_word_embeddings"].as_bool() == Some(true), "tied embeddings expected");
-        ensure!(v["rope_scaling"].is_null(), "rope scaling is not supported");
-        ensure!(v["logit_scale"].as_f64().unwrap_or(1.0) == 1.0, "a logit scale other than 1 is not supported");
-        ensure!(v["position_embedding_type"].as_str() == Some("rope_gptj"), "interleaved rotary positions expected");
-        ensure!(v["rotary_pct"].as_f64().unwrap_or(1.0) == 1.0, "rotary_pct must be 1");
-        ensure!(v["hidden_act"].as_str().unwrap_or("silu") == "silu", "only SiLU is supported");
-        let layers = n("num_hidden_layers")?;
-        let types = v["layer_types"].as_array().ok_or_else(|| anyhow!("layer_types missing"))?;
-        ensure!(types.len() == layers, "layer_types has {} entries for {layers} layers", types.len());
-        let layer_rope = types
-            .iter()
-            .map(|t| match t.as_str() {
-                Some("sliding_attention") => Ok(true),
-                Some("full_attention") => Ok(false),
-                other => bail!("layer type {other:?} is not supported"),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let c = LlmConfig {
-            hidden: n("hidden_size")?,
-            layers,
-            heads: n("num_attention_heads")?,
-            kv_heads: n("num_key_value_heads")?,
-            head_dim: n("head_dim")?,
-            inter: n("intermediate_size")?,
-            vocab: n("vocab_size")?,
-            eps: v["layer_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
-            rope_theta: v["rope_theta"].as_f64().unwrap_or(10000.0),
-            rope_scaling: None,
-            rumik: Some(RumikSpec {
-                layer_rope,
-                window: n("sliding_window")?,
-                first_unit: n("first_unit_id")?,
-                text_start: n("text_start_token_id")?,
-                audio_start: n("audio_start_token_id")?,
-                audio_end: n("audio_end_token_id")?,
-                min_new: 8,
-            }),
-            qk_norm: false,
-        };
-        ensure!(c.head_dim == 128, "the attention kernel takes 128-wide heads");
-        ensure!(c.hidden % 256 == 0 && c.inter % 256 == 0, "widths must be multiples of 256");
-        Ok(c)
-    }
-
-    /// The rotation frequencies of the half head, with the long-context rescaling applied.
-    pub fn inv_freq(&self) -> Vec<f32> {
-        let half = self.head_dim / 2;
-        (0..half)
-            .map(|i| {
-                let f = 1.0 / self.rope_theta.powf(2.0 * i as f64 / self.head_dim as f64);
-                match self.rope_scaling {
-                    None => f as f32,
-                    Some((factor, low, high, orig)) => {
-                        let wl = 2.0 * std::f64::consts::PI / f;
-                        let out = if wl < orig / high {
-                            f
-                        } else if wl > orig / low {
-                            f / factor
-                        } else {
-                            let s = (orig / wl - low) / (high - low);
-                            (1.0 - s) * f / factor + s * f
-                        };
-                        out as f32
-                    }
-                }
-            })
-            .collect()
-    }
-}
-
-/// How the weights sit in memory.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Quant {
-    Bf16,
-    Int8,
-    /// Four bits per layer weight (a bfloat16 scale per 64 inputs); the output head stays int8.
-    Int4,
-    /// As `Int4`, with the first two and last two layers in int8 (they carry most of the error).
-    Int4Edges,
-}
+pub use ojas_cpu::tts_lm::{AudioLm, LlmConfig, Quant, RumikSpec, Sampling};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -192,15 +36,6 @@ impl Kind {
             Kind::Q4 => "q4",
         }
     }
-}
-
-/// What the token choice does: `temp <= 0` takes the best token.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Sampling {
-    pub temp: f32,
-    pub top_p: f32,
-    pub rep: f32,
-    pub seed: u32,
 }
 
 struct Wt {
@@ -1207,5 +1042,35 @@ mod tests {
         let (q2, s2) = bf16_rows_to_q4(&raw, rows, k);
         assert_eq!(q, q2);
         assert_eq!(s, s2);
+    }
+}
+
+impl AudioLm for TtsLlm {
+    fn cfg(&self) -> &LlmConfig {
+        &self.cfg
+    }
+    fn maxlen(&self) -> usize {
+        self.maxlen
+    }
+    fn prefill(&mut self, ids: &[usize], sampling: &Sampling) -> Result<()> {
+        TtsLlm::prefill(self, ids, sampling)
+    }
+    fn step(&mut self, sp: &Sampling) -> Result<i32> {
+        TtsLlm::step(self, sp)
+    }
+    fn set_mask(&mut self, from: usize, to: usize) {
+        TtsLlm::set_mask(self, from, to)
+    }
+    fn set_top_k(&mut self, k: usize) {
+        TtsLlm::set_top_k(self, k)
+    }
+    fn stop_logit(&self) -> Result<Option<f32>> {
+        TtsLlm::stop_logit(self)
+    }
+    fn step_probe(&mut self, sp: &Sampling, n: usize) -> Result<(i32, f64, Vec<(i32, f32)>)> {
+        TtsLlm::step_probe(self, sp, n)
+    }
+    fn exit_overlap(&mut self, ids: &[usize], steps: usize, exits: &[usize], sp: &Sampling) -> Result<Vec<f64>> {
+        TtsLlm::exit_overlap(self, ids, steps, exits, sp)
     }
 }

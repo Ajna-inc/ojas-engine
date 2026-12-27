@@ -159,22 +159,31 @@ impl QMat {
         let pb = Self::panel_bytes(Bits::B8, kp);
         let mut data = vec![0x80u8; panels * pb];
         let mut sc = vec![1f32; panels * g * NR];
-        for r in 0..n {
-            let (p, c) = (r / NR, r % NR);
-            let row = &w[r * k..(r + 1) * k];
-            for gi in 0..g {
-                let (a, b) = (gi * gk, ((gi + 1) * gk).min(k));
-                let blk = if a < k { &row[a..b] } else { &row[0..0] };
-                let m = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
-                let s = if m > 0.0 { m / 127.0 } else { 1.0 };
-                sc[(p * g + gi) * NR + c] = s;
-                let inv = 1.0 / s;
-                for (j, v) in blk.iter().enumerate() {
-                    let q = (v * inv).round().clamp(-127.0, 127.0) as i32 + 128;
-                    set_q8(&mut data[p * pb..(p + 1) * pb], c, a + j, q as u8);
+        let (dp, sp) = (data.as_mut_ptr() as usize, sc.as_mut_ptr() as usize);
+        crate::fastops::for_each(panels, NR * kp, &|p| {
+            // SAFETY: a panel owns its data bytes and its scale entries.
+            let panel = unsafe { std::slice::from_raw_parts_mut((dp as *mut u8).add(p * pb), pb) };
+            let scales = unsafe { std::slice::from_raw_parts_mut((sp as *mut f32).add(p * g * NR), g * NR) };
+            for c in 0..NR {
+                let r = p * NR + c;
+                if r >= n {
+                    break;
+                }
+                let row = &w[r * k..(r + 1) * k];
+                for gi in 0..g {
+                    let (a, b) = (gi * gk, ((gi + 1) * gk).min(k));
+                    let blk = if a < k { &row[a..b] } else { &row[0..0] };
+                    let m = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    let s = if m > 0.0 { m / 127.0 } else { 1.0 };
+                    scales[gi * NR + c] = s;
+                    let inv = 1.0 / s;
+                    for (j, v) in blk.iter().enumerate() {
+                        let q = (v * inv).round().clamp(-127.0, 127.0) as i32 + 128;
+                        set_q8(panel, c, a + j, q as u8);
+                    }
                 }
             }
-        }
+        });
         QMat { n, kp, bits: Bits::B8, gk, panels, data: Bytes::owned(data), scales: Bytes::owned(f32_bytes(&sc)) }
     }
 
@@ -206,21 +215,30 @@ impl QMat {
         let mut sc = vec![0u16; panels * g * NR];
         let one = (1.0f32.to_bits() >> 16) as u16;
         sc.iter_mut().for_each(|s| *s = one);
-        for r in 0..n {
-            let (p, c) = (r / NR, r % NR);
-            for gi in 0..g {
-                let (a, b) = (gi * G64, ((gi + 1) * G64).min(k));
-                if a >= k {
-                    continue;
+        let (dp, sp) = (data.as_mut_ptr() as usize, sc.as_mut_ptr() as usize);
+        crate::fastops::for_each(panels, NR * kp * 4, &|p| {
+            // SAFETY: a panel owns its data bytes and its scale entries.
+            let panel = unsafe { std::slice::from_raw_parts_mut((dp as *mut u8).add(p * pb), pb) };
+            let scales = unsafe { std::slice::from_raw_parts_mut((sp as *mut u16).add(p * g * NR), g * NR) };
+            for c in 0..NR {
+                let r = p * NR + c;
+                if r >= n {
+                    break;
                 }
-                let blk = &w[r * k + a..r * k + b];
-                let (scale, codes) = q4_block(blk);
-                sc[(p * g + gi) * NR + c] = (scale.to_bits() >> 16) as u16;
-                for (j, q) in codes.iter().enumerate() {
-                    set_q4(&mut data[p * pb..(p + 1) * pb], c, a + j, *q);
+                for gi in 0..g {
+                    let (a, b) = (gi * G64, ((gi + 1) * G64).min(k));
+                    if a >= k {
+                        continue;
+                    }
+                    let blk = &w[r * k + a..r * k + b];
+                    let (scale, codes) = q4_block(blk);
+                    scales[gi * NR + c] = (scale.to_bits() >> 16) as u16;
+                    for (j, q) in codes.iter().enumerate() {
+                        set_q4(panel, c, a + j, *q);
+                    }
                 }
             }
-        }
+        });
         QMat { n, kp, bits: Bits::B4, gk: G64, panels, data: Bytes::owned(data), scales: Bytes::owned(u16_bytes(&sc)) }
     }
 

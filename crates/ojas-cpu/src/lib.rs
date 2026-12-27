@@ -24,6 +24,7 @@ pub mod fastops;
 pub mod igemm;
 pub mod seq2seq_beam;
 pub mod tts_g2p;
+pub mod tts_lm;
 pub mod tts_simd;
 pub mod vit_preprocess;
 pub mod whisper_decode;

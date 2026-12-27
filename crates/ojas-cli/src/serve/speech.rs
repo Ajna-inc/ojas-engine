@@ -9,6 +9,7 @@
 
 use super::{health, ready, send, send_err, send_json, serve_http_batches, Conn, Front, Loading};
 use crate::flags::RunOpts;
+use crate::speech_dev::Dev;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::Write;
@@ -111,6 +112,8 @@ fn stream_head(wav: bool) -> Vec<u8> {
 /// to stop, and also stops when `cancel` is raised.
 pub(crate) trait Speaker {
     fn name(&self) -> &str;
+    /// Where the matrices run: `cpu` or `cuda`.
+    fn backend(&self) -> &'static str;
     fn voices(&self) -> Vec<String>;
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()>;
     /// Run a short request so the first real one finds its graphs recorded and kernels built.
@@ -119,20 +122,23 @@ pub(crate) trait Speaker {
     }
 }
 
-#[cfg(feature = "cuda")]
 struct Kokoro {
     name: String,
     dir: std::path::PathBuf,
     host: ojas_cpu::cpu_tts::Kokoro,
-    card: ojas_cuda::tts::CudaKokoro,
+    #[cfg(feature = "cuda")]
+    card: Option<ojas_cuda::tts::CudaKokoro>,
     g2p: ojas_cpu::tts_g2p::G2p,
     voices: std::collections::HashMap<String, ojas_cpu::cpu_tts::Voice>,
+    dev: Dev,
 }
 
-#[cfg(feature = "cuda")]
 impl Speaker for Kokoro {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn backend(&self) -> &'static str {
+        self.dev.name()
     }
     fn voices(&self) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(self.dir.join("voices"))
@@ -160,7 +166,14 @@ impl Speaker for Kokoro {
                 break;
             }
             let ids = self.host.cfg.ids(&piece);
-            let a = self.card.forward(&ids, voice.style(ids.len() - 2), w.speed, &Noise::Seed(u64::from(w.seed)), None)?;
+            let style = voice.style(ids.len() - 2);
+            #[cfg(feature = "cuda")]
+            let a = match &self.card {
+                Some(card) => card.forward(&ids, style, w.speed, &Noise::Seed(u64::from(w.seed)), None)?,
+                None => self.host.forward(&ids, style, w.speed, Noise::Seed(u64::from(w.seed)), None)?,
+            };
+            #[cfg(not(feature = "cuda"))]
+            let a = self.host.forward(&ids, style, w.speed, Noise::Seed(u64::from(w.seed)), None)?;
             if !sink(&a) {
                 break;
             }
@@ -170,16 +183,17 @@ impl Speaker for Kokoro {
 }
 
 /// Indic-Mio: the language model and the MioCodec decoder (`crate::tts_mio`).
-#[cfg(feature = "cuda")]
 struct MioSpeaker {
     name: String,
     mio: crate::tts_mio::Mio,
 }
 
-#[cfg(feature = "cuda")]
 impl Speaker for MioSpeaker {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn backend(&self) -> &'static str {
+        self.mio.dev.name()
     }
     fn voices(&self) -> Vec<String> {
         ojas_cpu::miocodec::builtin_voice_names()
@@ -199,43 +213,44 @@ impl Speaker for MioSpeaker {
     }
 }
 
-#[cfg(feature = "cuda")]
 struct AudioTokens {
     name: String,
     pr: crate::tts_llm::Prompter,
-    llm: ojas_cuda::tts_llm::TtsLlm,
+    llm: Box<dyn ojas_cpu::tts_lm::AudioLm>,
     codec: crate::tts_llm::Codec,
+    dev: Dev,
     /// Frames in the first piece, in later ones, and of context before and after each (Rumik: the first two only).
     frames: (usize, usize, usize, usize),
     top_k: usize,
 }
 
-#[cfg(feature = "cuda")]
 impl AudioTokens {
-    fn default_sampling(&self) -> ojas_cuda::tts_llm::Sampling {
+    fn default_sampling(&self) -> ojas_cpu::tts_lm::Sampling {
         let (temp, top_p, rep) = match self.pr.kind {
             crate::tts_llm::Kind::Veena => (0.4, 0.9, 1.05),
             crate::tts_llm::Kind::Svara => (0.75, 0.9, 1.1),
             crate::tts_llm::Kind::Rumik => (0.8, 1.0, 1.0),
         };
-        ojas_cuda::tts_llm::Sampling { temp, top_p, rep, seed: 1 }
+        ojas_cpu::tts_lm::Sampling { temp, top_p, rep, seed: 1 }
     }
 
     /// Generate and stream `ids` through whichever codec this model has.
-    fn stream(&mut self, ids: &[usize], sp: &ojas_cuda::tts_llm::Sampling, max_new: usize, frames: (usize, usize, usize, usize), cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
+    fn stream(&mut self, ids: &[usize], sp: &ojas_cpu::tts_lm::Sampling, max_new: usize, frames: (usize, usize, usize, usize), cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
         use crate::tts_llm::Codec;
         match &self.codec {
-            Codec::Snac(snac) => crate::tts_llm::stream_speech(&mut self.llm, snac, ids, sp, max_new, frames, cancel, sink)?,
-            Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut self.llm, mimi, *layout, ids, sp, max_new, (frames.0, frames.1), cancel, sink)?,
+            Codec::Snac(snac) => crate::tts_llm::stream_speech(&mut *self.llm, &**snac, ids, sp, max_new, frames, cancel, sink)?,
+            Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut *self.llm, &**mimi, *layout, ids, sp, max_new, (frames.0, frames.1), cancel, sink)?,
         };
         Ok(())
     }
 }
 
-#[cfg(feature = "cuda")]
 impl Speaker for AudioTokens {
     fn name(&self) -> &str {
         &self.name
+    }
+    fn backend(&self) -> &'static str {
+        self.dev.name()
     }
     fn voices(&self) -> Vec<String> {
         match self.pr.kind {
@@ -261,7 +276,7 @@ impl Speaker for AudioTokens {
     }
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
         use crate::tts_llm::Kind;
-        use ojas_cuda::tts_llm::Sampling;
+        use ojas_cpu::tts_lm::Sampling;
         let speaker = match (self.pr.kind, &w.language, &w.voice) {
             (Kind::Veena, _, v) => v.clone().unwrap_or_else(|| "kavya".into()),
             (Kind::Svara, Some(l), Some(v)) => format!("{l} ({v})"),
@@ -288,51 +303,49 @@ impl Speaker for AudioTokens {
     }
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
-    use crate::tts_llm::{AUDIO_BASE, BOOK, SOS};
+    use crate::speech_dev::{load_lm, quant_named, Dev};
+    use crate::tts_llm::{load_mimi, load_snac, AUDIO_BASE, BOOK, SOS};
+    use ojas_cpu::tts_lm::Quant;
     let dir = Path::new(path);
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("tts").to_string();
+    let dev = Dev::of(opts)?;
     if dir.join("kokoro-v1_0.pth").exists() {
         let host = ojas_cpu::cpu_tts::Kokoro::load(dir)?;
-        let card = ojas_cuda::tts::CudaKokoro::new(dir)?;
+        #[cfg(feature = "cuda")]
+        let card = if dev == Dev::Cuda { Some(ojas_cuda::tts::CudaKokoro::new(dir)?) } else { None };
         let g2p = ojas_cpu::tts_g2p::G2p::load(&dir.join("lexicon.tsv"))?;
-        return Ok(Box::new(Kokoro { name, dir: dir.to_path_buf(), host, card, g2p, voices: Default::default() }));
+        return Ok(Box::new(Kokoro { name, dir: dir.to_path_buf(), host, #[cfg(feature = "cuda")] card, g2p, voices: Default::default(), dev }));
     }
     if crate::tts_mio::is_mio(dir) {
         let mio = crate::tts_mio::Mio::load(dir, opts, 2048 + 256)?;
         return Ok(Box::new(MioSpeaker { name, mio }));
     }
     let pr = crate::tts_llm::Prompter::load(dir)?;
-    let quant = match opts.tts_quant.as_deref() {
-        Some("bf16") => ojas_cuda::tts_llm::Quant::Bf16,
-        Some("int4") => ojas_cuda::tts_llm::Quant::Int4,
-        Some("int4e") => ojas_cuda::tts_llm::Quant::Int4Edges,
-        _ => ojas_cuda::tts_llm::Quant::Int8,
-    };
+    // the card serves 8-bit weights unless asked otherwise; the host 4-bit ones
+    let quant = quant_named(opts, if dev == Dev::Cpu { Quant::Int4 } else { Quant::Int8 })?;
     if pr.kind == crate::tts_llm::Kind::Rumik {
         // CC BY-NC 4.0 weights: for evaluation; the codec folder is the one bundled with the checkpoint unless `--snac` names another
         let layout = crate::tts_rumik::Layout::load(dir)?;
         let (lo, rows) = layout.head();
-        let llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, lo, rows, 4096)?;
+        let llm = load_lm(dev, dir, quant, lo, rows, 4096, None)?;
         let codec_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.join("codec"));
-        let mimi = ojas_cuda::mimi::CudaMimi::new(&codec_dir, Some(layout.quantizers)).with_context(|| format!("the Mimi codec in {}", codec_dir.display()))?;
+        let mimi = load_mimi(dev, &codec_dir, layout.quantizers)?;
         let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,6").split(',').filter_map(|x| x.trim().parse().ok()).collect();
         let frames = (v.first().copied().unwrap_or(2).max(1), v.get(1).copied().unwrap_or(6).max(1), 0, 0);
-        return Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Mimi(mimi, layout), frames, top_k: opts.tts_top_k.unwrap_or(30) }));
+        return Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Mimi(mimi, layout), frames, top_k: opts.tts_top_k.unwrap_or(30), dev }));
     }
     let snac_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
-    let llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, 4096)?;
-    let snac = ojas_cuda::snac::CudaSnac::new(&snac_dir).with_context(|| format!("the SNAC codec in {}", snac_dir.display()))?;
+    let llm = load_lm(dev, dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, 4096, None)?;
+    let snac = load_snac(dev, &snac_dir)?;
     let frames = {
         let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,4,8,4").split(',').filter_map(|x| x.trim().parse().ok()).collect();
         anyhow::ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };
-    Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Snac(snac), frames, top_k: 0 }))
+    Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Snac(snac), frames, top_k: 0, dev }))
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading) -> Result<()> {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -340,10 +353,10 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading) 
     let mut model = load(path, opts)?;
     model.warm_up()?;
     let load_s = t.elapsed().as_secs_f64();
-    eprintln!("  {} | text to speech | on cuda | loaded in {load_s:.1}s", model.name());
+    eprintln!("  {} | text to speech | on {} | loaded in {load_s:.1}s", model.name(), model.backend());
     eprintln!("  listening on {}  ({})", front.url(), front.auth.describe());
     eprintln!("  POST /v1/audio/speech  GET /v1/audio/voices  GET /health  GET /ready  GET /v1/models  GET /props");
-    let props = json!({"model": model.name(), "kind": "text-to-speech", "backend": "cuda", "sample_rate": SAMPLE_RATE,
+    let props = json!({"model": model.name(), "kind": "text-to-speech", "backend": model.backend(), "sample_rate": SAMPLE_RATE,
         "audio": ["wav", "pcm"], "streaming": true, "voices": model.voices(), "load_seconds": load_s});
     loading.finish();
     super::drain_on_sigterm(std::time::Duration::from_secs_f64(opts.drain_secs.max(0.0)));
@@ -437,11 +450,6 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading) 
             }
         }
     })
-}
-
-#[cfg(not(feature = "cuda"))]
-pub(crate) fn serve(_path: &str, _opts: &RunOpts, _front: Front, _loading: Loading) -> Result<()> {
-    bail!("serving text to speech needs the cuda feature")
 }
 
 #[cfg(test)]

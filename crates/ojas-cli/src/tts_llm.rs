@@ -4,7 +4,9 @@
 //! model is described in `docs/TTS_INDIC.md`.
 
 use crate::flags::RunOpts;
+use crate::speech_dev::{load_lm, quant_named, Dev, MimiDev, SnacDev};
 use anyhow::{bail, ensure, Context, Result};
+use ojas_cpu::tts_lm::{AudioLm, Quant, Sampling};
 use ojas_tokenize::Bpe;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -183,19 +185,17 @@ pub struct StreamStats {
 /// after `chunk0` frames and later ones every `chunk` frames, each decoded with `left` frames of
 /// context before and `right` after. `cancel` is read after every token and `sink` returning
 /// false also ends the run, so a stop takes effect within one token step and one decode.
-#[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 pub fn stream_speech(
-    llm: &mut ojas_cuda::tts_llm::TtsLlm,
-    snac: &ojas_cuda::snac::CudaSnac,
+    llm: &mut dyn AudioLm,
+    snac: &dyn SnacDev,
     ids: &[usize],
-    sp: &ojas_cuda::tts_llm::Sampling,
+    sp: &Sampling,
     max_new: usize,
     frames_cfg: (usize, usize, usize, usize),
     cancel: &std::sync::atomic::AtomicBool,
     sink: &mut dyn FnMut(&[f32]) -> bool,
 ) -> Result<StreamStats> {
-    use ojas_cpu::snac::Noise;
     use std::sync::atomic::Ordering;
     let (chunk0, chunk, left, right) = frames_cfg;
     let t1 = Instant::now();
@@ -208,7 +208,7 @@ pub fn stream_speech(
     let mut decode = |emitted: usize, upto: usize, end: usize, toks: &[usize]| -> Result<bool> {
         let a = emitted.saturating_sub(left);
         let lv = levels(&toks[a * 7..end * 7])?;
-        let pcm = snac.decode(&lv, &Noise::Seed(u64::from(sp.seed)), a)?;
+        let pcm = snac.decode(&lv, u64::from(sp.seed), a)?;
         Ok(sink(&pcm[(emitted - a) * FRAME_SAMPLES..(upto - a) * FRAME_SAMPLES]))
     };
     loop {
@@ -216,7 +216,7 @@ pub fn stream_speech(
             stopped = true;
             break;
         }
-        let tok = probe_step(llm, sp)? as usize;
+        let tok = probe_step(&mut *llm, sp)? as usize;
         n_tok += 1;
         let end = tok == EOS || tok == EOA || n_tok >= max_new;
         if (AUDIO_BASE..AUDIO_BASE + 7 * BOOK).contains(&tok) {
@@ -248,16 +248,13 @@ pub fn stream_speech(
 
 /// `OJAS_TTS_DUMP=file`: every step is a plain one that appends a JSON line (token, entropy, the best
 /// candidates and their probabilities) to the file, for measuring how predictable the tokens are.
-#[cfg(feature = "cuda")]
 static PROBE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
-#[cfg(feature = "cuda")]
 pub(crate) fn probe_open(path: &str) -> Result<()> {
     *PROBE.lock().unwrap() = Some(std::fs::File::create(path).with_context(|| path.to_string())?);
     Ok(())
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) fn probe_mark(label: &str) {
     use std::io::Write;
     if let Some(f) = PROBE.lock().unwrap().as_mut() {
@@ -265,8 +262,7 @@ pub(crate) fn probe_mark(label: &str) {
     }
 }
 
-#[cfg(feature = "cuda")]
-pub(crate) fn probe_step(llm: &ojas_cuda::tts_llm::TtsLlm, sp: &ojas_cuda::tts_llm::Sampling) -> Result<i32> {
+pub(crate) fn probe_step(llm: &mut dyn AudioLm, sp: &Sampling) -> Result<i32> {
     use std::io::Write;
     let mut g = PROBE.lock().unwrap();
     let Some(f) = g.as_mut() else { return llm.step(sp) };
@@ -310,17 +306,30 @@ pub(crate) fn jobs_from(text: Option<&str>, opts: &RunOpts) -> Result<Vec<Job>> 
     Ok(vec![Job { id: "tts".into(), text, seed: opts.tts_seed, voice: opts.voice.clone(), lang: opts.tts_lang.clone() }])
 }
 
-#[cfg(feature = "cuda")]
 pub(crate) enum Codec {
-    Snac(ojas_cuda::snac::CudaSnac),
-    Mimi(ojas_cuda::mimi::CudaMimi, crate::tts_rumik::Layout),
+    Snac(Box<dyn SnacDev>),
+    Mimi(Box<dyn MimiDev>, crate::tts_rumik::Layout),
 }
 
-#[cfg(feature = "cuda")]
+/// The SNAC decoder on `dev`.
+pub(crate) fn load_snac(dev: Dev, dir: &Path) -> Result<Box<dyn SnacDev>> {
+    match dev {
+        Dev::Cpu => Ok(Box::new(ojas_cpu::snac::Snac::load(dir).with_context(|| format!("the SNAC codec in {}", dir.display()))?)),
+        #[cfg(feature = "cuda")]
+        Dev::Cuda => Ok(Box::new(ojas_cuda::snac::CudaSnac::new(dir).with_context(|| format!("the SNAC codec in {}", dir.display()))?)),
+    }
+}
+
+/// The Mimi decoder on `dev` with `quantizers` codebooks.
+pub(crate) fn load_mimi(dev: Dev, dir: &Path, quantizers: usize) -> Result<Box<dyn MimiDev>> {
+    match dev {
+        Dev::Cpu => Ok(Box::new(ojas_cpu::mimi::Mimi::load(dir, Some(quantizers)).with_context(|| format!("the Mimi codec in {}", dir.display()))?)),
+        #[cfg(feature = "cuda")]
+        Dev::Cuda => Ok(Box::new(ojas_cuda::mimi::CudaMimi::new(dir, Some(quantizers)).with_context(|| format!("the Mimi codec in {}", dir.display()))?)),
+    }
+}
+
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
-    use ojas_cuda::snac::CudaSnac;
-    use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
-    #[cfg(feature = "cuda")]
     if crate::tts_mio::is_mio(Path::new(dir)) {
         return crate::tts_mio::run(dir, text, opts);
     }
@@ -356,14 +365,15 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         prepared.push((ids, max_new));
     }
     let maxlen = prepared.iter().map(|(i, m)| i.len() + m + 8).max().unwrap_or(0);
-    let quant = match opts.tts_quant.as_deref() {
-        None if pr.kind == Kind::Rumik => Quant::Int8,
-        None | Some("bf16") => Quant::Bf16,
-        Some("int8") => Quant::Int8,
-        Some("int4") => Quant::Int4,
-        Some("int4e") => Quant::Int4Edges,
-        Some(q) => bail!("--tts-quant {q}: bf16, int8, int4 or int4e"),
+    let dev = Dev::of(opts)?;
+    // the card holds bfloat16 weights unless asked otherwise; the host holds 4-bit ones for the 3B models
+    let default_quant = match (pr.kind, dev) {
+        (Kind::Rumik, _) => Quant::Int8,
+        (_, Dev::Cpu) => Quant::Int4,
+        #[cfg(feature = "cuda")]
+        (_, Dev::Cuda) => Quant::Bf16,
     };
+    let quant = quant_named(opts, default_quant)?;
     let snac_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
     let (chunk0, chunk, left, right) = if pr.kind == Kind::Rumik {
         (1, 1, 0, 0)
@@ -383,14 +393,15 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let (mut llm, codec) = if pr.kind == Kind::Rumik {
         let layout = crate::tts_rumik::Layout::load(dir)?;
         let (lo, rows) = layout.head();
-        let mut llm = TtsLlm::new_with(dir, quant, lo, rows, maxlen, None)?;
+        let mut llm = load_lm(dev, dir, quant, lo, rows, maxlen, None)?;
         llm.set_top_k(opts.tts_top_k.unwrap_or(30));
         // the codec: the folder bundled with the checkpoint unless `--snac` names another
         let codec_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.join("codec"));
-        let mimi = ojas_cuda::mimi::CudaMimi::new(&codec_dir, Some(layout.quantizers)).with_context(|| format!("the Mimi codec in {}", codec_dir.display()))?;
+        let mimi = load_mimi(dev, &codec_dir, layout.quantizers)?;
         (llm, Codec::Mimi(mimi, layout))
     } else {
-        (TtsLlm::new_with(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?, Codec::Snac(CudaSnac::new(&snac_dir)?))
+        let llm = load_lm(dev, dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?;
+        (llm, Codec::Snac(load_snac(dev, &snac_dir)?))
     };
     let load = t0.elapsed().as_secs_f64();
     if let Ok(p) = std::env::var("OJAS_TTS_DUMP") {
@@ -443,8 +454,8 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
                 true
             };
             let st = match &codec {
-                Codec::Snac(snac) => stream_speech(&mut llm, snac, ids, &sp, *max_new, (chunk0, chunk, left, right), &never, &mut take)?,
-                Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut llm, mimi, *layout, ids, &sp, *max_new, rumik_frames, &never, &mut take)?,
+                Codec::Snac(snac) => stream_speech(&mut *llm, &**snac, ids, &sp, *max_new, (chunk0, chunk, left, right), &never, &mut take)?,
+                Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut *llm, &**mimi, *layout, ids, &sp, *max_new, rumik_frames, &never, &mut take)?,
             };
             if st.stopped {
                 if let Some(at) = *raised.lock().unwrap() {
@@ -456,8 +467,8 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
             results.push((total, st.first_audio.unwrap_or(total), st.prefill, st.tokens, secs));
             if run == rep && !batch {
                 eprintln!(
-                    "tts-llm {:?} {qname}: {} prompt tokens, {} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
-                    pr.kind, ids.len(), st.tokens, secs / total, st.tokens as f64 / total, st.prefill * 1e3, st.first_audio.unwrap_or(total) * 1e3, rss_peak_mb()
+                    "tts-llm {:?} {qname} on {}: {} prompt tokens, {} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
+                    pr.kind, dev.name(), ids.len(), st.tokens, secs / total, st.tokens as f64 / total, st.prefill * 1e3, st.first_audio.unwrap_or(total) * 1e3, rss_peak_mb()
                 );
             }
             last = Some(st);
@@ -485,10 +496,6 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(feature = "cuda"))]
-pub fn tts_llm(_dir: &str, _text: Option<&str>, _opts: &RunOpts) -> Result<()> {
-    bail!("tts-llm needs the cuda feature")
-}
 
 #[cfg(test)]
 mod rumik_tests {

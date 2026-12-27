@@ -17,6 +17,8 @@ ojas-formats = { path = "../ojas-formats" }
 # The deepseek41 oracle shares the layer-mode table with the runners.
 ojas-arch = { path = "../ojas-arch" }
 serde_json = "1"
+memmap2 = "0.9"
+libc = "0.2"
 
 [dev-dependencies]
 ojas-tokenize = { path = "../ojas-tokenize" }

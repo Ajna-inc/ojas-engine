@@ -63,6 +63,10 @@ pub enum Noise {
     Fixed(Vec<Vec<f32>>),
     /// no noise: the noise blocks add nothing
     Off,
+    /// numbers drawn from (seed, stage, absolute position), the way the card draws them: a piece of an utterance decoded
+    /// with some frames of context sees the noise the whole utterance would. The second field is the index of the first
+    /// frame of the codes in the utterance.
+    Keyed(u32, usize),
 }
 
 impl Noise {
@@ -74,7 +78,32 @@ impl Noise {
                 let mut r = Gauss::new(s.wrapping_add(idx as u64 * 0x9E37_79B9_7F4A_7C15));
                 Some((0..n).map(|_| r.next()).collect())
             }
+            Noise::Keyed(..) => self.draw_at(idx, n, 0),
         }
+    }
+
+    /// The noise of stage `idx` for `n` positions starting at `per_frame` samples per code frame.
+    pub fn draw_at(&self, idx: usize, n: usize, per_frame: usize) -> Option<Vec<f32>> {
+        let Noise::Keyed(seed, first) = self else { return self.draw(idx, n) };
+        let t0 = first * per_frame;
+        let mix = |mut z: u64| {
+            z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        Some(
+            (0..n)
+                .map(|t| {
+                    let k = (u64::from(*seed) << 40) ^ ((idx as u64) << 36) ^ (t0 + t) as u64;
+                    let r1 = mix(k);
+                    let r2 = mix(r1);
+                    let u1 = ((r1 >> 40) as f32 + 0.5) * (1.0 / 16_777_216.0);
+                    let u2 = ((r2 >> 40) as f32 + 0.5) * (1.0 / 16_777_216.0);
+                    (-2.0 * u1.ln()).sqrt() * (6.283_185_3 * u2).cos()
+                })
+                .collect(),
+        )
     }
 }
 
@@ -247,6 +276,7 @@ impl Snac {
         let sp = ConvSpec { cin: ld, cout: d, k: 1, stride: 1, pad: 0, dil: 1, groups: 1 };
         let (mut x, _) = conv1d(&x, t, self.w.get("decoder.model.1.weight")?, Some(self.w.get("decoder.model.1.bias")?), sp);
         let mut c = d;
+        let mut per_frame = 1usize;
         for (i, &s) in self.cfg.rates.iter().enumerate() {
             let p = format!("decoder.model.{}", i + 2);
             let co = c / 2;
@@ -255,10 +285,11 @@ impl Snac {
             let (y, tn) = conv_transpose1d(&x, t, self.w.get(&format!("{p}.block.1.weight"))?, Some(self.w.get(&format!("{p}.block.1.bias"))?), sp, s % 2);
             x = y;
             t = tn;
+            per_frame *= s;
             if self.cfg.noise {
                 let sp = ConvSpec { cin: co, cout: co, k: 1, stride: 1, pad: 0, dil: 1, groups: 1 };
                 let (h, _) = conv1d(&x, t, self.w.get(&format!("{p}.block.2.linear.weight"))?, None, sp);
-                if let Some(nz) = noise.draw(i, t) {
+                if let Some(nz) = noise.draw_at(i, t, per_frame) {
                     for ch in 0..co {
                         for j in 0..t {
                             x[ch * t + j] += nz[j] * h[ch * t + j];

@@ -21,7 +21,7 @@ mod sched;
 mod serve;
 mod tts;
 mod tts_llm;
-#[cfg(feature = "cuda")]
+mod speech_dev;
 mod tts_mio;
 mod tts_rumik;
 mod video;

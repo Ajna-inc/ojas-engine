@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ojas pack-model whisper <model.gguf> <out.gguf>
-//! ojas pack-model tts-llm <model dir> <out.ojpk> --tts-quant int4|int4e|int8
+//! ojas pack-model tts-llm <model dir> <out.ojpk> --tts-quant int4|int4e|int8 [--tts-device cpu]
 //! ojas pack-model kokoro  <model dir> <out.ojpk>
 //! ojas pack-model snac    <codec dir> <out.ojpk>
 //! ```
@@ -26,20 +26,30 @@ pub fn pack_model(kind: &str, src: &str, out: &str, opts: &RunOpts) -> Result<()
         "snac" => ojas_cpu::snac::SnacWeights::from_pickle(src)?.write_pack(src, out)?,
         #[cfg(feature = "cuda")]
         "whisper" => ojas_cuda::model_pack::pack_whisper(src, out)?,
-        #[cfg(feature = "cuda")]
         "tts-llm" => {
-            use ojas_cuda::tts_llm::{pack_checkpoint, Quant};
+            use ojas_cpu::tts_lm::Quant;
             let quant = match opts.tts_quant.as_deref() {
                 Some("int8") => Quant::Int8,
                 Some("int4") => Quant::Int4,
                 Some("int4e") => Quant::Int4Edges,
                 _ => bail!("pack-model tts-llm needs --tts-quant int8, int4 or int4e"),
             };
-            use crate::tts_llm::{AUDIO_BASE, BOOK, SOS};
-            pack_checkpoint(src, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, out)?;
+            let (lo, rows) = if crate::tts_mio::is_mio(src) {
+                (crate::tts_mio::IM_END, crate::tts_mio::AUDIO_BASE + crate::tts_mio::CODES - crate::tts_mio::IM_END)
+            } else {
+                use crate::tts_llm::{AUDIO_BASE, BOOK, SOS};
+                (SOS, AUDIO_BASE + 7 * BOOK - SOS)
+            };
+            // the host's packs are made with `--tts-device cpu` (or by a build without the card path)
+            if crate::speech_dev::Dev::of(opts)? == crate::speech_dev::Dev::Cpu {
+                ojas_cpu::tts_lm::pack_checkpoint(src, quant, lo, rows, out)?;
+            } else {
+                #[cfg(feature = "cuda")]
+                ojas_cuda::tts_llm::pack_checkpoint(src, quant, lo, rows, out)?;
+            }
         }
         #[cfg(not(feature = "cuda"))]
-        "whisper" | "tts-llm" => bail!("this build has no CUDA support; pack-model {kind} needs a build with --features cuda"),
+        "whisper" => bail!("this build has no CUDA support; the card's packed Whisper model needs a build with --features cuda (the host reads the original file)"),
         other => bail!("pack-model: {other}? kokoro, snac, whisper or tts-llm"),
     }
     let bytes = std::fs::metadata(out).with_context(|| out.display().to_string())?.len();

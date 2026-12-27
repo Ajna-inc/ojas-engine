@@ -4,7 +4,7 @@
 //! is out after a few frames and a stop lands within one token step.
 //!
 //! The model's weights are CC BY-NC 4.0 (non-commercial, evaluation use); the codec is CC BY 4.0. Everything
-//! model-specific lives in this file, `ojas-cuda`'s `tts_llm` (the Cohere-style block) and the `config.json`
+//! model-specific lives in this file, the language model's runner (the Cohere-style block) and the `config.json`
 //! it reads, so the model can be replaced.
 
 use crate::tts_llm::StreamStats;
@@ -70,13 +70,12 @@ impl Frames {
 /// Speak `ids`: generate the audio tokens and hand the waveform to `sink` in pieces, the first after `chunk0`
 /// frames and later ones every `chunk` frames. `cancel` is read before every token and `sink` returning false also
 /// ends the run.
-#[cfg(feature = "cuda")]
 pub fn stream_rumik(
-    llm: &mut ojas_cuda::tts_llm::TtsLlm,
-    mimi: &ojas_cuda::mimi::CudaMimi,
+    llm: &mut dyn ojas_cpu::tts_lm::AudioLm,
+    mimi: &dyn crate::speech_dev::MimiDev,
     layout: Layout,
     ids: &[usize],
-    sp: &ojas_cuda::tts_llm::Sampling,
+    sp: &ojas_cpu::tts_lm::Sampling,
     max_new: usize,
     frames_cfg: (usize, usize),
     cancel: &std::sync::atomic::AtomicBool,
@@ -88,17 +87,17 @@ pub fn stream_rumik(
     llm.prefill(ids, sp)?;
     let prefill = t1.elapsed().as_secs_f64();
     crate::tts_llm::probe_mark("rumik");
-    let mut st = mimi.new_state()?;
+    let mut st = mimi.stream()?;
     let mut asm = Frames::new(layout);
     let mut pending: Vec<Vec<i32>> = vec![];
     let (mut first, mut n_tok, mut stopped, mut sent) = (None, 0usize, false, false);
-    let mut flush = |pending: &mut Vec<Vec<i32>>, st: &mut ojas_cuda::mimi::CudaMimiState| -> Result<bool> {
+    let mut flush = |pending: &mut Vec<Vec<i32>>, st: &mut Box<dyn crate::speech_dev::MimiStream + '_>| -> Result<bool> {
         if pending.is_empty() {
             return Ok(true);
         }
         let codes: Vec<Vec<i32>> = (0..layout.quantizers).map(|q| pending.iter().map(|f| f[q]).collect()).collect();
         pending.clear();
-        let pcm = mimi.decode_chunk(st, &codes)?;
+        let pcm = st.decode_chunk(&codes)?;
         Ok(sink(&pcm))
     };
     loop {
@@ -106,7 +105,7 @@ pub fn stream_rumik(
             stopped = true;
             break;
         }
-        let tok = crate::tts_llm::probe_step(llm, sp)? as usize;
+        let tok = crate::tts_llm::probe_step(&mut *llm, sp)? as usize;
         n_tok += 1;
         let end = tok == layout.audio_end || n_tok >= max_new;
         if let Some(f) = asm.push(tok) {

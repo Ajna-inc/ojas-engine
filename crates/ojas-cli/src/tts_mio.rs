@@ -6,6 +6,7 @@
 //! Licences: the model is Apache-2.0, the codec MIT (see `docs/TTS_INDIC_MIO.md`).
 
 use crate::flags::RunOpts;
+use crate::speech_dev::{load_lm, quant_named, Dev, MioDev};
 use crate::tts_llm::StreamStats;
 use anyhow::{bail, ensure, Context, Result};
 use ojas_cpu::miocodec::{builtin_voice, builtin_voice_names, parse_voice, Joiner, Piece, Plan, VOICE_DIM};
@@ -18,7 +19,7 @@ use unicode_normalization::UnicodeNormalization;
 /// The first audio code's id (`<|s_0|>`), the number of codes, and the ids that end the speech.
 pub const AUDIO_BASE: usize = 151_669;
 pub const CODES: usize = 12_800;
-const IM_END: usize = 151_645;
+pub(crate) const IM_END: usize = 151_645;
 const END_OF_TEXT: usize = 151_643;
 /// Ids between the end token and the first audio code: the model never writes them.
 const MASK: (usize, usize) = (IM_END + 1, AUDIO_BASE - 1);
@@ -143,30 +144,34 @@ pub fn codec_dir(dir: &Path, opts: &RunOpts) -> Result<PathBuf> {
     cands.into_iter().find(|c| c.join("model.safetensors").exists()).context("the MioCodec folder (config.yaml, model.safetensors): give it with --snac")
 }
 
-pub fn quant_of(opts: &RunOpts) -> Result<ojas_cuda::tts_llm::Quant> {
-    use ojas_cuda::tts_llm::Quant;
-    Ok(match opts.tts_quant.as_deref() {
-        None | Some("bf16") => Quant::Bf16,
-        Some("int8") => Quant::Int8,
-        Some("int4") => Quant::Int4,
-        Some("int4e") => Quant::Int4Edges,
-        Some(q) => bail!("--tts-quant {q}: bf16, int8, int4 or int4e"),
-    })
+/// The quantisation of `--tts-quant`: 16-bit weights on the card, 8-bit ones on the host.
+pub fn quant_of(opts: &RunOpts, dev: Dev) -> Result<Quant> {
+    quant_named(opts, if dev == Dev::Cpu { Quant::Int8 } else { Quant::Bf16 })
 }
 
 /// Weight of the primed group-norm statistics, in codes, when speech is streamed.
 const DEFAULT_PRIOR: f32 = 25.0;
 
 /// The model's card sampling: temperature 0.9, nucleus 0.9, no repetition penalty.
-pub fn default_sampling(seed: u32) -> ojas_cuda::tts_llm::Sampling {
-    ojas_cuda::tts_llm::Sampling { temp: 0.9, top_p: 0.9, rep: 1.0, seed }
+pub fn default_sampling(seed: u32) -> Sampling {
+    Sampling { temp: 0.9, top_p: 0.9, rep: 1.0, seed }
+}
+
+/// The MioCodec decoder on `dev`.
+pub(crate) fn load_codec(dev: Dev, dir: &Path) -> Result<Box<dyn MioDev>> {
+    match dev {
+        Dev::Cpu => Ok(Box::new(crate::speech_dev::HostMio { codec: ojas_cpu::miocodec::MioCodec::load(dir).with_context(|| format!("the MioCodec decoder in {}", dir.display()))?, voice: Default::default() })),
+        #[cfg(feature = "cuda")]
+        Dev::Cuda => Ok(Box::new(ojas_cuda::miocodec::CudaMio::new(dir).with_context(|| format!("the MioCodec decoder in {}", dir.display()))?)),
+    }
 }
 
 /// The loaded model: language model, codec, and the voice in use.
 pub struct Mio {
     pub pr: Prompter,
-    pub llm: ojas_cuda::tts_llm::TtsLlm,
-    pub codec: ojas_cuda::miocodec::CudaMio,
+    pub llm: Box<dyn AudioLm>,
+    pub codec: Box<dyn MioDev>,
+    pub dev: Dev,
     pub plan: Plan,
     voice: Option<String>,
     pub max_new: usize,
@@ -180,12 +185,13 @@ pub struct Mio {
 impl Mio {
     pub fn load(dir: &Path, opts: &RunOpts, maxlen: usize) -> Result<Mio> {
         let pr = Prompter::load(dir)?;
-        let quant = quant_of(opts)?;
-        let mut llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, IM_END, AUDIO_BASE + CODES - IM_END, maxlen)?;
+        let dev = Dev::of(opts)?;
+        let quant = quant_of(opts, dev)?;
+        let mut llm = load_lm(dev, dir, quant, IM_END, AUDIO_BASE + CODES - IM_END, maxlen, None)?;
         llm.set_mask(MASK.0, MASK.1);
         llm.set_top_k(opts.tts_top_k.unwrap_or(0));
         let cdir = codec_dir(dir, opts)?;
-        let codec = ojas_cuda::miocodec::CudaMio::new(&cdir).with_context(|| format!("the MioCodec decoder in {}", cdir.display()))?;
+        let codec = load_codec(dev, &cdir)?;
         let mut plan = Plan::default();
         if let Some(f) = &opts.tts_frames {
             let v: Vec<usize> = f.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -206,7 +212,7 @@ impl Mio {
 
     /// Speak `ids`: generate the codes and hand the waveform to `sink` (in pieces when `live`, else whole at the end); `cancel` is read before every token and
     /// `sink` returning false also ends the run.
-    pub fn stream(&mut self, ids: &[usize], sp: &ojas_cuda::tts_llm::Sampling, max_new: usize, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<StreamStats> {
+    pub fn stream(&mut self, ids: &[usize], sp: &Sampling, max_new: usize, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<StreamStats> {
         use std::sync::atomic::Ordering;
         let t1 = Instant::now();
         self.llm.prefill(ids, sp)?;
@@ -221,7 +227,9 @@ impl Mio {
                 stopped = true;
                 break;
             }
+            let ts = Instant::now();
             let tok = self.llm.step(sp)? as usize;
+            t_lm += ts.elapsed().as_secs_f64();
             n_tok += 1;
             let end = tok == IM_END || tok == END_OF_TEXT || n_tok >= max_new;
             if (AUDIO_BASE..AUDIO_BASE + CODES).contains(&tok) {
@@ -252,6 +260,9 @@ impl Mio {
             sink(&pcm);
             first = Some(t1.elapsed().as_secs_f64());
         }
+        if std::env::var_os("OJAS_TTS_PROFILE").is_some() {
+            eprintln!("profile: language model {:.0} ms for {n_tok} tokens ({:.1} ms each), codec {:.0} ms", t_lm * 1e3, t_lm * 1e3 / n_tok.max(1) as f64, t_codec * 1e3);
+        }
         Ok(StreamStats { prefill, tokens: n_tok, first_audio: first, stopped })
     }
 
@@ -259,7 +270,7 @@ impl Mio {
     pub fn speak(&mut self, text: &str, voice: Option<&str>, seed: u32, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<StreamStats> {
         self.set_voice(voice)?;
         let ids = self.pr.prompt(text)?;
-        let max_new = self.max_new.min(self.llm.maxlen.saturating_sub(ids.len() + 8));
+        let max_new = self.max_new.min(self.llm.maxlen().saturating_sub(ids.len() + 8));
         self.stream(&ids, &default_sampling(seed), max_new, cancel, sink)
     }
 }
@@ -286,7 +297,7 @@ pub fn run(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     if batch {
         std::fs::create_dir_all(&out_dir).with_context(|| out_dir.clone())?;
     }
-    let qname = opts.tts_quant.clone().unwrap_or_else(|| "bf16".into());
+    let qname = opts.tts_quant.clone().unwrap_or_else(|| if mio.dev == Dev::Cpu { "int8".into() } else { "bf16".into() });
     for (job, (ids, max_new)) in jobs.iter().zip(&prepared) {
         mio.set_voice(job.voice.as_deref().or(opts.voice.as_deref()))?;
         let mut sp = default_sampling(job.seed);
@@ -324,8 +335,8 @@ pub fn run(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
             results.push((total, st.first_audio.unwrap_or(total), st.prefill, st.tokens, secs));
             if run == rep && !batch {
                 eprintln!(
-                    "tts-llm Indic-Mio {qname}: {} prompt tokens, {} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s",
-                    ids.len(), st.tokens, secs / total, st.tokens as f64 / total, st.prefill * 1e3, st.first_audio.unwrap_or(total) * 1e3
+                    "tts-llm Indic-Mio {qname} on {}: {} prompt tokens, {} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s",
+                    mio.dev.name(), ids.len(), st.tokens, secs / total, st.tokens as f64 / total, st.prefill * 1e3, st.first_audio.unwrap_or(total) * 1e3
                 );
             }
             last = Some(st);

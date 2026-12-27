@@ -465,49 +465,80 @@ pub fn f16_from_f32(dst: &mut [u16], src: &[f32]) {
 /// vector into `out`. Heads run in parallel when there is enough work.
 pub fn attend_row_f16(q: &[f32], keys: &[u16], values: &[u16], seq: usize, heads: usize, hd: usize, out: &mut [f32]) {
     let d = heads * hd;
-    let scale = 1.0 / (hd as f32).sqrt();
     let op = out.as_mut_ptr() as usize;
     for_each(heads, seq * hd * 4, &|h| {
         // SAFETY: each head writes its own slice.
         let o = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(h * hd), hd) };
         let mut scores = vec![0f32; seq];
-        let qh = &q[h * hd..(h + 1) * hd];
-        #[cfg(target_arch = "x86_64")]
-        if isa() == Isa::Avx512 && hd == 64 {
-            unsafe { attend_head_avx512(qh, keys, values, seq, d, h, scale, &mut scores, o) };
-            return;
-        }
-        let mut mx = f32::MIN;
-        for u in 0..seq {
-            let k = &keys[u * d + h * hd..u * d + (h + 1) * hd];
-            let s: f32 = (0..hd).map(|i| qh[i] * half::f16::from_bits(k[i]).to_f32()).sum::<f32>() * scale;
-            scores[u] = s;
-            mx = mx.max(s);
-        }
-        let mut den = 0f32;
-        for s in scores.iter_mut() {
-            *s = (*s - mx).exp();
-            den += *s;
-        }
-        for i in 0..hd {
-            let a: f32 = (0..seq).map(|u| scores[u] * half::f16::from_bits(values[u * d + h * hd + i]).to_f32()).sum();
-            o[i] = a / den;
-        }
+        attend_head(&q[h * hd..(h + 1) * hd], &keys[h * hd..], &values[h * hd..], d, seq, &mut scores, o);
     });
+}
+
+/// Queries `nq` rows (`heads` heads of `hd`) at positions `pos0..pos0 + nq` against a cache of `kv_heads` heads
+/// (rows of `kv_heads * hd` half-precision values); a query sees the keys up to and including its own position.
+#[allow(clippy::too_many_arguments)]
+pub fn attend_causal_f16(q: &[f32], keys: &[u16], values: &[u16], pos0: usize, nq: usize, heads: usize, kv_heads: usize, hd: usize, out: &mut [f32]) {
+    let (qd, kd) = (heads * hd, kv_heads * hd);
+    let group = heads / kv_heads;
+    let op = out.as_mut_ptr() as usize;
+    let longest = pos0 + nq;
+    for_each(nq * heads, longest * hd * 2, &|t| {
+        let (i, h) = (t / heads, t % heads);
+        let kvh = h / group;
+        let len = pos0 + i + 1;
+        // SAFETY: each (query, head) writes its own slice.
+        let o = unsafe { std::slice::from_raw_parts_mut((op as *mut f32).add(i * qd + h * hd), hd) };
+        let mut scores = vec![0f32; len];
+        attend_head(&q[i * qd + h * hd..i * qd + (h + 1) * hd], &keys[kvh * hd..], &values[kvh * hd..], kd, len, &mut scores, o);
+    });
+}
+
+/// One head: `q` (`hd` floats) against `len` rows of half-precision keys and values `stride` apart (the slices
+/// start at the head's columns of row 0).
+fn attend_head(q: &[f32], keys: &[u16], values: &[u16], stride: usize, len: usize, scores: &mut [f32], out: &mut [f32]) {
+    let hd = q.len();
+    let scale = 1.0 / (hd as f32).sqrt();
+    #[cfg(target_arch = "x86_64")]
+    if isa() == Isa::Avx512 {
+        match hd {
+            64 => return unsafe { attend_head_avx512::<4>(q, keys, values, stride, len, scale, scores, out) },
+            128 => return unsafe { attend_head_avx512::<8>(q, keys, values, stride, len, scale, scores, out) },
+            _ => {}
+        }
+    }
+    let mut mx = f32::MIN;
+    for u in 0..len {
+        let k = &keys[u * stride..u * stride + hd];
+        let s: f32 = (0..hd).map(|i| q[i] * half::f16::from_bits(k[i]).to_f32()).sum::<f32>() * scale;
+        scores[u] = s;
+        mx = mx.max(s);
+    }
+    let mut den = 0f32;
+    for s in scores[..len].iter_mut() {
+        *s = (*s - mx).exp();
+        den += *s;
+    }
+    for i in 0..hd {
+        let a: f32 = (0..len).map(|u| scores[u] * half::f16::from_bits(values[u * stride + i]).to_f32()).sum();
+        out[i] = a / den;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx512f")]
-unsafe fn attend_head_avx512(q: &[f32], keys: &[u16], values: &[u16], seq: usize, d: usize, h: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
+unsafe fn attend_head_avx512<const V: usize>(q: &[f32], keys: &[u16], values: &[u16], stride: usize, len: usize, scale: f32, scores: &mut [f32], out: &mut [f32]) {
     use std::arch::x86_64::*;
-    let qv = [_mm512_loadu_ps(q.as_ptr()), _mm512_loadu_ps(q.as_ptr().add(16)), _mm512_loadu_ps(q.as_ptr().add(32)), _mm512_loadu_ps(q.as_ptr().add(48))];
+    let mut qv = [_mm512_setzero_ps(); V];
+    for j in 0..V {
+        qv[j] = _mm512_loadu_ps(q.as_ptr().add(j * 16));
+    }
     let load = |p: *const u16| _mm512_cvtph_ps(_mm256_loadu_si256(p as *const __m256i));
     let mut mx = f32::MIN;
-    for u in 0..seq {
-        let k = keys.as_ptr().add(u * d + h * 64);
+    for u in 0..len {
+        let k = keys.as_ptr().add(u * stride);
         let mut a = _mm512_mul_ps(qv[0], load(k));
-        for j in 1..4 {
+        for j in 1..V {
             a = _mm512_fmadd_ps(qv[j], load(k.add(j * 16)), a);
         }
         let s = _mm512_reduce_add_ps(a) * scale;
@@ -517,27 +548,27 @@ unsafe fn attend_head_avx512(q: &[f32], keys: &[u16], values: &[u16], seq: usize
     let mv = _mm512_set1_ps(mx);
     let mut sum = _mm512_setzero_ps();
     let mut i = 0;
-    while i + 16 <= seq {
+    while i + 16 <= len {
         let e = exp16(_mm512_sub_ps(_mm512_loadu_ps(scores.as_ptr().add(i)), mv));
         _mm512_storeu_ps(scores.as_mut_ptr().add(i), e);
         sum = _mm512_add_ps(sum, e);
         i += 16;
     }
     let mut den = _mm512_reduce_add_ps(sum);
-    for j in i..seq {
+    for j in i..len {
         scores[j] = (scores[j] - mx).exp();
         den += scores[j];
     }
-    let mut acc = [_mm512_setzero_ps(); 4];
-    for u in 0..seq {
+    let mut acc = [_mm512_setzero_ps(); V];
+    for u in 0..len {
         let p = _mm512_set1_ps(scores[u]);
-        let v = values.as_ptr().add(u * d + h * 64);
-        for j in 0..4 {
+        let v = values.as_ptr().add(u * stride);
+        for j in 0..V {
             acc[j] = _mm512_fmadd_ps(p, load(v.add(j * 16)), acc[j]);
         }
     }
     let inv = _mm512_set1_ps(1.0 / den);
-    for j in 0..4 {
+    for j in 0..V {
         _mm512_storeu_ps(out.as_mut_ptr().add(j * 16), _mm512_mul_ps(acc[j], inv));
     }
 }

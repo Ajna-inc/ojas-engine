@@ -205,6 +205,7 @@ impl CudaSnac {
                 let (fixed, seed, nz) = match noise {
                     Noise::Fixed(v) => (1u32, 0u32, Some(self.gpu.upload_bytes(f32_bytes(&v[i]))?)),
                     Noise::Seed(sd) => (0, *sd as u32, None),
+                    Noise::Keyed(sd, _) => (0, *sd, None),
                     Noise::Off => unreachable!(),
                 };
                 self.launch(
