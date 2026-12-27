@@ -850,3 +850,39 @@ fn f32_to_bf16(b: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Rows made of exact four-bit values (power-of-two scales, a code of 7 in every group, so the clipping search keeps the
+    /// full scale) come out of `bf16_rows_to_q4` as the file layout `codes_to_q4` makes from the codes and scales themselves.
+    #[test]
+    fn calibrated_codes_pack_like_rounded_weights() {
+        let (rows, k) = (3usize, 2048usize);
+        let mut codes = vec![0u8; rows * k];
+        let mut scales = vec![0u8; rows * (k / 64) * 2];
+        let mut raw = vec![0u8; rows * k * 2];
+        let mut seed = 12345u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 8
+        };
+        for r in 0..rows {
+            for g in 0..k / 64 {
+                let scale = 2f32.powi(-(4 + (next() % 4) as i32));
+                scales[(r * (k / 64) + g) * 2..][..2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                for j in 0..64 {
+                    let c: i8 = if j == 0 { 7 } else { (next() % 15) as i8 - 7 };
+                    codes[r * k + g * 64 + j] = c as u8;
+                    let v = scale * f32::from(c);
+                    raw[(r * k + g * 64 + j) * 2..][..2].copy_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+                }
+            }
+        }
+        let (q, s) = codes_to_q4(&codes, &scales, rows, k);
+        let (q2, s2) = bf16_rows_to_q4(&raw, rows, k);
+        assert_eq!(q, q2);
+        assert_eq!(s, s2);
+    }
+}
