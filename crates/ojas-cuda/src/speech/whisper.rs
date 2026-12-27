@@ -62,6 +62,8 @@ struct DecLayer {
     /// Cross-attention keys and values of the window, `[frames, d]` f16.
     xkc: CuBuf,
     xvc: CuBuf,
+    /// the step's matrices in 8 bits a weight (rows: qkv, out, xq, xo, up, down), when used
+    q8: Option<[Q8; 6]>,
 }
 
 /// One-token buffers of the decode step.
@@ -184,6 +186,8 @@ pub struct CudaWhisper {
     ctx_step: Cell<usize>,
     /// Short clips encode only their own rows over the silence's keys and values.
     pad: RefCell<Option<Pad>>,
+    /// the output matrix in 8 bits, with the decoder's layers
+    head8: Option<Q8>,
     pad_on: bool,
     /// attention sums: "" (Q in f16, P V summed in f16 a tile at a time), "x1" (f32), "hh" (Q K^T in f16 too), "q2" (Q split in two f16 halves)
     att: String,
@@ -263,7 +267,31 @@ impl CudaWhisper {
         let conv2 = Lin::f16(gpu, &f16_bytes(&c2), d, 3 * d)?;
         let (conv1_b, conv2_b) = (up(&vf(g, "enc.conv1.bias", d)?)?, up(&vf(g, "enc.conv2.bias", d)?)?);
         let enc_pos = up(&vf(g, "enc.pos", enc.frames * d)?)?;
+        let quant = |g: &mut Gguf, names: &[String], k: usize| -> Result<Q8> {
+            let mut w = Vec::new();
+            for name in names { w.extend(read_f32_tensor(g, name)?); }
+            let n = w.len() / k;
+            let (mut q, mut sc) = (Vec::with_capacity(w.len()), Vec::with_capacity(n));
+            for row in w.chunks_exact(k) {
+                let mx = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                sc.push(s);
+                q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8 as u8));
+            }
+            Ok(Q8 { w: gpu.upload_bytes(&q)?, s: gpu.upload_bytes(&f32_bytes(&sc))?, n, k })
+        };
+        let dec8 = int8 && !ojas_core::config::flag("OJAS_STT_DEC16");
         let emb_f = vf(g, "dec.tok_embd", vocab * d)?;
+        let head8 = if dec8 {
+            let (mut q, mut sc) = (Vec::with_capacity(emb_f.len()), Vec::with_capacity(vocab));
+            for row in emb_f.chunks_exact(d) {
+                let mx = row.iter().fold(0f32, |a, v| a.max(v.abs()));
+                let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                sc.push(s);
+                q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8 as u8));
+            }
+            Some(Q8 { w: gpu.upload_bytes(&q)?, s: gpu.upload_bytes(&f32_bytes(&sc))?, n: vocab, k: d })
+        } else { None };
         let emb = gpu.upload_bytes(&f16_bytes(&emb_f))?;
         drop(emb_f);
         let dec_pos = up(&vf(g, "dec.pos", n_text * d)?)?;
@@ -293,6 +321,10 @@ impl CudaWhisper {
                 up_b: up(&vf(g, &p("fc1.bias"), ffn)?)?,
                 down: lin(g, &[p("fc2.weight")], ffn)?,
                 down_b: up(&vf(g, &p("fc2.bias"), d)?)?,
+                q8: if dec8 { Some([
+                    quant(g, &[p("attn_q.weight"), p("attn_k.weight"), p("attn_v.weight")], d)?, quant(g, &[p("attn_o.weight")], d)?,
+                    quant(g, &[p("xattn_q.weight")], d)?, quant(g, &[p("xattn_o.weight")], d)?,
+                    quant(g, &[p("fc1.weight")], d)?, quant(g, &[p("fc2.weight")], ffn)?]) } else { None },
                 kc: cache()?, vc: cache()?,
                 xkc: gpu.alloc_bytes(enc.frames * d * 2)?, xvc: gpu.alloc_bytes(enc.frames * d * 2)?,
             });
@@ -306,19 +338,6 @@ impl CudaWhisper {
         let zero_bias = gpu.alloc_bytes(ffn.max(d) * 4)?;
         let r16 = Rows16 { h: gpu.alloc_bytes(enc.frames * d * 2)?, ffn: gpu.alloc_bytes(enc.frames * ffn * 2)? };
         let q8 = if int8 {
-            let quant = |g: &mut Gguf, names: &[String], k: usize| -> Result<Q8> {
-                let mut w = Vec::new();
-                for name in names { w.extend(read_f32_tensor(g, name)?); }
-                let n = w.len() / k;
-                let (mut q, mut sc) = (Vec::with_capacity(w.len()), Vec::with_capacity(n));
-                for row in w.chunks_exact(k) {
-                    let mx = row.iter().fold(0f32, |a, v| a.max(v.abs()));
-                    let s = if mx > 0.0 { mx / 127.0 } else { 1.0 };
-                    sc.push(s);
-                    q.extend(row.iter().map(|v| (v / s).round().clamp(-127.0, 127.0) as i8 as u8));
-                }
-                Ok(Q8 { w: gpu.upload_bytes(&q)?, s: gpu.upload_bytes(&f32_bytes(&sc))?, n, k })
-            };
             let mut bl = Vec::with_capacity(enc.layers());
             for i in 0..enc.layers() {
                 let p = |t: &str| format!("enc.{i}.{t}");
@@ -340,7 +359,7 @@ impl CudaWhisper {
         Ok(CudaWhisper {
             enc, meta, d, n_head, n_mel, ffn, hann, cos_t, sin_t, filters, conv1, conv1_b, conv2, conv2_b, enc_pos,
             emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, span_m: Cell::new(0), enc_graph: RefCell::new(None), zero_bias, q8, st: RefCell::new(st),
-            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None),
+            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8,
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
             att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
             pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"),
@@ -680,7 +699,27 @@ impl CudaWhisper {
         };
         let ln = |src: &CuBuf, n: &Norm| self.enc.layernorm(src, &s.h, n, 1);
         self.k("wh_embed", &[(&s.ctl, 0), (&self.emb, 0), (&self.dec_pos, 0), (&s.x, 0)], &[d], el(d as usize), [256, 1, 1])?;
+        // 8-bit weights: a warp a row, the bias, the residual add and the GELU in the epilogue
+        let gv8 = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf| -> Result<()> {
+            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0)], &[w.k as u32, w.n as u32], [blocks(w.n, 8), 1, 1], [256, 1, 1])
+        };
         for l in &self.layers {
+            if let Some(q) = &l.q8 {
+                ln(&s.x, &l.attn_norm)?;
+                gv8("wh_gemv8", &s.h, &q[0], &self.zero_bias, &s.qkv)?;
+                self.k("wh_qkv_put", &[(&s.qkv, 0), (&l.qkv_b, 0), (&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ctl, 0)], &[d], el(d as usize), [256, 1, 1])?;
+                self.k("wh_attn1", &[(&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ao, 0), (&s.ctl, 0)], &[hd, d, 0, scale.to_bits()], [self.n_head as u32, 1, 1], [256, 1, 1])?;
+                gv8("wh_gemv8_res", &s.ao, &q[1], &l.out_b, &s.x)?;
+                ln(&s.x, &l.x_norm)?;
+                gv8("wh_gemv8_bias", &s.h, &q[2], &l.xq_b, &s.q)?;
+                self.k("wh_attn_part", &[(&s.q, 0), (&l.xkc, 0), (&l.xvc, 0), (&s.part, 0), (&s.ctl, 0)], &[hd, d, 192, scale.to_bits()], [self.n_head as u32, XSPLIT as u32, 1], [128, 1, 1])?;
+                self.k("wh_attn_merge", &[(&s.part, 0), (&s.ao, 0)], &[hd, XSPLIT as u32], [self.n_head as u32, 1, 1], [64, 1, 1])?;
+                gv8("wh_gemv8_res", &s.ao, &q[3], &l.xo_b, &s.x)?;
+                ln(&s.x, &l.mlp_norm)?;
+                gv8("wh_gemv8_gelu", &s.h, &q[4], &l.up_b, &s.ffn)?;
+                gv8("wh_gemv8_res", &s.ffn, &q[5], &l.down_b, &s.x)?;
+                continue;
+            }
             ln(&s.x, &l.attn_norm)?;
             gemv(&s.h, &l.qkv, &s.qkv)?;
             self.k("wh_qkv_put", &[(&s.qkv, 0), (&l.qkv_b, 0), (&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ctl, 0)], &[d], el(d as usize), [256, 1, 1])?;
@@ -702,7 +741,10 @@ impl CudaWhisper {
         }
         ln(&s.x, &self.dec_norm)?;
         let vocab = self.meta.vocab as u32;
-        self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])?;
+        match &self.head8 {
+            Some(h) => gv8("wh_gemv8", &s.h, h, &self.zero_bias, &s.logits)?,
+            None => self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])?,
+        }
         // the text tokens and the end token are the ids a plain transcript may pick
         self.k("wh_pick", &[(&s.logits, 0), (&s.ctl, 0), (&s.out, 0)], &[self.meta.eot + 1, self.meta.n_text_ctx as u32 - 1], [1, 1, 1], [1024, 1, 1])
     }

@@ -24,6 +24,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
+    "wh_gemv8", "wh_gemv8_res", "wh_gemv8_gelu", "wh_gemv8_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -285,6 +286,55 @@ extern "C" __global__ void __launch_bounds__(64) wh_attn_merge(const float* part
 __device__ __forceinline__ float wh_gelu(float g) {
     return 0.5f * g * (1.0f + erff(g * 0.70710678118f));
 }
+
+// y = x . W^T over int8 rows with one f32 scale a row (weights only: x stays f32), a warp a
+// row, 8 rows a block; K a multiple of 16. Epilogues: plain; x += y + b (the residual add);
+// gelu(y + b); y + b.
+template <int EPI>
+__device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
+    float* y, int K, int N) {
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const uint4* row = (const uint4*)(w + (long long)n * K);
+    const int K16 = K >> 4;
+    float s = 0.0f;
+    auto dot16 = [&](uint4 v, int c) {
+        const float4* xp = (const float4*)(x + 16 * c);
+        const signed char* q = (const signed char*)&v;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            float4 xv = xp[j];
+            s = fmaf((float)q[4 * j], xv.x, s); s = fmaf((float)q[4 * j + 1], xv.y, s);
+            s = fmaf((float)q[4 * j + 2], xv.z, s); s = fmaf((float)q[4 * j + 3], xv.w, s);
+        }
+    };
+    int c = lane;
+    for (; c + 96 < K16; c += 128) {
+        uint4 h0, h1, h2, h3;
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h0.x), "=r"(h0.y), "=r"(h0.z), "=r"(h0.w) : "l"(row + c));
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h1.x), "=r"(h1.y), "=r"(h1.z), "=r"(h1.w) : "l"(row + c + 32));
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h2.x), "=r"(h2.y), "=r"(h2.z), "=r"(h2.w) : "l"(row + c + 64));
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h3.x), "=r"(h3.y), "=r"(h3.z), "=r"(h3.w) : "l"(row + c + 96));
+        dot16(h0, c); dot16(h1, c + 32); dot16(h2, c + 64); dot16(h3, c + 96);
+    }
+    for (; c < K16; c += 32) {
+        uint4 h;
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h.x), "=r"(h.y), "=r"(h.z), "=r"(h.w) : "l"(row + c));
+        dot16(h, c);
+    }
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) {
+        float v = s * ws[n];
+        if (EPI == 1) y[n] += v + b[n];
+        else if (EPI == 2) y[n] = wh_gelu(v + b[n]);
+        else if (EPI == 3) y[n] = v + b[n];
+        else y[n] = v;
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<0>(x, w, ws, b, y, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_res(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<1>(x, w, ws, b, y, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_gelu(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<2>(x, w, ws, b, y, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_bias(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<3>(x, w, ws, b, y, K, N); }
 
 extern "C" __global__ void wh_bias_gelu(float* y, const float* b, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
