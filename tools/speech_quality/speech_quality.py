@@ -92,7 +92,11 @@ def run_config(model, cfg, quick, driver, tag=None):
     tag = os.environ.get("OJAS_RUN_TAG", "")
     out = lib.CACHE / "runs" / f"{model}-{cfg['name']}-{'quick' if quick else 'full'}{'-' + tag if tag else ''}"
     t0 = time.time()
-    stats = lib.gen_ojas(model, jobs, out / "wav", quant=cfg.get("quant"), weights=cfg.get("weights"), env=cfg.get("env"), extra=cfg.get("extra"), driver=driver)
+    # clips are spoken in slices of thirty with the card lock released between them; OJAS_GATE_RESUME=1 keeps the clips of a
+    # stopped run of the same setting, otherwise the run starts again
+    if not os.environ.get("OJAS_GATE_RESUME"):
+        (out / "wav" / "stats.jsonl").unlink(missing_ok=True)
+    stats = lib.gen_ojas(model, jobs, out / "wav", quant=cfg.get("quant"), weights=cfg.get("weights"), env=cfg.get("env"), extra=cfg.get("extra"), driver=driver, resume=True)
     t1 = time.time()
     asr = asr_for(rows, out / "wav", [j["id"] for j in jobs], out / "asr", env=None)
     t2 = time.time()

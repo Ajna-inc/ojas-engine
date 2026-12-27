@@ -1,6 +1,7 @@
 """Calibrated four-bit weights for the audio-token speech models (Veena, Svara).
 
     quantise_tts.py seqs  <model dir> <out.pt> [--langs en,hi,...]      speech sequences of the bf16 model for the calibration sentences
+    quantise_tts.py seqs  <model dir> <out.pt> --engine [--slice N]    the same sequences sampled by `ojas tts-llm` (8-bit weights), N sentences at a time
     quantise_tts.py gptq  <model dir> <seqs.pt> <out.safetensors> [--group 64]   GPTQ over all layer matrices, layer by layer
     quantise_tts.py sense <model dir> <seqs.pt> <int4.safetensors> <out.safetensors> --keep N   keep the N most sensitive units in int8
     quantise_tts.py eval  <model dir> <seqs.pt> [<int4.safetensors>|rtn]  logit error against bf16 on the held-out sequences
@@ -11,6 +12,7 @@ it: a matrix group (q/k/v, o, gate+up, down of a layer) missing from the file is
 the other on the activations of the already quantised layers; every matrix sees the Hessian of its own inputs.
 """
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -43,6 +45,48 @@ def prompt_ids(tok, row, veena):
         return [SOH] + tok.encode(f"<spk_kavya> {t}", add_special_tokens=False) + [EOH, SOA, SOS]
     spk = lib.SVARA_VOICE[row["lang"]]
     return [BOS, SOH, tok.convert_tokens_to_ids("<|audio|>")] + tok.encode(f"{spk}: {t}", add_special_tokens=False) + [EOH, EOT, SOA, SOS]
+
+
+def make_seqs_engine(model_dir, out, langs, per_slice=24):
+    """Sequences sampled by the engine itself (8-bit weights, small card footprint): the prompt is built here, the sampled
+    tokens come from the engine's step dump. Slices are run one after the other under the shared card lock and kept on disk."""
+    import subprocess
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    veena = any(t.startswith("<spk_") for t in tok.get_added_vocab())
+    rows = calib_rows(langs)
+    work = Path(str(out) + ".work")
+    work.mkdir(parents=True, exist_ok=True)
+    seqs = []
+    for a in range(0, len(rows), per_slice):
+        part = rows[a:a + per_slice]
+        jobs, dump = work / f"jobs{a}.jsonl", work / f"dump{a}.jsonl"
+        if not dump.exists():
+            with open(jobs, "w") as f:
+                for i, r in enumerate(part):
+                    j = {"id": r["id"], "text": r["text"], "seed": 100 + a + i}
+                    if not veena:
+                        j["voice"] = lib.SVARA_VOICE[r["lang"]]
+                    f.write(json.dumps(j, ensure_ascii=False) + "\n")
+            env = dict(os.environ, OJAS_TTS_DUMP=str(dump) + ".tmp")
+            cmd = ["flock", "-s", lib.GPU_LOCK, str(lib.target_dir() / "ojas"), "tts-llm", str(model_dir), "x", "--tts-quant", "int8",
+                   "--batch", str(jobs), "--out", str(work / f"wav{a}")]
+            subprocess.run(cmd, env=env, check=True, stdout=subprocess.DEVNULL)
+            os.replace(str(dump) + ".tmp", dump)
+        gen, cur = [], None
+        for line in open(dump):
+            v = json.loads(line)
+            if "start" in v:
+                gen.append([])
+            else:
+                gen[-1].append(v["t"])
+        assert len(gen) == len(part), (len(gen), len(part))
+        for i, (r, g) in enumerate(zip(part, gen)):
+            ids = prompt_ids(tok, r, veena)
+            seqs.append({"id": r["id"], "dev": (a + i) % DEV_EVERY == DEV_EVERY - 1, "ids": ids + g, "prompt": len(ids)})
+        print("slice", a, len(seqs), "sequences", flush=True)
+    torch.save(seqs, out)
+    print(len(seqs), "sequences", sum(len(s["ids"]) for s in seqs), "tokens")
 
 
 def make_seqs(model_dir, out, langs):
@@ -136,17 +180,27 @@ def dequant(codes, scales, group=64):
     return (codes.float().reshape(r, c // group, group) * scales.float()[..., None]).reshape(r, c)
 
 
-def run_gptq(model_dir, seqs_path, out, group, mode="gptq"):
+def run_gptq(model_dir, seqs_path, out, group, mode="gptq", max_layers=None):
+    """Layer by layer. With `max_layers`, stops after that many layers and keeps the state next to `out`; running the same command
+    again continues, so a long run can be cut into short card slots."""
     from safetensors.torch import save_file
     tok, m = load(model_dir)
     seqs = [s for s in torch.load(seqs_path) if not s["dev"]]
     dev = "cuda"
-    # embeddings of every calibration sequence
-    hs = [m.model.embed_tokens(torch.tensor([s["ids"]], device=dev)) for s in seqs]
-    pos = [torch.arange(h.shape[1], device=dev)[None] for h in hs]
+    state_path = Path(str(out) + ".state.pt")
     rot = m.model.rotary_emb
-    outt, report = {}, {}
+    if state_path.exists():
+        st = torch.load(state_path)
+        hs, outt, report, first = [h.to(dev) for h in st["hs"]], st["out"], st["report"], st["next"]
+    else:
+        # embeddings of every calibration sequence
+        hs = [m.model.embed_tokens(torch.tensor([s["ids"]], device=dev)) for s in seqs]
+        outt, report, first = {}, {}, 0
+    pos = [torch.arange(h.shape[1], device=dev)[None] for h in hs]
+    stop = len(m.model.layers) if max_layers is None else min(first + max_layers, len(m.model.layers))
     for l, layer in enumerate(m.model.layers):
+        if l < first or l >= stop:
+            continue
         p = f"model.layers.{l}"
         H = {}
         inputs = {"qkv": layer.self_attn.q_proj, "o": layer.self_attn.o_proj, "gateup": layer.mlp.gate_proj, "down": layer.mlp.down_proj}
@@ -187,8 +241,13 @@ def run_gptq(model_dir, seqs_path, out, group, mode="gptq"):
             hs = [layer(h, position_ids=ps, position_embeddings=rot(h, ps)) for h, ps in zip(hs, pos)]
             hs = [h[0] if isinstance(h, tuple) else h for h in hs]
         print(f"layer {l}: " + " ".join(f"{u} {report[f'{p}.{u}']:.4f}" for u in UNITS), flush=True)
-    save_file(outt, out, metadata={"group": str(group), "mode": mode})
+    if stop < len(m.model.layers):
+        torch.save({"hs": [h.cpu() for h in hs], "out": outt, "report": report, "next": stop}, state_path)
+        print("stopped before layer", stop)
+        return
+    save_file(outt, out, metadata={"group": str(group), "mode": mode, "calibration": "calibration.jsonl", "method": "gptq-g%d" % group if mode == "gptq" else "rtn-g%d" % group})
     json.dump(report, open(str(out) + ".report.json", "w"), indent=1)
+    state_path.unlink(missing_ok=True)
 
 
 def apply_file(m, path, keep_units=None):
@@ -282,9 +341,13 @@ if __name__ == "__main__":
     a = sys.argv[1:]
     flag = lambda f, d=None: a[a.index(f) + 1] if f in a else d
     if a[0] == "seqs":
-        make_seqs(a[1], a[2], flag("--langs").split(",") if flag("--langs") else None)
+        langs = flag("--langs").split(",") if flag("--langs") else None
+        if "--engine" in a:
+            make_seqs_engine(a[1], a[2], langs, int(flag("--slice", 24)))
+        else:
+            make_seqs(a[1], a[2], langs)
     elif a[0] == "gptq":
-        run_gptq(a[1], a[2], a[3], int(flag("--group", 64)), flag("--mode", "gptq"))
+        run_gptq(a[1], a[2], a[3], int(flag("--group", 64)), flag("--mode", "gptq"), int(flag("--max-layers")) if flag("--max-layers") else None)
     elif a[0] == "sense":
         sense(a[1], a[2], a[3], a[4], int(flag("--keep", 0)))
     elif a[0] == "eval":

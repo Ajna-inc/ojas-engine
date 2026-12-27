@@ -269,7 +269,8 @@ def dtw_mel(x, y):
         if i >= 2:
             best[1:] = np.minimum(best[1:], D[i - 2][:-1])
         D[i] = best + c[i]
-    return float(D[-1, -1] / (n + m))
+    # no path of the allowed steps joins two clips whose lengths differ by more than a factor of two: no distance
+    return float(D[-1, -1] / (n + m)) if D[-1, -1] < inf / 2 else float("nan")
 
 
 def aligned_mel_distance(a, b):

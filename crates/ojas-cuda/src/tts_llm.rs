@@ -332,6 +332,13 @@ fn index_rows_bf16(index: &SafeIndex, name: &str, lo: usize, rows: usize, d: usi
 /// prompt reads its rows from it). The numbers are those the load computes, so a run on the pack is the
 /// same run.
 pub fn pack_checkpoint(dir: &Path, quant: Quant, lo: usize, rows: usize, out: &Path) -> Result<()> {
+    pack_checkpoint_with(dir, quant, lo, rows, out, None)
+}
+
+/// As [`pack_checkpoint`], with the layer matrices taken from a calibrated four-bit file (see [`TtsLlm::new_with`]): the
+/// matrices it holds are packed with its codes, the others as int8 (recorded per matrix as `kind:<name>`), and the pack
+/// carries what the file says about how it was made (`calibration`, `method`, `group`), so a run can tell.
+pub fn pack_checkpoint_with(dir: &Path, quant: Quant, lo: usize, rows: usize, out: &Path, calibrated: Option<&Path>) -> Result<()> {
     let tag = quant_tag(quant).context("a bfloat16 model needs no pack: the checkpoint is what the card holds")?;
     let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
     ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
@@ -343,12 +350,44 @@ pub fn pack_checkpoint(dir: &Path, quant: Quant, lo: usize, rows: usize, out: &P
         ("hidden", d.to_string()), ("layers", cfg.layers.to_string()), ("vocab", cfg.vocab.to_string())] {
         w.meta(k, &v);
     }
+    if tag.starts_with("int4") {
+        w.meta("q4layout", Q4_LAYOUT);
+    }
+    let cal = match calibrated {
+        Some(path) => {
+            ensure!(quant == Quant::Int4, "calibrated weights are four-bit: pack them with the int4 format");
+            let c = SafeIndex::open_file(path).context("calibrated weights")?;
+            for k in ["calibration", "method", "group"] {
+                w.meta(&format!("cal_{k}"), c.metadata().get(k).map_or("unknown", String::as_str));
+            }
+            w.meta("calibrated", "1");
+            Some(c)
+        }
+        None => None,
+    };
     let norm = |w: &mut FlatWriter, name: &str, to: &str| -> Result<()> {
         let v = index.read_f32(name)?;
         w.f32(to, &[v.len()], &v)
     };
-    let mut put = |w: &mut FlatWriter, name: &str, kind: Kind, raw: &[u8], rows: usize, k: usize| -> Result<()> {
+    let put = |w: &mut FlatWriter, name: &str, kind: Kind, raw: &[u8], rows: usize, k: usize| -> Result<()> {
         let (q, s) = quantise(kind, raw, rows, k)?;
+        w.tensor(&format!("{name}.w"), Dtype::U8, &[q.len()], &q)?;
+        w.tensor(&format!("{name}.s"), Dtype::U8, &[s.len()], &s)
+    };
+    // a layer matrix made of the checkpoint tensors `names`: four-bit with the calibrated codes when the file holds them all
+    let put_layer = |w: &mut FlatWriter, name: &str, names: &[String], kind: Kind, raw: &[u8], rows: usize, k: usize| -> Result<()> {
+        let Some(c) = cal.as_ref() else { return put(w, name, kind, raw, rows, k) };
+        if !names.iter().all(|n| c.contains(&format!("{n}.q"))) {
+            w.meta(&format!("kind:{name}"), "i8");
+            return put(w, name, Kind::I8, raw, rows, k);
+        }
+        let (mut codes, mut scales) = (vec![], vec![]);
+        for n in names {
+            codes.extend(c.read_raw(&format!("{n}.q"))?);
+            scales.extend(c.read_raw(&format!("{n}.s"))?);
+        }
+        ensure!(codes.len() == rows * k && scales.len() == rows * (k / 64) * 2, "calibrated {names:?}: wrong size");
+        let (q, s) = codes_to_q4(&codes, &scales, rows, k);
         w.tensor(&format!("{name}.w"), Dtype::U8, &[q.len()], &q)?;
         w.tensor(&format!("{name}.s"), Dtype::U8, &[s.len()], &s)
     };
@@ -360,9 +399,10 @@ pub fn pack_checkpoint(dir: &Path, quant: Quant, lo: usize, rows: usize, out: &P
         let mut qkv = index_raw_bf16(&index, &format!("{p}.self_attn.q_proj.weight"))?;
         qkv.extend(index_raw_bf16(&index, &format!("{p}.self_attn.k_proj.weight"))?);
         qkv.extend(index_raw_bf16(&index, &format!("{p}.self_attn.v_proj.weight"))?);
-        put(&mut w, &format!("l{l}.qkv"), kind, &qkv, d + 2 * kvd, d)?;
+        let names = |parts: &[&str]| -> Vec<String> { parts.iter().map(|n| format!("{p}.{n}")).collect() };
+        put_layer(&mut w, &format!("l{l}.qkv"), &names(&["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]), kind, &qkv, d + 2 * kvd, d)?;
         for (to, from, n, k) in [("o", "self_attn.o_proj", d, d), ("gate", "mlp.gate_proj", inter, d), ("up", "mlp.up_proj", inter, d), ("down", "mlp.down_proj", d, inter)] {
-            put(&mut w, &format!("l{l}.{to}"), kind, &index_raw_bf16(&index, &format!("{p}.{from}.weight"))?, n, k)?;
+            put_layer(&mut w, &format!("l{l}.{to}"), &names(&[from]), kind, &index_raw_bf16(&index, &format!("{p}.{from}.weight"))?, n, k)?;
         }
     }
     norm(&mut w, "model.norm.weight", "final_norm")?;
@@ -477,7 +517,7 @@ impl TtsLlm {
 
     /// A weight of the pack: its bytes and scales as the card holds them.
     fn packed_w(&mut self, p: &Flat, name: &str, head: bool) -> Result<Wt> {
-        let kind = kind_of(self.quant, head);
+        let kind = if p.meta(&format!("kind:{name}")) == Some("i8") { Kind::I8 } else { kind_of(self.quant, head) };
         let (w, s) = (p.bytes(&format!("{name}.w"))?, p.bytes(&format!("{name}.s"))?);
         self.weight_bytes += w.len() + s.len();
         Ok(Wt { w: self.gpu.upload_bytes(w)?, s: Some(self.gpu.upload_bytes(s)?), kind })
@@ -488,11 +528,21 @@ impl TtsLlm {
         let tag = quant_tag(quant)?;
         let stem = format!("{}.{tag}", dir.file_name()?.to_string_lossy());
         let path = ojas_formats::flat::locate(dir, &stem)?;
-        let flat = Flat::open(&path).map_err(|e| tracing::warn!("{}: {e:#}", path.display())).ok()?;
+        Self::check_pack(&path, tag, lo, rows, cfg, false)
+    }
+
+    /// Opens `path` as a pack made for this model, quantisation and head range; none, with a warning, when it was not.
+    /// `calibrated` says whether it must hold calibrated weights (a pack named by the user) or must not (one found by name).
+    fn check_pack(path: &Path, tag: &str, lo: usize, rows: usize, cfg: &LlmConfig, calibrated: bool) -> Option<Flat> {
+        let flat = Flat::open(path).map_err(|e| tracing::warn!("{}: {e:#}", path.display())).ok()?;
         let want = [("kind", "tts_llm".to_string()), ("quant", tag.to_string()), ("lo", lo.to_string()), ("rows", rows.to_string()),
             ("hidden", cfg.hidden.to_string()), ("layers", cfg.layers.to_string()), ("vocab", cfg.vocab.to_string())];
         if let Some((k, v)) = want.iter().find(|(k, v)| flat.meta(k) != Some(v.as_str())) {
             tracing::warn!("{} was made for another model or quantisation ({k} is not {v}): reading the checkpoint", path.display());
+            return None;
+        }
+        if (flat.meta("calibrated") == Some("1")) != calibrated {
+            tracing::warn!("{} {} calibrated weights: reading the checkpoint", path.display(), if calibrated { "holds no" } else { "holds" });
             return None;
         }
         Some(flat)
