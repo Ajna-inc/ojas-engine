@@ -14,6 +14,7 @@ pub mod cpu_math;
 pub mod cpu_qwen;
 pub mod cpu_seq2seq;
 pub mod cpu_ssm;
+pub mod cpu_tts;
 pub mod cpu_vit;
 pub mod cpu_whisper;
 pub mod seq2seq_beam;
