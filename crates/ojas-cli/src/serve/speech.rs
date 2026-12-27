@@ -30,7 +30,7 @@ pub(crate) fn is_speech_synth_dir(path: &str) -> bool {
     kokoro || audio_tokens
 }
 
-struct Wanted {
+pub(crate) struct Wanted {
     text: String,
     voice: Option<String>,
     language: Option<String>,
@@ -38,6 +38,13 @@ struct Wanted {
     stream: bool,
     speed: f32,
     seed: u32,
+}
+
+impl Wanted {
+    /// A request for `text` spoken as a whole, in 24 kHz float samples.
+    pub(crate) fn plain(text: &str, voice: Option<String>, language: Option<String>, speed: f32, seed: u32) -> Wanted {
+        Wanted { text: text.to_string(), voice, language, wav: false, stream: true, speed: speed.clamp(0.5, 2.0), seed }
+    }
 }
 
 fn parse(body: &[u8]) -> Result<Wanted, (&'static str, String)> {
@@ -102,7 +109,7 @@ fn stream_head(wav: bool) -> Vec<u8> {
 
 /// What a loaded model can do for one request: speak the text into `sink`, which returns false
 /// to stop, and also stops when `cancel` is raised.
-trait Speaker {
+pub(crate) trait Speaker {
     fn name(&self) -> &str;
     fn voices(&self) -> Vec<String>;
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()>;
@@ -203,7 +210,7 @@ impl Speaker for AudioTokens {
 }
 
 #[cfg(feature = "cuda")]
-fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
+pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
     use crate::tts_llm::{AUDIO_BASE, BOOK, SOS};
     let dir = Path::new(path);
     let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("tts").to_string();

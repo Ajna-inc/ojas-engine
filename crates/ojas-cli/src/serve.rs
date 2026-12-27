@@ -38,6 +38,9 @@ mod speech;
 mod metrics;
 mod ocr_route;
 mod tools;
+mod voice;
+mod ws;
+mod endpoint;
 mod transcribe;
 mod translate;
 pub(crate) use conn::{drain_on_sigterm, Conn};
@@ -61,6 +64,8 @@ pub(crate) struct Request {
     background: bool,
     /// `Content-Type`, as sent.
     pub(crate) content_type: Option<String>,
+    /// `Sec-WebSocket-Key` of an upgrade request.
+    pub(crate) ws_key: Option<String>,
     /// When the whole request had been read: its time limit runs from here.
     pub(crate) arrived: Instant,
 }
@@ -90,7 +95,7 @@ fn read_request(stream: &mut impl BufRead) -> Result<Option<Request>> {
         _ => return Ok(None),
     };
 
-    let (mut len, mut bearer, mut request_id, mut background, mut content_type) = (0usize, None, None, false, None);
+    let (mut len, mut bearer, mut request_id, mut background, mut content_type, mut ws_key) = (0usize, None, None, false, None, None);
     loop {
         let mut h = String::new();
         if stream.read_line(&mut h)? == 0 {
@@ -117,6 +122,8 @@ fn read_request(stream: &mut impl BufRead) -> Result<Option<Request>> {
                 background = v.1.trim().eq_ignore_ascii_case("batch");
             } else if v.0.eq_ignore_ascii_case("content-type") {
                 content_type = Some(v.1.trim().to_string());
+            } else if v.0.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(v.1.trim().to_string());
             }
         }
     }
@@ -125,7 +132,7 @@ fn read_request(stream: &mut impl BufRead) -> Result<Option<Request>> {
     }
     let mut body = vec![0u8; len];
     stream.read_exact(&mut body)?;
-    Ok(Some(Request { method, path, body, bearer, request_id, background, content_type, arrived: Instant::now() }))
+    Ok(Some(Request { method, path, body, bearer, request_id, background, content_type, ws_key, arrived: Instant::now() }))
 }
 
 /// Header lines every response of this process carries: the CORS origin, when one
@@ -492,6 +499,9 @@ pub fn serve(model: &str, opts: &RunOpts, context: usize) -> Result<()> {
     // Listening starts before the model loads, so a probe gets an answer from the first moment.
     let front = Front::bind(opts, "this model")?;
     let loading = front.answer_while_loading()?;
+    if opts.voice_stt.is_some() {
+        return voice::serve(model, opts, context, front, loading);
+    }
     if speech::is_speech_synth_dir(model) {
         return speech::serve(model, opts, front, loading);
     }

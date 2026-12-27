@@ -79,6 +79,14 @@ impl Conn {
 
     pub(crate) fn set_read_timeout(&self, d: Option<Duration>) -> io::Result<()> { self.raw.set_read_timeout(d) }
 
+    /// Send small writes at once instead of waiting to fill a packet.
+    pub(crate) fn set_nodelay(&self, on: bool) -> io::Result<()> { self.raw.set_nodelay(on) }
+
+    /// End the connection in both directions, which also wakes a thread blocked reading it.
+    pub(crate) fn shutdown(&self) { let _ = self.raw.shutdown(std::net::Shutdown::Both); }
+
+    pub(crate) fn is_tls(&self) -> bool { self.tls.is_some() }
+
     pub(crate) fn peer_ip(&self) -> Option<IpAddr> { self.raw.peer_addr().ok().map(|a| a.ip()) }
 
     /// Whether the peer closed the connection, without waiting.

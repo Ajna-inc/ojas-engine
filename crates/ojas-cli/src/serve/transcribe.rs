@@ -20,7 +20,7 @@
 //! its arrival, is answered 504.
 
 mod multipart;
-mod wav;
+pub(super) mod wav;
 
 use super::{health, ready, send, send_err, send_json, serve_http_batches, set_shared_headers, time_limit, Conn, Front, Identity,
             Loading, Request, OUT_OF_TIME};
