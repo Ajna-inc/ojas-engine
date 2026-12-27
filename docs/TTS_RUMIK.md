@@ -74,3 +74,25 @@ tokenizer on six prompts of Hindi, English, Telugu, Punjabi, Bengali digits and 
 | int4, edge layers int8 | 1.8e-1 (3.5e-1) | 33/41 | 41/41 | 2 of 40 |
 
 The bf16 row is the arithmetic noise of two bfloat16 implementations (the reference ran on the host).
+
+## Speed
+
+RTX 3090 Ti, the card to ourselves (nothing but one other idle process), 27 December 2026, one Hindi sentence
+(21 prompt tokens), median of 4 warm runs, seeded sampling at the model card's settings. The reference is the
+transformers `generate_audio` in bfloat16 plus the bundled Mimi decoder, run the same minute
+(`tools/mimi/rumik_ref_speed.py`).
+
+| | tokens/s | real-time factor | first audio | peak card memory | load from the drive |
+|---|---|---|---|---|---|
+| transformers bf16 | 79 | 0.78x | whole sentence (not streaming) | 7.2 GB | 4.4 s (warm cache) |
+| Ojas bf16 | 136 | 1.36x | 157 ms | 6.4 GB | 4.4 s |
+| Ojas int8 | 215 | 2.15x | 129 ms | 3.8 GB | 2.9 s (42 s cold, drive cache dropped: first audio 248 ms) |
+| Ojas int4 | 316 | 3.16x | 62 ms | 2.5 GB | 8.2 s (quantising) |
+
+Real-time factor is seconds of audio per second of work (a higher number is faster). int8 is 2.7x and int4 is 4.0x the
+reference's rate, and int8 fits the 4 GB aim. Peak memory is the whole card's use, including the other idle process (about
+0.26 GB). A client that closes the connection stops generation 1.1 ms after the stop is raised
+(a stop raised at 0.7 s had sent 1.12 s of audio). The server route measured 150 to 160 ms to the first bytes.
+
+Whether int4 is good enough is decided by the speech-quality gate (word and character error of an Ojas speech
+recogniser on the corpus), which was not finished; its int4 logits error (0.2) is large, so int8 is the default.
