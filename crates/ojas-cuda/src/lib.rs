@@ -57,6 +57,8 @@ pub mod read_ahead;
 pub mod spec;
 pub mod speech;
 pub mod stable_diffusion;
+pub mod snac;
+mod snac_kernels;
 pub mod tts;
 mod tts_kernels;
 pub mod unet;
