@@ -79,6 +79,8 @@ pub struct CudaKokoro {
     direct: bool,
     /// the product tiles add the products of every 128 inputs in f16 before they join the f32 sums (`OJAS_TTS_HSUM=off` keeps f32 throughout)
     hsum: bool,
+    /// host staging area of `fetch`
+    stage: std::cell::RefCell<Vec<u8>>,
     /// the weights of matrix products as `[hi | hi | lo]` f16 rows (3 x k), keyed by the address of the f32 copy
     w3: std::cell::RefCell<HashMap<usize, CuBuf>>,
     /// f16 weights in tap-major order (`[cout][tap][cin padded to 8]`, rows padded to 32) and the padded input channels
@@ -122,6 +124,9 @@ impl CudaKokoro {
         if std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "off") {
             ojas_core::KernelRuntime::ensure_family(&mut gpu, "cnn").context("compiling CUDA family cnn")?;
         }
+        // buffers freed during a pass stay in the stream-ordered pool: without it each synchronisation hands
+        // the memory back to the driver and the next pass maps it again, about 10 ms for the 24 s text
+        gpu.keep_pool_memory()?;
         let cfg = Config::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         let hw = Weights::load(&dir.join("kokoro-v1_0.pth"))?;
         let mut pipes = HashMap::new();
@@ -149,6 +154,7 @@ impl CudaKokoro {
             direct: std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "split"),
             hsum: std::env::var("OJAS_TTS_HSUM").map_or(true, |v| v != "off"),
             w3: std::cell::RefCell::new(HashMap::new()),
+            stage: std::cell::RefCell::new(Vec::new()),
             w16t: HashMap::new(),
             offs: std::cell::RefCell::new(HashMap::new()),
         };
@@ -555,13 +561,7 @@ impl CudaKokoro {
         if c.kw == 1 && (c.stride != 1 || c.pad != 0) {
             return Ok(None);
         }
-        let Some((_, (mut bm, mut bn, mut stages, mut parts))) = cv_search(c.tout, c.cout, k, false, &[(64, 64, 4), (64, 128, 3), (128, 64, 3), (128, 128, 3)]) else { return Ok(None) };
-        if let Ok(v) = std::env::var("OJAS_TTS_TILE") {
-            let p: Vec<u16> = v.split(',').filter_map(|p| p.parse().ok()).collect();
-            if let [a, b, c2, d] = p[..] {
-                (bm, bn, stages, parts) = (a, b, c2, d);
-            }
-        }
+        let Some((_, (bm, bn, stages, parts))) = cv_search(c.tout, c.cout, k, false, &[(64, 64, 4), (64, 128, 3), (128, 64, 3), (128, 128, 3)]) else { return Ok(None) };
         let rows = c.tin + 2 * c.pad;
         let xh = self.dev((rows * cp).div_ceil(2))?;
         let (sc, sh) = match c.affine {
@@ -771,9 +771,13 @@ impl CudaKokoro {
     }
 
     fn fetch(&self, d: &Dev) -> Result<Vec<f32>> {
-        let mut out = vec![0u8; d.n * 4];
-        self.gpu.read_bytes(&d.buf, 0, &mut out)?;
-        Ok(out.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        // one staging area kept between passes: a fresh buffer of megabytes is page-faulted inside the copy
+        let mut stage = self.stage.borrow_mut();
+        if stage.len() < d.n * 4 {
+            stage.resize(d.n * 4, 0);
+        }
+        self.gpu.read_bytes(&d.buf, 0, &mut stage[..d.n * 4])?;
+        Ok(stage[..d.n * 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
     fn put(&self, data: &[f32]) -> Result<Dev> {
