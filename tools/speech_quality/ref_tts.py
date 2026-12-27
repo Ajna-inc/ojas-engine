@@ -110,8 +110,43 @@ def llm(model_dir, snac_dir, jobs_path, out):
                    "hit_max": len(g) >= mx, "total_s": time.time() - t})
 
 
+def rumik(model_dir, jobs_path, out):
+    """Rumik-OSS-1 (CC BY-NC 4.0, evaluation use): `generate_audio` in bfloat16 at the model card's sampling settings
+    (temperature 0.8, top-k 30), the frames decoded by the bundled Mimi codec."""
+    from transformers import AutoModelForCausalLM, AutoTokenizer, MimiModel
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    model = AutoModelForCausalLM.from_pretrained(model_dir, trust_remote_code=True, dtype=torch.bfloat16).eval().cuda()
+    mimi = MimiModel.from_pretrained(f"{model_dir}/codec", dtype=torch.bfloat16).eval().cuda()
+    os.makedirs(out, exist_ok=True)
+    for j in jobs(jobs_path):
+        if out_of_time():
+            return
+        if (old := done(out, j)):
+            print(json.dumps(old), flush=True)
+            continue
+        spk = (j.get("voice") or "ira").capitalize()
+        ids = tok(f"<text>{spk}: {j['text']}<audio>", return_tensors="pt").to("cuda")
+        mx = min(2048, 4096 - ids.input_ids.shape[1] - 8)
+        torch.manual_seed(int(j.get("seed", 1)))
+        t = time.time()
+        with torch.no_grad():
+            o = model.generate_audio(**ids, max_new_tokens=mx, min_new_tokens=8, temperature=0.8, top_k=30, do_sample=True)
+        toks = o[0].tolist()[ids.input_ids.shape[1]:]
+        try:
+            codes = model.audio_tokens_to_codes(toks)
+            with torch.no_grad():
+                a = mimi.decode(codes.cuda()).audio_values[0, 0].float().cpu().numpy()
+        except ValueError:
+            a = np.zeros(0, np.float32)
+        sf.write(f"{out}/{j['id']}.wav", a, 24000, subtype="PCM_16")
+        emit(out, {"id": j["id"], "seed": j.get("seed", 1), "audio_s": len(a) / 24000, "tokens": len(toks), "max_tokens": mx,
+                   "hit_max": len(toks) >= mx, "total_s": time.time() - t})
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "kokoro":
+    if sys.argv[1] == "rumik":
+        rumik(*sys.argv[2:5])
+    elif sys.argv[1] == "kokoro":
         kokoro(*sys.argv[2:5])
     else:
         llm(*sys.argv[2:6])

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The speech quality gate: `tools/speech_quality.sh [--quick] [--model kokoro|veena|svara|whisper|all] [--driver vendor|own]`.
+"""The speech quality gate: `tools/speech_quality.sh [--quick] [--model kokoro|veena|svara|rumik|whisper|all] [--driver vendor|own]`.
 
 Speaks the corpus (tools/speech_corpus/corpus.jsonl) with the engine, transcribes the audio with the engine's own
 Whisper large-v3-turbo, and compares audio and transcripts with the models' own PyTorch pipelines (the reference,
@@ -20,16 +20,18 @@ import tts_eval as T  # noqa: E402
 
 BASELINE = lib.ROOT / "docs" / "speech_quality_baseline.json"
 # the shipped setting of each model: what the gate checks by default
-SHIPPED = {"kokoro": {"name": "default", "env": {}}, "veena": {"name": "int4", "quant": "int4"}, "svara": {"name": "int4e", "quant": "int4e"}}
+SHIPPED = {"kokoro": {"name": "default", "env": {}}, "veena": {"name": "int4", "quant": "int4"}, "svara": {"name": "int4e", "quant": "int4e"},
+           "rumik": {"name": "int8", "quant": "int8"}}
 # every setting that exists, for --qualify
 QUALIFY = {
     "kokoro": [{"name": "default"}, {"name": "sums-f32", "env": {"OJAS_TTS_SUMS": "f32"}}, {"name": "sums-f16", "env": {"OJAS_TTS_SUMS": "f16"}},
                {"name": "hsum-off", "env": {"OJAS_TTS_HSUM": "off"}}],
     "veena": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "svara": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
+    "rumik": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
 }
 QUICK_CAP = 10
-REF_VIA_OJAS = {"svara"}
+REF_VIA_OJAS = {"svara", "rumik"}
 
 
 def subset(model, rows, quick):

@@ -25,7 +25,7 @@ pub(crate) fn is_speech_synth_dir(path: &str) -> bool {
     let kokoro = d.join("kokoro-v1_0.pth").exists() && d.join("config.json").exists();
     let audio_tokens = d.join("tokenizer.json").exists() && d.join("config.json").exists() && d.join("model.safetensors.index.json").exists() && {
         let t = std::fs::read_to_string(d.join("tokenizer.json")).unwrap_or_default();
-        t.contains("<spk_") || t.contains("<|audio|>")
+        t.contains("<spk_") || t.contains("<|audio|>") || (t.contains("<text>") && t.contains("</audio>") && d.join("codec").join("model.safetensors").exists())
     };
     kokoro || audio_tokens
 }
@@ -174,9 +174,10 @@ struct AudioTokens {
     name: String,
     pr: crate::tts_llm::Prompter,
     llm: ojas_cuda::tts_llm::TtsLlm,
-    snac: ojas_cuda::snac::CudaSnac,
-    /// Frames in the first piece, in later ones, and of context before and after each.
+    codec: crate::tts_llm::Codec,
+    /// Frames in the first piece, in later ones, and of context before and after each (Rumik: the first two only).
     frames: (usize, usize, usize, usize),
+    top_k: usize,
 }
 
 #[cfg(feature = "cuda")]
@@ -185,8 +186,19 @@ impl AudioTokens {
         let (temp, top_p, rep) = match self.pr.kind {
             crate::tts_llm::Kind::Veena => (0.4, 0.9, 1.05),
             crate::tts_llm::Kind::Svara => (0.75, 0.9, 1.1),
+            crate::tts_llm::Kind::Rumik => (0.8, 1.0, 1.0),
         };
         ojas_cuda::tts_llm::Sampling { temp, top_p, rep, seed: 1 }
+    }
+
+    /// Generate and stream `ids` through whichever codec this model has.
+    fn stream(&mut self, ids: &[usize], sp: &ojas_cuda::tts_llm::Sampling, max_new: usize, frames: (usize, usize, usize, usize), cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
+        use crate::tts_llm::Codec;
+        match &self.codec {
+            Codec::Snac(snac) => crate::tts_llm::stream_speech(&mut self.llm, snac, ids, sp, max_new, frames, cancel, sink)?,
+            Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut self.llm, mimi, *layout, ids, sp, max_new, (frames.0, frames.1), cancel, sink)?,
+        };
+        Ok(())
     }
 }
 
@@ -199,15 +211,22 @@ impl Speaker for AudioTokens {
         match self.pr.kind {
             crate::tts_llm::Kind::Veena => ["kavya", "agastya", "maitri", "vinaya"].map(String::from).to_vec(),
             crate::tts_llm::Kind::Svara => vec!["Female".into(), "Male".into()],
+            crate::tts_llm::Kind::Rumik => ["ira", "aisha", "siya", "zoya"].map(String::from).to_vec(),
         }
     }
     fn warm_up(&mut self) -> Result<()> {
         use crate::tts_llm::Kind;
-        let speaker = if self.pr.kind == Kind::Veena { "kavya" } else { "Hindi (Female)" };
+        let speaker = match self.pr.kind {
+            Kind::Veena => "kavya",
+            Kind::Rumik => "Ira",
+            Kind::Svara => "Hindi (Female)",
+        };
         let ids = self.pr.prompt("namaste", speaker).map_err(|e| anyhow::anyhow!("{e}"))?;
         let sp = self.default_sampling();
         let never = std::sync::atomic::AtomicBool::new(false);
-        crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, 56, (1, 2, 8, 2), &never, &mut |_| true)?;
+        self.llm.set_top_k(self.top_k);
+        let frames = if self.pr.kind == Kind::Rumik { (1, 2, 0, 0) } else { (1, 2, 8, 2) };
+        self.stream(&ids, &sp, if self.pr.kind == Kind::Rumik { 64 } else { 56 }, frames, &never, &mut |_| true)?;
         Ok(())
     }
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
@@ -219,19 +238,23 @@ impl Speaker for AudioTokens {
             (Kind::Svara, None, Some(v)) => v.clone(),
             (Kind::Svara, Some(l), None) => format!("{l} (Female)"),
             (Kind::Svara, None, None) => "Hindi (Female)".into(),
+            (Kind::Rumik, _, v) => crate::tts_rumik::speaker_name(v.as_deref()),
         };
         let ids = self.pr.prompt(&w.text, &speaker).map_err(|e| anyhow::anyhow!("{e}"))?;
         let (t, p, r) = match self.pr.kind {
             Kind::Veena => (0.4, 0.9, 1.05),
             Kind::Svara => (0.75, 0.9, 1.1),
+            Kind::Rumik => (0.8, 1.0, 1.0),
         };
         let sp = Sampling { temp: t, top_p: p, rep: r, seed: w.seed };
         let max_new = match self.pr.kind {
             Kind::Veena => crate::tts_llm::veena_max_tokens(w.text.chars().count()),
             Kind::Svara => 2048,
+            // the cache holds a 4096-token window
+            Kind::Rumik => 2048.min(4096usize.saturating_sub(ids.len() + 8)),
         };
-        crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, max_new, self.frames, cancel, sink)?;
-        Ok(())
+        self.llm.set_top_k(self.top_k);
+        self.stream(&ids, &sp, max_new, self.frames, cancel, sink)
     }
 }
 
@@ -253,6 +276,17 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
         Some("int4e") => ojas_cuda::tts_llm::Quant::Int4Edges,
         _ => ojas_cuda::tts_llm::Quant::Int8,
     };
+    if pr.kind == crate::tts_llm::Kind::Rumik {
+        // CC BY-NC 4.0 weights: for evaluation; the codec folder is the one bundled with the checkpoint unless `--snac` names another
+        let layout = crate::tts_rumik::Layout::load(dir)?;
+        let (lo, rows) = layout.head();
+        let llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, lo, rows, 4096)?;
+        let codec_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.join("codec"));
+        let mimi = ojas_cuda::mimi::CudaMimi::new(&codec_dir, Some(layout.quantizers)).with_context(|| format!("the Mimi codec in {}", codec_dir.display()))?;
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,6").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let frames = (v.first().copied().unwrap_or(2).max(1), v.get(1).copied().unwrap_or(6).max(1), 0, 0);
+        return Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Mimi(mimi, layout), frames, top_k: opts.tts_top_k.unwrap_or(30) }));
+    }
     let snac_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
     let llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, 4096)?;
     let snac = ojas_cuda::snac::CudaSnac::new(&snac_dir).with_context(|| format!("the SNAC codec in {}", snac_dir.display()))?;
@@ -261,7 +295,7 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
         anyhow::ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };
-    Ok(Box::new(AudioTokens { name, pr, llm, snac, frames }))
+    Ok(Box::new(AudioTokens { name, pr, llm, codec: crate::tts_llm::Codec::Snac(snac), frames, top_k: 0 }))
 }
 
 #[cfg(feature = "cuda")]

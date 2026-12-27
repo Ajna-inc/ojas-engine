@@ -20,7 +20,7 @@ PY = os.environ.get("OJAS_SPEECH_PY", str(Path.home() / "ajna-cs" / "tts-venv" /
 GPU_LOCK = "/tmp/ojas-gpu.lock"
 HDD_LOCK = "/tmp/ojas-hdd.lock"
 
-MODEL_DIRS = {"veena": TTS_DIR / "veena", "svara": TTS_DIR / "svara-tts-v1", "kokoro": KOKORO_DIR}
+MODEL_DIRS = {"rumik": TTS_DIR / "indic-candidates" / "rumik-oss-1", "veena": TTS_DIR / "veena", "svara": TTS_DIR / "svara-tts-v1", "kokoro": KOKORO_DIR}
 SNAC = TTS_DIR / "snac_24khz"
 SVARA_VOICE = {"en": "English (Indian) (Female)", "hi": "Hindi (Female)", "hinglish": "Hindi (Female)", "mr": "Marathi (Female)",
                "bn": "Bengali (Female)", "ta": "Tamil (Female)", "te": "Telugu (Female)"}
@@ -85,6 +85,8 @@ def make_jobs(model, rows, seeds):
                 j["voice"] = SVARA_VOICE[r["lang"]]
             elif model == "veena":
                 j["voice"] = "kavya"
+            elif model == "rumik":
+                j["voice"] = "ira"
             jobs.append(j)
     return jobs
 
@@ -120,6 +122,9 @@ def gen_ojas_slice(model, pending, outdir, quant, weights, env, extra, driver, s
         e["OJAS_CUDA_DRIVER"] = "own"
     if model == "kokoro":
         cmd = [exe, "tts", str(MODEL_DIRS["kokoro"]), "--tts-device", "cuda", "--batch", str(jf), "--out", str(outdir)]
+    elif model == "rumik":
+        # the Mimi codec is the one bundled with the checkpoint
+        cmd = [exe, "tts-llm", str(MODEL_DIRS[model]), "--batch", str(jf), "--out", str(outdir), "--tts-quant", quant or "bf16"]
     else:
         cmd = [exe, "tts-llm", str(MODEL_DIRS[model]), "--snac", str(SNAC), "--batch", str(jf), "--out", str(outdir), "--tts-quant", quant or "bf16"]
         if weights:
@@ -144,6 +149,8 @@ def gen_reference(model, jobs, outdir):
     script = str(HERE / "ref_tts.py")
     if model == "kokoro":
         cmd = [PY, script, "kokoro", str(MODEL_DIRS["kokoro"]), str(jf), str(outdir)]
+    elif model == "rumik":
+        cmd = [PY, script, "rumik", str(MODEL_DIRS[model]), str(jf), str(outdir)]
     else:
         cmd = [PY, script, "llm", str(MODEL_DIRS[model]), str(SNAC), str(jf), str(outdir)]
     # slices of about three minutes, the card released in between, until every clip has been made

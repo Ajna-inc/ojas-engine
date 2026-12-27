@@ -279,6 +279,12 @@ fn jobs_from(text: Option<&str>, opts: &RunOpts) -> Result<Vec<Job>> {
 }
 
 #[cfg(feature = "cuda")]
+pub(crate) enum Codec {
+    Snac(ojas_cuda::snac::CudaSnac),
+    Mimi(ojas_cuda::mimi::CudaMimi, crate::tts_rumik::Layout),
+}
+
+#[cfg(feature = "cuda")]
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     use ojas_cuda::snac::CudaSnac;
     use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
@@ -290,14 +296,16 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let (def_t, def_p, def_r) = match pr.kind {
         Kind::Veena => (0.4, 0.9, 1.05),
         Kind::Svara => (0.75, 0.9, 1.1),
+        Kind::Rumik => (0.8, 1.0, 1.0),
     };
     let max_new_for = |text: &str| {
         opts.tts_max_tokens.unwrap_or(match pr.kind {
             Kind::Veena => veena_max_tokens(text.chars().count()),
-            Kind::Svara => 2048,
+            Kind::Svara | Kind::Rumik => 2048,
         })
     };
     let speaker_for = |j: &Job| match (pr.kind, &j.lang, &j.voice) {
+        (Kind::Rumik, _, v) => crate::tts_rumik::speaker_name(v.as_deref()),
         (Kind::Veena, _, v) => v.clone().unwrap_or_else(|| "kavya".into()),
         (Kind::Svara, Some(l), Some(v)) => format!("{l} ({v})"),
         (Kind::Svara, None, Some(v)) => v.clone(),
@@ -307,10 +315,13 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let mut prepared = vec![];
     for j in &jobs {
         let ids = pr.prompt(&j.text, &speaker_for(j))?;
-        prepared.push((ids, max_new_for(&j.text)));
+        // the cache of the Rumik model is not trimmed, so a context stays within its 4096-token window
+        let max_new = if pr.kind == Kind::Rumik { max_new_for(&j.text).min(4096usize.saturating_sub(ids.len() + 8)) } else { max_new_for(&j.text) };
+        prepared.push((ids, max_new));
     }
     let maxlen = prepared.iter().map(|(i, m)| i.len() + m + 8).max().unwrap_or(0);
     let quant = match opts.tts_quant.as_deref() {
+        None if pr.kind == Kind::Rumik => Quant::Int8,
         None | Some("bf16") => Quant::Bf16,
         Some("int8") => Quant::Int8,
         Some("int4") => Quant::Int4,
@@ -318,16 +329,33 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         Some(q) => bail!("--tts-quant {q}: bf16, int8, int4 or int4e"),
     };
     let snac_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
-    let (chunk0, chunk, left, right) = {
+    let (chunk0, chunk, left, right) = if pr.kind == Kind::Rumik {
+        (1, 1, 0, 0)
+    } else {
         let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("1,4,8,2").split(',').filter_map(|x| x.trim().parse().ok()).collect();
         ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };
+    // Rumik: frames in the first piece and in later ones (the codec keeps its state, so pieces need no overlap)
+    let rumik_frames = {
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,6").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.first().copied().unwrap_or(2).max(1), v.get(1).copied().unwrap_or(6).max(1))
+    };
     if opts.tts_weights.is_some() {
         ensure!(quant == Quant::Int4, "--tts-weights holds four-bit weights: use --tts-quant int4");
     }
-    let mut llm = TtsLlm::new_with(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?;
-    let snac = CudaSnac::new(&snac_dir)?;
+    let (mut llm, codec) = if pr.kind == Kind::Rumik {
+        let layout = crate::tts_rumik::Layout::load(dir)?;
+        let (lo, rows) = layout.head();
+        let mut llm = TtsLlm::new_with(dir, quant, lo, rows, maxlen, None)?;
+        llm.set_top_k(opts.tts_top_k.unwrap_or(30));
+        // the codec: the folder bundled with the checkpoint unless `--snac` names another
+        let codec_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.join("codec"));
+        let mimi = ojas_cuda::mimi::CudaMimi::new(&codec_dir, Some(layout.quantizers)).with_context(|| format!("the Mimi codec in {}", codec_dir.display()))?;
+        (llm, Codec::Mimi(mimi, layout))
+    } else {
+        (TtsLlm::new_with(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?, Codec::Snac(CudaSnac::new(&snac_dir)?))
+    };
     let load = t0.elapsed().as_secs_f64();
     let rep = std::env::var("OJAS_TTS_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let batch = opts.batch.is_some();
@@ -361,10 +389,14 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
                 });
             }
             audio = vec![];
-            let st = stream_speech(&mut llm, &snac, ids, &sp, *max_new, (chunk0, chunk, left, right), &never, &mut |pcm| {
+            let mut take = |pcm: &[f32]| {
                 audio.extend_from_slice(pcm);
                 true
-            })?;
+            };
+            let st = match &codec {
+                Codec::Snac(snac) => stream_speech(&mut llm, snac, ids, &sp, *max_new, (chunk0, chunk, left, right), &never, &mut take)?,
+                Codec::Mimi(mimi, layout) => crate::tts_rumik::stream_rumik(&mut llm, mimi, *layout, ids, &sp, *max_new, rumik_frames, &never, &mut take)?,
+            };
             if st.stopped {
                 if let Some(at) = *raised.lock().unwrap() {
                     eprintln!("stopped {:.1} ms after the stop was raised, after {} tokens and {:.2} s of audio sent", at.elapsed().as_secs_f64() * 1e3, st.tokens, audio.len() as f64 / 24000.0);
@@ -407,4 +439,25 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
 #[cfg(not(feature = "cuda"))]
 pub fn tts_llm(_dir: &str, _text: Option<&str>, _opts: &RunOpts) -> Result<()> {
     bail!("tts-llm needs the cuda feature")
+}
+
+#[cfg(test)]
+mod rumik_tests {
+    use super::*;
+
+    /// The Rumik prompt ids against the model's own tokenizer (`tok_gold.json`: texts and their ids, made with the
+    /// `tokenizers` package). Set `OJAS_RUMIK_DIR` and `OJAS_TOK_GOLDEN`; otherwise the test returns.
+    #[test]
+    fn rumik_prompts_tokenise_like_the_reference() {
+        let (Ok(dir), Ok(gold)) = (std::env::var("OJAS_RUMIK_DIR"), std::env::var("OJAS_TOK_GOLDEN")) else { return };
+        let pr = Prompter::load(Path::new(&dir)).unwrap();
+        assert_eq!(pr.kind, Kind::Rumik);
+        let cases: Vec<serde_json::Value> = serde_json::from_str(&std::fs::read_to_string(gold).unwrap()).unwrap();
+        for c in &cases {
+            let want: Vec<usize> = c["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
+            let mut got = vec![RUMIK_BOS];
+            got.extend(pr.encode(c["text"].as_str().unwrap()));
+            assert_eq!(got, want, "{}", c["text"]);
+        }
+    }
 }
