@@ -6,7 +6,17 @@ usage: convert_speech.py <checkpoint-dir> <out.gguf> <name>
 # HF speech checkpoint (safetensors) -> the GGUF layout CpuWhisper::load reads.
 # Tensor copying only: no model is run.
 import sys, json, os, numpy as np, gguf
-from safetensors.numpy import load_file
+from safetensors import safe_open
+
+
+def load_file(path):
+    # numpy has no bfloat16: read every tensor through torch and widen it to float32
+    import torch
+    out = {}
+    with safe_open(path, framework="pt") as f:
+        for k in f.keys():
+            out[k] = f.get_tensor(k).to(torch.float32).numpy()
+    return out
 src, dst, name = sys.argv[1], sys.argv[2], sys.argv[3]
 cfg = json.load(open(os.path.join(src, "config.json")))
 sd = load_file(os.path.join(src, "model.safetensors"))
@@ -19,7 +29,10 @@ tokens = [None] * n; types = [1] * n
 for t, i in vocab.items(): tokens[i] = t
 for a in tok["added_tokens"]:
     tokens[a["id"]] = a["content"]; types[a["id"]] = 3
-assert all(t is not None for t in tokens)
+# a vocabulary padded up to a round size has ids no token uses: they get a placeholder that is never produced
+for i, t in enumerate(tokens):
+    if t is None:
+        tokens[i] = f"<|unused_{i}|>"; types[i] = 5
 tid = {t: i for i, t in enumerate(tokens)}
 
 def mel_filters(n_mels, sr=16000, n_fft=400):
