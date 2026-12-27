@@ -31,6 +31,19 @@ struct WB {   // bfloat16, 16 bytes = 8 values per lane step
         o[4] = __uint_as_float(r.z << 16); o[5] = __uint_as_float(r.z & 0xffff0000u);
         o[6] = __uint_as_float(r.w << 16); o[7] = __uint_as_float(r.w & 0xffff0000u);
     }
+    // the dot product of the eight weights with eight bfloat16 inputs (as raw halves)
+    __device__ __forceinline__ static float dot(const uint4& r, float sc, const unsigned short* xp) {
+        uint4 x = *(const uint4*)xp;
+        float s0 = __uint_as_float(r.x << 16) * __uint_as_float(x.x << 16);
+        float s1 = __uint_as_float(r.x & 0xffff0000u) * __uint_as_float(x.x & 0xffff0000u);
+        float s2 = __uint_as_float(r.y << 16) * __uint_as_float(x.y << 16);
+        float s3 = __uint_as_float(r.y & 0xffff0000u) * __uint_as_float(x.y & 0xffff0000u);
+        s0 = fmaf(__uint_as_float(r.z << 16), __uint_as_float(x.z << 16), s0);
+        s1 = fmaf(__uint_as_float(r.z & 0xffff0000u), __uint_as_float(x.z & 0xffff0000u), s1);
+        s2 = fmaf(__uint_as_float(r.w << 16), __uint_as_float(x.w << 16), s2);
+        s3 = fmaf(__uint_as_float(r.w & 0xffff0000u), __uint_as_float(x.w & 0xffff0000u), s3);
+        return (s0 + s1) + (s2 + s3);
+    }
     static const int PER = 8;
 };
 struct W8 {   // int8 with a f32 scale per 128 inputs, 16 bytes = 16 values per lane step
@@ -47,6 +60,20 @@ struct W8 {   // int8 with a f32 scale per 128 inputs, 16 bytes = 16 values per 
             o[4*j+2] = (float)(signed char)((w[j] >> 16) & 0xff) * sc;
             o[4*j+3] = (float)(signed char)(w[j] >> 24) * sc;
         }
+    }
+    __device__ __forceinline__ static float dot(const uint4& r, float sc, const unsigned short* xp) {
+        uint4 xa = *(const uint4*)xp, xb = *((const uint4*)xp + 1);
+        unsigned xw[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        unsigned w[4] = {r.x, r.y, r.z, r.w};
+        float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            s0 = fmaf((float)(signed char)(w[j] & 0xff), __uint_as_float(xw[2*j] << 16), s0);
+            s1 = fmaf((float)(signed char)((w[j] >> 8) & 0xff), __uint_as_float(xw[2*j] & 0xffff0000u), s1);
+            s2 = fmaf((float)(signed char)((w[j] >> 16) & 0xff), __uint_as_float(xw[2*j+1] << 16), s2);
+            s3 = fmaf((float)(signed char)(w[j] >> 24), __uint_as_float(xw[2*j+1] & 0xffff0000u), s3);
+        }
+        return ((s0 + s1) + (s2 + s3)) * sc;
     }
     static const int PER = 16;
 };
@@ -139,6 +166,108 @@ __device__ void gemv_t(const void* W, const float* S, const void* W2, const floa
             }
         }
     }
+}
+
+
+// One token (decode): the input is staged once per block in shared memory as bfloat16 (normalised there
+// when `norm`), the first weights are requested before that so the reads overlap it. One warp per row.
+template <class WT, int EPI>
+__device__ __forceinline__ void gemv1_t(const void* W, const float* S, const void* W2, const float* S2, const float* x, const float* nw,
+                                        float* y, float* res, int K, int N, float eps, int rnd, int norm) {
+    extern __shared__ __align__(16) unsigned short xs[];
+    __shared__ float red[8];
+    __shared__ float rinv_s;
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    long long n = (long long)blockIdx.x * 8 + warp;
+    const int PER = WT::PER;
+    const int nv = K / PER;
+    constexpr int U = 4;
+    uint4 r[U], r2[U];
+    float sc[U], sc2[U];
+    bool act = n < N;
+    if (act) {
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            int i = u * 32 + lane;
+            if (i < nv) { WT::load(W, S, n, K, i, r[u], sc[u]); if (EPI == 2) WT::load(W2, S2, n, K, i, r2[u], sc2[u]); }
+        }
+    }
+    float ss = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) {
+        float v = x[k];
+        ss += v * v;
+        xs[k] = (unsigned short)(__float_as_uint(v) >> 16);
+    }
+    if (norm) {
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if (lane == 0) red[warp] = ss;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float t = 0.f;
+            for (int w = 0; w < 8; w++) t += red[w];
+            rinv_s = rsqrtf(t / (float)K + eps);
+        }
+        __syncthreads();
+        float ri = rinv_s;
+        for (int k = threadIdx.x; k < K; k += 256) xs[k] = f2b(bfr(b2f(xs[k]) * ri) * nw[k]);
+    }
+    __syncthreads();
+    if (!act) return;
+    float acc = 0.f, acc2 = 0.f;
+    for (int i0 = 0; i0 < nv; i0 += 32 * U) {
+        if (i0 > 0) {
+            #pragma unroll
+            for (int u = 0; u < U; u++) {
+                int i = i0 + u * 32 + lane;
+                if (i < nv) { WT::load(W, S, n, K, i, r[u], sc[u]); if (EPI == 2) WT::load(W2, S2, n, K, i, r2[u], sc2[u]); }
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < U; u++) {
+            int i = i0 + u * 32 + lane;
+            if (i < nv) {
+                acc += WT::dot(r[u], sc[u], xs + (long long)i * PER);
+                if (EPI == 2) acc2 += WT::dot(r2[u], sc2[u], xs + (long long)i * PER);
+            }
+        }
+    }
+    float v = acc, v2 = acc2;
+    for (int o = 16; o > 0; o >>= 1) { v += __shfl_xor_sync(0xffffffffu, v, o); if (EPI == 2) v2 += __shfl_xor_sync(0xffffffffu, v2, o); }
+    if (lane == 0) {
+        if (EPI == 0) y[n] = rnd ? bfr(v) : v;
+        else if (EPI == 1) res[n] = bfr(res[n] + bfr(v));
+        else {
+            float g = bfr(v), u = bfr(v2);
+            float sg = bfr(g / (1.f + expf(-g)));
+            y[n] = bfr(sg * u);
+        }
+    }
+}
+
+#define GEMV1(NAME, WT, EPI) \
+extern "C" __global__ void __launch_bounds__(256) NAME(const void* W, const float* S, const void* W2, const float* S2, \
+    const float* x, const float* nw, float* y, float* res, int K, int N, float eps, int rnd, int norm) { \
+    gemv1_t<WT, EPI>(W, S, W2, S2, x, nw, y, res, K, N, eps, rnd, norm); }
+GEMV1(llm_gemv1_bf_0, WB, 0)
+GEMV1(llm_gemv1_bf_1, WB, 1)
+GEMV1(llm_gemv1_bf_2, WB, 2)
+GEMV1(llm_gemv1_i8_0, W8, 0)
+GEMV1(llm_gemv1_i8_1, W8, 1)
+GEMV1(llm_gemv1_i8_2, W8, 2)
+
+// y[t] = bfloat16-rounded rmsnorm of x[t] times the weight, for the prompt chunk. grid (tokens).
+extern "C" __global__ void __launch_bounds__(256) llm_rmsnorm(const float* x, const float* nw, float* y, int K, float eps) {
+    __shared__ float red[8];
+    __shared__ float rinv;
+    const float* xr = x + (long long)blockIdx.x * K;
+    float ss = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) { float v = xr[k]; ss += v * v; }
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; w++) t += red[w]; rinv = rsqrtf(t / (float)K + eps); }
+    __syncthreads();
+    for (int k = threadIdx.x; k < K; k += 256) y[(long long)blockIdx.x * K + k] = bfr(bfr(xr[k] * rinv) * nw[k]);
 }
 
 #define GEMV(NAME, WT, NB, EPI) \
@@ -307,7 +436,7 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
     __shared__ float v[1024];
     __shared__ int id[1024];
     __shared__ float pr[1024];
-    __shared__ float red[32];
+    __shared__ int pick_s;
     int t = threadIdx.x;
     v[t] = cv[t]; id[t] = ci[t];
     __syncthreads();
@@ -321,28 +450,54 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
             }
             __syncthreads();
         }
-    __shared__ int pick;
-    if (t == 0) {
-        int chosen = id[0];
-        if (temp > 0.f) {
-            float m = v[0];
-            float sum = 0.f;
-            for (int j = 0; j < 1024; j++) { float e = (v[j] > -1e38f) ? expf((v[j] - m) / temp) : 0.f; pr[j] = e; sum += e; }
+    // every thread takes its own candidate through the same arithmetic: the weights, their running
+    // sums (a block scan) and the nucleus end, so the choice is made in parallel
+    __shared__ float wsum[32];
+    __shared__ int lastj;
+    __shared__ float tot, incl_last;
+    __shared__ float u_s;
+    int lane = t & 31, wp = t >> 5;
+    if (temp > 0.f) {
+        float m = v[0];
+        float e = (v[t] > -1e38f) ? expf((v[t] - m) / temp) : 0.f;
+        pr[t] = e;
+        float x = e;
+        for (int o = 1; o < 32; o <<= 1) { float y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+        if (lane == 31) wsum[wp] = x;
+        __syncthreads();
+        if (wp == 0) {
+            float w = wsum[lane];
+            for (int o = 1; o < 32; o <<= 1) { float y = __shfl_up_sync(0xffffffffu, w, o); if (lane >= o) w += y; }
+            wsum[lane] = w;
+        }
+        __syncthreads();
+        float incl = x + (wp > 0 ? wsum[wp - 1] : 0.f);
+        if (t == 1023) { tot = incl; lastj = 1023; }
+        if (t == 0) {
             unsigned long long z = ((unsigned long long)(unsigned)st->seed << 32) + (unsigned)st->step + 0x9E3779B97F4A7C15ull;
             z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
-            float u = ((float)(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
-            float cum = 0.f, keep = 0.f;
-            int last = 0;
-            for (int j = 0; j < 1024; j++) {
-                if (cum / sum >= top_p && j > 0) break;
-                cum += pr[j]; last = j;
-            }
-            keep = cum;
-            float r = u * keep, acc = 0.f;
-            chosen = id[last];
-            for (int j = 0; j <= last; j++) { acc += pr[j]; if (acc >= r) { chosen = id[j]; break; } }
+            u_s = ((float)(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
         }
-        pick = chosen;
+        __syncthreads();
+        // the nucleus ends before the first j > 0 whose preceding mass already reaches top_p
+        float excl = incl - e;
+        if (t > 0 && excl / tot >= top_p) atomicMin(&lastj, t - 1);
+        __syncthreads();
+        pr[t] = incl;   // pr now holds the running sums
+        __syncthreads();
+        int last = lastj;
+        float r = u_s * pr[last];
+        // the first j <= last whose running sum reaches r (candidates are in descending order)
+        if (t == 0) pick_s = id[last];
+        __syncthreads();
+        if (t <= last && pr[t] >= r && (t == 0 || pr[t - 1] < r)) pick_s = id[t];
+        __syncthreads();
+    } else if (t == 0) {
+        pick_s = id[0];
+    }
+    __syncthreads();
+    if (t == 0) {
+        int chosen = pick_s;
         st->token = chosen;
         seen[chosen] = 1;
         out_tokens[st->step] = chosen;

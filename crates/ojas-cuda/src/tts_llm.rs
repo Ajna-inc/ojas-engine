@@ -119,10 +119,10 @@ struct Layer {
     down: Wt,
 }
 
-const ENTRIES: [&str; 20] = [
-    "llm_gemv_bf_1", "llm_gemv_bf_1r", "llm_gemv_bf_1g", "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g",
-    "llm_gemv_i8_1", "llm_gemv_i8_1r", "llm_gemv_i8_1g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g",
-    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "", "", "",
+const ENTRIES: [&str; 22] = [
+    "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g",
+    "llm_gemv1_bf_0", "llm_gemv1_bf_1", "llm_gemv1_bf_2", "llm_gemv1_i8_0", "llm_gemv1_i8_1", "llm_gemv1_i8_2",
+    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "llm_rmsnorm", "", "", "", "",
 ];
 
 /// Token ids from `lo` the head can choose.
@@ -148,6 +148,7 @@ pub struct TtsLlm {
     qkv: CuBuf,
     att: CuBuf,
     act: CuBuf,
+    xn: CuBuf,
     logits: CuBuf,
     cv: CuBuf,
     ci: CuBuf,
@@ -227,6 +228,7 @@ impl TtsLlm {
             qkv: gpu.alloc_uninit(8 * qkv_n)?,
             att: gpu.alloc_uninit(8 * d)?,
             act: gpu.alloc_uninit(8 * cfg.inter)?,
+            xn: gpu.alloc_uninit(8 * d)?,
             logits: gpu.alloc_uninit(rows)?,
             cv: gpu.alloc_uninit(1024)?,
             ci: gpu.alloc_uninit(1024)?,
@@ -357,19 +359,32 @@ impl TtsLlm {
     #[allow(clippy::too_many_arguments)]
     fn gemv(&self, nb: usize, epi: &str, w: &Wt, w2: Option<&Wt>, x: &CuBuf, nw: Option<&CuBuf>, y: &CuBuf, res: &CuBuf, k: usize, n: usize, rnd: bool) -> Result<()> {
         let fam = if self.quant == Quant::Bf16 { "bf" } else { "i8" };
-        let name = format!("llm_gemv_{fam}_{nb}{epi}");
         let s = w.s.as_ref().unwrap_or(&self.dummy);
         let (w2b, s2) = match w2 {
             Some(t) => (&t.w, t.s.as_ref().unwrap_or(&self.dummy)),
             None => (&self.dummy, &self.dummy),
         };
+        let (name, x, norm, smem) = if nb == 1 {
+            let e = match epi {
+                "" => 0,
+                "r" => 1,
+                _ => 2,
+            };
+            (format!("llm_gemv1_{fam}_{e}"), x, nw.is_some(), (k * 2) as u32)
+        } else if let Some(nw) = nw {
+            // a prompt chunk: normalise its rows once, then read them as plain inputs
+            self.launch("llm_rmsnorm", &[(x, 0), (nw, 0), (&self.xn, 0)], &[k as u32, bits(self.cfg.eps)], [nb as u32, 1, 1], 256, 0)?;
+            (format!("llm_gemv_{fam}_{nb}{epi}"), &self.xn, false, 0)
+        } else {
+            (format!("llm_gemv_{fam}_{nb}{epi}"), x, false, 0)
+        };
         self.launch(
             &name,
             &[(&w.w, 0), (s, 0), (w2b, 0), (s2, 0), (x, 0), (nw.unwrap_or(&self.dummy), 0), (y, 0), (res, 0)],
-            &[k as u32, n as u32, bits(self.cfg.eps), u32::from(rnd && self.rounding), u32::from(nw.is_some())],
+            &[k as u32, n as u32, bits(self.cfg.eps), u32::from(rnd && self.rounding), u32::from(norm)],
             [blocks(n, 8), 1, 1],
             256,
-            0,
+            smem,
         )
     }
 
