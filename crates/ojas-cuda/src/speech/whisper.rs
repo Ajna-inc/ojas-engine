@@ -30,6 +30,8 @@ const N_FREQ: usize = N_FFT / 2 + 1;
 const HOP: usize = 160;
 const WINDOW_FRAMES: usize = 3000;
 const WINDOW_SAMPLES: usize = WINDOW_FRAMES * HOP;
+/// Key chunks of 192 the cross attention is split into.
+const XSPLIT: usize = 8;
 
 fn f16_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| half::f16::from_f32(*x).to_bits().to_le_bytes()).collect()
@@ -76,6 +78,8 @@ struct Step {
     logits: CuBuf,
     /// (token, log-probability) of each greedy pick, at ctl[3]
     out: CuBuf,
+    /// the cross attention's chunks
+    part: CuBuf,
 }
 
 /// f16 rows between the matmuls.
@@ -297,7 +301,7 @@ impl CudaWhisper {
         let f = |n: usize| gpu.alloc_bytes(n * 4);
         let st = Step {
             ctl: gpu.alloc_bytes(16)?, x: f(d)?, h: f(d)?, qkv: f(3 * d)?, q: f(d)?, ao: f(d)?,
-            tmp: f(d)?, ffn: f(ffn)?, logits: f(vocab)?, out: f(2 * (n_text + 8))?,
+            tmp: f(d)?, ffn: f(ffn)?, logits: f(vocab)?, out: f(2 * (n_text + 8))?, part: f(n_head * XSPLIT * (hd + 2))?,
         };
         let zero_bias = gpu.alloc_bytes(ffn.max(d) * 4)?;
         let r16 = Rows16 { h: gpu.alloc_bytes(enc.frames * d * 2)?, ffn: gpu.alloc_bytes(enc.frames * ffn * 2)? };
@@ -686,7 +690,8 @@ impl CudaWhisper {
             ln(&s.x, &l.x_norm)?;
             gemv(&s.h, &l.xq, &s.q)?;
             self.k("add_rowbias_m", &[(&s.q, 0), (&l.xq_b, 0)], &[d, d], el(d as usize), [256, 1, 1])?;
-            self.k("wh_attn1", &[(&s.q, 0), (&l.xkc, 0), (&l.xvc, 0), (&s.ao, 0), (&s.ctl, 0)], &[hd, d, 1, scale.to_bits()], [self.n_head as u32, 1, 1], [256, 1, 1])?;
+            self.k("wh_attn_part", &[(&s.q, 0), (&l.xkc, 0), (&l.xvc, 0), (&s.part, 0), (&s.ctl, 0)], &[hd, d, 192, scale.to_bits()], [self.n_head as u32, XSPLIT as u32, 1], [128, 1, 1])?;
+            self.k("wh_attn_merge", &[(&s.part, 0), (&s.ao, 0)], &[hd, XSPLIT as u32], [self.n_head as u32, 1, 1], [64, 1, 1])?;
             gemv(&s.ao, &l.xo, &s.tmp)?;
             self.k("wh_resid_bias", &[(&s.x, 0), (&s.tmp, 0), (&l.xo_b, 0)], &[d], el(d as usize), [256, 1, 1])?;
             ln(&s.x, &l.mlp_norm)?;

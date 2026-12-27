@@ -23,7 +23,7 @@ pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
-    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore",
+    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -202,6 +202,83 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
         for (int w = 0; w < 8; w++) t += part[w][threadIdx.x];
         out[(unsigned long long)h * hd + threadIdx.x] = t / den;
     }
+}
+
+// The cross attention over the window's frames in key chunks of at most 192, one block each,
+// so the whole card reads the keys and values: grid [heads, chunks]. A chunk leaves its
+// unnormalised weighted values, its maximum score and its sum of weights in `part`
+// (hd + 2 floats); wh_attn_merge joins the chunks of a head.
+extern "C" __global__ void __launch_bounds__(128) wh_attn_part(const float* q, const __half* K, const __half* V,
+    float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale) {
+    __shared__ float sc[192];
+    __shared__ float qs[64];
+    __shared__ float red[4];
+    __shared__ float pv[4][64];
+    unsigned len = (unsigned)ctl[2];
+    unsigned h = blockIdx.x, c = blockIdx.y, nch = gridDim.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned lo = min(c * chunk, len), hi = min(lo + chunk, len);
+    if (threadIdx.x < hd) qs[threadIdx.x] = q[(unsigned long long)h * hd + threadIdx.x] * scale;
+    __syncthreads();
+    float mx = -3.0e38f;
+    for (unsigned u = lo + threadIdx.x; u < hi; u += 128) {
+        const uint4* kp = (const uint4*)(K + (unsigned long long)u * d + (unsigned long long)h * hd);
+        float s = 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            if (j * 8 >= hd) break;
+            uint4 v = kp[j];
+            const __half2* hp = (const __half2*)&v;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; i++) {
+                float2 f = __half22float2(hp[i]);
+                s += qs[j * 8 + 2 * i] * f.x + qs[j * 8 + 2 * i + 1] * f.y;
+            }
+        }
+        sc[u - lo] = s;
+        mx = fmaxf(mx, s);
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[warp] = mx;
+    __syncthreads();
+    mx = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    __syncthreads();
+    float den = 0.0f;
+    for (unsigned u = lo + threadIdx.x; u < hi; u += 128) { float e = __expf(sc[u - lo] - mx); sc[u - lo] = e; den += e; }
+    for (int o = 16; o > 0; o >>= 1) den += __shfl_xor_sync(0xffffffffu, den, o);
+    if (lane == 0) red[warp] = den;
+    __syncthreads();
+    den = red[0] + red[1] + red[2] + red[3];
+    float a0 = 0.0f, a1 = 0.0f;
+    if (2 * lane < hd) {
+        const __half* vp = V + (unsigned long long)h * hd + 2 * lane;
+        #pragma unroll 4
+        for (unsigned u = lo + warp; u < hi; u += 4) {
+            float2 f = __half22float2(*(const __half2*)(vp + (unsigned long long)u * d));
+            float e = sc[u - lo];
+            a0 += e * f.x; a1 += e * f.y;
+        }
+    }
+    pv[warp][2 * lane] = a0;
+    pv[warp][2 * lane + 1] = a1;
+    __syncthreads();
+    float* o = part + ((unsigned long long)h * nch + c) * (hd + 2);
+    if (threadIdx.x < hd) o[threadIdx.x] = pv[0][threadIdx.x] + pv[1][threadIdx.x] + pv[2][threadIdx.x] + pv[3][threadIdx.x];
+    if (threadIdx.x == 0) { o[hd] = mx; o[hd + 1] = den; }
+}
+
+// Joins the chunks of wh_attn_part: grid [heads], one thread a dimension.
+extern "C" __global__ void __launch_bounds__(64) wh_attn_merge(const float* part, float* out, unsigned hd, unsigned nch) {
+    unsigned h = blockIdx.x, i = threadIdx.x;
+    const float* p = part + (unsigned long long)h * nch * (hd + 2);
+    float mx = -3.0e38f;
+    for (unsigned c = 0; c < nch; c++) mx = fmaxf(mx, p[c * (hd + 2) + hd]);
+    float den = 0.0f, acc = 0.0f;
+    for (unsigned c = 0; c < nch; c++) {
+        float w = __expf(p[c * (hd + 2) + hd] - mx);
+        den += w * p[c * (hd + 2) + hd + 1];
+        if (i < hd) acc += w * p[c * (hd + 2) + i];
+    }
+    if (i < hd) out[(unsigned long long)h * hd + i] = acc / den;
 }
 
 // the exact GELU, 0.5 g (1 + erf(g / sqrt 2)), as the reference model evaluates it
