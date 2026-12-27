@@ -121,7 +121,7 @@ extern "C" __global__ void wh_add_pos(float* x, const float* pos, unsigned n) {
     if (g < n) x[g] += pos[g];
 }
 
-// ctl = [token, position, encoded frames]
+// ctl = [token, position, encoded frames, picks so far, 1 once the end token was picked]
 extern "C" __global__ void wh_embed(const int* ctl, const __half* emb, const float* dpos, float* x, unsigned d) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) return;
@@ -292,7 +292,8 @@ __device__ __forceinline__ float wh_gelu(float g) {
 // gelu(y + b); y + b.
 template <int EPI>
 __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
-    float* y, int K, int N) {
+    float* y, const int* ctl, int K, int N) {
+    if (ctl[4]) return;
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= N) return;
     const uint4* row = (const uint4*)(w + (long long)n * K);
@@ -331,10 +332,10 @@ __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, con
         else y[n] = v;
     }
 }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<0>(x, w, ws, b, y, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_res(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<1>(x, w, ws, b, y, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_gelu(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<2>(x, w, ws, b, y, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_bias(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N) { wh_gv8<3>(x, w, ws, b, y, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<0>(x, w, ws, b, y, ctl, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_res(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<1>(x, w, ws, b, y, ctl, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_gelu(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<2>(x, w, ws, b, y, ctl, K, N); }
+extern "C" __global__ void __launch_bounds__(256) wh_gemv8_bias(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<3>(x, w, ws, b, y, ctl, K, N); }
 
 extern "C" __global__ void wh_bias_gelu(float* y, const float* b, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -385,6 +386,9 @@ extern "C" __global__ void __launch_bounds__(1024) wh_pick(const float* logits, 
         float t = 0.0f;
         for (unsigned w = 0; w < blockDim.x / 32; w++) t += rv[w];
         int k = ctl[3];
+        // after the end token the steps that follow in a recorded block do no work and repeat it
+        if (ctl[4]) { ri[0] = (int)n - 1; t = 1.0f; }
+        else if (ri[0] == (int)n - 1) ctl[4] = 1;
         out[2 * k] = __int_as_float(ri[0]);
         out[2 * k + 1] = -logf(t);
         ctl[0] = ri[0];

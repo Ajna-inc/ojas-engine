@@ -332,7 +332,7 @@ impl CudaWhisper {
         let dec_norm = norm(g, "dec_ln")?;
         let f = |n: usize| gpu.alloc_bytes(n * 4);
         let st = Step {
-            ctl: gpu.alloc_bytes(16)?, x: f(d)?, h: f(d)?, qkv: f(3 * d)?, q: f(d)?, ao: f(d)?,
+            ctl: gpu.alloc_bytes(32)?, x: f(d)?, h: f(d)?, qkv: f(3 * d)?, q: f(d)?, ao: f(d)?,
             tmp: f(d)?, ffn: f(ffn)?, logits: f(vocab)?, out: f(2 * (n_text + 8))?, part: f(n_head * XSPLIT * (hd + 2))?,
         };
         let zero_bias = gpu.alloc_bytes(ffn.max(d) * 4)?;
@@ -701,7 +701,7 @@ impl CudaWhisper {
         self.k("wh_embed", &[(&s.ctl, 0), (&self.emb, 0), (&self.dec_pos, 0), (&s.x, 0)], &[d], el(d as usize), [256, 1, 1])?;
         // 8-bit weights: a warp a row, the bias, the residual add and the GELU in the epilogue
         let gv8 = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf| -> Result<()> {
-            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0)], &[w.k as u32, w.n as u32], [blocks(w.n, 8), 1, 1], [256, 1, 1])
+            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0), (&s.ctl, 0)], &[w.k as u32, w.n as u32], [blocks(w.n, 8), 1, 1], [256, 1, 1])
         };
         for l in &self.layers {
             if let Some(q) = &l.q8 {
@@ -753,7 +753,7 @@ impl CudaWhisper {
         ensure!(pos < self.meta.n_text_ctx, "position {pos} is past the {} positions of the decoder", self.meta.n_text_ctx);
         ensure!(self.frames.get() > 0, "no window is encoded");
         let st = &mut *self.st.borrow_mut();
-        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32]; // pick index 0: the step's own pick lands in out[0]
+        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32, 0u32, 0, 0, 0]; // pick index 0: the step's own pick lands in out[0]
         self.enc.gpu.write_bytes(&mut st.ctl, 0, &ctl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let mut g = self.graph.borrow_mut();
         if g.is_none() {
