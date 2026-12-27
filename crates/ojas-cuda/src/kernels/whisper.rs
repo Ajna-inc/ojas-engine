@@ -24,7 +24,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
-    "wh_gemv8", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
+    "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -295,7 +295,8 @@ __device__ __forceinline__ float wh_gelu(float g) {
 template <int EPI, bool LN>
 __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
     float* y, const int* ctl, const float* lw, const float* lb, int K, int N) {
-    if (ctl[4]) return;
+    // ctl[5]: a prompt token before the last one, whose next-token logits nobody reads
+    if (ctl[4] || (EPI == 4 && ctl[5])) return;
     __shared__ float sxn[1280];
     __shared__ float red[8];
     if (LN) {
@@ -365,6 +366,7 @@ __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, con
     const signed char* w, const float* ws, const float* b, float* y, const int* ctl, const float* lw, const float* lb, \
     int K, int N) { wh_gv8<EPI, LN>(x, w, ws, b, y, ctl, lw, lb, K, N); }
 WH_GV8_ENTRY(wh_gemv8, 0, false)
+WH_GV8_ENTRY(wh_gemv8_head, 4, false)
 WH_GV8_ENTRY(wh_gemv8_res, 1, false)
 WH_GV8_ENTRY(wh_gemv8_ln, 0, true)
 WH_GV8_ENTRY(wh_gemv8_ln_gelu, 2, true)
@@ -419,6 +421,7 @@ extern "C" __global__ void __launch_bounds__(1024) wh_pick(const float* logits, 
         float t = 0.0f;
         for (unsigned w = 0; w < blockDim.x / 32; w++) t += rv[w];
         int k = ctl[3];
+        if (ctl[5]) return;
         // after the end token the steps that follow in a recorded block do no work and repeat it
         if (ctl[4]) { ri[0] = (int)n - 1; t = 1.0f; }
         else if (ri[0] == (int)n - 1) ctl[4] = 1;

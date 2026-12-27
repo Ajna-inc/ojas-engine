@@ -45,6 +45,12 @@ pub trait SpeechModel {
     fn reset_decoder(&self);
     /// Feed `tok` at `pos`; the vocabulary logits after it when `want_logits`.
     fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>>;
+    /// A prompt token whose output nobody reads except after the last one: a model may skip the
+    /// work that only produces the next token.
+    fn prompt_step(&self, tok: u32, pos: usize, last: bool) -> Result<()> {
+        let _ = last;
+        self.step(tok, pos, false).map(|_| ())
+    }
     /// The audio of an utterance so far (all of it, each call extending the last): a model
     /// may start on the part that is complete. Nothing to do by default.
     fn feed(&self, _pcm: &[f32]) -> Result<()> { Ok(()) }
@@ -318,7 +324,7 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
     let (mut last, mut no_speech_prob) = (None, 0.0);
     for (pos, &t) in prefix.iter().enumerate() {
         let want = (pos + 1 == prefix.len() && !on_device) || (pos == sot_at && o.no_speech.is_some());
-        let logits = m.step(t, pos, want)?;
+        let logits = if want || !on_device { m.step(t, pos, want)? } else { m.prompt_step(t, pos, pos + 1 == prefix.len())?; None };
         if let (true, Some(ns), Some(l)) = (pos == sot_at, o.no_speech, &logits) {
             no_speech_prob = (l[ns as usize] - log_sum_exp(l)).exp();
         }

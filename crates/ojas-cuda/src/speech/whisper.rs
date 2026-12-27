@@ -197,6 +197,8 @@ pub struct CudaWhisper {
     pad_level: f32,
     /// encoder layers a short clip runs over its own rows only
     pad_layers: usize,
+    /// the next step is a prompt token before the last: no logits are made
+    skip_head: Cell<bool>,
     /// Audio streamed in so far: (samples on the card, mel frames done, in use).
     stream: Cell<(usize, usize, bool)>,
 }
@@ -367,7 +369,7 @@ impl CudaWhisper {
         Ok(CudaWhisper {
             enc, meta, d, n_head, n_mel, ffn, hann, cos_t, sin_t, filters, conv1, conv1_b, conv2, conv2_b, enc_pos,
             emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, span_m: Cell::new(0), enc_graph: RefCell::new(None), zero_bias, q8, st: RefCell::new(st),
-            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8,
+            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8, skip_head: Cell::new(false),
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
             att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
             pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"),
@@ -757,7 +759,7 @@ impl CudaWhisper {
         ln(&s.x, &self.dec_norm)?;
         let vocab = self.meta.vocab as u32;
         match &self.head8 {
-            Some(h) => gv8("wh_gemv8", &s.h, h, &self.zero_bias, &s.logits, None)?,
+            Some(h) => gv8("wh_gemv8_head", &s.h, h, &self.zero_bias, &s.logits, None)?,
             None => self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])?,
         }
         // the text tokens and the end token are the ids a plain transcript may pick
@@ -768,7 +770,7 @@ impl CudaWhisper {
         ensure!(pos < self.meta.n_text_ctx, "position {pos} is past the {} positions of the decoder", self.meta.n_text_ctx);
         ensure!(self.frames.get() > 0, "no window is encoded");
         let st = &mut *self.st.borrow_mut();
-        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32, 0u32, 0, 0, 0]; // pick index 0: the step's own pick lands in out[0]
+        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32, 0u32, self.skip_head.get() as u32, 0, 0]; // pick index 0: the step's own pick lands in out[0]
         self.enc.gpu.write_bytes(&mut st.ctl, 0, &ctl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let mut g = self.graph.borrow_mut();
         if g.is_none() {
@@ -841,5 +843,12 @@ impl SpeechModel for CudaWhisper {
 
     fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
         self.step_logits(tok, pos, want_logits)
+    }
+
+    fn prompt_step(&self, tok: u32, pos: usize, last: bool) -> Result<()> {
+        self.skip_head.set(!last && self.device_greedy());
+        let r = self.step_logits(tok, pos, false);
+        self.skip_head.set(false);
+        r.map(|_| ())
     }
 }
