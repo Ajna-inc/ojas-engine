@@ -21,7 +21,7 @@ import tts_eval as T  # noqa: E402
 BASELINE = lib.ROOT / "docs" / "speech_quality_baseline.json"
 # the shipped setting of each model: what the gate checks by default
 SHIPPED = {"kokoro": {"name": "default", "env": {}}, "veena": {"name": "int4", "quant": "int4"}, "svara": {"name": "int4e", "quant": "int4e"},
-           "rumik": {"name": "int8", "quant": "int8"}}
+           "rumik": {"name": "int8", "quant": "int8"}, "indic-mio": {"name": "bf16", "quant": "bf16"}}
 # every setting that exists, for --qualify
 QUALIFY = {
     "kokoro": [{"name": "default"}, {"name": "sums-f32", "env": {"OJAS_TTS_SUMS": "f32"}}, {"name": "sums-f16", "env": {"OJAS_TTS_SUMS": "f16"}},
@@ -29,6 +29,7 @@ QUALIFY = {
     "veena": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "svara": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "rumik": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
+    "indic-mio": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
 }
 QUICK_CAP = 10
 REF_VIA_OJAS = {"svara", "rumik"}

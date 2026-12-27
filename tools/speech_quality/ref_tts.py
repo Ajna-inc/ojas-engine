@@ -2,6 +2,7 @@
 
     ref_tts.py kokoro <model dir> <jobs.jsonl> <out dir>
     ref_tts.py llm <model dir> <snac dir> <jobs.jsonl> <out dir>
+    ref_tts.py mio <indic-mio dir> <jobs.jsonl> <out dir>
 
 Jobs are the lines `{"id", "text", "seed", "voice", "lang"}`. Kokoro runs `KPipeline` and `KModel`; the audio-token
 models run transformers `generate` in bfloat16 with sampling at the model card's settings, the codes decoded by
@@ -143,8 +144,49 @@ def rumik(model_dir, jobs_path, out):
                    "hit_max": len(toks) >= mx, "total_s": time.time() - t})
 
 
+def mio(model_dir, jobs_path, out):
+    """Indic-Mio: transformers `generate` in bfloat16 at the model card's settings (temperature 0.9, top-p 0.9), the codes
+    decoded by the MioCodec reference package on the host in float32 with the built-in voice `sample1`."""
+    import pathlib
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    here = pathlib.Path(__file__).resolve().parent
+    sys.path.insert(0, str(here.parent / "indic_mio"))
+    import ref_codec
+    voices = json.load(open(here.parent.parent / "crates" / "ojas-cpu" / "src" / "miocodec_voices.json"))
+    tok = AutoTokenizer.from_pretrained(model_dir)
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16).eval().cuda()
+    codec, _ = ref_codec.load()
+    off = 151669
+    os.makedirs(out, exist_ok=True)
+    for j in jobs(jobs_path):
+        if out_of_time():
+            return
+        if (old := done(out, j)):
+            print(json.dumps(old), flush=True)
+            continue
+        p = tok.apply_chat_template([{"role": "user", "content": j["text"]}], tokenize=False, add_generation_prompt=True)
+        x = tok(p, return_tensors="pt").input_ids.cuda()
+        mx = 1024
+        torch.manual_seed(int(j.get("seed", 1)))
+        t = time.time()
+        with torch.no_grad():
+            o = model.generate(x, max_new_tokens=mx, do_sample=True, temperature=0.9, top_p=0.9)
+        g = o[0][x.shape[1]:].tolist()
+        codes = [v - off for v in g if off <= v < off + 12800]
+        if codes:
+            with torch.no_grad():
+                a = codec.decode(global_embedding=torch.tensor(voices[j.get("voice") or "sample1"]), content_token_indices=torch.tensor(codes)).float().numpy()
+        else:
+            a = np.zeros(0, np.float32)
+        sf.write(f"{out}/{j['id']}.wav", a, 24000, subtype="PCM_16")
+        emit(out, {"id": j["id"], "seed": j.get("seed", 1), "audio_s": len(a) / 24000, "tokens": len(g), "max_tokens": mx,
+                   "hit_max": len(g) >= mx, "total_s": time.time() - t})
+
+
 if __name__ == "__main__":
-    if sys.argv[1] == "rumik":
+    if sys.argv[1] == "mio":
+        mio(*sys.argv[2:5])
+    elif sys.argv[1] == "rumik":
         rumik(*sys.argv[2:5])
     elif sys.argv[1] == "kokoro":
         kokoro(*sys.argv[2:5])

@@ -1,73 +1,73 @@
-{"id": "en00", "lang": "en", "cat": "short", "text": "Yes.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en01", "lang": "en", "cat": "short", "text": "Hello there.", "models": ["kokoro", "veena", "svara"], "ref": true}
+{"id": "en00", "lang": "en", "cat": "short", "text": "Yes.", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en01", "lang": "en", "cat": "short", "text": "Hello there.", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
 {"id": "en02", "lang": "en", "cat": "short", "text": "Thank you very much.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en03", "lang": "en", "cat": "short", "text": "Good morning.", "models": ["kokoro", "veena", "svara"], "ref": true}
 {"id": "en04", "lang": "en", "cat": "short", "text": "Please wait.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en05", "lang": "en", "cat": "short", "text": "Okay, done.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en06", "lang": "en", "cat": "plain", "text": "The weather is lovely today, so we decided to walk to the market.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en07", "lang": "en", "cat": "plain", "text": "She opened the old wooden door and found a small garden behind the house.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en08", "lang": "en", "cat": "plain", "text": "Could you please send me the report before the meeting starts tomorrow morning?", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
+{"id": "en06", "lang": "en", "cat": "plain", "text": "The weather is lovely today, so we decided to walk to the market.", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en07", "lang": "en", "cat": "plain", "text": "She opened the old wooden door and found a small garden behind the house.", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
+{"id": "en08", "lang": "en", "cat": "plain", "text": "Could you please send me the report before the meeting starts tomorrow morning?", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
 {"id": "en09", "lang": "en", "cat": "plain", "text": "The train to the coast leaves at noon and arrives just before sunset.", "models": ["kokoro", "veena", "svara"], "ref": true}
 {"id": "en10", "lang": "en", "cat": "plain", "text": "He said that the new library would open next spring.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en11", "lang": "en", "cat": "plain", "text": "Every evening the children gather by the river to watch the boats go by.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en12", "lang": "en", "cat": "numbers", "text": "The meeting is on March 14th, 2026 at 3:45 PM.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en13", "lang": "en", "cat": "numbers", "text": "Your order total is $249.99, including tax.", "models": ["kokoro", "veena", "svara"], "ref": true}
+{"id": "en12", "lang": "en", "cat": "numbers", "text": "The meeting is on March 14th, 2026 at 3:45 PM.", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en13", "lang": "en", "cat": "numbers", "text": "Your order total is $249.99, including tax.", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
 {"id": "en14", "lang": "en", "cat": "numbers", "text": "Call us on 555 0134 between 9 and 5, Monday to Friday.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en15", "lang": "en", "cat": "numbers", "text": "The temperature dropped to minus 12 degrees on the 3rd of January.", "models": ["kokoro", "veena", "svara"], "ref": true}
 {"id": "en16", "lang": "en", "cat": "numbers", "text": "In 1999 the company had 250 employees, and by 2024 it had grown to 12,500.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en17", "lang": "en", "cat": "numbers", "text": "The package weighs 2.5 kilograms and costs 40 rupees per kilogram.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en18", "lang": "en", "cat": "names", "text": "Priya Sharma and Rajesh Kumar travelled from Bengaluru to Lucknow with Dr. Anderson.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en19", "lang": "en", "cat": "names", "text": "Aarav asked Meera whether Siddharth had already met Professor Chatterjee.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en20", "lang": "en", "cat": "punct", "text": "Wait, what? You did that without telling anyone; really, truly?", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en21", "lang": "en", "cat": "punct", "text": "\"Come in,\" she said, \"the door is open, and the tea is hot.\"", "models": ["kokoro", "veena", "svara"], "ref": true}
+{"id": "en18", "lang": "en", "cat": "names", "text": "Priya Sharma and Rajesh Kumar travelled from Bengaluru to Lucknow with Dr. Anderson.", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en19", "lang": "en", "cat": "names", "text": "Aarav asked Meera whether Siddharth had already met Professor Chatterjee.", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
+{"id": "en20", "lang": "en", "cat": "punct", "text": "Wait, what? You did that without telling anyone; really, truly?", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en21", "lang": "en", "cat": "punct", "text": "\"Come in,\" she said, \"the door is open, and the tea is hot.\"", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
 {"id": "en22", "lang": "en", "cat": "punct", "text": "It was cheap, it was fast, it was good - but was it right?", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en23", "lang": "en", "cat": "repeat", "text": "No, no, no, I said left, left, and then straight ahead.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "en24", "lang": "en", "cat": "long", "text": "When the first light reached the valley, the farmers were already in their fields, moving slowly between the rows of wheat, talking quietly about the price of seed, the late rains, and the festival that would begin at the end of the month, while the children, still half asleep, carried water from the well to the small brick house at the edge of the village.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
-{"id": "en25", "lang": "en", "cat": "long", "text": "The committee reviewed the proposal for three hours and finally agreed that the new bridge should be built north of the old one, because the soil there is firmer, the approach roads are shorter, and the cost, once the delays are counted, would be lower by almost a fifth, although several members asked that the decision be written down clearly before anyone signed.", "models": ["kokoro", "veena", "svara"], "ref": true}
+{"id": "en24", "lang": "en", "cat": "long", "text": "When the first light reached the valley, the farmers were already in their fields, moving slowly between the rows of wheat, talking quietly about the price of seed, the late rains, and the festival that would begin at the end of the month, while the children, still half asleep, carried water from the well to the small brick house at the edge of the village.", "models": ["kokoro", "veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "en25", "lang": "en", "cat": "long", "text": "The committee reviewed the proposal for three hours and finally agreed that the new bridge should be built north of the old one, because the soil there is firmer, the approach roads are shorter, and the cost, once the delays are counted, would be lower by almost a fifth, although several members asked that the decision be written down clearly before anyone signed.", "models": ["kokoro", "veena", "svara", "indic-mio"], "ref": true}
 {"id": "en26", "lang": "en", "cat": "long", "text": "Learning a new language takes patience more than talent: you listen every day, you repeat what you hear, you make many small mistakes, and slowly the sounds begin to arrange themselves into words, the words into sentences, and the sentences into conversations that you did not believe you could ever have.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en27", "lang": "en", "cat": "long", "text": "In the evening the market fills with the smell of roasted corn and fresh bread, vendors call out their prices in a rhythm everyone knows, a musician plays a tune on a wooden flute near the fountain, and for a little while it seems that nobody in the whole city has anywhere else to be.", "models": ["kokoro", "veena", "svara"], "ref": true}
 {"id": "en28", "lang": "en", "cat": "plain", "text": "Please read the instructions carefully before you begin the test.", "models": ["kokoro", "veena", "svara", "rumik"], "ref": true}
 {"id": "en29", "lang": "en", "cat": "plain", "text": "The doctor asked him to rest for two days and drink plenty of water.", "models": ["kokoro", "veena", "svara"], "ref": true}
-{"id": "hi00", "lang": "hi", "cat": "short", "text": "नमस्ते।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hi01", "lang": "hi", "cat": "short", "text": "धन्यवाद।", "models": ["veena", "svara"], "ref": true}
+{"id": "hi00", "lang": "hi", "cat": "short", "text": "नमस्ते।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hi01", "lang": "hi", "cat": "short", "text": "धन्यवाद।", "models": ["veena", "svara", "indic-mio"], "ref": true}
 {"id": "hi02", "lang": "hi", "cat": "short", "text": "ठीक है।", "models": ["veena", "svara", "rumik"], "ref": true}
 {"id": "hi03", "lang": "hi", "cat": "short", "text": "रुकिए, एक मिनट।", "models": ["veena", "svara"], "ref": true}
-{"id": "hi04", "lang": "hi", "cat": "plain", "text": "आज मौसम बहुत अच्छा है, इसलिए हम बाज़ार तक पैदल जाएँगे।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hi05", "lang": "hi", "cat": "plain", "text": "मेरा नाम ओजस है और मैं आपकी सहायता के लिए यहाँ हूँ।", "models": ["veena", "svara"], "ref": true}
-{"id": "hi06", "lang": "hi", "cat": "plain", "text": "कृपया बैठक शुरू होने से पहले रिपोर्ट मुझे भेज दीजिए।", "models": ["veena", "svara", "rumik"], "ref": true}
+{"id": "hi04", "lang": "hi", "cat": "plain", "text": "आज मौसम बहुत अच्छा है, इसलिए हम बाज़ार तक पैदल जाएँगे।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hi05", "lang": "hi", "cat": "plain", "text": "मेरा नाम ओजस है और मैं आपकी सहायता के लिए यहाँ हूँ।", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hi06", "lang": "hi", "cat": "plain", "text": "कृपया बैठक शुरू होने से पहले रिपोर्ट मुझे भेज दीजिए।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
 {"id": "hi07", "lang": "hi", "cat": "plain", "text": "बच्चे हर शाम नदी के किनारे इकट्ठा होकर नावों को देखते हैं।", "models": ["veena", "svara"], "ref": true}
 {"id": "hi08", "lang": "hi", "cat": "plain", "text": "उसने पुराना लकड़ी का दरवाज़ा खोला और घर के पीछे एक छोटा सा बगीचा देखा।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hi09", "lang": "hi", "cat": "numbers", "text": "आज की बैठक दोपहर तीन बजकर पैंतालीस मिनट पर होगी।", "models": ["veena", "svara"], "ref": true}
-{"id": "hi10", "lang": "hi", "cat": "numbers", "text": "आपका कुल बिल दो सौ उनचास रुपये है।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hi11", "lang": "hi", "cat": "numbers_digits", "text": "आपकी बैठक 14 मार्च 2026 को दोपहर 3:45 बजे है।", "models": ["veena", "svara"], "ref": false}
-{"id": "hi12", "lang": "hi", "cat": "numbers_digits", "text": "कुल राशि ₹249 है और डिलीवरी में 3 दिन लगेंगे।", "models": ["veena", "svara", "rumik"], "ref": false}
-{"id": "hi13", "lang": "hi", "cat": "names", "text": "प्रिया शर्मा और राजेश कुमार बेंगलुरु से लखनऊ गए।", "models": ["veena", "svara"], "ref": true}
-{"id": "hi14", "lang": "hi", "cat": "punct", "text": "रुको! क्या तुमने सच में यह किया? मुझे यक़ीन नहीं होता।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hi15", "lang": "hi", "cat": "long", "text": "सुबह की पहली किरण जब घाटी तक पहुँची, तब तक किसान अपने खेतों में पहुँच चुके थे, वे गेहूँ की क़तारों के बीच धीरे-धीरे चल रहे थे और बीज के दाम, देर से आई बारिश और महीने के अंत में शुरू होने वाले त्योहार के बारे में आपस में बातें कर रहे थे।", "models": ["veena", "svara"], "ref": true}
-{"id": "hi16", "lang": "hi", "cat": "long", "text": "नई भाषा सीखने में प्रतिभा से ज़्यादा धैर्य चाहिए, आप हर दिन सुनते हैं, जो सुनते हैं उसे दोहराते हैं, कई छोटी ग़लतियाँ करते हैं, और धीरे-धीरे ध्वनियाँ शब्दों में, शब्द वाक्यों में और वाक्य ऐसी बातचीत में बदल जाते हैं जिसकी आपने कभी उम्मीद नहीं की थी।", "models": ["veena", "svara", "rumik"], "ref": true}
+{"id": "hi09", "lang": "hi", "cat": "numbers", "text": "आज की बैठक दोपहर तीन बजकर पैंतालीस मिनट पर होगी।", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hi10", "lang": "hi", "cat": "numbers", "text": "आपका कुल बिल दो सौ उनचास रुपये है।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hi11", "lang": "hi", "cat": "numbers_digits", "text": "आपकी बैठक 14 मार्च 2026 को दोपहर 3:45 बजे है।", "models": ["veena", "svara", "indic-mio"], "ref": false}
+{"id": "hi12", "lang": "hi", "cat": "numbers_digits", "text": "कुल राशि ₹249 है और डिलीवरी में 3 दिन लगेंगे।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": false}
+{"id": "hi13", "lang": "hi", "cat": "names", "text": "प्रिया शर्मा और राजेश कुमार बेंगलुरु से लखनऊ गए।", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hi14", "lang": "hi", "cat": "punct", "text": "रुको! क्या तुमने सच में यह किया? मुझे यक़ीन नहीं होता।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hi15", "lang": "hi", "cat": "long", "text": "सुबह की पहली किरण जब घाटी तक पहुँची, तब तक किसान अपने खेतों में पहुँच चुके थे, वे गेहूँ की क़तारों के बीच धीरे-धीरे चल रहे थे और बीज के दाम, देर से आई बारिश और महीने के अंत में शुरू होने वाले त्योहार के बारे में आपस में बातें कर रहे थे।", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hi16", "lang": "hi", "cat": "long", "text": "नई भाषा सीखने में प्रतिभा से ज़्यादा धैर्य चाहिए, आप हर दिन सुनते हैं, जो सुनते हैं उसे दोहराते हैं, कई छोटी ग़लतियाँ करते हैं, और धीरे-धीरे ध्वनियाँ शब्दों में, शब्द वाक्यों में और वाक्य ऐसी बातचीत में बदल जाते हैं जिसकी आपने कभी उम्मीद नहीं की थी।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
 {"id": "hi17", "lang": "hi", "cat": "repeat", "text": "नहीं, नहीं, मैंने कहा था बाएँ, बाएँ, फिर सीधे चलना।", "models": ["veena", "svara"], "ref": true}
 {"id": "hi18", "lang": "hi", "cat": "plain", "text": "डॉक्टर ने उन्हें दो दिन आराम करने और खूब पानी पीने की सलाह दी।", "models": ["veena", "svara", "rumik"], "ref": true}
 {"id": "hi19", "lang": "hi", "cat": "plain", "text": "ट्रेन दोपहर को निकलती है और सूर्यास्त से ठीक पहले पहुँच जाती है।", "models": ["veena", "svara"], "ref": true}
 {"id": "hi20", "lang": "hi", "cat": "plain", "text": "कल सुबह हम सब मिलकर स्कूल के बगीचे में पेड़ लगाएँगे।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hinglish00", "lang": "hinglish", "cat": "plain", "text": "Kal ki meeting ke liye please apna laptop zaroor le aana.", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hinglish01", "lang": "hinglish", "cat": "plain", "text": "Mujhe lagta hai ki yeh plan bahut accha hai, bas budget thoda tight hai.", "models": ["veena", "svara"], "ref": true}
+{"id": "hinglish00", "lang": "hinglish", "cat": "plain", "text": "Kal ki meeting ke liye please apna laptop zaroor le aana.", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hinglish01", "lang": "hinglish", "cat": "plain", "text": "Mujhe lagta hai ki yeh plan bahut accha hai, bas budget thoda tight hai.", "models": ["veena", "svara", "indic-mio"], "ref": true}
 {"id": "hinglish02", "lang": "hinglish", "cat": "plain", "text": "Aaj office mein bahut kaam tha, isliye main late ghar pahuncha.", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hinglish03", "lang": "hinglish", "cat": "mixed", "text": "मैं कल morning की flight से Delhi जा रहा हूँ।", "models": ["veena", "svara"], "ref": true}
-{"id": "hinglish04", "lang": "hinglish", "cat": "mixed", "text": "आपका order तीन दिन में deliver हो जाएगा, tracking link आपको SMS से मिलेगा।", "models": ["veena", "svara", "rumik"], "ref": true}
+{"id": "hinglish03", "lang": "hinglish", "cat": "mixed", "text": "मैं कल morning की flight से Delhi जा रहा हूँ।", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hinglish04", "lang": "hinglish", "cat": "mixed", "text": "आपका order तीन दिन में deliver हो जाएगा, tracking link आपको SMS से मिलेगा।", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
 {"id": "hinglish05", "lang": "hinglish", "cat": "mixed", "text": "इस project की deadline अगले हफ़्ते है, इसलिए सबको team meeting में आना होगा।", "models": ["veena", "svara"], "ref": true}
 {"id": "hinglish06", "lang": "hinglish", "cat": "mixed", "text": "Please अपना mobile number और email address यहाँ लिखिए।", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hinglish07", "lang": "hinglish", "cat": "numbers", "text": "Aapka balance 2,500 rupaye hai aur next payment 15 tareekh ko hai.", "models": ["veena", "svara"], "ref": true}
-{"id": "hinglish08", "lang": "hinglish", "cat": "long", "text": "Main aaj subah jaldi uthkar park gaya, wahan kuch dost mile, hum sab ne milkar cricket khela, phir chai pi, aur uske baad office ke liye nikal gaya, lekin raste mein traffic itna tha ki meeting miss ho gayi.", "models": ["veena", "svara", "rumik"], "ref": true}
-{"id": "hinglish09", "lang": "hinglish", "cat": "short", "text": "Haan ji, bilkul.", "models": ["veena", "svara"], "ref": true}
-{"id": "mr00", "lang": "mr", "cat": "plain", "text": "आज हवामान खूप छान आहे, म्हणून आम्ही बाजारात चालत जाणार आहोत.", "models": ["svara"], "ref": true}
-{"id": "mr01", "lang": "mr", "cat": "short", "text": "नमस्कार.", "models": ["svara"], "ref": true}
-{"id": "mr02", "lang": "mr", "cat": "plain", "text": "कृपया बैठक सुरू होण्यापूर्वी अहवाल मला पाठवा.", "models": ["svara"], "ref": true}
-{"id": "bn00", "lang": "bn", "cat": "plain", "text": "আজ আবহাওয়া খুব সুন্দর, তাই আমরা হেঁটে বাজারে যাব।", "models": ["svara"], "ref": true}
-{"id": "bn01", "lang": "bn", "cat": "short", "text": "নমস্কার।", "models": ["svara"], "ref": true}
-{"id": "bn02", "lang": "bn", "cat": "plain", "text": "অনুগ্রহ করে সভা শুরুর আগে প্রতিবেদনটি আমাকে পাঠান।", "models": ["svara"], "ref": true}
-{"id": "ta00", "lang": "ta", "cat": "plain", "text": "இன்று வானிலை மிகவும் நன்றாக இருக்கிறது, அதனால் நாங்கள் சந்தைக்கு நடந்து செல்வோம்.", "models": ["svara"], "ref": true}
-{"id": "ta01", "lang": "ta", "cat": "short", "text": "வணக்கம்.", "models": ["svara"], "ref": true}
-{"id": "ta02", "lang": "ta", "cat": "plain", "text": "கூட்டம் தொடங்குவதற்கு முன் அறிக்கையை எனக்கு அனுப்புங்கள்.", "models": ["svara"], "ref": true}
-{"id": "te00", "lang": "te", "cat": "plain", "text": "ఈ రోజు వాతావరణం చాలా బాగుంది, కాబట్టి మేము మార్కెట్‌కు నడిచి వెళ్తాము.", "models": ["svara"], "ref": true}
-{"id": "te01", "lang": "te", "cat": "short", "text": "నమస్కారం.", "models": ["svara"], "ref": true}
-{"id": "te02", "lang": "te", "cat": "plain", "text": "సమావేశం ప్రారంభమయ్యే ముందు నివేదికను నాకు పంపండి.", "models": ["svara"], "ref": true}
+{"id": "hinglish07", "lang": "hinglish", "cat": "numbers", "text": "Aapka balance 2,500 rupaye hai aur next payment 15 tareekh ko hai.", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "hinglish08", "lang": "hinglish", "cat": "long", "text": "Main aaj subah jaldi uthkar park gaya, wahan kuch dost mile, hum sab ne milkar cricket khela, phir chai pi, aur uske baad office ke liye nikal gaya, lekin raste mein traffic itna tha ki meeting miss ho gayi.", "models": ["veena", "svara", "rumik", "indic-mio"], "ref": true}
+{"id": "hinglish09", "lang": "hinglish", "cat": "short", "text": "Haan ji, bilkul.", "models": ["veena", "svara", "indic-mio"], "ref": true}
+{"id": "mr00", "lang": "mr", "cat": "plain", "text": "आज हवामान खूप छान आहे, म्हणून आम्ही बाजारात चालत जाणार आहोत.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "mr01", "lang": "mr", "cat": "short", "text": "नमस्कार.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "mr02", "lang": "mr", "cat": "plain", "text": "कृपया बैठक सुरू होण्यापूर्वी अहवाल मला पाठवा.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "bn00", "lang": "bn", "cat": "plain", "text": "আজ আবহাওয়া খুব সুন্দর, তাই আমরা হেঁটে বাজারে যাব।", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "bn01", "lang": "bn", "cat": "short", "text": "নমস্কার।", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "bn02", "lang": "bn", "cat": "plain", "text": "অনুগ্রহ করে সভা শুরুর আগে প্রতিবেদনটি আমাকে পাঠান।", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "ta00", "lang": "ta", "cat": "plain", "text": "இன்று வானிலை மிகவும் நன்றாக இருக்கிறது, அதனால் நாங்கள் சந்தைக்கு நடந்து செல்வோம்.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "ta01", "lang": "ta", "cat": "short", "text": "வணக்கம்.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "ta02", "lang": "ta", "cat": "plain", "text": "கூட்டம் தொடங்குவதற்கு முன் அறிக்கையை எனக்கு அனுப்புங்கள்.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "te00", "lang": "te", "cat": "plain", "text": "ఈ రోజు వాతావరణం చాలా బాగుంది, కాబట్టి మేము మార్కెట్‌కు నడిచి వెళ్తాము.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "te01", "lang": "te", "cat": "short", "text": "నమస్కారం.", "models": ["svara", "indic-mio"], "ref": true}
+{"id": "te02", "lang": "te", "cat": "plain", "text": "సమావేశం ప్రారంభమయ్యే ముందు నివేదికను నాకు పంపండి.", "models": ["svara", "indic-mio"], "ref": true}
