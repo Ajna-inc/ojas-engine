@@ -446,7 +446,8 @@ impl CpuWhisper {
         let mut x: Vec<f32> = match &self.tok_embd {
             W::Q8 { q, scale } => q[tok as usize * d..(tok as usize + 1) * d].iter()
                 .map(|&b| b as f32 * scale[tok as usize]).collect(),
-            _ => unreachable!(),
+            W::F32(f) => f[tok as usize * d..(tok as usize + 1) * d].to_vec(),
+            _ => unreachable!("the token table is q8 or f32"),
         };
         for i in 0..d { x[i] += self.dec_pos[pos * d + i]; }
         let (kc, vc) = &mut *self.kv.borrow_mut();

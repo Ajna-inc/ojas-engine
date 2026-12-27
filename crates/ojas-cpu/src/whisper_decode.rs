@@ -8,7 +8,65 @@
 //! the vocabulary.
 
 use crate::CpuWhisper;
+use anyhow::Result;
 use std::time::Instant;
+
+/// The token ids and sizes the decode rules need from a model.
+#[derive(Clone, Copy, Debug)]
+pub struct WhisperMeta {
+    pub sot: u32,
+    pub eot: u32,
+    pub lang_en: u32,
+    pub transcribe: u32,
+    pub no_timestamps: u32,
+    pub ts_begin: u32,
+    pub vocab: usize,
+    pub n_text_ctx: usize,
+}
+
+/// A speech model the segment decoder can drive, wherever its math runs.
+pub trait SpeechModel {
+    fn meta(&self) -> WhisperMeta;
+    /// Log-mel, encoder and cross-attention state of one window of PCM (at most 30 s).
+    /// `Ok(false)`: given up at `deadline`.
+    fn encode_window(&self, pcm: &[f32], deadline: Option<Instant>) -> Result<bool>;
+    /// Forget the decoded tokens, keep the encoded window.
+    fn reset_decoder(&self);
+    /// Feed `tok` at `pos`; the vocabulary logits after it when `want_logits`.
+    fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>>;
+}
+
+impl SpeechModel for CpuWhisper {
+    fn meta(&self) -> WhisperMeta {
+        WhisperMeta { sot: self.sot, eot: self.eot, lang_en: self.lang_en, transcribe: self.transcribe,
+            no_timestamps: self.no_timestamps, ts_begin: self.ts_begin, vocab: self.vocab, n_text_ctx: self.n_text_ctx }
+    }
+    fn encode_window(&self, pcm: &[f32], deadline: Option<Instant>) -> Result<bool> {
+        Ok(self.encode_by(&self.log_mel(pcm), deadline))
+    }
+    fn reset_decoder(&self) { CpuWhisper::reset_decoder(self) }
+    fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
+        let h = self.step_hidden(tok, pos);
+        Ok(want_logits.then(|| self.logits(&h)))
+    }
+}
+
+/// A CPU model whose encoder is supplied by the caller (a GPU encoder over the CPU stem).
+struct WithEncoder<'a> {
+    m: &'a CpuWhisper,
+    encode: &'a dyn Fn(&[f32]) -> Result<Option<Vec<f32>>>,
+}
+
+impl SpeechModel for WithEncoder<'_> {
+    fn meta(&self) -> WhisperMeta { self.m.meta() }
+    fn encode_window(&self, pcm: &[f32], _deadline: Option<Instant>) -> Result<bool> {
+        let Some(frames) = (self.encode)(&self.m.log_mel(pcm))? else { return Ok(false) };
+        self.m.attach_encoded(&frames);
+        Ok(true)
+    }
+    fn reset_decoder(&self) { self.m.reset_decoder() }
+    fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> { self.m.step(tok, pos, want_logits) }
+}
 
 /// The sample rate the mel frontend expects.
 pub const SAMPLE_RATE: usize = 16_000;
@@ -181,71 +239,74 @@ fn pick(logits: &[f32], temperature: f32, rng: &mut u64) -> usize {
 }
 
 /// The language whose token is likeliest right after start-of-transcript.
-fn detect_language(m: &CpuWhisper, languages: &[u32]) -> Option<u32> {
+fn detect_language(m: &dyn SpeechModel, languages: &[u32]) -> Result<Option<u32>> {
     m.reset_decoder();
-    let logits = m.logits(&m.step_hidden(m.sot, 0));
-    languages.iter().copied().filter(|l| (*l as usize) < logits.len())
-        .max_by(|a, b| logits[*a as usize].total_cmp(&logits[*b as usize]))
+    let logits = m.step(m.meta().sot, 0, true)?.unwrap_or_default();
+    Ok(languages.iter().copied().filter(|l| (*l as usize) < logits.len())
+        .max_by(|a, b| logits[*a as usize].total_cmp(&logits[*b as usize])))
 }
 
 fn out_of_time(deadline: Option<Instant>) -> bool { deadline.is_some_and(|d| Instant::now() >= d) }
 
 /// Decode the encoded window once at `temperature`; `None` once the deadline has passed.
-fn decode_window(m: &CpuWhisper, o: &DecodeOpts, language: Option<u32>, temperature: f32, rng: &mut u64) -> Option<Pass> {
-    let r = Rules { eot: m.eot as usize, ts_begin: m.ts_begin as usize, timestamps: o.timestamps };
-    let budget = m.n_text_ctx / 2;
+fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, temperature: f32, rng: &mut u64) -> Result<Option<Pass>> {
+    let mt = m.meta();
+    let r = Rules { eot: mt.eot as usize, ts_begin: mt.ts_begin as usize, timestamps: o.timestamps };
+    let budget = mt.n_text_ctx / 2;
     let mut prefix = Vec::new();
     if let (Some(prev), false) = (o.sot_prev, o.prompt.is_empty()) {
         prefix.push(prev);
         prefix.extend_from_slice(&o.prompt[o.prompt.len().saturating_sub(budget.saturating_sub(1))..]);
     }
     let sot_at = prefix.len();
-    prefix.push(m.sot);
-    if let Some(l) = language { prefix.extend([l, m.transcribe]); }
-    if !o.timestamps { prefix.push(m.no_timestamps); }
+    prefix.push(mt.sot);
+    if let Some(l) = language { prefix.extend([l, mt.transcribe]); }
+    if !o.timestamps { prefix.push(mt.no_timestamps); }
 
     m.reset_decoder();
-    let (mut h, mut no_speech_prob) = (Vec::new(), 0.0);
+    let (mut last, mut no_speech_prob) = (None, 0.0);
     for (pos, &t) in prefix.iter().enumerate() {
-        h = m.step_hidden(t, pos);
-        if let (true, Some(ns)) = (pos == sot_at, o.no_speech) {
-            let logits = m.logits(&h);
-            no_speech_prob = (logits[ns as usize] - log_sum_exp(&logits)).exp();
+        let want = pos + 1 == prefix.len() || (pos == sot_at && o.no_speech.is_some());
+        let logits = m.step(t, pos, want)?;
+        if let (true, Some(ns), Some(l)) = (pos == sot_at, o.no_speech, &logits) {
+            no_speech_prob = (l[ns as usize] - log_sum_exp(l)).exp();
         }
+        if pos + 1 == prefix.len() { last = logits; }
     }
+    let mut logits = last.unwrap_or_default();
     let (mut tokens, mut sum, mut steps, mut pos) = (Vec::new(), 0.0f32, 0usize, prefix.len());
     loop {
-        if out_of_time(o.deadline) { return None; }
-        let mut logits = m.logits(&h);
+        if out_of_time(o.deadline) { return Ok(None); }
         mask(&mut logits, &tokens, r);
         let tok = pick(&logits, temperature, rng);
         sum += logits[tok] - log_sum_exp(&logits);
         steps += 1;
         if tok == r.eot { break; }
         tokens.push(tok as u32);
-        if tokens.len() >= budget || pos >= m.n_text_ctx { break; }
-        h = m.step_hidden(tok as u32, pos);
+        if tokens.len() >= budget || pos >= mt.n_text_ctx { break; }
+        logits = m.step(tok as u32, pos, true)?.unwrap_or_default();
         pos += 1;
     }
-    Some(Pass { tokens, avg_logprob: sum / steps as f32, no_speech_prob, temperature })
+    Ok(Some(Pass { tokens, avg_logprob: sum / steps as f32, no_speech_prob, temperature }))
 }
 
 /// Decode the encoded window, warmer each time the result is unsure or loops.
-fn decode_checked(m: &CpuWhisper, o: &DecodeOpts, language: Option<u32>, rng: &mut u64) -> Option<Pass> {
-    let r = Rules { eot: m.eot as usize, ts_begin: m.ts_begin as usize, timestamps: o.timestamps };
+fn decode_checked(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, rng: &mut u64) -> Result<Option<Pass>> {
+    let mt = m.meta();
+    let r = Rules { eot: mt.eot as usize, ts_begin: mt.ts_begin as usize, timestamps: o.timestamps };
     let mut temperature = o.temperature.clamp(0.0, 1.0);
     loop {
-        let pass = decode_window(m, o, language, temperature, rng)?;
+        let Some(pass) = decode_window(m, o, language, temperature, rng)? else { return Ok(None) };
         let silent = pass.no_speech_prob > NO_SPEECH && pass.avg_logprob < MIN_LOGPROB;
         let failed = !silent && (pass.avg_logprob < MIN_LOGPROB || looped(&pass.tokens, r));
         temperature += 0.2;
-        if !failed || temperature > 1.0 + 1e-3 { return Some(pass); }
+        if !failed || temperature > 1.0 + 1e-3 { return Ok(Some(pass)); }
     }
 }
 
 /// Transcribe 16 kHz mono PCM of any length; `None` when `o.deadline` passes first.
 pub fn transcribe(m: &CpuWhisper, pcm: &[f32], o: &DecodeOpts) -> Option<Transcript> {
-    transcribe_with(m, pcm, o, &|mel| Ok(m.encoder_layers(mel, o.deadline))).expect("the CPU encoder does not fail")
+    transcribe_on(m, pcm, o).expect("the CPU model does not fail")
 }
 
 /// [`transcribe`] with the encoder given: `encode` turns a window's log-mel into the
@@ -254,7 +315,13 @@ pub fn transcribe(m: &CpuWhisper, pcm: &[f32], o: &DecodeOpts) -> Option<Transcr
 /// (`CpuWhisper::conv_stem`) from there.
 pub fn transcribe_with(m: &CpuWhisper, pcm: &[f32], o: &DecodeOpts,
                        encode: &dyn Fn(&[f32]) -> anyhow::Result<Option<Vec<f32>>>) -> anyhow::Result<Option<Transcript>> {
-    let r = Rules { eot: m.eot as usize, ts_begin: m.ts_begin as usize, timestamps: o.timestamps };
+    transcribe_on(&WithEncoder { m, encode }, pcm, o)
+}
+
+/// [`transcribe`] over any model that runs the windows: the CPU model, or one on a card.
+pub fn transcribe_on(m: &dyn SpeechModel, pcm: &[f32], o: &DecodeOpts) -> Result<Option<Transcript>> {
+    let mt = m.meta();
+    let r = Rules { eot: mt.eot as usize, ts_begin: mt.ts_begin as usize, timestamps: o.timestamps };
     let rate = SAMPLE_RATE as f32;
     let mut language = o.language;
     let (mut segments, mut seek, mut windows) = (Vec::new(), 0usize, 0usize);
@@ -269,11 +336,10 @@ pub fn transcribe_with(m: &CpuWhisper, pcm: &[f32], o: &DecodeOpts,
             continue;
         }
         if out_of_time(o.deadline) { return Ok(None); }
-        let Some(frames) = encode(&m.log_mel(&pcm[seek..end]))? else { return Ok(None) };
-        m.attach_encoded(&frames);
+        if !m.encode_window(&pcm[seek..end], o.deadline)? { return Ok(None); }
         windows += 1;
-        if language.is_none() && !o.languages.is_empty() { language = detect_language(m, o.languages); }
-        let Some(pass) = decode_checked(m, o, language, &mut rng) else { return Ok(None) };
+        if language.is_none() && !o.languages.is_empty() { language = detect_language(m, o.languages)?; }
+        let Some(pass) = decode_checked(m, o, language, &mut rng)? else { return Ok(None) };
         let (at, window_secs) = (seek as f32 / rate, (end - seek) as f32 / rate);
         let mut advance = end - seek;
         if !(pass.no_speech_prob > NO_SPEECH && pass.avg_logprob < MIN_LOGPROB) {
