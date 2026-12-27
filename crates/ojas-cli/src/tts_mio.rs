@@ -180,6 +180,8 @@ pub struct Mio {
     pub live: bool,
     /// Weight, in codes, of the voice's primed statistics in the running estimate.
     pub prior: f32,
+    /// The codes of the last utterance spoken.
+    pub last_codes: Vec<u32>,
 }
 
 impl Mio {
@@ -190,6 +192,7 @@ impl Mio {
         let mut llm = load_lm(dev, dir, quant, IM_END, AUDIO_BASE + CODES - IM_END, maxlen, None)?;
         llm.set_mask(MASK.0, MASK.1);
         llm.set_top_k(opts.tts_top_k.unwrap_or(0));
+        llm.set_exact_pick(true);
         let cdir = codec_dir(dir, opts)?;
         let codec = load_codec(dev, &cdir)?;
         let mut plan = Plan::default();
@@ -198,7 +201,7 @@ impl Mio {
             ensure!(v.len() == 4 || v.len() == 5, "--tts-frames first,chunk,left,right[,first_right] (codes)");
             plan = Plan { first: v[0].max(1), chunk: v[1].max(1), left: v[2], right: v[3], first_right: v.get(4).copied().unwrap_or(plan.first_right) };
         }
-        Ok(Mio { pr, llm, codec, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024), live: opts.tts_stream, prior: opts.tts_gn_prior.unwrap_or(DEFAULT_PRIOR) })
+        Ok(Mio { pr, llm, codec, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024), live: opts.tts_stream, prior: opts.tts_gn_prior.unwrap_or(DEFAULT_PRIOR), last_codes: vec![] })
     }
 
     pub fn set_voice(&mut self, name: Option<&str>) -> Result<()> {
@@ -346,6 +349,11 @@ pub fn run(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
             warm.sort_by(|a, b| a.0.total_cmp(&b.0));
             let m = warm[warm.len() / 2];
             eprintln!("tts-llm warm median of {rep}: total {:.3} s, first audio {:.0} ms, prefill {:.0} ms, {:.2} s audio, {:.2}x real time, {:.1} tokens/s", m.0, m.1 * 1e3, m.2 * 1e3, m.4, m.4 / m.0, m.3 as f64 / m.0);
+        }
+        if let Ok(d) = std::env::var("OJAS_TTS_DUMP_CODES") {
+            // the codes of each utterance as {"codes": [...]}, for comparing token statistics with another implementation
+            std::fs::create_dir_all(&d).with_context(|| d.clone())?;
+            std::fs::write(format!("{d}/{}.json", job.id), serde_json::json!({"id": job.id, "seed": job.seed, "codes": mio.last_codes}).to_string()).with_context(|| d.clone())?;
         }
         let path = if batch { format!("{out_dir}/{}.wav", job.id) } else { out_dir.clone() };
         std::fs::write(&path, crate::tts::wav_bytes(&audio)).with_context(|| path.clone())?;

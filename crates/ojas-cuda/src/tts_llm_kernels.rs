@@ -743,6 +743,100 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
     }
 }
 
+// The choice made exactly over every row (no candidate list): temperature, then the nucleus of mass `top_p`, then a draw. One block
+// of 1024 threads; each holds up to 16 consecutive rows in registers. The nucleus is the set of rows at or above the highest value
+// whose mass still reaches `top_p` of the total (found by bisection on the value; rows tied at the boundary are all kept), and the
+// draw walks the kept rows in id order. For distributions that are flat over thousands of rows, as audio codes are, a short
+// candidate list would change the distribution.
+extern "C" __global__ void __launch_bounds__(1024) llm_pick_exact(const float* logits, unsigned char* seen, St* st, int* out_tokens,
+                                                                 int rows, int lo, float rep, float temp, float top_p, int advance) {
+    __shared__ float red[32];
+    __shared__ float bc;
+    __shared__ int pick_s, best_id;
+    const int t = threadIdx.x, lane = t & 31, wp = t >> 5;
+    const int per = (rows + 1023) / 1024, r0 = t * per;
+    float v[16], w[16];
+    #pragma unroll
+    for (int j = 0; j < 16; j++) {
+        v[j] = -3.4e38f;
+        if (j < per && r0 + j < rows) {
+            float x = logits[r0 + j];
+            if (x > -1e38f && seen[lo + r0 + j]) x = x > 0.f ? x / rep : x * rep;
+            v[j] = x;
+        }
+    }
+    if (t == 0) { pick_s = 0x7fffffff; best_id = 0x7fffffff; }
+    // block-wide reductions through shared memory
+    #define BLOCK_REDUCE(var, init, op, shfl) { float x_ = var; for (int o = 16; o > 0; o >>= 1) { float y_ = __shfl_xor_sync(0xffffffffu, x_, o); x_ = shfl; } \
+        if (lane == 0) red[wp] = x_; __syncthreads(); if (wp == 0) { x_ = red[lane]; for (int o = 16; o > 0; o >>= 1) { float y_ = __shfl_xor_sync(0xffffffffu, x_, o); x_ = shfl; } \
+        if (lane == 0) bc = x_; } __syncthreads(); var = bc; __syncthreads(); }
+    float m = -3.4e38f, vmin = 3.4e38f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) { m = fmaxf(m, v[j]); if (v[j] > -1e38f) vmin = fminf(vmin, v[j]); }
+    BLOCK_REDUCE(m, -3.4e38f, max, fmaxf(x_, y_))
+    BLOCK_REDUCE(vmin, 3.4e38f, min, fminf(x_, y_))
+    #pragma unroll
+    for (int j = 0; j < 16; j++) if (v[j] == m) atomicMin(&best_id, lo + r0 + j);
+    float ssum = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) { w[j] = v[j] > -1e38f ? expf((v[j] - m) / temp) : 0.f; ssum += w[j]; }
+    BLOCK_REDUCE(ssum, 0.f, add, x_ + y_)
+    float target = top_p * ssum;
+    float lo_v = vmin, hi_v = m;
+    if (temp > 0.f && top_p < 1.f) {
+        for (int it = 0; it < 30; it++) {
+            float mid = 0.5f * (lo_v + hi_v);
+            float part = 0.f;
+            #pragma unroll
+            for (int j = 0; j < 16; j++) part += v[j] >= mid ? w[j] : 0.f;
+            BLOCK_REDUCE(part, 0.f, add, x_ + y_)
+            if (part >= target) lo_v = mid; else hi_v = mid;
+        }
+    }
+    float mine = 0.f;
+    #pragma unroll
+    for (int j = 0; j < 16; j++) mine += (v[j] >= lo_v && v[j] > -1e38f) ? w[j] : 0.f;
+    // inclusive scan of the per-thread kept mass
+    float x = mine;
+    for (int o = 1; o < 32; o <<= 1) { float y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
+    if (lane == 31) red[wp] = x;
+    __syncthreads();
+    if (wp == 0) {
+        float q = red[lane];
+        for (int o = 1; o < 32; o <<= 1) { float y = __shfl_up_sync(0xffffffffu, q, o); if (lane >= o) q += y; }
+        red[lane] = q;
+    }
+    __syncthreads();
+    float incl = x + (wp > 0 ? red[wp - 1] : 0.f);
+    float total = red[31];
+    __shared__ float u_s;
+    if (t == 0) {
+        unsigned long long z = ((unsigned long long)(unsigned)st->seed << 32) + (unsigned)st->step + 0x9E3779B97F4A7C15ull;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+        u_s = ((float)(z >> 40) + 0.5f) * (1.0f / 16777216.0f);
+    }
+    __syncthreads();
+    float r = u_s * total, c = incl - mine;
+    if (r >= c && r < incl) {
+        #pragma unroll
+        for (int j = 0; j < 16; j++) {
+            if (v[j] >= lo_v && v[j] > -1e38f) {
+                c += w[j];
+                if (r < c) { atomicMin(&pick_s, lo + r0 + j); break; }
+            }
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        int chosen = pick_s != 0x7fffffff ? pick_s : best_id;
+        st->token = chosen;
+        seen[chosen] = 1;
+        out_tokens[st->step] = chosen;
+        st->step += 1;
+        if (advance) st->pos += 1;
+    }
+}
+
 // ---- Cohere-style blocks (Rumik) ---------------------------------------------------------------------
 
 // y[t] = bfloat16(weight * layernorm(x[t])) (no bias), the statistics in float32. grid (tokens).

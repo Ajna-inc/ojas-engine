@@ -56,11 +56,11 @@ struct Layer {
     qkn: Option<(CuBuf, CuBuf)>,
 }
 
-const ENTRIES: [&str; 30] = [
+const ENTRIES: [&str; 31] = [
     "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g", "llm_gemv_q4_8", "llm_gemv_q4_8r", "llm_gemv_q4_8g",
     "llm_gemv1_q4_0", "llm_gemv1_q4_1", "llm_gemv1_q4_2",
     "llm_gemv1_bf_0", "llm_gemv1_bf_1", "llm_gemv1_bf_2", "llm_gemv1_i8_0", "llm_gemv1_i8_1", "llm_gemv1_i8_2",
-    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "llm_rmsnorm", "llm_attn1",
+    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "llm_pick_exact", "llm_rmsnorm", "llm_attn1",
     "llm_layernorm", "rumik_stop1", "rumik_stop2", "rumik_mask", "rumik_apply_stop",
 ];
 
@@ -116,6 +116,7 @@ pub struct TtsLlm {
     mask: Option<(usize, usize)>,
     /// keep only this many best candidates when sampling (0: all)
     pub top_k: usize,
+    exact_pick: bool,
     kc: Vec<CuBuf>,
     vc: Vec<CuBuf>,
     h: CuBuf,
@@ -452,6 +453,7 @@ impl TtsLlm {
             stop: None,
             mask: None,
             top_k: 0,
+            exact_pick: false,
             kc: vec![],
             vc: vec![],
             h: gpu.alloc_uninit(8 * d)?,
@@ -872,8 +874,19 @@ impl TtsLlm {
         if let Some((from, to)) = self.mask {
             self.launch("rumik_mask", &[(&self.logits, 0), (&self.state, 0)], &[self.range.lo as u32, self.range.rows as u32, from as u32, to as u32, 0, 0], [blocks(self.range.rows, 256), 1, 1], 256, 0)?;
         }
+        if self.exact_pick && sp.temp > 0.0 && self.top_k == 0 && self.range.rows <= 16 * 1024 {
+            self.launch(
+                "llm_pick_exact",
+                &[(&self.logits, 0), (&self.seen, 0), (&self.state, 0), (&self.out_tokens, 0)],
+                &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep), bits(sp.temp), bits(sp.top_p), 1],
+                [1, 1, 1],
+                1024,
+                0,
+            )?;
+        } else {
         self.launch("llm_pick1", &[(&self.logits, 0), (&self.seen, 0), (&self.cv, 0), (&self.ci, 0)], &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep)], [128, 1, 1], 256, 0)?;
         self.launch("llm_pick2", &[(&self.cv, 0), (&self.ci, 0), (&self.state, 0), (&self.seen, 0), (&self.out_tokens, 0)], &[bits(sp.temp), bits(sp.top_p), 1, self.top_k as u32], [1, 1, 1], 1024, 0)?;
+        }
         if let (Some(rk), Some(st)) = (&self.cfg.rumik, &self.stop) {
             self.launch("rumik_apply_stop", &[(&self.state, 0), (&self.out_tokens, 0), (&st.flag, 0)], &[rk.audio_end as u32, rk.min_new as u32], [1, 1, 1], 32, 0)?;
         }
@@ -884,6 +897,15 @@ impl TtsLlm {
     pub fn set_mask(&mut self, from: usize, to: usize) {
         self.mask = Some((from, to));
         *self.graph.borrow_mut() = None;
+    }
+
+    /// Choose among every row of the head, not a short candidate list (when sampling with a temperature and no top-k cut): the
+    /// nucleus and the draw are then those of the model's own sampler even when the distribution is flat over thousands of ids.
+    pub fn set_exact_pick(&mut self, on: bool) {
+        if self.exact_pick != on {
+            self.exact_pick = on;
+            *self.graph.borrow_mut() = None;
+        }
     }
 
     /// Keep only the `k` best candidates when sampling (0: all); the recorded step is made again.
