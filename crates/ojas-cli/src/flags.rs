@@ -79,6 +79,10 @@ pub struct RunOpts {
     /// `video`: the file written, `WIDTHxHEIGHT`, frame count and rate, and the
     /// transformer file when the folder holds several.
     pub out: Option<String>,
+    /// `tts`: the voice file's name (without `.pt`), the speed factor and the device (`cpu` or `cuda`).
+    pub voice: Option<String>,
+    pub tts_speed: f32,
+    pub tts_device: Option<String>,
     pub size: Option<String>,
     pub frames: Option<usize>,
     pub fps: Option<u32>,
@@ -138,6 +142,9 @@ impl Default for RunOpts {
             iou: None,
             json: false,
             out: None,
+            voice: None,
+            tts_speed: 1.0,
+            tts_device: None,
             size: None,
             frames: None,
             fps: None,
@@ -411,6 +418,9 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "-r" | "--reps" => o.reps = num!(&mut i),
             "--conf" => o.conf = Some(num!(&mut i)),
             "--out" => o.out = Some(take(&mut i)?),
+            "--voice" => o.voice = Some(take(&mut i)?),
+            "--tts-speed" => o.tts_speed = num!(&mut i),
+            "--tts-device" => o.tts_device = Some(take(&mut i)?),
             "--size" => o.size = Some(take(&mut i)?),
             "--frames" => o.frames = Some(num!(&mut i)),
             "--fps" => o.fps = Some(num!(&mut i)),

@@ -18,6 +18,7 @@ pub mod cpu_tts;
 pub mod cpu_vit;
 pub mod cpu_whisper;
 pub mod seq2seq_beam;
+pub mod tts_g2p;
 pub mod vit_preprocess;
 pub mod whisper_decode;
 

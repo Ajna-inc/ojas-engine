@@ -18,6 +18,7 @@ mod flags;
 mod ocr;
 mod sched;
 mod serve;
+mod tts;
 mod video;
 mod vserve;
 mod vision;
@@ -37,6 +38,7 @@ usage:
   ojas video  <model folder> <prompt>   LTX audio-video (CUDA; --image --enhance --size --frames --out)
   ojas video-serve <model folder>       the same over HTTP, models kept loaded (port 8731)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
+  ojas tts    <model dir> <text>        text to speech, 24 kHz WAV (--voice --out --tts-device --tts-speed --raw)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata
   ojas detect <model.onnx> <image|dir>  object detection (CPU; --conf --iou --json)
@@ -150,6 +152,7 @@ fn main() -> Result<()> {
         Some("tokenize") => cmds::tokenize(need(2)?, &opts, positional(3)),
         Some("video") => video::video(need(2)?, positional(3), &opts),
         Some("video-serve") => video::video_serve(need(2)?, &opts),
+        Some("tts") => tts::tts(need(2)?, positional(3), &opts),
         Some("ocr") => ocr::ocr(need(2)?, need(3)?, &opts, ctx_flag.unwrap_or(ocr::DEFAULT_CTX)),
         Some("info") => cmds::info(need(2)?),
         Some("detect") => vision::detect(need(2)?, need(3)?, &opts),
