@@ -450,7 +450,11 @@ impl G2p {
                     None => (t.clone(), false),
                 };
                 let base = if cur.chars().any(|c| c.is_ascii_digit()) {
-                    self.number(&cur).map(|p| if dollars { format!("{p} {}", self.dollar(&cur)) } else { p })
+                    match cur.split_once('.').filter(|(a, b)| dollars && !a.is_empty() && b.len() == 2 && b.bytes().all(|d| d.is_ascii_digit())) {
+                        // "$249.99": dollars and cents, as the reference reads an amount
+                        Some((a, b)) => self.amount(a, b),
+                        None => self.number(&cur).map(|p| if dollars { format!("{p} {}", self.dollar(&cur)) } else { p }),
+                    }
                 } else {
                     self.word(&cur, vowel, pause_next)
                 };
@@ -480,6 +484,16 @@ impl G2p {
             }
         }
         s.replace('ɾ', "T").replace('ʔ', "t").trim().to_string()
+    }
+
+    /// An amount of dollars and cents: "two hundred forty nine dollars and ninety nine cents"; no cents part when it is 00.
+    fn amount(&self, dollars: &str, cents: &str) -> Option<String> {
+        let d = format!("{} {}", self.number(dollars)?, self.dollar(dollars));
+        if cents == "00" {
+            return Some(d);
+        }
+        let word = if cents.trim_start_matches('0') == "1" { "cent" } else { "cents" };
+        Some(format!("{d} {} {} {}", self.lookup("and", None)?, self.number(cents.trim_start_matches('0'))?, self.lookup(word, None)?))
     }
 
     fn dollar(&self, n: &str) -> String {
