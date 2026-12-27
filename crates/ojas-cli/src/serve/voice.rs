@@ -331,7 +331,7 @@ mod run {
             let mt = self.model.meta();
             let language = language.and_then(|l| self.lang_ids.iter().find(|(c, _)| c == l).map(|(_, id)| *id));
             let languages: &[u32] = if language.is_none() && !self.langs.is_empty() { &self.langs } else { &[] };
-            let o = DecodeOpts { language, languages, prompt: &[], sot_prev: None, no_speech: None, timestamps: false,
+            let o = DecodeOpts { language, languages, mixed: None, prompt: &[], sot_prev: None, no_speech: None, timestamps: false,
                 temperature: 0.0,
                 deadline: Some(Instant::now() + Duration::from_millis(2500) + Duration::from_secs_f32(pcm.len() as f32 / STT_RATE as f32 * 0.5)) };
             // A decode that is looping on noise runs out of time and counts as no speech.

@@ -9,6 +9,7 @@
 //! The body is `multipart/form-data` with `file` and the optional fields
 //! `language` (a code the vocabulary has, detected when absent), `prompt`,
 //! `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`),
+//! `mode` (`mixedcode` where the model has a code-mixed mode; the code `language=mixedcode` means Hindi in that mode),
 //! `temperature`, `timestamp_granularities[]` (`segment`) and `timeout_ms`; or
 //! the audio itself, with the same options in the query string.
 //!
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 /// Whether `path` is a speech-to-text model, read from the header alone: the file
 /// declares the audio encoder-decoder architecture and its mel frontend.
 pub(crate) fn is_speech_model(path: &str) -> bool {
-    Gguf::open(path).is_ok_and(|g| {
+    Gguf::open_speech(path).is_ok_and(|g| {
         let arch = g.arch();
         arch == "whisper" && g.meta_u32(&format!("{arch}.num_mel_bins")).is_some()
     })
@@ -61,6 +62,8 @@ enum Format {
 struct Options {
     /// Lower-case language code; `None` to detect it.
     language: Option<String>,
+    /// The code-mixed mode: the model's mixed-code marker follows the language token. Set by `mode=mixedcode`, or by `language=mixedcode` (Hindi, mixed).
+    mixed: bool,
     prompt: String,
     format: Format,
     temperature: f32,
@@ -71,11 +74,16 @@ struct Options {
 /// Read the form fields or query pairs of a request. `model` is accepted and not
 /// checked: one model is served.
 fn options(fields: &[(String, String)]) -> Result<Options, Refusal> {
-    let mut o = Options { language: None, prompt: String::new(), format: Format::Json, temperature: 0.0, timeout: None };
+    let mut o = Options { language: None, mixed: false, prompt: String::new(), format: Format::Json, temperature: 0.0, timeout: None };
     for (key, value) in fields {
         let value = value.trim();
         match key.as_str() {
             "language" => o.language = (!value.is_empty()).then(|| value.to_ascii_lowercase()),
+            "mode" => o.mixed = match value.to_ascii_lowercase().as_str() {
+                "" | "default" | "standard" => false,
+                "mixedcode" | "mixed" => true,
+                other => return Err(bad(format!("mode {other:?} is not one of default, mixedcode"))),
+            },
             "prompt" => o.prompt = value.to_string(),
             "response_format" => o.format = match value {
                 "" | "json" => Format::Json,
@@ -280,20 +288,23 @@ struct Speech {
     shape: (usize, usize, usize),
     bpe: Bpe,
     markers: Markers,
+    /// The token of the code-mixed mode, for a model that has one.
+    mixed: Option<u32>,
     /// The id `/v1/models` carries.
     name: String,
 }
 
 impl Speech {
     fn load(path: &str, device: crate::backend::Device) -> Result<Speech> {
-        let mut g = Gguf::open(path).with_context(|| format!("opening {path}"))?;
+        let mut g = Gguf::open_speech(path).with_context(|| format!("opening {path}"))?;
         anyhow::ensure!(g.arch() == "whisper", "{path}: a speech model needs arch=whisper (got {})", g.arch());
         let bpe = Bpe::from_gguf(&g);
         let name = match g.meta.get("general.name") {
             Some(Meta::Str(s)) if !s.is_empty() => s.clone(),
-            _ => std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| g.arch()),
+            _ => std::path::Path::new(path.trim_end_matches('/')).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| g.arch()),
         };
         let meta = whisper_decode::WhisperMeta::from_gguf(&g);
+        let mixed = g.meta_u32("whisper.token.mixedcode");
         let mu = |k: &str| g.meta_u32(&format!("whisper.{k}")).unwrap_or(0) as usize;
         let shape = (mu("encoder_layers"), mu("decoder_layers"), mu("d_model"));
         anyhow::ensure!(bpe.len() >= meta.vocab && meta.vocab > 0,
@@ -312,7 +323,7 @@ impl Speech {
             Some(CpuWhisper::load(&mut g).with_context(|| format!("loading {path} as a speech model"))?)
         };
         Ok(Speech {
-            cpu, meta, shape, bpe, markers, name,
+            cpu, meta, shape, bpe, markers, name, mixed,
             #[cfg(feature = "cuda")]
             gpu,
         })
@@ -325,7 +336,7 @@ impl Speech {
         use crate::backend::Device;
         let auto = device == Device::Auto && cfg!(not(target_os = "macos"));
         if device != Device::Cuda && !auto { return Ok(None); }
-        match Gguf::open(path).and_then(|mut g| ojas_cuda::CudaWhisper::load(0, &mut g)) {
+        match Gguf::open_speech(path).and_then(|mut g| ojas_cuda::CudaWhisper::load(0, &mut g)) {
             Ok(m) => Ok(Some(m)),
             Err(e) if device == Device::Cuda => Err(e).context("--device cuda"),
             Err(e) => {
@@ -365,7 +376,11 @@ impl Speech {
         })?;
         if decoded.samples.is_empty() { return Err(bad("the WAV file holds no samples")); }
         let pcm = wav::resample(&decoded.samples, decoded.rate, SAMPLE_RATE as u32);
-        let language = o.language.as_deref().map(|code| self.language(code)).transpose()?;
+        let mixed_hi = o.language.as_deref() == Some("mixedcode");
+        let mixed = o.mixed || mixed_hi;
+        if mixed && self.mixed.is_none() { return Err(bad("this model has no mixed-code mode")); }
+        let code = if mixed_hi { Some("hi") } else { o.language.as_deref() };
+        let language = code.map(|code| self.language(code)).transpose()?;
         // The prompt opens with a space, as text in the middle of a transcript does.
         let prompt: Vec<u32> = if o.prompt.is_empty() { Vec::new() }
             else { self.bpe.encode(&format!(" {}", o.prompt)).into_iter().map(|t| t as u32).filter(|t| *t < self.meta.eot).collect() };
@@ -374,7 +389,7 @@ impl Speech {
         // they are what lets the next window start between words.
         let timestamps = !matches!(o.format, Format::Json | Format::Text) || pcm.len() > WINDOW;
         let decode = DecodeOpts {
-            language, languages: &languages, prompt: &prompt, sot_prev: self.markers.sot_prev,
+            language, languages: &languages, mixed: if mixed { self.mixed } else { None }, prompt: &prompt, sot_prev: self.markers.sot_prev,
             no_speech: self.markers.no_speech, timestamps, temperature: o.temperature, deadline,
         };
         #[cfg(feature = "cuda")]
@@ -429,6 +444,7 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading,
         "model": speech.name, "kind": "speech", "backend": speech.backend(), "sample_rate": SAMPLE_RATE,
         "window_seconds": WINDOW / SAMPLE_RATE, "audio": ["wav"],
         "languages": speech.markers.languages.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(),
+        "modes": if speech.mixed.is_some() { vec!["default", "mixedcode"] } else { vec!["default"] },
         "response_formats": ["json", "text", "verbose_json", "srt", "vtt"], "load_seconds": load_s,
     });
     let mut metrics = Metrics::default();
@@ -493,10 +509,10 @@ mod tests {
     #[test]
     fn options_default_and_read_every_field() {
         assert_eq!(options(&[]).unwrap(),
-            Options { language: None, prompt: String::new(), format: Format::Json, temperature: 0.0, timeout: None });
+            Options { language: None, mixed: false, prompt: String::new(), format: Format::Json, temperature: 0.0, timeout: None });
         let o = options(&fields(&[("model", "any"), ("language", "EN"), ("prompt", "Names: Ojas."), ("response_format", "verbose_json"),
                                   ("temperature", "0.4"), ("timestamp_granularities[]", "segment"), ("timeout_ms", "1500")])).unwrap();
-        assert_eq!(o, Options { language: Some("en".into()), prompt: "Names: Ojas.".into(), format: Format::Verbose, temperature: 0.4,
+        assert_eq!(o, Options { language: Some("en".into()), mixed: false, prompt: "Names: Ojas.".into(), format: Format::Verbose, temperature: 0.4,
                                 timeout: Some(Duration::from_millis(1500)) });
         // More time than a clock can hold is no limit of the request's own.
         assert_eq!(options(&fields(&[("timeout_ms", "1e300")])).unwrap().timeout, None);

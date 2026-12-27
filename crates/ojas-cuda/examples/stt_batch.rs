@@ -37,7 +37,7 @@ fn main() -> Result<()> {
         let bytes = std::fs::read(file).with_context(|| file.to_string())?;
         let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let timestamps = j["timestamps"].as_bool().unwrap_or(false) || pcm.len() > 480_000;
-        let opts = DecodeOpts { language, languages: &langs, prompt: &[], sot_prev, no_speech, timestamps, temperature: 0.0, deadline: None };
+        let opts = DecodeOpts { language, languages: &langs, mixed: None, prompt: &[], sot_prev, no_speech, timestamps, temperature: 0.0, deadline: None };
         if first {
             transcribe_on(&cuda, &pcm[..pcm.len().min(48_000)], &opts)?;
             first = false;

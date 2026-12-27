@@ -44,6 +44,8 @@ pub struct Gguf {
     /// projector, an MTP draft head). On by default; a caller that uses the model
     /// for something those files do not serve turns it off.
     pub sidecars: bool,
+    /// Tensors made at open rather than stored (a checkpoint folder's mel filter bank): `(dims, type, bytes)`.
+    synthetic: HashMap<String, (Vec<u64>, u32, Vec<u8>)>,
 }
 
 // Bound header parsing separately from weight payloads. A model can have a
@@ -281,6 +283,7 @@ impl Gguf {
             data_offsets,
             part_paths,
             sidecars: true,
+            synthetic: HashMap::new(),
         };
         model.validate_extents()?;
         Ok(model)
@@ -335,9 +338,57 @@ impl Gguf {
             let name = name.strip_prefix(strip).unwrap_or(name).to_string();
             tensors.insert(name, TensorInfo { dims, ggml_type, rel_offset: at[0], part: 0 });
         }
-        let model = Self { files: vec![file], path: path.to_string(), meta, tensors, data_offsets: vec![data], part_paths: vec![path.to_string()], sidecars: false };
+        let model = Self { files: vec![file], path: path.to_string(), meta, tensors, data_offsets: vec![data], part_paths: vec![path.to_string()], sidecars: false, synthetic: HashMap::new() };
         model.validate_extents()?;
         Ok(model)
+    }
+
+    /// A Hugging Face Whisper checkpoint folder read through the interface of a converted
+    /// file: the checkpoint's own tensors (bf16, f16 or f32, nothing copied or widened until
+    /// read) under the names the speech loaders use, the `whisper.*` and tokenizer metadata
+    /// built from `config.json` and `tokenizer.json`, and the mel filter bank computed from
+    /// the extractor's settings.
+    pub fn open_whisper_dir(dir: &str) -> Result<Self> {
+        use crate::whisper_dir as wd;
+        let d = std::path::Path::new(dir);
+        ensure!(wd::is_whisper_dir(dir), "{dir} is not a Whisper checkpoint folder (config.json with model_type whisper)");
+        let weights = d.join("model.safetensors");
+        let weights = weights.to_str().ok_or_else(|| anyhow!("{dir}: path is not text"))?;
+        let mut g = Self::open_safetensors(weights, "model.")?;
+        let (dims, enc_layers, dec_layers) = wd::config_dims(d)?;
+        let get = |k: &str| dims.iter().find(|(n, _)| *n == k).map_or(0, |(_, v)| *v as usize);
+        for (loader, stored) in wd::tensor_names(enc_layers, dec_layers) {
+            let info = g.tensors.remove(&stored).ok_or_else(|| anyhow!("{dir}: tensor {stored} is missing"))?;
+            g.tensors.insert(loader, info);
+        }
+        let (n_mels, vocab_size) = (get("num_mel_bins"), get("vocab_size"));
+        if let Some(n) = wd::extractor_mels(d) { ensure!(n == n_mels, "{dir}: preprocessor_config has {n} mel bins, config.json {n_mels}"); }
+        g.synthetic.insert("mel_filters".into(), (vec![201, n_mels as u64],
+            0, wd::mel_filters(n_mels, 16000, 400).iter().flat_map(|v| v.to_le_bytes()).collect()));
+        let v = wd::read_vocab(d, vocab_size)?;
+        let id = |t: &str| v.tokens.iter().position(|x| x == t).map(|i| i as u32);
+        g.meta.clear();
+        g.meta.insert("general.architecture".into(), Meta::Str("whisper".into()));
+        for (k, n) in &dims { g.meta.insert(format!("whisper.{k}"), Meta::U32(*n as u32)); }
+        for (k, t) in [("sot", "<|startoftranscript|>"), ("eot", "<|endoftext|>"), ("lang_en", "<|en|>"), ("transcribe", "<|transcribe|>"),
+                       ("no_timestamps", "<|notimestamps|>"), ("ts_begin", "<|0.00|>"), ("mixedcode", "<|mixedcode|>")] {
+            match id(t) {
+                Some(i) => { g.meta.insert(format!("whisper.token.{k}"), Meta::U32(i)); }
+                None if k == "mixedcode" => {}
+                None => bail!("{dir}: the tokenizer has no {t}"),
+            }
+        }
+        g.meta.insert("tokenizer.ggml.model".into(), Meta::Str("gpt2".into()));
+        g.meta.insert("tokenizer.ggml.pre".into(), Meta::Str("gpt-2".into()));
+        g.meta.insert("tokenizer.ggml.tokens".into(), Meta::StrArr(v.tokens));
+        g.meta.insert("tokenizer.ggml.token_type".into(), Meta::IntArr(v.types));
+        g.meta.insert("tokenizer.ggml.merges".into(), Meta::StrArr(v.merges));
+        Ok(g)
+    }
+
+    /// A speech model: a Whisper checkpoint folder (see [`Self::open_whisper_dir`]) or a GGUF file.
+    pub fn open_speech(path: &str) -> Result<Self> {
+        if std::path::Path::new(path).is_dir() { Self::open_whisper_dir(path) } else { Self::open(path) }
     }
 
     pub fn open(path: &str) -> Result<Self> {
@@ -378,7 +429,7 @@ impl Gguf {
             tracing::info!(target: "gguf", "split model: {} parts, {} tensors total", split_count, tensors.len());
         }
         validate_tensor_count(&meta, tensors.len())?;
-        let model = Self { files, path: path_owned, meta, tensors, data_offsets, part_paths, sidecars: true };
+        let model = Self { files, path: path_owned, meta, tensors, data_offsets, part_paths, sidecars: true, synthetic: HashMap::new() };
         model.validate_extents()?;
         Ok(model)
     }
@@ -449,6 +500,7 @@ impl Gguf {
     /// Read a tensor, decoding block-quant types (Q4_0/Q8_0/Q4_K/Q6_K) to F16 so the
     /// engine only ever sees F16 (type 1) or F32 (type 0). Returns (dims, type, bytes).
     pub fn read_tensor(&mut self, name: &str) -> Result<(Vec<u64>, u32, Vec<u8>)> {
+        if let Some(t) = self.synthetic.get(name) { return Ok(t.clone()); }
         let info = self
             .tensors
             .get(name)

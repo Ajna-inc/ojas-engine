@@ -144,6 +144,8 @@ pub struct DecodeOpts<'a> {
     /// Every language token of the vocabulary; empty for a one-language model,
     /// whose prefix carries neither a language nor a task token.
     pub languages: &'a [u32],
+    /// A token that follows the language token in the prefix (a code-mixed mode marker), if the model has one.
+    pub mixed: Option<u32>,
     /// Text the transcript should continue from, as tokens.
     pub prompt: &'a [u32],
     /// The token that opens previous text; without it the prompt is not used.
@@ -319,7 +321,9 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
     }
     let sot_at = prefix.len();
     prefix.push(mt.sot);
-    if let Some(l) = language { prefix.extend([l, mt.transcribe]); }
+    if let Some(l) = language { prefix.push(l); }
+    if let (Some(_), Some(x)) = (language, o.mixed) { prefix.push(x); }
+    if language.is_some() { prefix.push(mt.transcribe); }
     if !o.timestamps { prefix.push(mt.no_timestamps); }
 
     m.reset_decoder();

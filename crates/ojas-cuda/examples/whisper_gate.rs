@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p ojas-cuda --example whisper_gate -- <whisper.gguf> <clip.f32>... \
-//!     [--cpu] [--ctx N] [--lang en] [--runs 3] [--mel]
+//!     [--cpu] [--ctx N] [--lang en] [--runs 3] [--mel] [--mixed]
 //! ```
 //!
 //! Clips are 16 kHz mono little-endian f32 (`ffmpeg -i in.wav -f f32le -ar 16000 -ac 1 clip.f32`).
@@ -10,6 +10,8 @@
 //! end of the audio to the final text (median of `--runs` warm runs). `--cpu` also runs the
 //! CPU model with f32 weights as the oracle and reports whether the tokens are the same;
 //! `--mel` compares the card's log-mel with the host's.
+//! `--mixed` adds the model's code-mixed marker after the language token. `<whisper.gguf>` may also be a
+//! Hugging Face Whisper checkpoint folder, which is read as it is.
 
 use anyhow::{ensure, Context, Result};
 use ojas_cpu::whisper_decode::{transcribe_on, DecodeOpts, SpeechModel};
@@ -50,17 +52,18 @@ fn main() -> Result<()> {
     }
     let runs: usize = opt("--runs").map(|s| s.parse()).transpose()?.unwrap_or(3);
     let lang = opt("--lang").unwrap_or_else(|| "en".into());
-    let g = Gguf::open(&model)?;
+    let g = Gguf::open_speech(&model)?;
     let bpe = ojas_tokenize::Bpe::from_gguf(&g);
     let text = |ids: &[u32]| String::from_utf8_lossy(&ids.iter().flat_map(|t| bpe.decode_bytes(*t as usize)).collect::<Vec<u8>>()).into_owned();
     let find = |name: &str| (0..bpe.len()).find(|&i| bpe.decode(i) == name).map(|i| i as u32);
     let language = if lang == "auto" { None } else { Some(find(&format!("<|{lang}|>")).with_context(|| format!("no language token {lang}"))?) };
-    let cuda = CudaWhisper::load(0, &mut Gguf::open(&model)?)?;
+    let cuda = CudaWhisper::load(0, &mut Gguf::open_speech(&model)?)?;
     let ctx: usize = opt("--ctx").map(|s| s.parse()).transpose()?.unwrap_or(0);
     cuda.set_context_step(ctx);
     let mt = cuda.meta();
     let langs: Vec<u32> = if language.is_none() { (mt.sot + 1..mt.transcribe).collect() } else { Vec::new() };
-    let opts = DecodeOpts { language, languages: &langs, prompt: &[], sot_prev: None, no_speech: None, timestamps: false, temperature: 0.0, deadline: None };
+    let mixed = if flag("--mixed") { g.meta_u32("whisper.token.mixedcode") } else { None };
+    let opts = DecodeOpts { language, languages: &langs, mixed, prompt: &[], sot_prev: None, no_speech: None, timestamps: false, temperature: 0.0, deadline: None };
     if let Some(out) = opt("--mel-out") {
         let bytes = std::fs::read(&clips[0])?;
         let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -70,7 +73,7 @@ fn main() -> Result<()> {
     }
     let cpu = if flag("--cpu") || flag("--mel") {
         std::env::set_var("OJAS_WHISPER_F32", "1");
-        let m = CpuWhisper::load(&mut Gguf::open(&model)?)?;
+        let m = CpuWhisper::load(&mut Gguf::open_speech(&model)?)?;
         std::env::remove_var("OJAS_WHISPER_F32");
         Some(m)
     } else { None };
