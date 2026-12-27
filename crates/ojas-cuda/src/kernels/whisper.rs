@@ -569,7 +569,7 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
 #define WG8_ENTRY(NAME, EPI, BNT) extern "C" __global__ void __launch_bounds__(256) NAME(const signed char* x, \
     const signed char* w, const float* xs, const float* ws, void* o0, void* o1, void* o2, const float* bias, \
     int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
-WG8_ENTRY(wh_gemm8_f32, WG_F32, 128)
+WG8_ENTRY(wh_gemm8_f32, WG_F32, 64)
 WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128)
 WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128)
 

@@ -401,6 +401,7 @@ impl CudaWhisper {
             self.enc.gpu.replay(g.as_ref().expect("recorded"))?;
         } else {
             self.encoder_body(r, t, m, &mut lap)?;
+            if trace { self.enc.profile.report(&self.enc.gpu, &format!("whisper encoder, {m} frames")); }
         }
         self.frames.set(m);
         Ok(())
@@ -462,7 +463,8 @@ impl CudaWhisper {
         self.enc.gpu.dispatch_profiled(&self.enc.profile, entry,
             &[(x, 0), (&w.w, 0), (xs, 0), (&w.s, 0), (outs[0], 0), (outs[1], 0), (outs[2], 0), (bias, 0)],
             &[w.k as u32, w.n as u32, rows as u32, w.k as u32, w.k as u32],
-            [blocks(w.n, 128), blocks(rows, 128), 1], [256, 1, 1])
+            // the products 1280 wide use 64-column tiles, to fill the card's waves
+            [blocks(w.n, if entry == "wh_gemm8_f32" { 64 } else { 128 }), blocks(rows, 128), 1], [256, 1, 1])
             .with_context(|| format!("launching {entry}"))
     }
 
