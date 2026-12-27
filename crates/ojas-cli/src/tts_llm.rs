@@ -123,6 +123,13 @@ impl Prompter {
     }
 }
 
+/// The most tokens Veena may write for a text of `chars` characters: 1.3 frames a character with the room of at
+/// least 16 frames, so a one-word input is not cut off, and 2800 tokens (400 frames, 33 s) at the most, so a text
+/// of 40 to 80 words is spoken to its end.
+pub(crate) fn veena_max_tokens(chars: usize) -> usize {
+    (((chars as f64 * 1.3) as usize).max(16) * 7 + 21).min(2800)
+}
+
 /// Split generated speech tokens into the codec's three levels.
 pub fn levels(tokens: &[usize]) -> Result<[Vec<i32>; 3]> {
     ensure!(tokens.len() % 7 == 0, "{} audio tokens is not a whole number of frames", tokens.len());
@@ -220,35 +227,72 @@ pub fn stream_speech(
     Ok(StreamStats { prefill, tokens: n_tok, first_audio: first, stopped })
 }
 
+/// One utterance to speak: the batch file's lines, or the command line.
+struct Job {
+    id: String,
+    text: String,
+    seed: u32,
+    voice: Option<String>,
+    lang: Option<String>,
+}
+
+fn jobs_from(text: Option<&str>, opts: &RunOpts) -> Result<Vec<Job>> {
+    if let Some(f) = &opts.batch {
+        let body = std::fs::read_to_string(f).with_context(|| f.clone())?;
+        let mut jobs = vec![];
+        for (n, line) in body.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).with_context(|| format!("{f}:{}", n + 1))?;
+            let get = |k: &str| v[k].as_str().map(String::from);
+            jobs.push(Job {
+                id: get("id").unwrap_or_else(|| format!("job{n}")),
+                text: get("text").with_context(|| format!("{f}:{}: no text", n + 1))?,
+                seed: v["seed"].as_u64().map_or(opts.tts_seed, |s| s as u32),
+                voice: get("voice").or_else(|| opts.voice.clone()),
+                lang: get("lang").or_else(|| opts.tts_lang.clone()),
+            });
+        }
+        return Ok(jobs);
+    }
+    let text = match (text, &opts.prompt_file) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.clone())?,
+        (None, None) => bail!("usage: ojas tts-llm <model dir> <text> [--voice NAME] [--lang LANGUAGE] [--snac DIR] [--tts-quant bf16|int8|int4|int4e] [--tts-weights FILE] [--batch JOBS.jsonl] [--out FILE.wav]"),
+    };
+    Ok(vec![Job { id: "tts".into(), text, seed: opts.tts_seed, voice: opts.voice.clone(), lang: opts.tts_lang.clone() }])
+}
+
 #[cfg(feature = "cuda")]
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     use ojas_cuda::snac::CudaSnac;
     use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
     let dir = Path::new(dir);
-    let text = match (text, &opts.prompt_file) {
-        (Some(t), _) => t.to_string(),
-        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.clone())?,
-        (None, None) => bail!("usage: ojas tts-llm <model dir> <text> [--voice NAME] [--lang LANGUAGE] [--snac DIR] [--tts-quant bf16|int8|int4|int4e] [--out FILE.wav]"),
-    };
+    let jobs = jobs_from(text, opts)?;
+    ensure!(!jobs.is_empty(), "no jobs");
     let t0 = Instant::now();
     let pr = Prompter::load(dir)?;
-    let speaker = match (pr.kind, &opts.tts_lang, &opts.voice) {
+    let (def_t, def_p, def_r) = match pr.kind {
+        Kind::Veena => (0.4, 0.9, 1.05),
+        Kind::Svara => (0.75, 0.9, 1.1),
+    };
+    let max_new_for = |text: &str| {
+        opts.tts_max_tokens.unwrap_or(match pr.kind {
+            Kind::Veena => veena_max_tokens(text.chars().count()),
+            Kind::Svara => 2048,
+        })
+    };
+    let speaker_for = |j: &Job| match (pr.kind, &j.lang, &j.voice) {
         (Kind::Veena, _, v) => v.clone().unwrap_or_else(|| "kavya".into()),
         (Kind::Svara, Some(l), Some(v)) => format!("{l} ({v})"),
         (Kind::Svara, None, Some(v)) => v.clone(),
         (Kind::Svara, Some(l), None) => format!("{l} (Female)"),
         (Kind::Svara, None, None) => "Hindi (Female)".into(),
     };
-    let ids = pr.prompt(&text, &speaker)?;
-    let (def_t, def_p, def_r) = match pr.kind {
-        Kind::Veena => (0.4, 0.9, 1.05),
-        Kind::Svara => (0.75, 0.9, 1.1),
-    };
-    let sp = Sampling { temp: opts.tts_temp.unwrap_or(def_t), top_p: opts.tts_top_p.unwrap_or(def_p), rep: opts.tts_rep.unwrap_or(def_r), seed: opts.tts_seed };
-    let max_new = opts.tts_max_tokens.unwrap_or(match pr.kind {
-        Kind::Veena => ((text.chars().count() as f64 * 1.3) as usize * 7 + 21).min(700),
-        Kind::Svara => 2048,
-    });
+    let mut prepared = vec![];
+    for j in &jobs {
+        let ids = pr.prompt(&j.text, &speaker_for(j))?;
+        prepared.push((ids, max_new_for(&j.text)));
+    }
+    let maxlen = prepared.iter().map(|(i, m)| i.len() + m + 8).max().unwrap_or(0);
     let quant = match opts.tts_quant.as_deref() {
         None | Some("bf16") => Quant::Bf16,
         Some("int8") => Quant::Int8,
@@ -262,55 +306,84 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };
-    let mut llm = TtsLlm::new(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, ids.len() + max_new + 8)?;
+    if opts.tts_weights.is_some() {
+        ensure!(quant == Quant::Int4, "--tts-weights holds four-bit weights: use --tts-quant int4");
+    }
+    let mut llm = TtsLlm::new_with(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?;
     let snac = CudaSnac::new(&snac_dir)?;
     let load = t0.elapsed().as_secs_f64();
     let rep = std::env::var("OJAS_TTS_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let mut results = vec![];
-    let mut audio: Vec<f32> = vec![];
-    for run in 0..=rep {
-        let t1 = Instant::now();
-        // OJAS_TTS_CANCEL_AT_MS=n raises the stop flag n ms into each run, to time how fast a stop lands.
-        let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let raised: std::sync::Arc<std::sync::Mutex<Option<Instant>>> = Default::default();
-        if let Some(ms) = std::env::var("OJAS_TTS_CANCEL_AT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
-            let (flag, at) = (never.clone(), raised.clone());
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                *at.lock().unwrap() = Some(Instant::now());
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            });
-        }
-        audio = vec![];
-        let st = stream_speech(&mut llm, &snac, &ids, &sp, max_new, (chunk0, chunk, left, right), &never, &mut |pcm| {
-            audio.extend_from_slice(pcm);
-            true
-        })?;
-        let (prefill, n_tok, first) = (st.prefill, st.tokens, st.first_audio);
-        if st.stopped {
-            if let Some(at) = *raised.lock().unwrap() {
-                eprintln!("stopped {:.1} ms after the stop was raised, after {} tokens and {:.2} s of audio sent", at.elapsed().as_secs_f64() * 1e3, st.tokens, audio.len() as f64 / 24000.0);
+    let batch = opts.batch.is_some();
+    let out_dir = opts.out.clone().unwrap_or_else(|| if batch { "tts-out".into() } else { "tts.wav".into() });
+    if batch {
+        std::fs::create_dir_all(&out_dir).with_context(|| out_dir.clone())?;
+    }
+    let qname = match quant {
+        Quant::Bf16 => "bf16",
+        Quant::Int8 => "int8",
+        Quant::Int4 if opts.tts_weights.is_some() => "int4-calibrated",
+        Quant::Int4 => "int4",
+        Quant::Int4Edges => "int4e",
+    };
+    for (job, (ids, max_new)) in jobs.iter().zip(&prepared) {
+        let sp = Sampling { temp: opts.tts_temp.unwrap_or(def_t), top_p: opts.tts_top_p.unwrap_or(def_p), rep: opts.tts_rep.unwrap_or(def_r), seed: job.seed };
+        let mut results = vec![];
+        let mut audio: Vec<f32> = vec![];
+        let mut last: Option<StreamStats> = None;
+        for run in 0..=rep {
+            let t1 = Instant::now();
+            // OJAS_TTS_CANCEL_AT_MS=n raises the stop flag n ms into each run, to time how fast a stop lands.
+            let never = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let raised: std::sync::Arc<std::sync::Mutex<Option<Instant>>> = Default::default();
+            if let Some(ms) = std::env::var("OJAS_TTS_CANCEL_AT_MS").ok().and_then(|v| v.parse::<u64>().ok()) {
+                let (flag, at) = (never.clone(), raised.clone());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(ms));
+                    *at.lock().unwrap() = Some(Instant::now());
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                });
             }
+            audio = vec![];
+            let st = stream_speech(&mut llm, &snac, ids, &sp, *max_new, (chunk0, chunk, left, right), &never, &mut |pcm| {
+                audio.extend_from_slice(pcm);
+                true
+            })?;
+            if st.stopped {
+                if let Some(at) = *raised.lock().unwrap() {
+                    eprintln!("stopped {:.1} ms after the stop was raised, after {} tokens and {:.2} s of audio sent", at.elapsed().as_secs_f64() * 1e3, st.tokens, audio.len() as f64 / 24000.0);
+                }
+            }
+            let total = t1.elapsed().as_secs_f64();
+            let secs = audio.len() as f64 / 24000.0;
+            results.push((total, st.first_audio.unwrap_or(total), st.prefill, st.tokens, secs));
+            if run == rep && !batch {
+                eprintln!(
+                    "tts-llm {:?} {qname}: {} prompt tokens, {} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
+                    pr.kind, ids.len(), st.tokens, secs / total, st.tokens as f64 / total, st.prefill * 1e3, st.first_audio.unwrap_or(total) * 1e3, rss_peak_mb()
+                );
+            }
+            last = Some(st);
         }
-        let total = t1.elapsed().as_secs_f64();
-        let secs = audio.len() as f64 / 24000.0;
-        results.push((total, first.unwrap_or(total), prefill, n_tok, secs));
-        if run == rep {
-            eprintln!(
-                "tts-llm {:?} {}: {} prompt tokens, {n_tok} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
-                pr.kind, match quant { Quant::Bf16 => "bf16", Quant::Int8 => "int8", Quant::Int4 => "int4", Quant::Int4Edges => "int4e" }, ids.len(), secs / total, n_tok as f64 / total, prefill * 1e3, first.unwrap_or(total) * 1e3, rss_peak_mb()
+        if rep > 0 && !batch {
+            let mut warm: Vec<_> = results[1..].to_vec();
+            warm.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let m = warm[warm.len() / 2];
+            eprintln!("tts-llm warm median of {rep}: total {:.3} s, first audio {:.0} ms, prefill {:.0} ms, {:.2} s audio, {:.2}x real time, {:.1} tokens/s", m.0, m.1 * 1e3, m.2 * 1e3, m.4, m.4 / m.0, m.3 as f64 / m.0);
+        }
+        let path = if batch { format!("{out_dir}/{}.wav", job.id) } else { out_dir.clone() };
+        std::fs::write(&path, crate::tts::wav_bytes(&audio)).with_context(|| path.clone())?;
+        if batch {
+            let st = last.as_ref().expect("one run");
+            let (total, first, _, n_tok, secs) = *results.last().expect("one run");
+            println!(
+                "{}",
+                serde_json::json!({"id": job.id, "seed": job.seed, "quant": qname, "wav": path, "audio_s": secs, "tokens": n_tok, "max_tokens": max_new, "hit_max": n_tok >= *max_new,
+                    "prompt_tokens": ids.len(), "total_s": total, "first_audio_s": first, "prefill_s": st.prefill})
             );
+        } else {
+            eprintln!("-> {path}");
         }
     }
-    if rep > 0 {
-        let mut warm: Vec<_> = results[1..].to_vec();
-        warm.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let m = warm[warm.len() / 2];
-        eprintln!("tts-llm warm median of {rep}: total {:.3} s, first audio {:.0} ms, prefill {:.0} ms, {:.2} s audio, {:.2}x real time, {:.1} tokens/s", m.0, m.1 * 1e3, m.2 * 1e3, m.4, m.4 / m.0, m.3 as f64 / m.0);
-    }
-    let out = opts.out.clone().unwrap_or_else(|| "tts.wav".into());
-    std::fs::write(&out, crate::tts::wav_bytes(&audio)).with_context(|| out.clone())?;
-    eprintln!("-> {out}");
     Ok(())
 }
 

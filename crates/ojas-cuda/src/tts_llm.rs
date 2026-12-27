@@ -226,6 +226,52 @@ fn bf16_rows_to_i8(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
     (q, sc)
 }
 
+/// The bfloat16 scale of group `g` of a row, in the layout [step][lane / 8][word] of 16 groups.
+fn put_scale(sc_row: &mut [u8], g: usize, scale_bf16: u16) {
+    let (it, within) = (g / 16, g % 16);
+    let (w, qd) = (within / 4, within % 4);
+    let at = (it * 16 + qd * 4 + w) * 2;
+    sc_row[at..at + 2].copy_from_slice(&scale_bf16.to_le_bytes());
+}
+
+/// One row of `k` nibbles (0 to 15, two's complement) in the order the kernel reads them:
+/// element e of a 1024-step is word (e / 8) of the step, lane e / 8 % 32 of word e / 256.
+fn pack_nibbles(nib: &[u8], rq: &mut [u8], k: usize) {
+    for it in 0..k / 1024 {
+        for wd in 0..4 {
+            for l in 0..32 {
+                let src = it * 1024 + (wd * 32 + l) * 8;
+                let mut word = 0u32;
+                for j in 0..8 {
+                    word |= u32::from(nib[src + j]) << (4 * j);
+                }
+                let at = ((it * 32 + l) * 4 + wd) * 4;
+                rq[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Four-bit rows from codes already chosen offline: `codes` is `rows x k` signed values in -8..=7 (one
+/// byte each), `scales` the bfloat16 scale of every 64 inputs, `rows x k / 64`.
+fn codes_to_q4(codes: &[u8], scales: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let (per_row_q, per_row_s) = (k / 2, (k / 64) * 2);
+    let mut q = vec![0u8; rows * per_row_q];
+    let mut sc = vec![0u8; rows * per_row_s];
+    let mut nib = vec![0u8; k];
+    for r in 0..rows {
+        for (n, c) in nib.iter_mut().zip(&codes[r * k..(r + 1) * k]) {
+            *n = *c & 15;
+        }
+        pack_nibbles(&nib, &mut q[r * per_row_q..(r + 1) * per_row_q], k);
+        for g in 0..k / 64 {
+            let at = (r * (k / 64) + g) * 2;
+            put_scale(&mut sc[r * per_row_s..(r + 1) * per_row_s], g, u16::from_le_bytes([scales[at], scales[at + 1]]));
+        }
+    }
+    (q, sc)
+}
+
 /// Four-bit rows: two's-complement nibbles in the order the kernel reads them (see `W4` in the
 /// kernels) and a bfloat16 scale per 64 inputs, chosen from a few clipping levels for the least
 /// squared error.
@@ -257,30 +303,12 @@ fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
                             }
                         }
                         let scale = best.1;
-                        // the scale as bfloat16, in the layout [step][lane / 8][word] of 16 groups
-                        let (it, within) = (g / 16, g % 16);
-                        let (w, qd) = (within / 4, within % 4);
-                        let at = r * per_row_s + (it * 16 + qd * 4 + w) * 2;
-                        sc_c[at..at + 2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                        put_scale(&mut sc_c[r * per_row_s..(r + 1) * per_row_s], g, (scale.to_bits() >> 16) as u16);
                         for (j, v) in blk.iter().enumerate() {
                             nib[g * 64 + j] = ((v / scale).round().clamp(-8.0, 7.0) as i8 as u8) & 15;
                         }
                     }
-                    // element e of a 1024-step: word (e / 8) of the step is lane e / 8 % 32 of word e / 256
-                    let rq = &mut qc[r * per_row_q..(r + 1) * per_row_q];
-                    for it in 0..k / 1024 {
-                        for wd in 0..4 {
-                            for l in 0..32 {
-                                let src = it * 1024 + (wd * 32 + l) * 8;
-                                let mut word = 0u32;
-                                for j in 0..8 {
-                                    word |= u32::from(nib[src + j]) << (4 * j);
-                                }
-                                let at = ((it * 32 + l) * 4 + wd) * 4;
-                                rq[at..at + 4].copy_from_slice(&word.to_le_bytes());
-                            }
-                        }
-                    }
+                    pack_nibbles(&nib, &mut qc[r * per_row_q..(r + 1) * per_row_q], k);
                 }
             });
         }
@@ -389,6 +417,12 @@ impl TtsLlm {
     /// Load `dir` (config.json and safetensors) with the head restricted to token ids
     /// `lo .. lo + rows`. `maxlen` is the longest sequence (prompt and speech).
     pub fn new(dir: &Path, quant: Quant, lo: usize, rows: usize, maxlen: usize) -> Result<TtsLlm> {
+        TtsLlm::new_with(dir, quant, lo, rows, maxlen, None)
+    }
+
+    /// As `new`, with the layer matrices taken from a calibrated four-bit file when one is given: the matrices
+    /// it holds are four-bit with the codes it chose, the others int8 (the ones that did not survive four bits).
+    pub fn new_with(dir: &Path, quant: Quant, lo: usize, rows: usize, maxlen: usize, calibrated: Option<&Path>) -> Result<TtsLlm> {
         let gpu = CudaGpu::new(0)?;
         let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
@@ -442,6 +476,26 @@ impl TtsLlm {
 
     pub fn gpu(&self) -> &CudaGpu {
         &self.gpu
+    }
+
+    /// A layer matrix made of the checkpoint tensors `names` (rows stacked): from the calibrated file when it holds
+    /// all of them, else as `upload_w` would.
+    fn upload_named(&mut self, names: &[String], raw: &[u8], rows: usize, k: usize, edge: bool) -> Result<Wt> {
+        let Some(cal) = &self.calibrated else { return self.upload_w(raw, rows, k, edge) };
+        if !names.iter().all(|n| cal.contains(&format!("{n}.q"))) {
+            let (q, s) = bf16_rows_to_i8(raw, rows, k);
+            self.weight_bytes += q.len() + s.len() * 4;
+            return Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(f32_bytes(&s))?), kind: Kind::I8 });
+        }
+        let (mut codes, mut scales) = (vec![], vec![]);
+        for n in names {
+            codes.extend(cal.read_raw(&format!("{n}.q"))?);
+            scales.extend(cal.read_raw(&format!("{n}.s"))?);
+        }
+        ensure!(codes.len() == rows * k && scales.len() == rows * (k / 64) * 2, "calibrated {:?}: wrong size", names);
+        let (q, s) = codes_to_q4(&codes, &scales, rows, k);
+        self.weight_bytes += q.len() + s.len();
+        Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(&s)?), kind: Kind::Q4 })
     }
 
     fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize, head: bool) -> Result<Wt> {
@@ -517,30 +571,33 @@ impl TtsLlm {
         for l in 0..self.cfg.layers {
             let p = format!("model.layers.{l}");
             let edge = self.quant == Quant::Int4Edges && (l < 2 || l + 2 >= self.cfg.layers);
-            let mut qkv = self.raw_bf16(&format!("{p}.self_attn.q_proj.weight"))?;
-            qkv.extend(self.raw_bf16(&format!("{p}.self_attn.k_proj.weight"))?);
-            qkv.extend(self.raw_bf16(&format!("{p}.self_attn.v_proj.weight"))?);
+            let nm = |n: &str| format!("{p}.{n}.weight");
+            let mut qkv = self.raw_bf16(&nm("self_attn.q_proj"))?;
+            qkv.extend(self.raw_bf16(&nm("self_attn.k_proj"))?);
+            qkv.extend(self.raw_bf16(&nm("self_attn.v_proj"))?);
+            let strip = |n: String| n.trim_end_matches(".weight").to_string();
             let layer = Layer {
                 in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
                 post_norm: self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))?,
-                qkv: self.upload_w(&qkv, d + 2 * kvd, d, edge)?,
+                qkv: self.upload_named(&["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"].map(|n| strip(nm(n))), &qkv, d + 2 * kvd, d, edge)?,
                 o: {
-                    let r = self.raw_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
-                    self.upload_w(&r, d, d, edge)?
+                    let r = self.raw_bf16(&nm("self_attn.o_proj"))?;
+                    self.upload_named(&[strip(nm("self_attn.o_proj"))], &r, d, d, edge)?
                 },
                 gate: {
-                    let r = self.raw_bf16(&format!("{p}.mlp.gate_proj.weight"))?;
-                    self.upload_w(&r, inter, d, edge)?
+                    let r = self.raw_bf16(&nm("mlp.gate_proj"))?;
+                    self.upload_named(&[strip(nm("mlp.gate_proj"))], &r, inter, d, edge)?
                 },
                 up: {
-                    let r = self.raw_bf16(&format!("{p}.mlp.up_proj.weight"))?;
-                    self.upload_w(&r, inter, d, edge)?
+                    let r = self.raw_bf16(&nm("mlp.up_proj"))?;
+                    self.upload_named(&[strip(nm("mlp.up_proj"))], &r, inter, d, edge)?
                 },
                 down: {
-                    let r = self.raw_bf16(&format!("{p}.mlp.down_proj.weight"))?;
-                    self.upload_w(&r, d, inter, edge)?
+                    let r = self.raw_bf16(&nm("mlp.down_proj"))?;
+                    self.upload_named(&[strip(nm("mlp.down_proj"))], &r, d, inter, edge)?
                 },
             };
+            ensure!(layer.gate.kind == layer.up.kind, "layer {l}: gate and up must share a weight format");
             self.layers.push(layer);
             let kv_bytes = self.cfg.kv_heads * self.maxlen * self.cfg.head_dim * 2;
             self.kc.push(self.gpu.alloc_bytes(kv_bytes)?);

@@ -106,6 +106,11 @@ pub struct RunOpts {
     pub tts_lang: Option<String>,
     pub tts_max_tokens: Option<usize>,
     pub tts_frames: Option<String>,
+    /// `tts` and `tts-llm`: a file of jobs (one JSON object per line: id, text, and for `tts-llm` seed, voice, lang) run
+    /// with one load of the models, the audio written as `<id>.wav` under the `--out` directory; and a file of calibrated
+    /// four-bit weights for `tts-llm` (see `ojas tts-quantise`).
+    pub batch: Option<String>,
+    pub tts_weights: Option<String>,
     pub size: Option<String>,
     pub frames: Option<usize>,
     pub fps: Option<u32>,
@@ -185,6 +190,8 @@ impl Default for RunOpts {
             tts_lang: None,
             tts_max_tokens: None,
             tts_frames: None,
+            batch: None,
+            tts_weights: None,
             size: None,
             frames: None,
             fps: None,
@@ -478,6 +485,8 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "--lang" => o.tts_lang = Some(take(&mut i)?),
             "--tts-max-tokens" => o.tts_max_tokens = Some(num!(&mut i)),
             "--tts-frames" => o.tts_frames = Some(take(&mut i)?),
+            "--batch" => o.batch = Some(take(&mut i)?),
+            "--tts-weights" => o.tts_weights = Some(take(&mut i)?),
             "--size" => o.size = Some(take(&mut i)?),
             "--frames" => o.frames = Some(num!(&mut i)),
             "--fps" => o.fps = Some(num!(&mut i)),

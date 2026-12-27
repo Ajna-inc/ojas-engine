@@ -227,7 +227,7 @@ impl Speaker for AudioTokens {
         };
         let sp = Sampling { temp: t, top_p: p, rep: r, seed: w.seed };
         let max_new = match self.pr.kind {
-            Kind::Veena => ((w.text.chars().count() as f64 * 1.3) as usize * 7 + 21).min(700),
+            Kind::Veena => crate::tts_llm::veena_max_tokens(w.text.chars().count()),
             Kind::Svara => 2048,
         };
         crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, max_new, self.frames, cancel, sink)?;

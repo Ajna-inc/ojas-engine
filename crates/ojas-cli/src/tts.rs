@@ -36,16 +36,17 @@ pub fn wav_bytes(samples: &[f32]) -> Vec<u8> {
 pub fn tts(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let dir = Path::new(dir);
     let text = match (text, &opts.prompt_file) {
+        _ if opts.batch.is_some() => String::new(),
         (Some(t), _) => t.to_string(),
         (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.clone())?,
         (None, None) => bail!("usage: ojas tts <model dir> <text> [--voice NAME] [--out FILE.wav] [--tts-device cpu|cuda] [--tts-speed X] [--raw]"),
     };
     let t0 = Instant::now();
+    let g2p = if opts.raw { None } else { Some(G2p::load(&dir.join("lexicon.tsv"))?) };
     let pieces: Vec<String> = if opts.raw {
         text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
     } else {
-        let g = G2p::load(&dir.join("lexicon.tsv"))?;
-        chunks(&g.phonemes(&text), MAX_PHONEMES)
+        chunks(&g2p.as_ref().expect("loaded above").phonemes(&text), MAX_PHONEMES)
     };
     let model = Kokoro::load(dir)?;
     let voice = Voice::load(&dir.join("voices").join(format!("{}.pt", opts.voice.as_deref().unwrap_or("af_heart"))))?;
@@ -62,6 +63,35 @@ pub fn tts(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         }
         other => bail!("--tts-device {other}: not available in this build"),
     };
+    if let Some(f) = &opts.batch {
+        // One JSON job per line (id, text); the audio of each goes to `<out>/<id>.wav` and one result line is printed.
+        let out_dir = opts.out.clone().unwrap_or_else(|| "tts-out".into());
+        std::fs::create_dir_all(&out_dir).with_context(|| out_dir.clone())?;
+        for (n, line) in std::fs::read_to_string(f).with_context(|| f.clone())?.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line).with_context(|| format!("{f}:{}", n + 1))?;
+            let id = v["id"].as_str().map_or_else(|| format!("job{n}"), String::from);
+            let text = v["text"].as_str().with_context(|| format!("{f}:{}: no text", n + 1))?;
+            let ph = if opts.raw { text.to_string() } else { g2p.as_ref().expect("loaded above").phonemes(text) };
+            let pieces: Vec<String> = if opts.raw { text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect() } else { chunks(&ph, MAX_PHONEMES) };
+            let t1 = Instant::now();
+            let mut audio: Vec<f32> = vec![];
+            let mut joins = vec![];
+            for p in &pieces {
+                let ids = model.cfg.ids(p);
+                let a = synth(&ids, voice.style(ids.len() - 2))?;
+                joins.push(audio.len());
+                audio.extend(a);
+            }
+            let total = t1.elapsed().as_secs_f64();
+            let path = format!("{out_dir}/{id}.wav");
+            std::fs::write(&path, wav_bytes(&audio)).with_context(|| path.clone())?;
+            println!(
+                "{}",
+                serde_json::json!({"id": id, "wav": path, "audio_s": audio.len() as f64 / f64::from(SAMPLE_RATE), "pieces": pieces.len(), "phonemes": ph.chars().count(), "joins": &joins[1..], "total_s": total})
+            );
+        }
+        return Ok(());
+    }
     // OJAS_TTS_REPEAT=n times n further passes over the same text (warm runs) and reports the median.
     if let Some(n) = std::env::var("OJAS_TTS_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()) {
         let mut times = vec![];
