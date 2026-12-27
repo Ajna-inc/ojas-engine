@@ -33,3 +33,13 @@ The 32-layer decoders already ran int8 per-row weights in one recorded graph wit
 the step's matmuls (four 16-byte loads per lane in flight, issued before the layer norm), fuses the cache write into the self-attention
 launch, and offers an L2 warm-up of the next matrix (`OJAS_STT_PREFETCH=1`, no measurable gain, off). Tokens are unchanged
 (30 of 30 clips).
+
+## Findings
+
+* A tokenizer folder may hold copies of the control strings among its ordinary ids (BuzzASR: `<|startoftranscript|>` at 1 and at 51866);
+  the loader takes the last match, which is the model's, in line with `added_tokens.json` and `generation_config.json`.
+* A transcript may use the whole decoder context after its prefix. The earlier half-context cap cut Hindi transcripts of long
+  sentences (a Hindi word costs several tokens); with the cap lifted the default int8 path gives the same tokens as PyTorch fp16 on
+  28 of 28 Hindi clips of the subset, and the f16 settings give the same tokens at 1.45x the time.
+* Draft probe (turbo decoder teacher-forced on Tara's tokens, 40 Hindi clips, 1710 tokens): 88.8% agreement; simulated tokens per
+  target pass 2.6 (k=2), 3.6 (k=4), 4.5 (k=6). This is an upper bound on a speculative verifier; not built.
