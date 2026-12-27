@@ -23,6 +23,79 @@ const SUM_PIXELS: usize = 4096;
 /// Output pixels from which the 256 x 128 tile is used: faster from two blocks of them on.
 const WIDE_PIXELS: usize = 512;
 
+thread_local! {
+    /// A tile (or none) the tests make every product use.
+    pub(crate) static CV_FORCE: std::cell::Cell<Option<Option<(u16, u16, u16, u16)>>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the `cnn_cv` tiles cost, fitted to the times of every tile and split on the UNet's convolutions
+/// (3090 Ti, 84 multiprocessors; `unet::tests::conv_sweep` makes the table): `(bm, bn, stages, blocks a
+/// multiprocessor holds, rate with sums in f16, rate with sums in f32)`, the rates in Mflop per microsecond
+/// of a multiprocessor with every warp it needs.
+const CV_COST: [(u16, u16, u16, usize, f64, f64); 9] = [
+    (64, 64, 3, 4, 1.483, 1.409),
+    (64, 64, 4, 3, 1.701, 1.484),
+    (64, 128, 3, 2, 1.802, 1.450),
+    (64, 128, 4, 2, 1.832, 1.432),
+    (128, 64, 3, 2, 1.745, 1.447),
+    (128, 64, 4, 2, 1.762, 1.437),
+    (128, 128, 3, 1, 1.850, 1.318),
+    (128, 128, 4, 1, 1.889, 1.316),
+    (256, 64, 3, 1, 1.775, 1.315),
+];
+const SMS: usize = 84;
+
+/// The `cnn_cv` tile `(bm, bn, stages, parts of K)` for a product of `m` rows, `n` columns and `k`
+/// inputs, or none where the older tiles do as well: the cheapest of the tiles and splits by the
+/// cost fitted above, against the 256 x 128 tile's, which fills the card (125 TFLOPS with sums in f16) when
+/// there are blocks enough and none to spare.
+fn cv_rule(m: usize, n: usize, k: usize, half: bool) -> Option<(u16, u16, u16, u16)> {
+    let (cost, tile) = cv_search(m, n, k, half)?;
+    let c0 = if half { 9.468 } else { 9.203 };
+    // the 256 x 128 tile, where this product has the shape for it
+    if m >= WIDE_PIXELS && n >= 128 && n % 8 == 0 {
+        let blocks = m.div_ceil(256) * n.div_ceil(128);
+        let flops = 2.0 * 256.0 * 128.0 * k as f64 / 1e6;
+        let old = blocks.div_ceil(SMS) as f64 * flops * if half { 0.68 } else { 1.07 } + c0;
+        if old <= cost {
+            return None;
+        }
+    }
+    Some(tile)
+}
+
+/// The cheapest `cnn_cv` tile and split of K by the fitted cost, and that cost in microseconds.
+pub(crate) fn cv_search(m: usize, n: usize, k: usize, half: bool) -> Option<(f64, (u16, u16, u16, u16))> {
+    // the older tiles keep what is thin: a few channels, a short K
+    if n < 64 || k < 128 {
+        return None;
+    }
+    let (w0, c0, c2) = if half { (4.356, 9.468, 2.126) } else { (5.077, 9.203, 2.033) };
+    let mut best: Option<(f64, (u16, u16, u16, u16))> = None;
+    for (bm, bn, stages, capacity, rate_half, rate_f32) in CV_COST {
+        let rate = if half { rate_half } else { rate_f32 };
+        let threads = usize::from(bm / 32 * (bn / 64) * 32);
+        let blocks = m.div_ceil(usize::from(bm)) * n.div_ceil(usize::from(bn));
+        for parts in [1usize, 2, 3, 4, 6, 8, 12, 16] {
+            if parts > 1 && (n % 8 != 0 || parts * 128 > k) {
+                continue;
+            }
+            let all = blocks * parts;
+            let per_sm = all.div_ceil(SMS);
+            let held = capacity.min(per_sm);
+            let rounds = per_sm.div_ceil(held);
+            let warps = (held * threads / 32) as f64;
+            let flops = 2.0 * f64::from(bm) * f64::from(bn) * (k as f64 / parts as f64) / 1e6;
+            let split = if parts > 1 { c2 * (m * n * 4 * parts) as f64 / 1e6 } else { 0.0 };
+            let cost = (rounds * held) as f64 * flops / (rate * warps / (warps + w0)) + c0 + split;
+            if best.is_none_or(|(c, _)| cost < c) {
+                best = Some((cost, (bm, bn, stages, parts as u16)));
+            }
+        }
+    }
+    best
+}
+
 /// Zero borders around a volume.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Pad {

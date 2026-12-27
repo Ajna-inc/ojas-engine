@@ -10,6 +10,8 @@
 
 use crate::qwen35::{blocks, f32_bytes};
 use crate::tts_kernels::SRC;
+use crate::kernels::cnn;
+use crate::vae::cv_search;
 use crate::{CuBuf, CudaGpu};
 use anyhow::{anyhow, ensure, Context, Result};
 use ojas_cpu::cpu_tts::{round_even, Config, Noise, Stages, Weights};
@@ -68,12 +70,38 @@ pub struct CudaKokoro {
     w16: HashMap<usize, CuBuf>,
     /// products of the dense layers carry both halves of each f16-split operand (`OJAS_TTS_SUMS=f16` drops it)
     split: bool,
+    /// the product tiles of the image-and-video convolutions (`cnn_cv`) carry the convolutions their cost rule
+    /// picks them for; `OJAS_TTS_CV=off` leaves them all to the kernels of this file
+    cv: bool,
+    /// f16 weights in tap-major order (`[cout][tap][cin padded to 8]`, rows padded to 32) and the padded input channels
+    w16t: HashMap<usize, (CuBuf, usize)>,
+    /// offset tables of the `cnn_cv` tiles: per output row `row * stride * cp`, per tap `tap * dil * cp`
+    offs: std::cell::RefCell<HashMap<(bool, usize, usize, usize), CuBuf>>,
+    /// the distinct convolutions of the passes run since `record_convs(true)`, with how often each ran
+    seen: std::cell::RefCell<Option<Vec<(ConvKey, usize)>>>,
 }
 
-const ENTRIES: [&str; 28] = [
+/// What makes two convolutions the same work: the shape and the weights (by address).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ConvKey {
+    pub cin: usize,
+    pub cout: usize,
+    pub kw: usize,
+    pub stride: usize,
+    pub pad: usize,
+    pub dil: usize,
+    pub tin: usize,
+    pub tout: usize,
+    pub residual: bool,
+    pub bias: bool,
+    w: usize,
+}
+
+const ENTRIES: [&str; 30] = [
     "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_stats_prep", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
+    "tts_prep_t", "tts_cv_fin",
 ];
 
 fn bits(v: f32) -> u32 {
@@ -82,7 +110,10 @@ fn bits(v: f32) -> u32 {
 
 impl CudaKokoro {
     pub fn new(dir: &Path) -> Result<CudaKokoro> {
-        let gpu = CudaGpu::new(0)?;
+        let mut gpu = CudaGpu::new(0)?;
+        if std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "off") {
+            ojas_core::KernelRuntime::ensure_family(&mut gpu, "cnn").context("compiling CUDA family cnn")?;
+        }
         let cfg = Config::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         let hw = Weights::load(&dir.join("kokoro-v1_0.pth"))?;
         let mut pipes = HashMap::new();
@@ -105,6 +136,10 @@ impl CudaKokoro {
             weight_bytes: 0,
             tensor: std::env::var("OJAS_TTS_SUMS").map_or(true, |v| v != "f32"),
             split: std::env::var("OJAS_TTS_SUMS").map_or(true, |v| v != "f16"),
+            seen: std::cell::RefCell::new(None),
+            cv: std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "off"),
+            w16t: HashMap::new(),
+            offs: std::cell::RefCell::new(HashMap::new()),
         };
         k.upload_weights(&hw)?;
         Ok(k)
@@ -176,6 +211,7 @@ impl CudaKokoro {
         self.up("qkv.weight", &qkv)?;
         self.up("qkv.bias", &qkvb)?;
         let mut half_rows: Vec<(String, Vec<u8>)> = vec![];
+        let mut tap_rows: Vec<(String, Vec<u8>, usize)> = vec![];
         for (n, t) in &hw.map {
             if !skip.contains(n) && n != "bert.pooler.weight" && n != "bert.pooler.bias" {
                 self.up(n, &t.data)?;
@@ -190,6 +226,20 @@ impl CudaKokoro {
                         }
                     }
                     half_rows.push((n.clone(), bytes));
+                    // the same weights for the product tiles: taps outermost, channels padded to 8
+                    let (cin, kw) = (sh[1], sh[2]);
+                    let cp = cin.div_ceil(8) * 8;
+                    let kt = (kw * cp).div_ceil(32) * 32;
+                    let mut tb = vec![0u8; rows * kt * 2];
+                    for r in 0..rows {
+                        for ci in 0..cin {
+                            for tap in 0..kw {
+                                let o = (r * kt + tap * cp + ci) * 2;
+                                tb[o..o + 2].copy_from_slice(&half::f16::from_f32(t.data[(r * cin + ci) * kw + tap]).to_le_bytes());
+                            }
+                        }
+                    }
+                    tap_rows.push((n.clone(), tb, cp));
                 }
             }
         }
@@ -199,7 +249,49 @@ impl CudaKokoro {
             let addr = self.w.get(&n).map(|b| b as *const CuBuf as usize).ok_or_else(|| anyhow!("weight {n} missing"))?;
             self.w16.insert(addr, b);
         }
+        for (n, bytes, cp) in tap_rows {
+            let b = self.gpu.upload_bytes(&bytes)?;
+            self.weight_bytes += bytes.len();
+            let addr = self.w.get(&n).map(|b| b as *const CuBuf as usize).ok_or_else(|| anyhow!("weight {n} missing"))?;
+            self.w16t.insert(addr, (b, cp));
+        }
         Ok(())
+    }
+
+    /// Start (or stop) listing the distinct convolutions the passes run.
+    pub fn record_convs(&self, on: bool) {
+        *self.seen.borrow_mut() = on.then(Vec::new);
+    }
+
+    /// Time every recorded convolution on its own, `reps` launches between two syncs, and return
+    /// `(shape, runs per pass, microseconds per launch)`. The input is prepared f16 data, so the
+    /// figure is the convolution kernel alone.
+    pub fn bench_convs(&self, reps: usize) -> Result<Vec<(ConvKey, usize, f64)>> {
+        let seen = self.seen.borrow().clone().ok_or_else(|| anyhow!("record_convs(true) and run a pass first"))?;
+        let mut rows = vec![];
+        for (k, runs) in seen {
+            let host: Vec<f32> = (0..k.cin * k.tin).map(|i| ((i as u32).wrapping_mul(2654435761) >> 8) as f32 / 16777216.0 - 0.5).collect();
+            let x = self.put(&host)?;
+            let out = self.dev(k.cout * k.tout)?;
+            let r = self.dev(k.cout * k.tout)?;
+            let (name, w) = self.w.iter().find(|(_, b)| *b as *const CuBuf as usize == k.w).ok_or_else(|| anyhow!("weights gone"))?;
+            let _ = name;
+            let cv = Cv {
+                x: &x, w, out: &out, bias: k.bias.then_some(w), r: k.residual.then_some((&r, k.tout, 1)), affine: None, xh: Some(&x), alpha: None,
+                cin: k.cin, cout: k.cout, kw: k.kw, stride: k.stride, pad: k.pad, dil: k.dil, tin: k.tin, tout: k.tout, act: 0, slope: 1.0, oscale: 1.0, accum: false,
+            };
+            for _ in 0..3 {
+                self.conv(&cv)?;
+            }
+            self.gpu.sync()?;
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                self.conv(&cv)?;
+            }
+            self.gpu.sync()?;
+            rows.push((k, runs, t0.elapsed().as_secs_f64() * 1e6 / reps as f64));
+        }
+        Ok(rows)
     }
 
     pub fn gpu(&self) -> &CudaGpu {
@@ -259,6 +351,13 @@ impl CudaKokoro {
     }
 
     fn conv(&self, c: &Cv) -> Result<()> {
+        if let Some(seen) = self.seen.borrow_mut().as_mut() {
+            let key = ConvKey { cin: c.cin, cout: c.cout, kw: c.kw, stride: c.stride, pad: c.pad, dil: c.dil, tin: c.tin, tout: c.tout, residual: c.r.is_some(), bias: c.bias.is_some(), w: c.w as *const CuBuf as usize };
+            match seen.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, n)) => *n += 1,
+                None => seen.push((key, 1)),
+            }
+        }
         let mut flags = 0u32;
         if c.bias.is_some() {
             flags |= 1;
@@ -281,6 +380,11 @@ impl CudaKokoro {
             c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
             c.tin as u32, c.tout as u32, rld as u32, rdiv as u32, flags, c.act, bits(c.slope), bits(c.oscale),
         ];
+        if self.tensor && self.cv {
+            if let Some(done) = self.conv_cv(c, flags, rb, rld, rdiv)? {
+                return Ok(done);
+            }
+        }
         if self.tensor {
             let own;
             let xh = match c.xh {
@@ -333,6 +437,74 @@ impl CudaKokoro {
         )
     }
 
+    /// The convolution on the `cnn_cv` tiles: the input prepared channel-last with a zero border, the product of
+    /// `cout` columns by `tout` rows with its tile and split of K by the fitted rule, then the epilogue.
+    /// `None` where the shape is not theirs (few channels, short K, or no weights of that layout).
+    fn conv_cv(&self, c: &Cv, flags: u32, rb: &CuBuf, rld: usize, rdiv: usize) -> Result<Option<()>> {
+        let Some((w16, cp)) = self.w16t.get(&(c.w as *const CuBuf as usize)) else { return Ok(None) };
+        let cp = *cp;
+        let k = c.kw * cp;
+        if c.kw == 1 && (c.stride != 1 || c.pad != 0) {
+            return Ok(None);
+        }
+        let Some((_, (bm, bn, stages, parts))) = cv_search(c.tout, c.cout, k, false) else { return Ok(None) };
+        let rows = c.tin + 2 * c.pad;
+        let xh = self.dev((rows * cp).div_ceil(2))?;
+        let (sc, sh) = match c.affine {
+            Some(a) => ((&a.buf, 0u64), (&a.buf, (a.n / 2) as u64 * 4)),
+            None => ((&self.dummy, 0), (&self.dummy, 0)),
+        };
+        self.launch(
+            "tts_prep_t",
+            &[(&c.x.buf, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0), (&xh.buf, 0)],
+            &[c.cin as u32, c.tin as u32, cp as u32, c.pad as u32, c.affine.is_some() as u32, c.act, bits(c.slope)],
+            [cp.div_ceil(64) as u32, rows.div_ceil(32) as u32, 1],
+            256,
+            0,
+        )?;
+        let xoff_key = (true, c.tout, c.stride, cp);
+        let toff_key = (false, c.kw, c.dil, cp);
+        {
+            let mut offs = self.offs.borrow_mut();
+            if !offs.contains_key(&xoff_key) {
+                let v: Vec<u8> = (0..c.tout).flat_map(|m| ((m * c.stride * cp) as i32).to_le_bytes()).collect();
+                offs.insert(xoff_key, self.gpu.upload_bytes(&v)?);
+            }
+            if !offs.contains_key(&toff_key) {
+                let v: Vec<u8> = (0..c.kw).flat_map(|t| ((t * c.dil * cp) as i32).to_le_bytes()).collect();
+                offs.insert(toff_key, self.gpu.upload_bytes(&v)?);
+            }
+        }
+        let offs = self.offs.borrow();
+        let (xoff, toff) = (&offs[&xoff_key], &offs[&toff_key]);
+        let (m, n) = (c.tout, c.cout);
+        let kpad = k.div_ceil(32) * 32;
+        let splits = usize::from(parts);
+        let part = self.gpu.alloc_uninit(splits * m * n)?;
+        let consts = [m, n, k, kpad, m, rows * cp, 0, cp, c.kw, 0, 0, splits].map(|v| v as u32);
+        let name = cnn::cv_entry(bm, bn, stages, false, true);
+        let mut grid = cnn::igemm_grid(m, n, bm, bn);
+        grid[2] = splits as u32;
+        let shared = u32::from(stages) * u32::from(bm + bn) * 64;
+        self.gpu.dispatch_dyn_shared(
+            &name,
+            &[(&xh.buf, 0), (w16, 0), (&part, 0), (xoff, 0), (&self.dummy, 0), (toff, 0), (&self.dummy, 0)],
+            &consts,
+            grid,
+            [u32::from(bm / 32 * bn / 64 * 32), 1, 1],
+            shared,
+        )?;
+        self.launch(
+            "tts_cv_fin",
+            &[(&part, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0), (&c.out.buf, 0)],
+            &[m as u32, n as u32, splits as u32, c.tout as u32, rld as u32, rdiv as u32, flags, bits(c.oscale)],
+            [n.div_ceil(32) as u32, m.div_ceil(32) as u32, 1],
+            256,
+            0,
+        )?;
+        Ok(Some(()))
+    }
+
     /// A plain convolution of `name`'s weights.
     #[allow(clippy::too_many_arguments)]
     fn conv_of(&self, name: &str, x: &Dev, cin: usize, cout: usize, kw: usize, stride: usize, pad: usize, dil: usize, tin: usize, tout: usize, bias: bool) -> Result<Dev> {
@@ -354,7 +526,7 @@ impl CudaKokoro {
     /// prepared for it. Without tensor cores the second value is `None`.
     #[allow(clippy::too_many_arguments)]
     fn stats_prep(&self, x: &Dev, c: usize, t: usize, fc: &[Dev; 2], fc_name: &str, act: u32, slope: f32, alpha: Option<&CuBuf>) -> Result<(Dev, Option<Dev>)> {
-        if !self.tensor {
+        if !self.tensor || self.cv {
             return Ok((self.stats(x, c, t, fc, fc_name)?, None));
         }
         let (g, off) = *self.fc_at.get(fc_name).ok_or_else(|| anyhow!("style projection {fc_name} missing"))?;

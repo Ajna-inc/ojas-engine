@@ -311,6 +311,63 @@ extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __
     out[i] = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
 }
 
+// The input of an `tts_cv` convolution: x [c][t] through the affine map and activation of `tts_conv`,
+// rounded to f16 and written channel-last, xh[(pad + t) * cp + c], with `pad` rows of zeros on either side
+// and zeros for the channels from `C` to `cp`. Blocks: 64 channels x 32 rows of the padded volume.
+extern "C" __global__ void __launch_bounds__(256) tts_prep_t(const float* __restrict__ x, const float* __restrict__ sc,
+                                    const float* __restrict__ sh, const float* __restrict__ alpha,
+                                    unsigned short* xh, int C, int T, int cp, int pad, int affine, int act, float slope) {
+    __shared__ float tile[64][33];
+    int c0 = blockIdx.x * 64, r0 = blockIdx.y * 32;
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+    int t = r0 + tx - pad;
+    for (int i = ty; i < 64; i += 8) {
+        int c = c0 + i;
+        float v = 0.f;
+        if (c < C && t >= 0 && t < T) {
+            v = x[(long long)c * T + t];
+            if (affine) v = v * sc[c] + sh[c];
+            if (act == 1) { if (v < 0.f) v *= slope; }
+            else if (act == 2) { float al = alpha[c]; float s = sinf(al * v); v += s * s / al; }
+        }
+        tile[i][tx] = v;
+    }
+    __syncthreads();
+    for (int j = ty; j < 32; j += 8) {
+        int r = r0 + j, c = c0 + 2 * tx;
+        if (r < T + 2 * pad && c < cp)
+            *(unsigned*)(xh + (long long)r * cp + c) = tts_pk(tile[2 * tx][j], tile[2 * tx + 1][j]);
+    }
+}
+
+// The sum over the parts of a split K (part [z][m][n], from the `cnn_cv` tiles) as the output of a
+// convolution: out [n][m] with the epilogue of `tts_conv_mma`.
+extern "C" __global__ void tts_cv_fin(const float* __restrict__ part, const float* __restrict__ bias, const float* __restrict__ R,
+                                      float* out, int M, int N, int splits, int ldc, int rld, int rdiv, int flags, float oscale) {
+    __shared__ float tile[32][33];
+    int n0 = blockIdx.x * 32, m0 = blockIdx.y * 32;
+    int tx = threadIdx.x & 31, ty = threadIdx.x >> 5;
+    for (int i = ty; i < 32; i += 8) {
+        int m = m0 + i, n = n0 + tx;
+        float v = 0.f;
+        if (m < M && n < N) for (int z = 0; z < splits; z++) v += part[((long long)z * M + m) * N + n];
+        tile[i][tx] = v;
+    }
+    __syncthreads();
+    for (int i = ty; i < 32; i += 8) {
+        int n = n0 + i, m = m0 + tx;
+        if (n < N && m < M) {
+            float v = tile[tx][i];
+            if (flags & 1) v += bias[n];
+            if (flags & 2) v += R[(long long)n * rld + m / rdiv];
+            v *= oscale;
+            long long o = (long long)n * ldc + m;
+            if (flags & 16) v += out[o];
+            out[o] = v;
+        }
+    }
+}
+
 // `tts_conv` on the tensor cores: x is the f16 output of `tts_prep`, the weights are rounded to f16
 // on their way into shared memory, the sums stay f32, the epilogue is `tts_conv`'s. One block of 4
 // warps computes 64 x 64 outputs, each warp 32 x 32 with m16n8k16 steps over a K slab of 32.
