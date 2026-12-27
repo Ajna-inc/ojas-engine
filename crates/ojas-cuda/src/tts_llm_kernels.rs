@@ -88,47 +88,6 @@ struct W8 {   // int8 with a f32 scale per 128 inputs, 16 bytes = 16 values per 
     static const int PER = 16;
 };
 
-// 4-bit weights, two's-complement nibbles, a bfloat16 scale per 64 inputs. A lane step is 16 bytes = 32
-// values, four words of eight; the layout is chosen so that the shared-memory reads of the inputs
-// are consecutive across the lanes: in the 1024 values one warp step covers, word w of lane l holds
-// values (w * 32 + l) * 8 .. + 7, and the scales of those 16 groups are stored as [lane / 8][word].
-struct W4 {
-    typedef uint2 Sc;
-    __device__ __forceinline__ static int xidx(int i, int e) { return (i >> 5) * 1024 + (((e >> 3) * 32) + (i & 31)) * 8 + (e & 7); }
-    __device__ __forceinline__ static void load(const void* W, const void* S, long long row, int K, int i, uint4& raw, uint2& sc) {
-        raw = __ldg(((const uint4*)((const unsigned char*)W + row * (K >> 1))) + i);
-        sc = __ldg(((const uint2*)S) + row * (K >> 8) + (i >> 5) * 4 + ((i & 31) >> 3));
-    }
-    __device__ __forceinline__ static void unpack(const uint4& r, const uint2& sc, float* o) {
-        unsigned w[4] = {r.x, r.y, r.z, r.w};
-        float sw[4] = {__uint_as_float(sc.x << 16), __uint_as_float(sc.x & 0xffff0000u), __uint_as_float(sc.y << 16), __uint_as_float(sc.y & 0xffff0000u)};
-        #pragma unroll
-        for (int q = 0; q < 4; q++)
-            #pragma unroll
-            for (int j = 0; j < 8; j++) o[8 * q + j] = (float)(((int)(w[q] << (28 - 4 * j))) >> 28) * sw[q];
-    }
-    __device__ __forceinline__ static float dot(const uint4& r, const uint2& sc, const unsigned short* xs, int i) {
-        unsigned w[4] = {r.x, r.y, r.z, r.w};
-        float sw[4] = {__uint_as_float(sc.x << 16), __uint_as_float(sc.x & 0xffff0000u), __uint_as_float(sc.y << 16), __uint_as_float(sc.y & 0xffff0000u)};
-        int base = (i >> 5) * 128 + (i & 31);
-        float tot = 0.f;
-        #pragma unroll
-        for (int q = 0; q < 4; q++) {
-            uint4 x = *((const uint4*)xs + base + q * 32);
-            unsigned xw[4] = {x.x, x.y, x.z, x.w};
-            float a0 = 0.f, a1 = 0.f;
-            #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                a0 = fmaf((float)(((int)(w[q] << (28 - 8 * j))) >> 28), __uint_as_float(xw[j] << 16), a0);
-                a1 = fmaf((float)(((int)(w[q] << (24 - 8 * j))) >> 28), __uint_as_float(xw[j] & 0xffff0000u), a1);
-            }
-            tot = fmaf(a0 + a1, sw[q], tot);
-        }
-        return tot;
-    }
-    static const int PER = 32;
-};
-
 // The prompt chunk (8 tokens): the inputs are already normalised.
 // EPI 0: y = round(acc)         1: res += round(acc)  (rounded)       2: y = silu(gate) * up
 template <class WT, int NB, int EPI>
@@ -274,9 +233,6 @@ GEMV1(llm_gemv1_bf_2, WB, 2)
 GEMV1(llm_gemv1_i8_0, W8, 0)
 GEMV1(llm_gemv1_i8_1, W8, 1)
 GEMV1(llm_gemv1_i8_2, W8, 2)
-GEMV1(llm_gemv1_q4_0, W4, 0)
-GEMV1(llm_gemv1_q4_1, W4, 1)
-GEMV1(llm_gemv1_q4_2, W4, 2)
 
 // y[t] = bfloat16-rounded rmsnorm of x[t] times the weight, for the prompt chunk. grid (tokens).
 extern "C" __global__ void __launch_bounds__(256) llm_rmsnorm(const float* x, const float* nw, float* y, int K, float eps) {
@@ -303,9 +259,168 @@ GEMV(llm_gemv_bf_8g, WB, 8, 2)
 GEMV(llm_gemv_i8_8, W8, 8, 0)
 GEMV(llm_gemv_i8_8r, W8, 8, 1)
 GEMV(llm_gemv_i8_8g, W8, 8, 2)
-GEMV(llm_gemv_q4_8, W4, 8, 0)
-GEMV(llm_gemv_q4_8r, W4, 8, 1)
-GEMV(llm_gemv_q4_8g, W4, 8, 2)
+
+
+// ---- 4-bit weights on the tensor cores ----------------------------------------------------------
+// The weights are offset-binary nibbles (the signed value plus 8) packed as the A operand of
+// mma.m16n8k16 (bfloat16 in, float32 out): a warp owns a tile of 16 rows, and one lane's 32-bit word
+// holds the eight values of its four A registers for one k-step of 16 (register i: the low value at
+// bits 4i, the high at 16 + 4i), so a word turns into a pair of bfloat16 numbers with one mask, one
+// or and one fused multiply-add (the integer 128 + u in the mantissa, less 136). A 16-byte load
+// is the four k-steps of one group of 64 inputs. Layout of the data: [tile][group][lane] uint4. The
+// scales (one bfloat16 per row and group) are [tile][group][row % 8] words, row g in the low half and
+// row g + 8 in the high half. The B operand is the input (column g is token g); one token uses column
+// 0 only. The eight warps of a block split the groups of one tile and their partial sums are added
+// in a fixed order at the end, so a result does not depend on the schedule.
+__device__ __forceinline__ unsigned deq4(unsigned w, int sh) {
+    unsigned v = ((w >> sh) & 0x000F000Fu) | 0x43004300u;
+    unsigned r;
+    asm("fma.rn.bf16x2 %0, %1, %2, %3;" : "=r"(r) : "r"(v), "r"(0x3F803F80u), "r"(0xC308C308u));
+    return r;
+}
+__device__ __forceinline__ void mma16(float* c, unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#ifndef MU
+#define MU 6
+#endif
+
+// EPI 0: y = round(acc)   1: res += round(acc) (rounded)   2: y = silu(gate) * up
+// NB 1: the input is staged in shared memory as bfloat16 (normalised there when `norm`)
+// NB 8: the inputs are the normalised rows of a prompt chunk, read from memory
+template <int NB, int EPI>
+__device__ __forceinline__ void gemvm_t(const void* W, const void* S, const void* W2, const void* S2, const float* x, const float* nw,
+                                        float* y, float* res, int K, int N, float eps, int rnd, int norm) {
+    extern __shared__ __align__(16) unsigned short xs[];
+    __shared__ float red[NW];
+    __shared__ float rinv_s;
+    __shared__ float part[NW * 16 * NB * (EPI == 2 ? 2 : 1)];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g = lane >> 2, t = lane & 3;
+    const int tile = blockIdx.x;
+    const int nit = K >> 6;
+    const uint4* wq = (const uint4*)W + (long long)tile * nit * 32 + lane;
+    const unsigned* sq = (const unsigned*)S + (long long)tile * nit * 8 + g;
+    const uint4* wq2 = (const uint4*)W2 + (long long)tile * nit * 32 + lane;
+    const unsigned* sq2 = (const unsigned*)S2 + (long long)tile * nit * 8 + g;
+    uint4 r[MU], r2[MU];
+    unsigned sc[MU], sc2[MU];
+    #pragma unroll
+    for (int u = 0; u < MU; u++) {
+        int it = warp + u * NW;
+        if (it < nit) { r[u] = __ldg(wq + it * 32); sc[u] = __ldg(sq + it * 8); if (EPI == 2) { r2[u] = __ldg(wq2 + it * 32); sc2[u] = __ldg(sq2 + it * 8); } }
+    }
+    if (NB == 1) {
+        float ss = 0.f;
+        for (int k = threadIdx.x; k < K; k += NW * 32) {
+            float v = x[k];
+            ss += v * v;
+            xs[k] = (unsigned short)(__float_as_uint(v) >> 16);
+        }
+        if (norm) {
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) red[warp] = ss;
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float tt = 0.f;
+                for (int w = 0; w < NW; w++) tt += red[w];
+                rinv_s = rsqrtf(tt / (float)K + eps);
+            }
+            __syncthreads();
+            float ri = rinv_s;
+            for (int k = threadIdx.x; k < K; k += NW * 32) xs[k] = f2b(bfr(b2f(xs[k]) * ri) * nw[k]);
+        }
+        __syncthreads();
+    }
+    float tot[4], tot2[4];
+    #pragma unroll
+    for (int j = 0; j < 4; j++) { tot[j] = 0.f; tot2[j] = 0.f; }
+    for (int u0 = 0; u0 < (nit + NW - 1 - warp) / NW; u0 += MU) {
+        if (u0 > 0) {
+            #pragma unroll
+            for (int u = 0; u < MU; u++) {
+                int it = warp + (u0 + u) * NW;
+                if (it < nit) { r[u] = __ldg(wq + it * 32); sc[u] = __ldg(sq + it * 8); if (EPI == 2) { r2[u] = __ldg(wq2 + it * 32); sc2[u] = __ldg(sq2 + it * 8); } }
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < MU; u++) {
+            int it = warp + (u0 + u) * NW;
+            if (it < nit) {
+                float c[4] = {0.f, 0.f, 0.f, 0.f}, c2[4] = {0.f, 0.f, 0.f, 0.f};
+                unsigned wd[4] = {r[u].x, r[u].y, r[u].z, r[u].w};
+                unsigned wd2[4] = {r2[u].x, r2[u].y, r2[u].z, r2[u].w};
+                #pragma unroll
+                for (int s = 0; s < 4; s++) {
+                    int kk = it * 64 + s * 16;
+                    unsigned b0, b1;
+                    if (NB == 1) {
+                        b0 = *(const unsigned*)(xs + kk + 2 * t);
+                        b1 = *(const unsigned*)(xs + kk + 2 * t + 8);
+                        if (g != 0) { b0 = 0; b1 = 0; }
+                    } else {
+                        float2 f0 = *(const float2*)(x + (long long)g * K + kk + 2 * t);
+                        float2 f1 = *(const float2*)(x + (long long)g * K + kk + 2 * t + 8);
+                        b0 = __byte_perm(__float_as_uint(f0.x), __float_as_uint(f0.y), 0x7632);
+                        b1 = __byte_perm(__float_as_uint(f1.x), __float_as_uint(f1.y), 0x7632);
+                    }
+                    mma16(c, deq4(wd[s], 0), deq4(wd[s], 4), deq4(wd[s], 8), deq4(wd[s], 12), b0, b1);
+                    if (EPI == 2) mma16(c2, deq4(wd2[s], 0), deq4(wd2[s], 4), deq4(wd2[s], 8), deq4(wd2[s], 12), b0, b1);
+                }
+                float sa = __uint_as_float(sc[u] << 16), sb = __uint_as_float(sc[u] & 0xffff0000u);
+                tot[0] = fmaf(c[0], sa, tot[0]); tot[1] = fmaf(c[1], sa, tot[1]);
+                tot[2] = fmaf(c[2], sb, tot[2]); tot[3] = fmaf(c[3], sb, tot[3]);
+                if (EPI == 2) {
+                    float ta = __uint_as_float(sc2[u] << 16), tb = __uint_as_float(sc2[u] & 0xffff0000u);
+                    tot2[0] = fmaf(c2[0], ta, tot2[0]); tot2[1] = fmaf(c2[1], ta, tot2[1]);
+                    tot2[2] = fmaf(c2[2], tb, tot2[2]); tot2[3] = fmaf(c2[3], tb, tot2[3]);
+                }
+            }
+        }
+    }
+    // partial sums: output (row, token) is held by the lane with g = row % 8 and t = token / 2
+    #pragma unroll
+    for (int j = 0; j < 2; j++) {
+        int tk = 2 * t + j;
+        if (tk < NB) {
+            part[(warp * 16 + g) * NB + tk] = tot[j];
+            part[(warp * 16 + g + 8) * NB + tk] = tot[2 + j];
+            if (EPI == 2) {
+                part[NW * 16 * NB + (warp * 16 + g) * NB + tk] = tot2[j];
+                part[NW * 16 * NB + (warp * 16 + g + 8) * NB + tk] = tot2[2 + j];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x < 16 * NB) {
+        int row = threadIdx.x / NB, tk = threadIdx.x % NB;
+        float v = 0.f, v2 = 0.f;
+        #pragma unroll
+        for (int w = 0; w < NW; w++) {
+            v += part[(w * 16 + row) * NB + tk];
+            if (EPI == 2) v2 += part[NW * 16 * NB + (w * 16 + row) * NB + tk];
+        }
+        long long o = (long long)tk * N + tile * 16 + row;
+        if (EPI == 0) y[o] = rnd ? bfr(v) : v;
+        else if (EPI == 1) res[o] = bfr(res[o] + bfr(v));
+        else {
+            float gg = bfr(v), uu = bfr(v2);
+            float sg = bfr(gg / (1.f + expf(-gg)));
+            y[o] = bfr(sg * uu);
+        }
+    }
+}
+#define GEMVM(NAME, NB, EPI) \
+extern "C" __global__ void __launch_bounds__(NW * 32) NAME(const void* W, const void* S, const void* W2, const void* S2, \
+    const float* x, const float* nw, float* y, float* res, int K, int N, float eps, int rnd, int norm) { \
+    gemvm_t<NB, EPI>(W, S, W2, S2, x, nw, y, res, K, N, eps, rnd, norm); }
+GEMVM(llm_gemv1_q4_0, 1, 0)
+GEMVM(llm_gemv1_q4_1, 1, 1)
+GEMVM(llm_gemv1_q4_2, 1, 2)
+GEMVM(llm_gemv_q4_8, 8, 0)
+GEMVM(llm_gemv_q4_8r, 8, 1)
+GEMVM(llm_gemv_q4_8g, 8, 2)
 
 // h[t][:] = table[ids[t]][:]  (ids from the device for the decode step, from `tok` for a prompt chunk)
 extern "C" __global__ void llm_embed(const unsigned short* __restrict__ table, const int* __restrict__ ids, const St* st,

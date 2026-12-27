@@ -22,6 +22,9 @@ fn llm_matches_the_reference() {
     let mut m = TtsLlm::new(Path::new(&dir), quant, lo, rows, 1024).unwrap();
     let sp = Sampling { temp: 0.0, top_p: 1.0, rep: 1.0, seed: 1 };
     let got = m.prompt_logits(&ids, &sp).unwrap();
+    if let Ok(path) = std::env::var("OJAS_LLM_DUMP") {
+        std::fs::write(path, got.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    }
     let w = &want[lo..lo + rows];
     let (mut num, mut den, mut mx) = (0f64, 0f64, 0f32);
     for (a, b) in got.iter().zip(w) {
@@ -46,6 +49,9 @@ fn llm_matches_the_reference() {
             if t == 128258 || t == 128262 {
                 break;
             }
+        }
+        if let Ok(path) = std::env::var("OJAS_LLM_DUMP") {
+            std::fs::write(path + ".tok", out.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(" ")).unwrap();
         }
         eprintln!("greedy: {} of {} tokens generated, first divergence {:?}", out.len(), gen.len(), first_bad);
         if let Some(i) = first_bad {

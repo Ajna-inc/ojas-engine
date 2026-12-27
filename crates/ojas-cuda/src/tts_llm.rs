@@ -276,30 +276,41 @@ fn codes_to_q4(codes: &[u8], scales: &[u8], rows: usize, k: usize) -> (Vec<u8>, 
 /// kernels) and a bfloat16 scale per 64 inputs, chosen from a few clipping levels for the least
 /// squared error.
 fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
-    let per_row_q = k / 2;
-    let per_row_s = (k / 64) * 2;
-    let mut q = vec![0u8; rows * per_row_q];
-    let mut sc = vec![0u8; rows * per_row_s];
+    let nit = k / 64;
+    let tiles = rows / 16;
+    let tile_q = nit * 512;
+    let tile_s = nit * 32;
+    let mut q = vec![0u8; tiles * tile_q];
+    let mut sc = vec![0u8; tiles * tile_s];
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
-    let per = rows.div_ceil(threads);
+    let per = tiles.div_ceil(threads);
     std::thread::scope(|s| {
-        for ((qc, sc_c), raw_c) in q.chunks_mut(per * per_row_q).zip(sc.chunks_mut(per * per_row_s)).zip(raw.chunks(per * k * 2)) {
+        for ((qc, sc_c), raw_c) in q.chunks_mut(per * tile_q).zip(sc.chunks_mut(per * tile_s)).zip(raw.chunks(per * 16 * k * 2)) {
             s.spawn(move || {
-                let mut row = vec![0f32; k];
-                let mut nib = vec![0u8; k];
-                for r in 0..qc.len() / per_row_q {
-                    for (j, v) in row.iter_mut().enumerate() {
-                        *v = f32::from_bits(u32::from(u16::from_le_bytes([raw_c[(r * k + j) * 2], raw_c[(r * k + j) * 2 + 1]])) << 16);
-                    }
-                    for g in 0..k / 64 {
-                        let blk = &row[g * 64..g * 64 + 64];
-                        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
-                        let mut best = (f32::MAX, 1f32);
-                        for clip in [1.0f32, 0.92, 0.85, 0.78, 0.7] {
-                            let scale = if amax > 0.0 { f32::from_bits((amax * clip / 7.0).to_bits() & 0xffff_0000) } else { 1.0 };
-                            let err: f32 = blk.iter().map(|v| (v - scale * (v / scale).round().clamp(-8.0, 7.0)).powi(2)).sum();
-                            if err < best.0 {
-                                best = (err, scale);
+                let mut nib = vec![0u8; 16 * k];
+                let mut scales = vec![0u16; 16 * nit];
+                for tl in 0..qc.len() / tile_q {
+                    for r in 0..16 {
+                        let row: Vec<f32> = (0..k)
+                            .map(|j| {
+                                let o = ((tl * 16 + r) * k + j) * 2;
+                                f32::from_bits(u32::from(u16::from_le_bytes([raw_c[o], raw_c[o + 1]])) << 16)
+                            })
+                            .collect();
+                        for g in 0..nit {
+                            let blk = &row[g * 64..g * 64 + 64];
+                            let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                            let mut best = (f32::MAX, 1f32);
+                            for clip in [1.0f32, 0.92, 0.85, 0.78, 0.7] {
+                                let scale = if amax > 0.0 { f32::from_bits((amax * clip / 7.0).to_bits() & 0xffff_0000) } else { 1.0 };
+                                let err: f32 = blk.iter().map(|v| (v - scale * (v / scale).round().clamp(-8.0, 7.0)).powi(2)).sum();
+                                if err < best.0 {
+                                    best = (err, scale);
+                                }
+                            }
+                            scales[r * nit + g] = (best.1.to_bits() >> 16) as u16;
+                            for (j, v) in blk.iter().enumerate() {
+                                nib[r * k + g * 64 + j] = (((v / best.1).round().clamp(-8.0, 7.0) as i8 + 8) as u8) & 15;
                             }
                         }
                         let scale = best.1;
@@ -668,7 +679,7 @@ impl TtsLlm {
             &name,
             &[(&w.w, 0), (s, 0), (w2b, 0), (s2, 0), (x, 0), (nw.unwrap_or(&self.dummy), 0), (y, 0), (res, 0)],
             &[k as u32, n as u32, bits(self.cfg.eps), u32::from(rnd && self.rounding), u32::from(norm)],
-            [blocks(n, 8), 1, 1],
+            [if w.kind == Kind::Q4 { (n / 16) as u32 } else { blocks(n, 8) }, 1, 1],
             256,
             smem,
         )
