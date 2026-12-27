@@ -75,9 +75,10 @@ OTHER = {
 rows = []
 def add(lang, cat, text, models, ref=True):
     rows.append({"id": f"{lang}{len([r for r in rows if r['lang'] == lang]):02d}", "lang": lang, "cat": cat, "text": text, "models": models, "ref": ref})
-for c, t in EN: add("en", c, t, ["kokoro", "veena", "svara", "rumik"])
-for c, t in HI: add("hi", c, t, ["veena", "svara", "rumik"], ref=c != "numbers_digits")
-for c, t in HING: add("hinglish", c, t, ["veena", "svara", "rumik"])
+# Rumik-OSS-1 speaks every other sentence of each of English, Hindi and Hinglish (its own speed makes the full set long)
+for n, (c, t) in enumerate(EN): add("en", c, t, ["kokoro", "veena", "svara"] + ["rumik"] * (n % 2 == 0))
+for n, (c, t) in enumerate(HI): add("hi", c, t, ["veena", "svara"] + ["rumik"] * (n % 2 == 0), ref=c != "numbers_digits")
+for n, (c, t) in enumerate(HING): add("hinglish", c, t, ["veena", "svara"] + ["rumik"] * (n % 2 == 0))
 for l, v in OTHER.items():
     for c, t in v: add(l, c, t, ["svara"])
 with open("corpus.jsonl", "w") as f:
