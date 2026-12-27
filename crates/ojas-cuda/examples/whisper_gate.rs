@@ -23,6 +23,15 @@ fn median(v: &mut Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+/// User + system CPU time of this process so far, milliseconds (clock ticks of 10 ms).
+fn cpu_ms() -> f64 {
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let tail = stat.rsplit(')').next().unwrap_or("");
+    let f: Vec<&str> = tail.split_whitespace().collect();
+    let t = |i: usize| f.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    (t(11) + t(12)) * 10.0
+}
+
 fn fastest(v: &[f64]) -> f64 { v.iter().cloned().fold(f64::MAX, f64::min) }
 
 fn main() -> Result<()> {
@@ -79,7 +88,10 @@ fn main() -> Result<()> {
         };
         let (gpu_tokens, _) = run(&cuda)?;
         let mut times = Vec::new();
+        let (cpu0, wall0) = (cpu_ms(), Instant::now());
         for _ in 0..runs { times.push(run(&cuda)?.1); }
+        let cpu_per_run = (cpu_ms() - cpu0) / runs as f64;
+        let wall_per_run = wall0.elapsed().as_secs_f64() * 1e3 / runs as f64;
         // stages of one window: encode (mel, stem, encoder, cross keys), first step
         let (mut enc_ms, mut first_ms) = (Vec::new(), Vec::new());
         for _ in 0..runs {
@@ -104,7 +116,7 @@ fn main() -> Result<()> {
             stream_ms.push(t.elapsed().as_secs_f64() * 1e3);
             stream_tokens = tr.segments.iter().flat_map(|s| s.tokens.iter().copied()).collect::<Vec<u32>>();
         }
-        println!("{}", serde_json::json!({"file": clip, "backend": "cuda", "audio_s": secs, "ms_min": fastest(&times), "ms": median(&mut times),
+        println!("{}", serde_json::json!({"file": clip, "backend": "cuda", "audio_s": secs, "cpu_ms_per_run": cpu_per_run, "wall_ms_per_run": wall_per_run, "ms_min": fastest(&times), "ms": median(&mut times),
             "stream_end_ms": median(&mut stream_ms), "stream_same": stream_tokens == gpu_tokens,
             "encode_ms_min": fastest(&enc_ms), "encode_ms": median(&mut enc_ms), "step_ms": median(&mut first_ms), "tokens": gpu_tokens, "text": text(&gpu_tokens)}));
         if let Some(cpu) = &cpu {

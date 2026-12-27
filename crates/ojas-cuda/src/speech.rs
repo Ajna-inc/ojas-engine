@@ -3,7 +3,7 @@
 //! adds, and the decoder stay on the CPU: `ojas_cpu::CpuWhisper::conv_stem` gives this
 //! encoder its input and `attach_encoded` takes its output.
 //!
-//! A block is the text encoder's head block (`crate::bert`) with tanh GELU: LayerNorm
+//! A block is the text encoder's head block (`crate::bert`) with exact GELU: LayerNorm
 //! with bias, biased projections, attention of every frame over every frame without
 //! rotary positions, a plain MLP. It runs on that encoder's kernels, launched as it
 //! launches them; none is this file's own. Q, K and V are fused at load into one
@@ -21,8 +21,8 @@ use ojas_core::KernelRuntime;
 use ojas_formats::gguf::Gguf;
 use std::cell::{Cell, RefCell};
 
-/// `act_m`'s code for tanh GELU, the form `ojas_cpu::cpu_math::gelu` evaluates.
-const ACT_GELU_TANH: u32 = 1;
+/// `act_m`'s code for the exact GELU, the form the model is trained with and `CpuWhisper` evaluates.
+const ACT_GELU_ERF: u32 = 3;
 
 /// The LayerNorm epsilon of these models; the file does not carry it.
 const EPS: f32 = 1e-5;
@@ -261,7 +261,7 @@ impl CudaSpeechEncoder {
             self.mm(r, &r.h, &b.up, &r.ffn, m, false)?;
             self.bias(&r.ffn, &b.up_b, ffn, m)?;
             let t = m * ffn;
-            self.k("act_m", &[(&r.ffn, 0), (&r.ffn, 0)], &[t as u32, ACT_GELU_TANH], el(t), [256, 1, 1])?;
+            self.k("act_m", &[(&r.ffn, 0), (&r.ffn, 0)], &[t as u32, ACT_GELU_ERF], el(t), [256, 1, 1])?;
             self.mm(r, &r.ffn, &b.down, &r.x, m, true)?;
             self.bias(&r.x, &b.down_b, d, m)?;
         }

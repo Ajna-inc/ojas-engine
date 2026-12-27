@@ -137,6 +137,10 @@ impl CudaWhisper {
         let gemm = if std::env::var("OJAS_CUDA_GEMM").is_ok() { crate::qwen35::GemmMode::from_env() } else { crate::qwen35::GemmMode::Fast };
         let mut enc = CudaSpeechEncoder::load_with(ordinal, g, gemm, true)?;
         enc.gpu.ensure_family("whisper").context("compiling CUDA family whisper")?;
+        // a thread waiting on the card sleeps; the card does the work, the CPU has none
+        if !ojas_core::config::flag("OJAS_STT_SPIN") && !enc.gpu.set_blocking_sync() {
+            tracing::debug!(target: "cuda:whisper", "the driver kept spin-waiting");
+        }
         let gpu = &enc.gpu;
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("whisper.{k}")).unwrap_or(0) as usize;
         let tok = |g: &Gguf, k: &str| g.meta_u32(&format!("whisper.token.{k}")).unwrap_or(0);

@@ -14,7 +14,8 @@
 //! whisper log10 + max-8 clamp + (x+4)/4 normalization, padded/truncated to
 //! 30 s (3000 frames).
 
-use crate::cpu_math::{gelu, layernorm, matmul as mm, matvec as mv, W};
+use crate::cpu_cnn::gelu_erf as gelu;
+use crate::cpu_math::{layernorm, matmul as mm, matvec as mv, W};
 use ojas_formats::gguf::Gguf;
 use anyhow::{bail, Result};
 use std::cell::RefCell;

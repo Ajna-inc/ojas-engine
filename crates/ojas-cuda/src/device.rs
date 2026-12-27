@@ -1219,6 +1219,16 @@ impl KernelProfile {
 }
 
 impl CudaGpu {
+    /// Make the host thread sleep, not spin, while it waits on the card: no CPU burnt in a
+    /// wait, a few tens of microseconds more to wake. Where the driver refuses, nothing changes.
+    pub fn set_blocking_sync(&self) -> bool {
+        match &self.imp {
+            Imp::Cuda(c) => c.ctx.set_blocking_synchronize().is_ok(),
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => false,
+        }
+    }
+
     /// Wait for everything queued on this device's stream.
     pub fn sync(&self) -> Result<()> {
         match &self.imp {

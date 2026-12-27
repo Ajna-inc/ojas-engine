@@ -182,10 +182,9 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
         out[(unsigned long long)h * hd + dim] = (part[0][dim] + part[1][dim] + part[2][dim] + part[3][dim]) / den;
 }
 
+// the exact GELU, 0.5 g (1 + erf(g / sqrt 2)), as the reference model evaluates it
 __device__ __forceinline__ float wh_gelu(float g) {
-    float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
-    inner = fminf(fmaxf(inner, -30.0f), 30.0f);
-    return 0.5f * g * (1.0f + tanhf(inner));
+    return 0.5f * g * (1.0f + erff(g * 0.70710678118f));
 }
 
 extern "C" __global__ void wh_bias_gelu(float* y, const float* b, unsigned n) {
