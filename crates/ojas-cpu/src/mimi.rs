@@ -116,7 +116,7 @@ impl MimiWeights {
         Ok(MimiWeights { map })
     }
 
-    fn get(&self, name: &str) -> Result<&[f32]> {
+    pub fn get(&self, name: &str) -> Result<&[f32]> {
         self.map.get(name).map(Vec::as_slice).ok_or_else(|| anyhow!("codec tensor {name} missing"))
     }
 }
@@ -136,9 +136,9 @@ pub struct MimiState {
 
 pub struct Mimi {
     pub cfg: MimiConfig,
-    w: MimiWeights,
+    pub w: MimiWeights,
     /// the codebooks as looked up: `[quantiser][code][dim]`
-    books: Vec<Vec<f32>>,
+    pub books: Vec<Vec<f32>>,
 }
 
 fn elu(x: &mut [f32]) {
