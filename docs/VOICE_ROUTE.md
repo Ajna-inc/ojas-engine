@@ -111,18 +111,83 @@ removed). The card is shared with other jobs on this machine; each turn below st
 for 3 s, and the medians are over those turns. Numbers taken while others were running were 1.5 to 5 times
 worse (the speech stage alone went from 200 ms to 1.4 s) and are not in the table.
 
-RESULTS_TABLE
+Time from the end of the question to the first byte of reply audio, milliseconds, median of 8 turns (7 for the
+last row marked *), with the stage times the server reported (medians, milliseconds, from the start of the turn's
+stage; with early start the stages run during the silence, so they do not add up to the total):
+
+| speech to text | voice | chat model | early start | first reply byte: median (min to max) | speech to text | first clause | voice first audio |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Whisper small | Kokoro | Qwen3 0.6B | 200 ms | **398** (396 to 555) | 32 | 118 | 31 |
+| Whisper small | Kokoro | Qwen3 0.6B | off | 609* (568 to 900) | 35 | 137 | 39 |
+| Whisper small | Veena int8, `--tts-frames 1,3,8,2` | Qwen3 0.6B | 200 ms | **496** (495 to 515) | 29 | 112 | 160 |
+| Whisper small | Veena int8, `--tts-frames 1,3,8,2` | Qwen3 0.6B | off | 722 (696 to 739) | 35 | 121 | 167 |
+| Whisper large-v3-turbo | Kokoro | Qwen3 0.6B | 200 ms | 704 (603 to 1078) | 264 | 190 | 42 |
+| Whisper large-v3-turbo | Kokoro | Qwen3 0.6B | off | 1024 (847 to 1310) | 350 | 240 | 45 |
+| Whisper large-v3-turbo | Veena int8, `1,3,8,2` | Qwen3 0.6B | 200 ms | 724 (701 to 1462) | 202 | 138 | 180 |
+| Whisper large-v3-turbo | Veena int8, `1,3,8,2` | Qwen3 0.6B | off | 976 (952 to 2204) | 247 | 150 | 183 |
+| Whisper large-v3-turbo | Veena int8, `1,3,8,2` | **Qwen3.8 27B Q4_K_M** | 200 ms | 1044 (953 to 1183, 6 turns) | 293 | 250 | 318 |
+
+Reading it: 400 ms of the total is the wait that decides the caller has stopped. With early start the speech,
+chat and voice stages (about 180 ms in the first row) finish inside that wait and the first byte leaves the moment
+the wait ends, so the total is the wait itself. Where the stages add up to more than the 200 ms the early mark leaves
+(Whisper turbo at about 200 to 260 ms, a 27B chat model at about 250 ms to its first clause), the excess shows
+as time after the wait. The default setup (small speech model, Kokoro, small chat model) answers in 0.4 s; the
+largest tested stack, with a 27B chat model and the large speech model, in about 1.0 s. The Veena first piece of
+`1,3,8,2` instead of `2,4,8,4` took the voice's first audio from about 280 ms to about 180 ms; the reply checked by
+transcription was still the right words. Silence of 300 ms with an early mark of 120 ms gave a garbled transcript of the test question on every
+turn (not isolated; the likely cause is the question being split at its comma), so 400 is the default.
+
+Text turns (`{"type":"text"}`, which skip Whisper and end-pointing) reach the first reply byte in about 450 to 510 ms
+with the 27B chat model; the conversation was kept across turns (told a name and a town, it gave both back).
 
 Nobody listened to the reply audio. It was checked by transcribing it with Whisper small, which returned the
 expected words ("the capital of France's Paris, and it's famous for being home to the Louvre Museum").
 
 ### Barge-in
 
-BARGE_TABLE
+Interrupting speech (a different question) sent while a reply was playing, Whisper small, Veena, Qwen3 0.6B,
+6 interrupts at different points of the reply, `--voice-start-ms 60`, `--voice-lead-ms 400`:
+
+| | measured |
+| --- | --- |
+| speech needed to detect the interrupt | 60 ms (3 frames of 20 ms; the event reached the client 40 to 42 ms after the first interrupting frame was sent, because a frame is sent when its interval begins) |
+| from the detecting frame to no more audio able to leave (flag set under the write lock) | 5 to 23 microseconds (`stop_ms` 0.005 to 0.023 in the event) |
+| reply audio bytes received after the `interrupted` event, before the answer to the new speech | 0 in 6 of 6 |
+| audio made but never sent, because of pacing | 412 to 1692 ms (about 10 s with Kokoro, which makes a whole reply in about 2 s) |
+| chat model and voice stop computing | at their next token by construction (the flag is read every token); not timed separately |
+
+Without pacing (`--voice-lead-ms 0`) a fast voice sends a whole reply within about 2 s of its start, so an interrupt
+has nothing left to discard on the server and the client's own playback buffer is all there is to flush.
 
 ### Memory
 
-MEMORY_TABLE
+Per-process card memory read from `nvidia-smi` after each stage was loaded and warmed (one CUDA context is counted
+once, in the first stage; the card has 24564 MiB):
+
+| stage | MiB |
+| --- | --- |
+| Whisper small (f32 file) | 906 (including the context) |
+| Whisper large-v3-turbo (f32 file) | 1994 (including the context) |
+| Kokoro | 320 to 350 |
+| Veena int8 with SNAC | 3554 |
+| Qwen3 0.6B Q8_0, context 2048 | 806 |
+| Qwen3.8 27B UD-Q4_K_M, context 2048 (its vision tower attached by itself, as an `mmproj` file sits beside it) | 16806 |
+
+| stack | card MiB | host RSS MiB |
+| --- | --- | --- |
+| small + Kokoro + 0.6B | 2032 | 805 |
+| turbo + Kokoro + 0.6B | 3152 | 907 |
+| small + Veena + 0.6B | 5268 | 467 |
+| turbo + Veena + 0.6B | 6354 | 525 |
+| **turbo + Veena + Qwen3.8 27B Q4_K_M** | **22354** | 1333 |
+
+The last stack fits and ran (conversation, six timed turns): 22354 of 24564 MiB, about 2.2 GB free at a
+context of 2048. It was loaded when no other job held the card; with another job's 3 to 15 GB resident (as for most of
+this work) it does not fit, and the 27B model is not a candidate on a shared card. Larger contexts for the 27B model
+were not tried. Without the vision tower there would be more room (not measured). A smaller stack for a shared
+card: Whisper small and Kokoro take 1.2 GB together, leaving the rest for the chat model; Veena adds 3.5 GB.
+Not tested: the 35B mixture-of-experts model, and the 1.7B Q4_K_M Qwen3 file (its embedding is Q6_K, which the CUDA
+decoder cannot load yet).
 
 ## What is not done
 
