@@ -85,8 +85,6 @@ pub struct CudaKokoro {
     w3: std::cell::RefCell<HashMap<usize, CuBuf>>,
     /// f16 weights in tap-major order (`[cout][tap][cin padded to 8]`, rows padded to 32) and the padded input channels
     w16t: HashMap<usize, (CuBuf, usize)>,
-    /// offset tables of the `cnn_cv` tiles: per output row `row * stride * cp`, per tap `tap * dil * cp`
-    offs: std::cell::RefCell<HashMap<(bool, usize, usize, usize), CuBuf>>,
     /// the distinct convolutions of the passes run since `record_convs(true)`, with how often each ran
     seen: std::cell::RefCell<Option<Vec<(ConvKey, usize)>>>,
 }
@@ -107,12 +105,30 @@ pub struct ConvKey {
     w: usize,
 }
 
-const ENTRIES: [&str; 41] = [
+const ENTRIES: [&str; 45] = [
     "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_stats_prep", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
-    "tts_prep_t", "tts_cv_fin", "tts_cv64x64s4", "tts_cv64x128s3", "tts_cv128x64s3", "tts_cv128x128s3", "tts_cv64x64s4h", "tts_cv64x128s3h", "tts_cv128x64s3h", "tts_cv128x128s3h", "tts_stats_fin", "tts_split3", "tts_dense_fin",
+    "tts_prep_t", "tts_cv_fin", "tts_cv64x64s4", "tts_cv64x128s3", "tts_cv128x64s3", "tts_cv128x128s3", "tts_cv64x64s4h", "tts_cv64x128s3h", "tts_cv128x64s3h", "tts_cv128x128s3h", "tts_cv64x64s4p", "tts_cv64x128s3p", "tts_cv128x64s3p", "tts_cv128x128s3p", "tts_stats_fin", "tts_split3", "tts_dense_fin",
 ];
+
+/// The product tile of `bm` x `bn` (stages by size): sums of 128 inputs in f16 (`half`), or the parts of a split K (`part`).
+fn tile_entry(bm: u16, bn: u16, half: bool, part: bool) -> &'static str {
+    match (bm, bn, half, part) {
+        (64, 64, false, false) => "tts_cv64x64s4",
+        (64, 128, false, false) => "tts_cv64x128s3",
+        (128, 64, false, false) => "tts_cv128x64s3",
+        (128, 128, false, false) => "tts_cv128x128s3",
+        (64, 64, true, _) => "tts_cv64x64s4h",
+        (64, 128, true, _) => "tts_cv64x128s3h",
+        (128, 64, true, _) => "tts_cv128x64s3h",
+        (128, 128, true, _) => "tts_cv128x128s3h",
+        (64, 64, _, true) => "tts_cv64x64s4p",
+        (64, 128, _, true) => "tts_cv64x128s3p",
+        (128, 64, _, true) => "tts_cv128x64s3p",
+        _ => "tts_cv128x128s3p",
+    }
+}
 
 fn bits(v: f32) -> u32 {
     v.to_bits()
@@ -120,10 +136,7 @@ fn bits(v: f32) -> u32 {
 
 impl CudaKokoro {
     pub fn new(dir: &Path) -> Result<CudaKokoro> {
-        let mut gpu = CudaGpu::new(0)?;
-        if std::env::var("OJAS_TTS_CV").map_or(true, |v| v != "off") {
-            ojas_core::KernelRuntime::ensure_family(&mut gpu, "cnn").context("compiling CUDA family cnn")?;
-        }
+        let gpu = CudaGpu::new(0)?;
         // buffers freed during a pass stay in the stream-ordered pool: without it each synchronisation hands
         // the memory back to the driver and the next pass maps it again, about 10 ms for the 24 s text
         gpu.keep_pool_memory()?;
@@ -156,7 +169,6 @@ impl CudaKokoro {
             w3: std::cell::RefCell::new(HashMap::new()),
             stage: std::cell::RefCell::new(Vec::new()),
             w16t: HashMap::new(),
-            offs: std::cell::RefCell::new(HashMap::new()),
         };
         k.upload_weights(&hw)?;
         Ok(k)
@@ -412,16 +424,12 @@ impl CudaKokoro {
             g
         };
         if splits == 1 {
-            let key: &'static str = match (bm, bn) {
-                (64, 64) => "tts_cv64x64s4",
-                (64, 128) => "tts_cv64x128s3",
-                (128, 64) => "tts_cv128x64s3",
-                _ => "tts_cv128x128s3",
-            };
+            let key = tile_entry(bm, bn, false, false);
             let shared = (u32::from(stages) * u32::from(bm + bn) * 64).max(u32::from(bn) * (u32::from(bm) + 4) * 4);
             let consts = [0, 0, t, n, kk, kk, kk, 1, ldy, 0, 1, flags as usize].map(|v| v as u32);
             let mut consts = consts.to_vec();
             consts.push(bits(1.0));
+            consts.push(1);
             return self.launch(
                 key,
                 &[(&xh.buf, 0), (w3, 0), out_at, (bias.unwrap_or(&self.dummy), 0), (&self.dummy, 0), (&self.dummy, 0)],
@@ -432,15 +440,16 @@ impl CudaKokoro {
             );
         }
         let part = self.gpu.alloc_uninit(splits * t * n)?;
-        let name = cnn::cv_entry(bm, bn, stages, false, true);
         let shared = u32::from(stages) * u32::from(bm + bn) * 64;
-        let consts = [t, n, kk, kk, 1, kk, 0, kk, 1, 0, 0, splits].map(|v| v as u32);
-        self.gpu.dispatch_dyn_shared(
-            &name,
-            &[(&xh.buf, 0), (w3, 0), (&part, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0)],
+        let mut consts = [0, 0, t, n, kk, kk, kk, 1, 0, 0, 1, 0].map(|v| v as u32).to_vec();
+        consts.push(bits(1.0));
+        consts.push(splits as u32);
+        self.launch(
+            tile_entry(bm, bn, false, true),
+            &[(&xh.buf, 0), (w3, 0), (&part, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0)],
             &consts,
             grid_of(splits),
-            [u32::from(bm / 32 * bn / 64 * 32), 1, 1],
+            u32::from(bm / 32 * bn / 64 * 32),
             shared,
         )?;
         self.launch(
@@ -592,18 +601,10 @@ impl CudaKokoro {
             let consts = [c.stride * cp, c.dil * cp, m, n, k, kpad, cp, c.kw, c.tout, rld, rdiv, (flags | if sums.is_some() { 32 } else { 0 }) as usize].map(|v| v as u32);
             let mut consts = consts.to_vec();
             consts.push(bits(c.oscale));
+            consts.push(1);
             let st = sums.as_ref().unwrap_or(&self.dummy);
             let h = self.hsum && k >= 256;
-            let key: &'static str = match (bm, bn, h) {
-                (64, 64, false) => "tts_cv64x64s4",
-                (64, 128, false) => "tts_cv64x128s3",
-                (128, 64, false) => "tts_cv128x64s3",
-                (128, 128, false) => "tts_cv128x128s3",
-                (64, 64, true) => "tts_cv64x64s4h",
-                (64, 128, true) => "tts_cv64x128s3h",
-                (128, 64, true) => "tts_cv128x64s3h",
-                _ => "tts_cv128x128s3h",
-            };
+            let key = tile_entry(bm, bn, h, false);
             let _ = name;
             self.launch(
                 key,
@@ -615,33 +616,19 @@ impl CudaKokoro {
             )?;
             return Ok(Some(sums));
         }
-        let xoff_key = (true, c.tout, c.stride, cp);
-        let toff_key = (false, c.kw, c.dil, cp);
-        {
-            let mut offs = self.offs.borrow_mut();
-            if !offs.contains_key(&xoff_key) {
-                let v: Vec<u8> = (0..c.tout).flat_map(|m| ((m * c.stride * cp) as i32).to_le_bytes()).collect();
-                offs.insert(xoff_key, self.gpu.upload_bytes(&v)?);
-            }
-            if !offs.contains_key(&toff_key) {
-                let v: Vec<u8> = (0..c.kw).flat_map(|t| ((t * c.dil * cp) as i32).to_le_bytes()).collect();
-                offs.insert(toff_key, self.gpu.upload_bytes(&v)?);
-            }
-        }
-        let offs = self.offs.borrow();
-        let (xoff, toff) = (&offs[&xoff_key], &offs[&toff_key]);
         let part = self.gpu.alloc_uninit(splits * m * n)?;
-        let consts = [m, n, k, kpad, m, rows * cp, 0, cp, c.kw, 0, 0, splits].map(|v| v as u32);
-        let name = cnn::cv_entry(bm, bn, stages, false, true);
+        let mut consts = [c.stride * cp, c.dil * cp, m, n, k, kpad, cp, c.kw, c.tout, 0, 1, 0].map(|v| v as u32).to_vec();
+        consts.push(bits(1.0));
+        consts.push(splits as u32);
         let mut grid = cnn::igemm_grid(m, n, bm, bn);
         grid[2] = splits as u32;
         let shared = u32::from(stages) * u32::from(bm + bn) * 64;
-        self.gpu.dispatch_dyn_shared(
-            &name,
-            &[(&xh.buf, 0), (w16, 0), (&part, 0), (xoff, 0), (&self.dummy, 0), (toff, 0), (&self.dummy, 0)],
+        self.launch(
+            tile_entry(bm, bn, false, true),
+            &[(&xh.buf, 0), (w16, 0), (&part, 0), (&self.dummy, 0), (&self.dummy, 0), (&self.dummy, 0)],
             &consts,
             grid,
-            [u32::from(bm / 32 * bn / 64 * 32), 1, 1],
+            u32::from(bm / 32 * bn / 64 * 32),
             shared,
         )?;
         self.launch(

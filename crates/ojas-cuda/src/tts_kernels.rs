@@ -319,11 +319,11 @@ extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __
 // memory so that the f32 output `out [cout][M]` is written in rows (bias, residual `R [n][m / rdiv]`, scale,
 // accumulate into out), and, when asked, the per-channel sums of the values and of their squares go to
 // `stats` (two f64 per channel) for the normalisation that follows.
-template <int BM, int BN, int ST, bool MT, bool H>
+template <int BM, int BN, int ST, bool MT, bool H, bool SPLIT>
 __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w,
     float* __restrict__ out, const float* __restrict__ bias,
     const float* __restrict__ R, double* __restrict__ stats, int xstride, int dtap, int M, int N, int K, int kpad, int cin,
-    int ldc, int rld, int rdiv, int flags, float oscale) {
+    int ldc, int rld, int rdiv, int flags, float oscale, int splits) {
     constexpr int WM = BM / 32, WN = BN / 64, TH = 32 * WM * WN, MI = 2, NI = 8, BK = 32;
     constexpr int AS = BM * 64, BS = BN * 64, IA = BM * 4 / TH, IB = BN * 4 / TH, RS = TH / 4;
     static_assert(IA >= 1 && IB >= 1, "copies per thread");
@@ -333,7 +333,9 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
     const bool nfirst = M > N && (M + BM - 1) / BM <= 65535;
     const int m0 = (nfirst ? blockIdx.y : blockIdx.x) * BM, n0 = (nfirst ? blockIdx.x : blockIdx.y) * BN;
     const int ch = tid & 3, rr = tid >> 2;
-    const int nk = (K + BK - 1) / BK;
+    const int nkall = (K + BK - 1) / BK;
+    const int kb = SPLIT ? (int)(((long long)blockIdx.z * nkall) / splits) : 0;
+    const int nk = SPLIT ? (int)(((long long)(blockIdx.z + 1) * nkall) / splits) - kb : nkall;
     const unsigned short* asrc[IA]; bool aval[IA]; unsigned adst[IA];
     #pragma unroll
     for (int it = 0; it < IA; it++) {
@@ -352,7 +354,7 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         bdst[it] = sbase + ST * AS + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
     }
     // this thread's 8 channels of the K range: tap and channel, advanced by the 32 of a step
-    int ktap = MT ? (ch * 8) / cin : 0, krem = MT ? (ch * 8) - ktap * cin : ch * 8;
+    int ktap = MT ? (kb * BK + ch * 8) / cin : 0, krem = MT ? (kb * BK + ch * 8) - ktap * cin : ch * 8;
     #define CV_LOAD(stage, k0) do { \
         int kk = (k0) + ch * 8, koff = kk, abytes = kk < K ? 16 : 0; \
         if (MT) { koff = ktap * dtap + krem; krem += BK; while (krem >= cin) { krem -= cin; ktap++; } } \
@@ -375,7 +377,7 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
             hac[a][b][0] = 0u; hac[a][b][1] = 0u;
         }
     #pragma unroll
-    for (int s = 0; s < ST - 1; s++) { if (s < nk) { CV_LOAD(s, s * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
+    for (int s = 0; s < ST - 1; s++) { if (s < nk) { CV_LOAD(s, (kb + s) * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
     const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
     unsigned aaddr[2], baddr[2];
     #pragma unroll
@@ -404,7 +406,7 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         for (int q = 0; q < 2; q++) {
             if (q == 0) {
                 int nx = kt + ST - 1;
-                if (nx < nk) { CV_LOAD(cur == 0 ? ST - 1 : cur - 1, nx * BK); } else { asm volatile("cp.async.commit_group;\n" ::); }
+                if (nx < nk) { CV_LOAD(cur == 0 ? ST - 1 : cur - 1, (kb + nx) * BK); } else { asm volatile("cp.async.commit_group;\n" ::); }
                 CV_FRAGS(1, cur, 1);
             } else if (kt + 1 < nk) {
                 asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
@@ -445,6 +447,26 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
     #undef CV_FRAGS
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
+    if (SPLIT) {
+        // the f32 sums of this block's range of K: part[z][m][n]
+        float* part = out + (long long)blockIdx.z * M * N;
+        const int Rr0 = lane >> 2, Q0 = lane & 3;
+        #pragma unroll
+        for (int mi = 0; mi < MI; mi++)
+            #pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const int mm = m0 + wm * 32 + mi * 16 + hh * 8 + Rr0;
+                if (mm >= M) continue;
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++) {
+                    const int nn = n0 + wn * 64 + ni * 8 + 2 * Q0;
+                    if (nn >= N) continue;
+                    if (nn + 1 < N) *(float2*)(part + (long long)mm * N + nn) = make_float2(acc[mi][ni][hh * 2], acc[mi][ni][hh * 2 + 1]);
+                    else part[(long long)mm * N + nn] = acc[mi][ni][hh * 2];
+                }
+            }
+        return;
+    }
     constexpr int EP = BM + 4;
     float* et = (float*)smem_t;
     const int Rr = lane >> 2, Q = lane & 3;
@@ -528,21 +550,25 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         }
     }
 }
-#define TTS_CV_ENTRY(BM, BN, ST, H, NAME) \
+#define TTS_CV_ENTRY(BM, BN, ST, H, SP, NAME) \
 extern "C" __global__ void __launch_bounds__((BM / 32) * (BN / 64) * 32, 1) NAME(const unsigned short* x, const unsigned short* w, \
     float* out, const float* bias, const float* R, double* stats, int xstride, int dtap, int M, int N, int K, int kpad, \
-    int cin, int ntaps, int ldc, int rld, int rdiv, int flags, float oscale) { \
-    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false, H>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
-    else tts_cv_impl<BM, BN, ST, true, H>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    int cin, int ntaps, int ldc, int rld, int rdiv, int flags, float oscale, int splits) { \
+    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false, H, SP>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale, splits); \
+    else tts_cv_impl<BM, BN, ST, true, H, SP>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale, splits); \
 }
-TTS_CV_ENTRY(64, 64, 4, false, tts_cv64x64s4)
-TTS_CV_ENTRY(64, 128, 3, false, tts_cv64x128s3)
-TTS_CV_ENTRY(128, 64, 3, false, tts_cv128x64s3)
-TTS_CV_ENTRY(128, 128, 3, false, tts_cv128x128s3)
-TTS_CV_ENTRY(64, 64, 4, true, tts_cv64x64s4h)
-TTS_CV_ENTRY(64, 128, 3, true, tts_cv64x128s3h)
-TTS_CV_ENTRY(128, 64, 3, true, tts_cv128x64s3h)
-TTS_CV_ENTRY(128, 128, 3, true, tts_cv128x128s3h)
+TTS_CV_ENTRY(64, 64, 4, false, false, tts_cv64x64s4)
+TTS_CV_ENTRY(64, 128, 3, false, false, tts_cv64x128s3)
+TTS_CV_ENTRY(128, 64, 3, false, false, tts_cv128x64s3)
+TTS_CV_ENTRY(128, 128, 3, false, false, tts_cv128x128s3)
+TTS_CV_ENTRY(64, 64, 4, true, false, tts_cv64x64s4h)
+TTS_CV_ENTRY(64, 128, 3, true, false, tts_cv64x128s3h)
+TTS_CV_ENTRY(128, 64, 3, true, false, tts_cv128x64s3h)
+TTS_CV_ENTRY(128, 128, 3, true, false, tts_cv128x128s3h)
+TTS_CV_ENTRY(64, 64, 4, false, true, tts_cv64x64s4p)
+TTS_CV_ENTRY(64, 128, 3, false, true, tts_cv64x128s3p)
+TTS_CV_ENTRY(128, 64, 3, false, true, tts_cv128x64s3p)
+TTS_CV_ENTRY(128, 128, 3, false, true, tts_cv128x128s3p)
 
 // Per-channel scale and shift of an instance norm from the sums of a convolution's epilogue: `sums` holds C
 // sums then C sums of squares (f64) over T values, `fc[goff + c]`, `fc[goff + C + c]` the style's gamma and beta.
