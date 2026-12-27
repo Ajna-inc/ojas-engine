@@ -1,0 +1,35 @@
+# Whisper from the checkpoint folder
+
+`ojas serve <dir>`, `whisper_gate <dir>`, `CudaWhisper::load` and `CpuWhisper::load` take a Hugging Face Whisper folder
+(`config.json` with `model_type` `whisper`, `model.safetensors` or the shards of `model.safetensors.index.json`, and
+`tokenizer.json` or `vocab.json` + `merges.txt` + `added_tokens.json`) as it is. `Gguf::open_speech(path)` opens a folder or a
+GGUF file; the folder is read through the same interface as a converted file:
+
+* tensors are renamed to the loaders' names (the table of `convert_speech.py`, in `ojas-formats/src/whisper_dir.rs`), bf16 / f16 / f32
+  are read from the file as stored and widened per tensor when read (no converted copy);
+* metadata (`whisper.*`, token ids by name, vocabulary with added tokens and `<|unused_N|>` placeholders for padded ids) comes from
+  `config.json` and the tokenizer files;
+* the mel filter bank (Slaney, 80 or 128 bins from the config, checked against `preprocessor_config.json`) is computed at open.
+
+On Tara the folder and the converted f32 file give identical tokens on the card and on the CPU (f32 oracle), and the same mel
+difference to the host.
+
+## Code-mixed mode
+
+A model whose tokenizer has `<|mixedcode|>` (Tara) takes it after the language token: `<sot> <lang> <mixedcode> <transcribe> <notimestamps>`.
+Server: form field / query `mode=mixedcode`, or `language=mixedcode` (Hindi in that mode); `/props` lists `modes`. A model without the
+token answers 400. `whisper_gate --mixed`. The JSON of the route is unchanged.
+
+## Tools
+
+`tools/whisper_direct/`: `build_hindi_set.py` (synthetic Hindi/Hinglish clips, clean and telephone), `ref_hf.py` (PyTorch transformers fp16
+greedy reference), `compare.py` (engine and reference, CER/WER per set), `draft_probe.py` (agreement of a small draft decoder).
+Synthetic speech is weak evidence for a recogniser; the set holds no recorded Hindi. Roman-script Hinglish sentences cannot be scored
+against Devanagari output and are listed apart.
+
+## Decoder step
+
+The 32-layer decoders already ran int8 per-row weights in one recorded graph with on-card argmax. This work batches the weight loads of
+the step's matmuls (four 16-byte loads per lane in flight, issued before the layer norm), fuses the cache write into the self-attention
+launch, and offers an L2 warm-up of the next matrix (`OJAS_STT_PREFETCH=1`, no measurable gain, off). Tokens are unchanged
+(30 of 30 clips).

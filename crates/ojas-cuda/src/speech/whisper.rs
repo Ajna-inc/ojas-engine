@@ -191,7 +191,7 @@ pub struct CudaWhisper {
     /// the output matrix in 8 bits, with the decoder's layers
     head8: Option<Q8>,
     pad_on: bool,
-    /// `OJAS_STT_NO_PREFETCH=1`: the decode step's matmuls do not ask the L2 for the next matrix.
+    /// `OJAS_STT_PREFETCH=1`: the decode step's matmuls ask the L2 for the next matrix (no measurable gain, off by default).
     no_prefetch: bool,
     /// attention sums: "" (Q in f16, P V summed in f16 a tile at a time), "x1" (f32), "hh" (Q K^T in f16 too), "q2" (Q split in two f16 halves)
     att: String,
@@ -366,7 +366,7 @@ impl CudaWhisper {
             graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8, skip_head: Cell::new(false), prefill_graphs: RefCell::new(Default::default()),
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
             att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
-            pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"), no_prefetch: ojas_core::config::flag("OJAS_STT_NO_PREFETCH"),
+            pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"), no_prefetch: !ojas_core::config::flag("OJAS_STT_PREFETCH"),
             pad_level: ojas_core::config::var("OJAS_STT_PADLEVEL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.5), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)),
         })
     }
