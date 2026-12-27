@@ -113,6 +113,10 @@ pub(crate) trait Speaker {
     fn name(&self) -> &str;
     fn voices(&self) -> Vec<String>;
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()>;
+    /// Run a short request so the first real one finds its graphs recorded and kernels built.
+    fn warm_up(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -176,6 +180,17 @@ struct AudioTokens {
 }
 
 #[cfg(feature = "cuda")]
+impl AudioTokens {
+    fn default_sampling(&self) -> ojas_cuda::tts_llm::Sampling {
+        let (temp, top_p, rep) = match self.pr.kind {
+            crate::tts_llm::Kind::Veena => (0.4, 0.9, 1.05),
+            crate::tts_llm::Kind::Svara => (0.75, 0.9, 1.1),
+        };
+        ojas_cuda::tts_llm::Sampling { temp, top_p, rep, seed: 1 }
+    }
+}
+
+#[cfg(feature = "cuda")]
 impl Speaker for AudioTokens {
     fn name(&self) -> &str {
         &self.name
@@ -185,6 +200,15 @@ impl Speaker for AudioTokens {
             crate::tts_llm::Kind::Veena => ["kavya", "agastya", "maitri", "vinaya"].map(String::from).to_vec(),
             crate::tts_llm::Kind::Svara => vec!["Female".into(), "Male".into()],
         }
+    }
+    fn warm_up(&mut self) -> Result<()> {
+        use crate::tts_llm::Kind;
+        let speaker = if self.pr.kind == Kind::Veena { "kavya" } else { "Hindi (Female)" };
+        let ids = self.pr.prompt("namaste", speaker).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let sp = self.default_sampling();
+        let never = std::sync::atomic::AtomicBool::new(false);
+        crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, 56, (1, 2, 8, 2), &never, &mut |_| true)?;
+        Ok(())
     }
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
         use crate::tts_llm::Kind;
@@ -245,6 +269,7 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading) 
     use std::sync::Arc;
     let t = std::time::Instant::now();
     let mut model = load(path, opts)?;
+    model.warm_up()?;
     let load_s = t.elapsed().as_secs_f64();
     eprintln!("  {} | text to speech | on cuda | loaded in {load_s:.1}s", model.name());
     eprintln!("  listening on {}  ({})", front.url(), front.auth.describe());

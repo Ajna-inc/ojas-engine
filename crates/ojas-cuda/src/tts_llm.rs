@@ -573,7 +573,8 @@ impl TtsLlm {
     /// One generated token (after `prefill`, or the previous call). Uses a recorded graph.
     pub fn step(&self, sp: &Sampling) -> Result<i32> {
         let mut g = self.graph.borrow_mut();
-        if g.as_ref().is_none_or(|(s, _)| s != sp) {
+        // the seed lives in the device state, so a new seed replays the same graph
+        if g.as_ref().is_none_or(|(s, _)| (s.temp, s.top_p, s.rep) != (sp.temp, sp.top_p, sp.rep)) {
             *g = None;
             // the recording does not run it: take one plain step first only when none was recorded
             let rec = self.gpu.capture(&mut |_| self.decode_body(sp))?.context("no graph recorded")?;

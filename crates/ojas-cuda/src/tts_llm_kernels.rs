@@ -7,6 +7,12 @@
 //! flags) live in device memory so a recorded graph can replay the whole step.
 
 pub const SRC: &str = r#"
+#ifndef NW
+#define NW 8
+#endif
+#ifndef UNR
+#define UNR 2
+#endif
 typedef unsigned short bf16;
 __device__ __forceinline__ float b2f(unsigned short h) { return __uint_as_float(((unsigned)h) << 16); }
 __device__ __forceinline__ float bfr(float x) {
@@ -189,13 +195,13 @@ template <class WT, int EPI>
 __device__ __forceinline__ void gemv1_t(const void* W, const void* S, const void* W2, const void* S2, const float* x, const float* nw,
                                         float* y, float* res, int K, int N, float eps, int rnd, int norm) {
     extern __shared__ __align__(16) unsigned short xs[];
-    __shared__ float red[8];
+    __shared__ float red[NW];
     __shared__ float rinv_s;
     int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    long long n = (long long)blockIdx.x * 8 + warp;
+    long long n = (long long)blockIdx.x * NW + warp;
     const int PER = WT::PER;
     const int nv = K / PER;
-    constexpr int U = 4;
+    constexpr int U = UNR;
     uint4 r[U], r2[U];
     typename WT::Sc sc[U], sc2[U];
     bool act = n < N;
@@ -207,7 +213,7 @@ __device__ __forceinline__ void gemv1_t(const void* W, const void* S, const void
         }
     }
     float ss = 0.f;
-    for (int k = threadIdx.x; k < K; k += 256) {
+    for (int k = threadIdx.x; k < K; k += NW * 32) {
         float v = x[k];
         ss += v * v;
         xs[k] = (unsigned short)(__float_as_uint(v) >> 16);
@@ -218,12 +224,12 @@ __device__ __forceinline__ void gemv1_t(const void* W, const void* S, const void
         __syncthreads();
         if (threadIdx.x == 0) {
             float t = 0.f;
-            for (int w = 0; w < 8; w++) t += red[w];
+            for (int w = 0; w < NW; w++) t += red[w];
             rinv_s = rsqrtf(t / (float)K + eps);
         }
         __syncthreads();
         float ri = rinv_s;
-        for (int k = threadIdx.x; k < K; k += 256) xs[k] = f2b(bfr(b2f(xs[k]) * ri) * nw[k]);
+        for (int k = threadIdx.x; k < K; k += NW * 32) xs[k] = f2b(bfr(b2f(xs[k]) * ri) * nw[k]);
     }
     __syncthreads();
     if (!act) return;
@@ -259,7 +265,7 @@ __device__ __forceinline__ void gemv1_t(const void* W, const void* S, const void
 }
 
 #define GEMV1(NAME, WT, EPI) \
-extern "C" __global__ void __launch_bounds__(256) NAME(const void* W, const void* S, const void* W2, const void* S2, \
+extern "C" __global__ void __launch_bounds__(NW * 32) NAME(const void* W, const void* S, const void* W2, const void* S2, \
     const float* x, const float* nw, float* y, float* res, int K, int N, float eps, int rnd, int norm) { \
     gemv1_t<WT, EPI>(W, S, W2, S2, x, nw, y, res, K, N, eps, rnd, norm); }
 GEMV1(llm_gemv1_bf_0, WB, 0)
