@@ -62,10 +62,12 @@ pub struct CudaKokoro {
     pub weight_bytes: usize,
     /// convolutions on the tensor cores (f16 operands, f32 sums); `OJAS_TTS_SUMS=f32` turns it off
     tensor: bool,
+    /// products of the dense layers carry both halves of each f16-split operand (`OJAS_TTS_SUMS=f16` drops it)
+    split: bool,
 }
 
-const ENTRIES: [&str; 24] = [
-    "tts_gemm", "tts_conv", "tts_conv_mma", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
+const ENTRIES: [&str; 26] = [
+    "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
 ];
@@ -97,6 +99,7 @@ impl CudaKokoro {
             fc_at: HashMap::new(),
             weight_bytes: 0,
             tensor: std::env::var("OJAS_TTS_SUMS").map_or(true, |v| v != "f32"),
+            split: std::env::var("OJAS_TTS_SUMS").map_or(true, |v| v != "f16"),
         };
         k.upload_weights(&hw)?;
         Ok(k)
@@ -203,9 +206,24 @@ impl CudaKokoro {
     /// `C[m][n] = A . B` with strides, see `tts_gemm`.
     #[allow(clippy::too_many_arguments)]
     fn gemm(&self, a: &CuBuf, a_off: u64, b: &CuBuf, b_off: u64, c: &CuBuf, c_off: u64, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, sa: (usize, usize), sb: (usize, usize), ldc: usize, bias_mode: u32, act: u32, bslope: f32) -> Result<()> {
+        self.gemm_batched(a, a_off, b, b_off, c, c_off, bias, m, n, k, sa, sb, ldc, bias_mode, act, bslope, 1, (0, 0, 0))
+    }
+
+    /// `gemm` repeated `batch` times, the operands advancing by `bs` (A, B, C) elements.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_batched(&self, a: &CuBuf, a_off: u64, b: &CuBuf, b_off: u64, c: &CuBuf, c_off: u64, bias: Option<&CuBuf>, m: usize, n: usize, k: usize, sa: (usize, usize), sb: (usize, usize), ldc: usize, bias_mode: u32, act: u32, bslope: f32, batch: usize, bs: (usize, usize, usize)) -> Result<()> {
         let bias = bias.unwrap_or(&self.dummy);
-        let consts = [m as u32, n as u32, k as u32, sa.0 as u32, sa.1 as u32, sb.0 as u32, sb.1 as u32, ldc as u32, bias_mode, act, bits(bslope)];
-        self.launch("tts_gemm", &[(a, a_off), (b, b_off), (c, c_off), (bias, 0)], &consts, [blocks(n, 64), blocks(m, 64), 1], 256, 0)
+        let mut consts = vec![m as u32, n as u32, k as u32, sa.0 as u32, sa.1 as u32, sb.0 as u32, sb.1 as u32, ldc as u32, bias_mode, act, bits(bslope)];
+        let bufs = [(a, a_off), (b, b_off), (c, c_off), (bias, 0)];
+        if self.tensor {
+            consts.extend([bs.0 as u32, bs.1 as u32, bs.2 as u32, u32::from(self.split)]);
+            return self.launch("tts_gemm_mma", &bufs, &consts, [blocks(n, 64), blocks(m, 64), batch as u32], 128, 0);
+        }
+        for i in 0..batch {
+            let bufs = [(a, a_off + (i * bs.0) as u64 * 4), (b, b_off + (i * bs.1) as u64 * 4), (c, c_off + (i * bs.2) as u64 * 4), (bias, 0)];
+            self.launch("tts_gemm", &bufs, &consts, [blocks(n, 64), blocks(m, 64), 1], 256, 0)?;
+        }
+        Ok(())
     }
 
     /// `Y[t][n] = X[t][:] . W[n][:] + b`, with a row stride on the output.
@@ -422,7 +440,16 @@ impl CudaKokoro {
         for _ in 0..c.bert_layers {
             self.linear(&x, "qkv.weight", Some("qkv.bias"), t, h, 3 * h, &qkv, 0, 3 * h, 0)?;
             let ld = (3 * h) as u32;
-            self.launch("tts_attn", &[(&qkv.buf, 0), (&qkv.buf, h as u64 * 4), (&qkv.buf, 2 * h as u64 * 4), (&ctx.buf, 0)], &[t as u32, ld, h as u32], [t as u32, c.bert_heads as u32, 1], 128, ((t + 64) * 4) as u32)?;
+            if self.tensor {
+                // scores S_h = Q_h K_h^T for every head, softmax, then ctx_h = P_h V_h
+                let hd = h / c.bert_heads;
+                let sc = self.dev(c.bert_heads * t * t)?;
+                self.gemm_batched(&qkv.buf, 0, &qkv.buf, h as u64 * 4, &sc.buf, 0, None, t, t, hd, (ld as usize, 1), (1, ld as usize), t, 0, 0, 1.0, c.bert_heads, (hd, hd, t * t))?;
+                self.launch("tts_softmax", &[(&sc.buf, 0)], &[t as u32, bits(1.0 / (hd as f32).sqrt())], [(c.bert_heads * t) as u32, 1, 1], 128, 0)?;
+                self.gemm_batched(&sc.buf, 0, &qkv.buf, 2 * h as u64 * 4, &ctx.buf, 0, None, t, hd, t, (t, 1), (ld as usize, 1), h, 0, 0, 1.0, c.bert_heads, (t * t, hd, hd))?;
+            } else {
+                self.launch("tts_attn", &[(&qkv.buf, 0), (&qkv.buf, h as u64 * 4), (&qkv.buf, 2 * h as u64 * 4), (&ctx.buf, 0)], &[t as u32, ld, h as u32], [t as u32, c.bert_heads as u32, 1], 128, ((t + 64) * 4) as u32)?;
+            }
             self.linear(&ctx, &format!("{l}.attention.dense.weight"), Some(&format!("{l}.attention.dense.bias")), t, h, h, &dense, 0, h, 0)?;
             let a = self.dev(t * h)?;
             self.ln(&dense, Some(&x), Some((self.wt(&format!("{l}.attention.LayerNorm.weight"))?, 0)), Some((self.wt(&format!("{l}.attention.LayerNorm.bias"))?, 0)), false, t, h, h, &a, h, 1e-12)?;

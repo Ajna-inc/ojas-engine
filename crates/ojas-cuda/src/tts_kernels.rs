@@ -78,6 +78,151 @@ extern "C" __global__ void tts_gemm(const float* __restrict__ A, const float* __
         }
 }
 
+__device__ __forceinline__ unsigned tts_pk(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+__device__ __forceinline__ float tts_h2f(unsigned short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+// `tts_gemm` on the tensor cores (f16 operands, f32 sums), with a batch index in blockIdx.z that
+// advances A, B and C by bsa, bsb, bsc elements. With `split` every operand is carried as a high and
+// a low f16 part and the product takes three passes, which keeps about 20 bits of each factor.
+extern "C" __global__ void __launch_bounds__(128) tts_gemm_mma(const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C,
+                                    const float* __restrict__ bias, int M, int N, int K, int sam, int sak, int sbk,
+                                    int sbn, int ldc, int bias_mode, int act, float bslope, int bsa, int bsb, int bsc, int split) {
+    __shared__ __align__(16) unsigned short As[64][40];
+    __shared__ __align__(16) unsigned short Bs[64][40];
+    __shared__ __align__(16) unsigned short Al[64][40];
+    __shared__ __align__(16) unsigned short Bl[64][40];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int wm = (warp & 1) * 32, wn = (warp >> 1) * 32;
+    int g = lane >> 2, tq = lane & 3;
+    int bm = blockIdx.y * 64, bn = blockIdx.x * 64;
+    A += (long long)blockIdx.z * bsa; B += (long long)blockIdx.z * bsb; C += (long long)blockIdx.z * bsc;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        #pragma unroll
+        for (int r = 0; r < 16; r++) {
+            int e = tid + r * 128;
+            int m, kk, n, kb;
+            if (sak == 1) { kk = e & 31; m = e >> 5; } else { m = e & 63; kk = e >> 6; }
+            if (sbk == 1) { kb = e & 31; n = e >> 5; } else { n = e & 63; kb = e >> 6; }
+            int gm = bm + m, gk = k0 + kk;
+            float a = (gm < M && gk < K) ? A[(long long)gm * sam + (long long)gk * sak] : 0.f;
+            unsigned short ah = (unsigned short)(tts_pk(a, 0.f) & 0xffffu);
+            As[m][kk] = ah;
+            if (split) Al[m][kk] = (unsigned short)(tts_pk(a - tts_h2f(ah), 0.f) & 0xffffu);
+            int gn = bn + n, gkb = k0 + kb;
+            float v = (gn < N && gkb < K) ? B[(long long)gkb * sbk + (long long)gn * sbn] : 0.f;
+            if (v < 0.f) v *= bslope;
+            unsigned short vh = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
+            Bs[n][kb] = vh;
+            if (split) Bl[n][kb] = (unsigned short)(tts_pk(v - tts_h2f(vh), 0.f) & 0xffffu);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            unsigned af[2][4], bf[4][2];
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const unsigned short* ap = &As[wm + i * 16 + g][ks + 2 * tq];
+                af[i][0] = *(const unsigned*)(ap);
+                af[i][1] = *(const unsigned*)(ap + 8 * 40);
+                af[i][2] = *(const unsigned*)(ap + 8);
+                af[i][3] = *(const unsigned*)(ap + 8 * 40 + 8);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const unsigned short* bp = &Bs[wn + j * 8 + g][ks + 2 * tq];
+                bf[j][0] = *(const unsigned*)(bp);
+                bf[j][1] = *(const unsigned*)(bp + 8);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+            if (split) {
+                unsigned al[2][4], bl[4][2];
+                #pragma unroll
+                for (int i = 0; i < 2; i++) {
+                    const unsigned short* ap = &Al[wm + i * 16 + g][ks + 2 * tq];
+                    al[i][0] = *(const unsigned*)(ap);
+                    al[i][1] = *(const unsigned*)(ap + 8 * 40);
+                    al[i][2] = *(const unsigned*)(ap + 8);
+                    al[i][3] = *(const unsigned*)(ap + 8 * 40 + 8);
+                }
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const unsigned short* bp = &Bl[wn + j * 8 + g][ks + 2 * tq];
+                    bl[j][0] = *(const unsigned*)(bp);
+                    bl[j][1] = *(const unsigned*)(bp + 8);
+                }
+                #pragma unroll
+                for (int i = 0; i < 2; i++)
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                            : "r"(al[i][0]), "r"(al[i][1]), "r"(al[i][2]), "r"(al[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                            : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bl[j][0]), "r"(bl[j][1]));
+                    }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int m = bm + wm + i * 16 + g + (e >> 1) * 8, n = bn + wn + j * 8 + 2 * tq + (e & 1);
+                if (m < M && n < N) {
+                    float v = acc[i][j][e];
+                    if (bias_mode == 1) v += bias[m];
+                    else if (bias_mode == 2) v += bias[n];
+                    if (act == 1) v = 0.5f * v * (1.0f + tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
+                    C[(long long)m * ldc + n] = v;
+                }
+            }
+}
+
+// In-place softmax of `rows` rows of `n` scores each (row stride n), scaled by `scale`.
+extern "C" __global__ void tts_softmax(float* __restrict__ s, int n, float scale) {
+    __shared__ float red[32];
+    float* r = s + (long long)blockIdx.x * n;
+    float mx = -3.0e38f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) mx = fmaxf(mx, r[j] * scale);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int w = 1; w < (int)(blockDim.x >> 5); w++) mx = fmaxf(mx, red[w]);
+    float z = 0.f;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) { float e = expf(r[j] * scale - mx); r[j] = e; z += e; }
+    float zs = tts_block_sum(z, red);
+    float inv = 1.0f / zs;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) r[j] *= inv;
+}
+
 // 1-D convolution as an implicit GEMM. w is [cout][cin*kw]. The input element is first mapped by
 // flags&4: v*sc[ci]+sh[ci]; then act 1: leaky(slope), act 2: Snake with alpha[ci]; positions outside
 // the signal stay zero (padding comes after the activation). The result is
@@ -149,12 +294,6 @@ extern "C" __global__ void tts_conv(const float* __restrict__ x, const float* __
                 out[o] = v;
             }
         }
-}
-
-__device__ __forceinline__ unsigned tts_pk(float lo, float hi) {
-    unsigned r;
-    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
-    return r;
 }
 
 // The input of a tensor-core convolution: x [c][t] through the affine map and activation of
