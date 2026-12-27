@@ -20,7 +20,7 @@ fn main() {
     let style = voice.style(ids.len() - 2);
     m.record_convs(true);
     m.forward(&ids, style, 1.0, &Noise::Seed(1), None).unwrap();
-    let mut rows = m.bench_convs(20).unwrap();
+    let mut rows = m.bench_convs(8).unwrap();
     rows.sort_by(|a, b| (b.1 as f64 * b.2).partial_cmp(&(a.1 as f64 * a.2)).unwrap());
     let total: f64 = rows.iter().map(|r| r.1 as f64 * r.2).sum();
     println!("{:>5} {:>5} {:>3} {:>3} {:>3} {:>3} {:>6} {:>6} {:>3} | {:>4} {:>8} {:>8} {:>7} {:>6}", "cin", "cout", "kw", "str", "pad", "dil", "tin", "tout", "res", "runs", "us/run", "total us", "TFLOPS", "%peak");

@@ -321,8 +321,8 @@ extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __
 // `stats` (two f64 per channel) for the normalisation that follows.
 template <int BM, int BN, int ST, bool MT>
 __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w,
-    float* __restrict__ out, const int* __restrict__ xoff, const int* __restrict__ toff, const float* __restrict__ bias,
-    const float* __restrict__ R, double* __restrict__ stats, int M, int N, int K, int kpad, int cin,
+    float* __restrict__ out, const float* __restrict__ bias,
+    const float* __restrict__ R, double* __restrict__ stats, int xstride, int dtap, int M, int N, int K, int kpad, int cin,
     int ldc, int rld, int rdiv, int flags, float oscale) {
     constexpr int WM = BM / 32, WN = BN / 64, TH = 32 * WM * WN, MI = 2, NI = 8, BK = 32;
     constexpr int AS = BM * 64, BS = BN * 64, IA = BM * 4 / TH, IB = BN * 4 / TH, RS = TH / 4;
@@ -339,8 +339,8 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
     for (int it = 0; it < IA; it++) {
         int r = rr + it * RS, m = m0 + r;
         aval[it] = m < M;
-        long long ro = !aval[it] ? 0 : MT ? (long long)xoff[m] : (long long)m * cin;
-        asrc[it] = x + ro + ch * 8;
+        long long ro = !aval[it] ? 0 : MT ? (long long)m * xstride : (long long)m * cin;
+        asrc[it] = x + ro;
         adst[it] = sbase + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
     }
     const unsigned short* bsrc[IB]; int bbytes[IB]; unsigned bdst[IB];
@@ -351,9 +351,11 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
         bsrc[it] = w + (long long)(n < N ? n : 0) * kpad + ch * 8;
         bdst[it] = sbase + ST * AS + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
     }
+    // this thread's 8 channels of the K range: tap and channel, advanced by the 32 of a step
+    int ktap = MT ? (ch * 8) / cin : 0, krem = MT ? (ch * 8) - ktap * cin : ch * 8;
     #define CV_LOAD(stage, k0) do { \
-        int kk = (k0) + ch * 8, koff = (k0), abytes = kk < K ? 16 : 0; \
-        if (MT) { int tap = kk / cin; koff = toff[tap] + (k0) - tap * cin; } \
+        int kk = (k0) + ch * 8, koff = kk, abytes = kk < K ? 16 : 0; \
+        if (MT) { koff = ktap * dtap + krem; krem += BK; while (krem >= cin) { krem -= cin; ktap++; } } \
         _Pragma("unroll") \
         for (int it = 0; it < IA; it++) \
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(adst[it] + (stage) * AS), "l"(asrc[it] + koff), "r"(aval[it] ? abytes : 0)); \
@@ -469,10 +471,10 @@ __device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x
 }
 #define TTS_CV_ENTRY(BM, BN, ST, NAME) \
 extern "C" __global__ void __launch_bounds__((BM / 32) * (BN / 64) * 32, 1) NAME(const unsigned short* x, const unsigned short* w, \
-    float* out, const int* xoff, const int* toff, const float* bias, const float* R, double* stats, int M, int N, int K, int kpad, \
+    float* out, const float* bias, const float* R, double* stats, int xstride, int dtap, int M, int N, int K, int kpad, \
     int cin, int ntaps, int ldc, int rld, int rdiv, int flags, float oscale) { \
-    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false>(x, w, out, xoff, toff, bias, R, stats, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
-    else tts_cv_impl<BM, BN, ST, true>(x, w, out, xoff, toff, bias, R, stats, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    else tts_cv_impl<BM, BN, ST, true>(x, w, out, bias, R, stats, xstride, dtap, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
 }
 TTS_CV_ENTRY(64, 64, 4, tts_cv64x64s4)
 TTS_CV_ENTRY(64, 128, 3, tts_cv64x128s3)
@@ -1022,11 +1024,13 @@ extern "C" __global__ void __launch_bounds__(1024) tts_lstm(const float* __restr
 }
 
 // `tts_lstm` spread over 64 blocks: 32 per direction, each owning 8 hidden units (their 32 gate
-// columns of the recurrent weights stay in shared memory). After every step the blocks of one
-// direction meet at a counter in global memory; `hbuf` [2][2][256] holds the hidden state of the
-// last two steps, `ctr` the two counters (both zeroed before the launch).
+// columns of the recurrent weights stay in shared memory). The blocks of one direction exchange the
+// hidden state through `hbuf` [2][2][256] words of 64 bits, a value and the number of the step that wrote
+// it in one word: a block starts its next step when every word it needs carries the previous step's
+// number, so a step costs one write and one read of the level-2 cache and no counter. `hbuf` is zeroed
+// before the launch.
 extern "C" __global__ void __launch_bounds__(256) tts_lstm_coop(const float* __restrict__ gx, const float* __restrict__ whht, float* out,
-                                    float* hbuf, int* ctr, int T, int ldo, int cm) {
+                                    unsigned long long* hbuf, int T, int ldo, int cm) {
     __shared__ float Ws[256][32];
     __shared__ float hs[256];
     __shared__ float part[8][32];
@@ -1037,11 +1041,19 @@ extern "C" __global__ void __launch_bounds__(256) tts_lstm_coop(const float* __r
         int k = e >> 5, cc = e & 31;
         Ws[k][cc] = whht[((long long)dir * 256 + k) * 1024 + (cc & 3) * 256 + blk * 8 + (cc >> 2)];
     }
-    float* hb = hbuf + dir * 512;
+    unsigned long long* hb = hbuf + dir * 512;
     float cell = 0.f;
     for (int step = 0; step < T; step++) {
         int t = dir ? T - 1 - step : step;
-        hs[tid] = step == 0 ? 0.f : __ldcg(&hb[((step - 1) & 1) * 256 + tid]);
+        float gxv = 0.f;
+        if (tid < 32) gxv = gx[((long long)t * 2 + dir) * 1024 + (tid & 3) * 256 + blk * 8 + (tid >> 2)];
+        if (step == 0) hs[tid] = 0.f;
+        else {
+            const unsigned long long* p = hb + ((step - 1) & 1) * 256 + tid;
+            unsigned long long v;
+            do { asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory"); } while ((int)(v >> 32) != step);
+            hs[tid] = __uint_as_float((unsigned)(v & 0xffffffffull));
+        }
         __syncthreads();
         float a = 0.f;
         #pragma unroll
@@ -1052,7 +1064,7 @@ extern "C" __global__ void __launch_bounds__(256) tts_lstm_coop(const float* __r
             float g = 0.f;
             #pragma unroll
             for (int q = 0; q < 8; q++) g += part[q][tid];
-            gs[tid] = g + gx[((long long)t * 2 + dir) * 1024 + (tid & 3) * 256 + blk * 8 + (tid >> 2)];
+            gs[tid] = g + gxv;
         }
         __syncthreads();
         if (tid < 8) {
@@ -1061,15 +1073,10 @@ extern "C" __global__ void __launch_bounds__(256) tts_lstm_coop(const float* __r
             cell = fg * cell + ig * gg;
             float hv = og * tanhf(cell);
             int u = blk * 8 + tid;
-            __stcg(&hb[(step & 1) * 256 + u], hv);
+            unsigned long long w = (unsigned long long)__float_as_uint(hv) | ((unsigned long long)(step + 1) << 32);
+            asm volatile("st.release.gpu.global.u64 [%0], %1;" :: "l"(hb + (step & 1) * 256 + u), "l"(w) : "memory");
             if (cm) out[((long long)dir * 256 + u) * T + t] = hv;
             else out[(long long)t * ldo + dir * 256 + u] = hv;
-            __threadfence();
-        }
-        __syncthreads();
-        if (tid == 0) {
-            atomicAdd(ctr + dir, 1);
-            while (*(volatile int*)(ctr + dir) < 32 * (step + 1)) { }
         }
         __syncthreads();
     }

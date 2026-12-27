@@ -290,7 +290,7 @@ impl CudaKokoro {
             }
             self.gpu.sync()?;
             let mut best = f64::MAX;
-            for _ in 0..7 {
+            for _ in 0..25 {
                 let t0 = std::time::Instant::now();
                 for _ in 0..reps {
                     self.conv(&cv)?;
@@ -467,7 +467,13 @@ impl CudaKokoro {
         if c.kw == 1 && (c.stride != 1 || c.pad != 0) {
             return Ok(None);
         }
-        let Some((_, (bm, bn, stages, parts))) = cv_search(c.tout, c.cout, k, false, &[(64, 64, 4), (64, 128, 3), (128, 64, 3), (128, 128, 3)]) else { return Ok(None) };
+        let Some((_, (mut bm, mut bn, mut stages, mut parts))) = cv_search(c.tout, c.cout, k, false, &[(64, 64, 4), (64, 128, 3), (128, 64, 3), (128, 128, 3)]) else { return Ok(None) };
+        if let Ok(v) = std::env::var("OJAS_TTS_TILE") {
+            let p: Vec<u16> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+            if let [a, b, c2, d] = p[..] {
+                (bm, bn, stages, parts) = (a, b, c2, d);
+            }
+        }
         let rows = c.tin + 2 * c.pad;
         let xh = self.dev((rows * cp).div_ceil(2))?;
         let (sc, sh) = match c.affine {
@@ -482,6 +488,40 @@ impl CudaKokoro {
             256,
             0,
         )?;
+        let (m, n) = (c.tout, c.cout);
+        let kpad = k.div_ceil(32) * 32;
+        let splits = usize::from(parts);
+        if splits == 1 && self.direct {
+            let sums = if c.want_stats {
+                let b = self.gpu.alloc_bytes(16 * n)?;
+                Some(b)
+            } else {
+                None
+            };
+            let name = format!("tts_cv{bm}x{bn}s{stages}");
+            let grid = cnn::igemm_grid(m, n, bm, bn);
+            let shared = (u32::from(stages) * u32::from(bm + bn) * 64).max(u32::from(bn) * (u32::from(bm) + 4) * 4);
+            let consts = [c.stride * cp, c.dil * cp, m, n, k, kpad, cp, c.kw, c.tout, rld, rdiv, (flags | if sums.is_some() { 32 } else { 0 }) as usize].map(|v| v as u32);
+            let mut consts = consts.to_vec();
+            consts.push(bits(c.oscale));
+            let st = sums.as_ref().unwrap_or(&self.dummy);
+            let key: &'static str = match (bm, bn) {
+                (64, 64) => "tts_cv64x64s4",
+                (64, 128) => "tts_cv64x128s3",
+                (128, 64) => "tts_cv128x64s3",
+                _ => "tts_cv128x128s3",
+            };
+            let _ = name;
+            self.launch(
+                key,
+                &[(&xh.buf, 0), (w16, 0), (&c.out.buf, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0), (st, 0)],
+                &consts,
+                grid,
+                u32::from(bm / 32 * bn / 64 * 32),
+                shared,
+            )?;
+            return Ok(Some(sums));
+        }
         let xoff_key = (true, c.tout, c.stride, cp);
         let toff_key = (false, c.kw, c.dil, cp);
         {
@@ -497,40 +537,6 @@ impl CudaKokoro {
         }
         let offs = self.offs.borrow();
         let (xoff, toff) = (&offs[&xoff_key], &offs[&toff_key]);
-        let (m, n) = (c.tout, c.cout);
-        let kpad = k.div_ceil(32) * 32;
-        let splits = usize::from(parts);
-        if splits == 1 && self.direct {
-            let sums = if c.want_stats {
-                let b = self.gpu.alloc_bytes(16 * n)?;
-                Some(b)
-            } else {
-                None
-            };
-            let name = format!("tts_cv{bm}x{bn}s{stages}");
-            let grid = cnn::igemm_grid(m, n, bm, bn);
-            let shared = (u32::from(stages) * u32::from(bm + bn) * 64).max(u32::from(bn) * (u32::from(bm) + 4) * 4);
-            let consts = [m, n, k, kpad, cp, c.kw, c.tout, rld, rdiv, (flags | if sums.is_some() { 32 } else { 0 }) as usize].map(|v| v as u32);
-            let mut consts = consts.to_vec();
-            consts.push(bits(c.oscale));
-            let st = sums.as_ref().unwrap_or(&self.dummy);
-            let key: &'static str = match (bm, bn) {
-                (64, 64) => "tts_cv64x64s4",
-                (64, 128) => "tts_cv64x128s3",
-                (128, 64) => "tts_cv128x64s3",
-                _ => "tts_cv128x128s3",
-            };
-            let _ = name;
-            self.launch(
-                key,
-                &[(&xh.buf, 0), (w16, 0), (&c.out.buf, 0), (xoff, 0), (toff, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0), (st, 0)],
-                &consts,
-                grid,
-                u32::from(bm / 32 * bn / 64 * 32),
-                shared,
-            )?;
-            return Ok(Some(sums));
-        }
         let part = self.gpu.alloc_uninit(splits * m * n)?;
         let consts = [m, n, k, kpad, m, rows * cp, 0, cp, c.kw, 0, 0, splits].map(|v| v as u32);
         let name = cnn::cv_entry(bm, bn, stages, false, true);
@@ -692,9 +698,9 @@ impl CudaKokoro {
         self.gemm(&x.buf, 0, self.wt(&format!("{p}.wih"))?, 0, &gx.buf, 0, Some(self.wt(&format!("{p}.bg"))?), t, 2048, input, (input, 1), (1, input), 2048, 2, 0, 1.0)?;
         let out = self.dev(t * 512)?;
         if self.tensor {
-            let sync = self.dev(1026)?;
-            self.gpu.zero_bytes(&sync.buf, 0, 1026 * 4)?;
-            self.launch("tts_lstm_coop", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0), (&sync.buf, 0), (&sync.buf, 4096)], &[t as u32, 512, u32::from(cm)], [64, 1, 1], 256, 0)?;
+            let sync = self.dev(2048)?;
+            self.gpu.zero_bytes(&sync.buf, 0, 2048 * 4)?;
+            self.launch("tts_lstm_coop", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0), (&sync.buf, 0)], &[t as u32, 512, u32::from(cm)], [64, 1, 1], 256, 0)?;
         } else {
             self.launch("tts_lstm", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0)], &[t as u32, 512, u32::from(cm)], [2, 1, 1], 1024, 0)?;
         }
