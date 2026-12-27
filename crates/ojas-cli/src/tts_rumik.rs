@@ -87,6 +87,7 @@ pub fn stream_rumik(
     let t1 = Instant::now();
     llm.prefill(ids, sp)?;
     let prefill = t1.elapsed().as_secs_f64();
+    crate::tts_llm::probe_mark("rumik");
     let mut st = mimi.new_state()?;
     let mut asm = Frames::new(layout);
     let mut pending: Vec<Vec<i32>> = vec![];
@@ -105,7 +106,7 @@ pub fn stream_rumik(
             stopped = true;
             break;
         }
-        let tok = llm.step(sp)? as usize;
+        let tok = crate::tts_llm::probe_step(llm, sp)? as usize;
         n_tok += 1;
         let end = tok == layout.audio_end || n_tok >= max_new;
         if let Some(f) = asm.push(tok) {

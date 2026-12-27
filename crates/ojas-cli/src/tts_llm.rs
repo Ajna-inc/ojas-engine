@@ -201,6 +201,7 @@ pub fn stream_speech(
     let t1 = Instant::now();
     llm.prefill(ids, sp)?;
     let prefill = t1.elapsed().as_secs_f64();
+    probe_mark("veena");
     let mut toks: Vec<usize> = vec![];
     let (mut emitted, mut first, mut n_tok, mut stopped) = (0usize, None, 0usize, false);
     // frames [emitted, upto) are final; decode from `emitted - left` to `end`
@@ -215,7 +216,7 @@ pub fn stream_speech(
             stopped = true;
             break;
         }
-        let tok = llm.step(sp)? as usize;
+        let tok = probe_step(llm, sp)? as usize;
         n_tok += 1;
         let end = tok == EOS || tok == EOA || n_tok >= max_new;
         if (AUDIO_BASE..AUDIO_BASE + 7 * BOOK).contains(&tok) {
@@ -242,6 +243,37 @@ pub fn stream_speech(
         first.get_or_insert(t1.elapsed().as_secs_f64());
     }
     Ok(StreamStats { prefill, tokens: n_tok, first_audio: first, stopped })
+}
+
+
+/// `OJAS_TTS_DUMP=file`: every step is a plain one that appends a JSON line (token, entropy, the best
+/// candidates and their probabilities) to the file, for measuring how predictable the tokens are.
+#[cfg(feature = "cuda")]
+static PROBE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+#[cfg(feature = "cuda")]
+pub(crate) fn probe_open(path: &str) -> Result<()> {
+    *PROBE.lock().unwrap() = Some(std::fs::File::create(path).with_context(|| path.to_string())?);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn probe_mark(label: &str) {
+    use std::io::Write;
+    if let Some(f) = PROBE.lock().unwrap().as_mut() {
+        let _ = writeln!(f, "{}", serde_json::json!({"start": label}));
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(crate) fn probe_step(llm: &ojas_cuda::tts_llm::TtsLlm, sp: &ojas_cuda::tts_llm::Sampling) -> Result<i32> {
+    use std::io::Write;
+    let mut g = PROBE.lock().unwrap();
+    let Some(f) = g.as_mut() else { return llm.step(sp) };
+    let (tok, ent, top) = llm.step_probe(sp, 16)?;
+    let t: Vec<_> = top.iter().map(|(i, p)| serde_json::json!([i, (*p * 1e6).round() / 1e6])).collect();
+    writeln!(f, "{}", serde_json::json!({"t": tok, "h": (ent * 1e4).round() / 1e4, "top": t}))?;
+    Ok(tok)
 }
 
 /// One utterance to speak: the batch file's lines, or the command line.
@@ -357,6 +389,9 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         (TtsLlm::new_with(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, maxlen, opts.tts_weights.as_deref().map(Path::new))?, Codec::Snac(CudaSnac::new(&snac_dir)?))
     };
     let load = t0.elapsed().as_secs_f64();
+    if let Ok(p) = std::env::var("OJAS_TTS_DUMP") {
+        probe_open(&p)?;
+    }
     let rep = std::env::var("OJAS_TTS_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
     let batch = opts.batch.is_some();
     let out_dir = opts.out.clone().unwrap_or_else(|| if batch { "tts-out".into() } else { "tts.wav".into() });
@@ -370,6 +405,16 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         Quant::Int4 => "int4",
         Quant::Int4Edges => "int4e",
     };
+    if let Ok(ex) = std::env::var("OJAS_TTS_EXIT_PROBE") {
+        // diagnostic: acceptance of a draft drawn from the first N layers, over the first jobs
+        let exits: Vec<usize> = ex.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        for (job, (ids, _)) in jobs.iter().zip(&prepared).take(4) {
+            let sp = Sampling { temp: opts.tts_temp.unwrap_or(def_t), top_p: opts.tts_top_p.unwrap_or(def_p), rep: opts.tts_rep.unwrap_or(def_r), seed: job.seed };
+            let a = llm.exit_overlap(ids, 200, &exits, &sp)?;
+            println!("{}", serde_json::json!({"id": job.id, "exits": exits, "accept": a}));
+        }
+        return Ok(());
+    }
     for (job, (ids, max_new)) in jobs.iter().zip(&prepared) {
         let sp = Sampling { temp: opts.tts_temp.unwrap_or(def_t), top_p: opts.tts_top_p.unwrap_or(def_p), rep: opts.tts_rep.unwrap_or(def_r), seed: job.seed };
         let mut results = vec![];

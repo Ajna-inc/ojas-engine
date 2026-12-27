@@ -1021,6 +1021,79 @@ impl TtsLlm {
         Ok(hits.iter().map(|&h| h as f64 / steps as f64).collect())
     }
 
+    /// One plain step that also reports what the sampler saw: the chosen token and the `n` most likely
+    /// candidates with their probabilities (softmax of the logits at `sp.temp`, no top-k cut, so they sum
+    /// to the mass of the whole head), for measuring how predictable the tokens are.
+    pub fn step_probe(&self, sp: &Sampling, n: usize) -> Result<(i32, f64, Vec<(i32, f32)>)> {
+        let tok = self.step_plain(sp)?;
+        let lg = self.logits()?;
+        let t = if sp.temp > 0.0 { sp.temp as f64 } else { 1.0 };
+        let mx = lg.iter().copied().fold(f32::MIN, f32::max) as f64;
+        let z: f64 = lg.iter().map(|&x| ((x as f64 - mx) / t).exp()).sum();
+        let mut ent = 0.0;
+        for &x in &lg {
+            let p = ((x as f64 - mx) / t).exp() / z;
+            if p > 0.0 {
+                ent -= p * p.ln();
+            }
+        }
+        let mut idx: Vec<usize> = (0..lg.len()).collect();
+        idx.select_nth_unstable_by(n.min(lg.len() - 1), |&a, &b| lg[b].total_cmp(&lg[a]));
+        idx.truncate(n);
+        idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+        let top = idx.iter().map(|&i| ((self.range.lo + i) as i32, (((lg[i] as f64 - mx) / t).exp() / z) as f32)).collect();
+        Ok((tok, ent, top))
+    }
+
+    /// The chance that a token drawn from the first `exits[i]` layers' own distribution (final norm and
+    /// head, the same temperature and top-k cut) is accepted by the speculative-sampling rule against the
+    /// whole model: the mean over `steps` sampled steps from `ids` of the sum over tokens of min(p, q).
+    pub fn exit_overlap(&mut self, ids: &[usize], steps: usize, exits: &[usize], sp: &Sampling) -> Result<Vec<f64>> {
+        self.prefill(ids, sp)?;
+        let d = self.cfg.hidden;
+        let dist = |lg: &[f32]| -> Vec<(usize, f64)> {
+            let mut idx: Vec<usize> = (0..lg.len()).collect();
+            let k = if self.top_k == 0 { lg.len() } else { self.top_k.min(lg.len()) };
+            idx.sort_by(|&a, &b| lg[b].total_cmp(&lg[a]));
+            idx.truncate(k);
+            let t = if sp.temp > 0.0 { sp.temp as f64 } else { 1.0 };
+            let mx = lg[idx[0]] as f64;
+            let w: Vec<f64> = idx.iter().map(|&i| ((lg[i] as f64 - mx) / t).exp()).collect();
+            let z: f64 = w.iter().sum();
+            idx.iter().zip(&w).map(|(&i, &x)| (i, x / z)).collect()
+        };
+        let mut acc = vec![0.0f64; exits.len()];
+        let mut n = 0usize;
+        for _ in 0..steps {
+            let mut qs = vec![];
+            for &e in exits {
+                self.launch("llm_embed", &[(&self.embed, 0), (&self.dummy, 0), (&self.state, 0), (&self.h, 0)], &[d as u32, 1, self.range.lo as u32], [blocks(d, 256), 1, 1], 256, 0)?;
+                self.layers_pass_to(1, 1, e)?;
+                if self.cfg.rumik.is_some() {
+                    self.launch("llm_layernorm", &[(&self.h, 0), (&self.final_norm, 0), (&self.xn, 0)], &[d as u32, bits(self.cfg.eps)], [1, 1, 1], 256, 0)?;
+                    self.gemv(1, "", &self.head, None, &self.xn, None, &self.logits, &self.dummy, d, self.range.rows, true)?;
+                } else {
+                    self.gemv(1, "", &self.head, None, &self.h, Some(&self.final_norm), &self.logits, &self.dummy, d, self.range.rows, true)?;
+                }
+                qs.push(dist(&self.logits()?));
+            }
+            self.decode_body(sp)?;
+            let p = dist(&self.logits()?);
+            for (a, q) in acc.iter_mut().zip(&qs) {
+                let qm: std::collections::HashMap<usize, f64> = q.iter().copied().collect();
+                *a += p.iter().map(|(i, pv)| pv.min(*qm.get(i).unwrap_or(&0.0))).sum::<f64>();
+            }
+            n += 1;
+            let mut b = [0u8; 4];
+            self.gpu.read_bytes(&self.state, 4, &mut b)?;
+            let tok = i32::from_le_bytes(b);
+            if tok == 128258 || tok == 128262 || self.cfg.rumik.as_ref().is_some_and(|r| tok as usize == r.audio_end) {
+                break;
+            }
+        }
+        Ok(acc.iter().map(|a| a / n.max(1) as f64).collect())
+    }
+
     /// The same step without a graph (for timing the difference).
     pub fn step_plain(&self, sp: &Sampling) -> Result<i32> {
         self.decode_body(sp)?;
