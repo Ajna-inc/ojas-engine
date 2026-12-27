@@ -172,7 +172,18 @@ fn workers() -> usize {
     std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(32)
 }
 
-/// Run `f(index, chunk)` over equal chunks of `out` on several threads.
+/// Like [`par_rows`] for a buffer whose last chunk may be short.
+fn par_rows_len(out: &mut [f32], chunk: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
+    let n = out.len();
+    let base = out.as_mut_ptr() as usize;
+    par_jobs(n.div_ceil(chunk), 1, |i| {
+        let len = chunk.min(n - i * chunk);
+        // SAFETY: each chunk index is visited once, chunks are disjoint.
+        f(i, unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(i * chunk), len) });
+    });
+}
+
+/// Run `f(index, chunk)` over equal chunks of `out` on the shared worker pool.
 fn par_rows(out: &mut [f32], chunk: usize, f: impl Fn(usize, &mut [f32]) + Sync) {
     let rows = out.len() / chunk.max(1);
     let w = workers().min(rows).max(1);
@@ -180,13 +191,18 @@ fn par_rows(out: &mut [f32], chunk: usize, f: impl Fn(usize, &mut [f32]) + Sync)
         out.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(i, c));
         return;
     }
-    let per = rows.div_ceil(w);
-    std::thread::scope(|s| {
-        for (k, part) in out.chunks_mut(per * chunk).enumerate() {
-            let f = &f;
-            s.spawn(move || part.chunks_mut(chunk).enumerate().for_each(|(i, c)| f(k * per + i, c)));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let base = out.as_mut_ptr() as usize;
+    let body = |_id: usize, _nt: usize| loop {
+        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if i >= rows {
+            break;
         }
-    });
+        // SAFETY: each row index is handed out once, rows are disjoint.
+        let c = unsafe { std::slice::from_raw_parts_mut((base as *mut f32).add(i * chunk), chunk) };
+        f(i, c);
+    };
+    crate::cpu_math::parallel(w, &body);
 }
 
 /// `y[t][n] = x[t][:] . w[n][:] + b[n]` for `x` `[t][k]`.
@@ -246,8 +262,23 @@ pub fn conv1d(x: &[f32], t: usize, w: &[f32], b: Option<&[f32]>, s: ConvSpec) ->
         let ldp = t + 2 * s.pad + 16;
         let mut xp = vec![0f32; s.cin * ldp];
         par_rows(&mut xp, ldp, |ci, row| row[s.pad..s.pad + t].copy_from_slice(&x[ci * t..(ci + 1) * t]));
-        let boff: Vec<usize> = (0..s.cin).flat_map(|ci| (0..s.k).map(move |kk| ci * ldp + kk * s.dil)).collect();
-        crate::tts_simd::gemm_b(w, s.cin * s.k, s.cout, s.cin * s.k, &boff, &xp, tout, &mut y, tout, b);
+        return (conv_padded(&xp, ldp, t, w, b, s), tout);
+    }
+    if s.groups == 1 {
+        // strided: the columns are gathered once, then the same product
+        let ldc = tout + 16;
+        let mut cols = vec![0f32; s.cin * s.k * ldc];
+        par_rows(&mut cols, ldc, |r, row| {
+            let (ci, kk) = (r / s.k, r % s.k);
+            for (to, o) in row[..tout].iter_mut().enumerate() {
+                let p = to * s.stride + kk * s.dil;
+                if p >= s.pad && p - s.pad < t {
+                    *o = x[ci * t + p - s.pad];
+                }
+            }
+        });
+        let boff: Vec<usize> = (0..s.cin * s.k).map(|r| r * ldc).collect();
+        crate::tts_simd::gemm_b(w, s.cin * s.k, s.cout, s.cin * s.k, &boff, &cols, tout, &mut y, tout, b);
         return (y, tout);
     }
     par_rows(&mut y, tout, |co, row| {
@@ -274,6 +305,16 @@ pub fn conv1d(x: &[f32], t: usize, w: &[f32], b: Option<&[f32]>, s: ConvSpec) ->
         }
     });
     (y, tout)
+}
+
+/// Stride-one, ungrouped convolution over rows already zero-padded: row `ci` of `xp` holds the
+/// signal from index `s.pad`, with at least `t + 2 * pad + 16` elements per row (`ldp`).
+fn conv_padded(xp: &[f32], ldp: usize, t: usize, w: &[f32], b: Option<&[f32]>, s: ConvSpec) -> Vec<f32> {
+    let tout = t + 2 * s.pad - s.dil * (s.k - 1);
+    let mut y = vec![0f32; s.cout * tout];
+    let boff: Vec<usize> = (0..s.cin).flat_map(|ci| (0..s.k).map(move |kk| ci * ldp + kk * s.dil)).collect();
+    crate::tts_simd::gemm_b(w, s.cin * s.k, s.cout, s.cin * s.k, &boff, xp, tout, &mut y, tout, b);
+    y
 }
 
 /// Transposed 1-D convolution, `w` `[cin][cout / groups][k]`.
@@ -346,22 +387,42 @@ pub fn leaky(x: &mut [f32], slope: f32) {
     });
 }
 
+/// Instance norm, the style's scale and shift and the Snake activation of every row of `x`
+/// `[c][t]`, written into zero-padded rows (`pad` zeros in front, `ldp` per row).
+#[allow(clippy::too_many_arguments)]
+fn adain_snake_padded(x: &[f32], c: usize, t: usize, nw: &[f32], nb: &[f32], h: &[f32], alpha: &[f32], pad: usize, ldp: usize) -> Vec<f32> {
+    let mut xp = vec![0f32; c * ldp];
+    par_rows(&mut xp, ldp, |ci, prow| {
+        let r = &x[ci * t..(ci + 1) * t];
+        let mean = r.iter().map(|&v| f64::from(v)).sum::<f64>() / t as f64;
+        let var = r.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / t as f64;
+        let inv = 1.0 / (var + 1e-5).sqrt();
+        let (g, b) = (1.0 + h[ci], h[c + ci]);
+        let o = &mut prow[pad..pad + t];
+        for (d, &v) in o.iter_mut().zip(r) {
+            *d = g * (((f64::from(v) - mean) * inv) as f32 * nw[ci] + nb[ci]) + b;
+        }
+        crate::tts_simd::snake_row(o, alpha[ci]);
+    });
+    xp
+}
+
 /// Per-channel normalisation over time with learned scale and shift (`InstanceNorm1d`, affine).
 fn instance_norm(x: &mut [f32], c: usize, t: usize, w: &[f32], b: &[f32]) {
-    for ci in 0..c {
-        let r = &mut x[ci * t..(ci + 1) * t];
+    par_rows(x, t, |ci, r| {
         let mean = r.iter().map(|&v| f64::from(v)).sum::<f64>() / t as f64;
         let var = r.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / t as f64;
         let inv = 1.0 / (var + 1e-5).sqrt();
         for v in r.iter_mut() {
             *v = ((f64::from(*v) - mean) * inv) as f32 * w[ci] + b[ci];
         }
-    }
+    });
+    let _ = c;
 }
 
 /// Layer norm over the channel axis of a `[time][channel]` array.
 fn layer_norm_rows(x: &mut [f32], c: usize, w: Option<&[f32]>, b: Option<&[f32]>, eps: f64) {
-    for r in x.chunks_mut(c) {
+    par_rows(x, c, |_, r| {
         let mean = r.iter().map(|&v| f64::from(v)).sum::<f64>() / c as f64;
         let var = r.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / c as f64;
         let inv = 1.0 / (var + eps).sqrt();
@@ -375,7 +436,7 @@ fn layer_norm_rows(x: &mut [f32], c: usize, w: Option<&[f32]>, b: Option<&[f32]>
             }
             *v = o;
         }
-    }
+    });
 }
 
 fn sigmoid(x: f32) -> f32 {
@@ -400,10 +461,7 @@ fn bilstm(w: &Weights, p: &str, x: &[f32], t: usize, input: usize, hidden: usize
         for step in 0..t {
             let ti = if suffix.is_empty() { step } else { t - 1 - step };
             g.copy_from_slice(&gates_x[ti * 4 * hidden..(ti + 1) * 4 * hidden]);
-            for (gi, gv) in g.iter_mut().enumerate() {
-                let row = &whh[gi * hidden..(gi + 1) * hidden];
-                *gv += row.iter().zip(&h).map(|(a, b)| a * b).sum::<f32>();
-            }
+            crate::tts_simd::matvec_add(whh, hidden, &h, &mut g);
             for j in 0..hidden {
                 let (i, f, gg, o) = (sigmoid(g[j]), sigmoid(g[hidden + j]), g[2 * hidden + j].tanh(), sigmoid(g[3 * hidden + j]));
                 c[j] = f * c[j] + i * gg;
@@ -484,6 +542,23 @@ pub struct Stages {
 }
 
 /// The loaded model.
+/// The passes allocate tensors of tens of megabytes every few milliseconds; with the allocator's
+/// default each one is a fresh mapping whose pages fault in one by one. Keeping freed memory in
+/// the process heap makes later passes reuse pages instead.
+fn keep_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: mallopt only sets allocator parameters.
+        unsafe {
+            mallopt(-4, 0); // M_MMAP_MAX: no separate mappings
+            mallopt(-1, i32::MAX); // M_TRIM_THRESHOLD: never give the top of the heap back
+        }
+    }
+}
+
 pub struct Kokoro {
     pub cfg: Config,
     pub w: Weights,
@@ -493,6 +568,9 @@ impl Kokoro {
     pub fn load(dir: &Path) -> Result<Kokoro> {
         let cfg = Config::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         let w = Weights::load(&dir.join("kokoro-v1_0.pth"))?;
+        keep_freed_memory();
+        // the shared pool takes its size from its first user: make that the whole machine
+        crate::cpu_math::parallel(workers(), &|_, _| {});
         Ok(Kokoro { cfg, w })
     }
 
@@ -523,31 +601,33 @@ impl Kokoro {
             let v = linear(&x, t, h, self.wt(&format!("{l}.attention.value.weight"))?, Some(self.wt(&format!("{l}.attention.value.bias"))?), h);
             let mut ctx = vec![0f32; t * h];
             let scale = 1.0 / (hd as f32).sqrt();
-            for hh in 0..heads {
-                for i in 0..t {
-                    let qi = &q[i * h + hh * hd..i * h + (hh + 1) * hd];
-                    let mut sc: Vec<f32> = (0..t)
-                        .map(|j| qi.iter().zip(&k[j * h + hh * hd..j * h + (hh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
-                        .collect();
-                    let m = sc.iter().cloned().fold(f32::MIN, f32::max);
-                    let mut z = 0.0;
-                    sc.iter_mut().for_each(|s| {
-                        *s = (*s - m).exp();
-                        z += *s
-                    });
-                    for j in 0..t {
-                        let p = sc[j] / z;
-                        for d in 0..hd {
-                            ctx[i * h + hh * hd + d] += p * v[j * h + hh * hd + d];
-                        }
+            let cb = ctx.as_mut_ptr() as usize;
+            par_jobs(heads * t, 8, |job| {
+                let (hh, i) = (job / t, job % t);
+                let qi = &q[i * h + hh * hd..i * h + (hh + 1) * hd];
+                let mut sc: Vec<f32> = (0..t)
+                    .map(|j| qi.iter().zip(&k[j * h + hh * hd..j * h + (hh + 1) * hd]).map(|(a, b)| a * b).sum::<f32>() * scale)
+                    .collect();
+                let m = sc.iter().cloned().fold(f32::MIN, f32::max);
+                let mut z = 0.0;
+                sc.iter_mut().for_each(|s| {
+                    *s = (*s - m).exp();
+                    z += *s
+                });
+                // SAFETY: each (head, row) pair owns its slice of the context.
+                let o = unsafe { std::slice::from_raw_parts_mut((cb as *mut f32).add(i * h + hh * hd), hd) };
+                for j in 0..t {
+                    let p = sc[j] / z;
+                    for d in 0..hd {
+                        o[d] += p * v[j * h + hh * hd + d];
                     }
                 }
-            }
+            });
             let mut a = linear(&ctx, t, h, self.wt(&format!("{l}.attention.dense.weight"))?, Some(self.wt(&format!("{l}.attention.dense.bias"))?), h);
             a.iter_mut().zip(&x).for_each(|(o, r)| *o += r);
             layer_norm_rows(&mut a, h, Some(self.wt(&format!("{l}.attention.LayerNorm.weight"))?), Some(self.wt(&format!("{l}.attention.LayerNorm.bias"))?), 1e-12);
             let mut f = linear(&a, t, h, self.wt(&format!("{l}.ffn.weight"))?, Some(self.wt(&format!("{l}.ffn.bias"))?), c.bert_ffn);
-            f.iter_mut().for_each(|v| *v = gelu_new(*v));
+            par_rows(&mut f, c.bert_ffn, |_, r| r.iter_mut().for_each(|v| *v = gelu_new(*v)));
             let mut o = linear(&f, t, c.bert_ffn, self.wt(&format!("{l}.ffn_output.weight"))?, Some(self.wt(&format!("{l}.ffn_output.bias"))?), h);
             o.iter_mut().zip(&a).for_each(|(p, r)| *p += r);
             layer_norm_rows(&mut o, h, Some(self.wt(&format!("{l}.full_layer_layer_norm.weight"))?), Some(self.wt(&format!("{l}.full_layer_layer_norm.bias"))?), 1e-12);
@@ -557,6 +637,14 @@ impl Kokoro {
     }
 
     /// Style-driven scale and shift of an instance norm: `fc(s)` is `[gamma | beta]`.
+    /// `[gamma | beta]` of a style-driven norm and the norm's own scale and shift.
+    fn adain_params(&self, p: &str, c: usize, s: &[f32]) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let h = linear(s, 1, self.cfg.style_dim, self.wt(&format!("{p}.fc.weight"))?, Some(self.wt(&format!("{p}.fc.bias"))?), 2 * c);
+        let nw = self.w.map.get(&format!("{p}.norm.weight")).map_or_else(|| vec![1f32; c], |t| t.data.clone());
+        let nb = self.w.map.get(&format!("{p}.norm.bias")).map_or_else(|| vec![0f32; c], |t| t.data.clone());
+        Ok((h, nw, nb))
+    }
+
     fn adain(&self, p: &str, x: &mut [f32], c: usize, t: usize, s: &[f32]) -> Result<()> {
         let sd = self.cfg.style_dim;
         let h = linear(s, 1, sd, self.wt(&format!("{p}.fc.weight"))?, Some(self.wt(&format!("{p}.fc.bias"))?), 2 * c);
@@ -566,10 +654,10 @@ impl Kokoro {
         let nw = self.w.map.get(&format!("{p}.norm.weight")).map_or(&ones[..], |t| &t.data);
         let nb = self.w.map.get(&format!("{p}.norm.bias")).map_or(&zeros[..], |t| &t.data);
         instance_norm(x, c, t, nw, nb);
-        for ci in 0..c {
+        par_rows(x, t, |ci, row| {
             let (g, b) = (1.0 + h[ci], h[c + ci]);
-            x[ci * t..(ci + 1) * t].iter_mut().for_each(|v| *v = g * *v + b);
-        }
+            row.iter_mut().for_each(|v| *v = g * *v + b);
+        });
         Ok(())
     }
 
@@ -621,21 +709,19 @@ impl Kokoro {
     fn snake_blk(&self, p: &str, x: &[f32], ch: usize, t: usize, k: usize, dil: &[usize], s: &[f32]) -> Result<Vec<f32>> {
         let mut x = x.to_vec();
         for i in 0..3 {
-            let mut xt = x.clone();
+            let mut xt: Option<Vec<f32>> = None;
             for (stage, d) in [(1, dil[i]), (2, 1)] {
                 let (an, cn, al) = if stage == 1 { ("adain1", "convs1", "alpha1") } else { ("adain2", "convs2", "alpha2") };
-                self.adain(&format!("{p}.{an}.{i}"), &mut xt, ch, t, s)?;
+                let (h, nw, nb) = self.adain_params(&format!("{p}.{an}.{i}"), ch, s)?;
                 let a = self.wt(&format!("{p}.{al}.{i}"))?;
-                for ci in 0..ch {
-                    let al = a[ci];
-                    xt[ci * t..(ci + 1) * t].iter_mut().for_each(|v| {
-                        let sn = (al * *v).sin();
-                        *v += sn * sn / al
-                    });
-                }
                 let spec = ConvSpec { cin: ch, cout: ch, k, stride: 1, pad: (k * d - d) / 2, dil: d, groups: 1 };
-                xt = self.conv_w(&format!("{p}.{cn}.{i}"), spec, &xt, t)?.0;
+                let ldp = t + 2 * spec.pad + 16;
+                let xp = adain_snake_padded(xt.as_deref().unwrap_or(&x), ch, t, &nw, &nb, &h, a, spec.pad, ldp);
+                let w = self.wt(&format!("{p}.{cn}.{i}.weight"))?;
+                let bias = self.w.map.get(&format!("{p}.{cn}.{i}.bias")).map(|t| t.data.as_slice());
+                xt = Some(conv_padded(&xp, ldp, t, w, bias, spec));
             }
+            let xt = xt.expect("two stages");
             x.iter_mut().zip(&xt).for_each(|(a, b)| *a += b);
         }
         Ok(x)
@@ -853,12 +939,8 @@ impl Kokoro {
         st.conv_post = post.clone();
         let mut mag = vec![0f32; bins * tp];
         let mut ph = vec![0f32; bins * tp];
-        for b in 0..bins {
-            for i in 0..tp {
-                mag[b * tp + i] = post[b * tp + i].exp();
-                ph[b * tp + i] = post[(bins + b) * tp + i].sin();
-            }
-        }
+        par_rows(&mut mag, tp, |b, row| row.iter_mut().zip(&post[b * tp..(b + 1) * tp]).for_each(|(o, v)| *o = v.exp()));
+        par_rows(&mut ph, tp, |b, row| row.iter_mut().zip(&post[(bins + b) * tp..(bins + b + 1) * tp]).for_each(|(o, v)| *o = v.sin()));
         Ok(istft(&mag, &ph, tp, nf, c.hop))
     }
 
@@ -881,7 +963,7 @@ impl Kokoro {
         }
         let m = f0.len(); // coarse points: n / up
         let mut sines = vec![0f32; h * n];
-        for hi in 0..h {
+        par_rows(&mut sines, n, |hi, srow| {
             // the reference runs this chain in f32, with the running sum in double; the
             // phase is long enough that the rounding is part of the result, so it is repeated
             let radv: Vec<f32> = (0..n)
@@ -917,25 +999,39 @@ impl Kokoro {
                 .collect();
             let fine = lin(&phase, n, 1.0 / up as f32);
             for (i, p) in fine.iter().enumerate() {
-                sines[hi * n + i] = p.sin() * 0.1;
+                srow[i] = p.sin() * 0.1;
             }
-        }
+        });
         let (lw, lb) = (self.wt("decoder.generator.m_source.l_linear.weight")?, self.wt("decoder.generator.m_source.l_linear.bias")?);
         let mut out = vec![0f32; n];
-        for i in 0..n {
-            let voiced = f0[i / up] > 10.0;
-            let uv = if voiced { 1.0 } else { 0.0 };
-            let amp = if voiced { 0.003 } else { 0.1 / 3.0 };
-            let mut a = lb[0];
-            for hi in 0..h {
-                let nz = match &noise {
-                    Noise::Given { sine, .. } => sine[i * 9 + hi],
-                    _ => rng.as_mut().map_or(0.0, |r| r.normal()),
-                } * amp;
-                a += lw[hi] * (sines[hi * n + i] * uv + nz);
+        // the noise of a seeded run is drawn per block of samples from a generator seeded by the
+        // block, so the blocks can run side by side
+        const BLK: usize = 8192;
+        let seed = rng.as_ref().map(|r| r.0);
+        par_rows_len(&mut out, BLK, |bi, orow| {
+            let mut rng = seed.map(|s| {
+                let mut r = Rng((s ^ (bi as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1);
+                for _ in 0..4 {
+                    r.next();
+                }
+                r
+            });
+            for (j, o) in orow.iter_mut().enumerate() {
+                let i = bi * BLK + j;
+                let voiced = f0[i / up] > 10.0;
+                let uv = if voiced { 1.0 } else { 0.0 };
+                let amp = if voiced { 0.003 } else { 0.1 / 3.0 };
+                let mut a = lb[0];
+                for hi in 0..h {
+                    let nz = match &noise {
+                        Noise::Given { sine, .. } => sine[i * 9 + hi],
+                        _ => rng.as_mut().map_or(0.0, |r| r.normal()),
+                    } * amp;
+                    a += lw[hi] * (sines[hi * n + i] * uv + nz);
+                }
+                *o = a.tanh();
             }
-            out[i] = a.tanh();
-        }
+        });
         Ok(out)
     }
 }
@@ -948,6 +1044,35 @@ pub fn round_even(v: f32) -> f32 {
     } else {
         r
     }
+}
+
+/// `cos` and `sin` of `2 pi j / nf` for `j < nf`.
+fn trig_tables(nf: usize) -> (Vec<f64>, Vec<f64>) {
+    let a = |j: usize| 2.0 * std::f64::consts::PI * j as f64 / nf as f64;
+    ((0..nf).map(|j| a(j).cos()).collect(), (0..nf).map(|j| a(j).sin()).collect())
+}
+
+/// `f(job)` for every job below `n`, handed out in groups of `group` over the worker pool.
+fn par_jobs(n: usize, group: usize, f: impl Fn(usize) + Sync) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let body = |_id: usize, _nt: usize| loop {
+        let g = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) * group;
+        if g >= n {
+            break;
+        }
+        (g..(g + group).min(n)).for_each(&f);
+    };
+    crate::cpu_math::parallel(workers().min(n.div_ceil(group)).max(1), &body);
+}
+
+/// `f(index, chunk)` over equal chunks of an f64 buffer on the worker pool.
+fn par_jobs_rows(out: &mut [f64], chunk: usize, f: impl Fn(usize, &mut [f64]) + Sync) {
+    let base = out.as_mut_ptr() as usize;
+    let rows = out.len() / chunk;
+    par_jobs(rows, 64, |i| {
+        // SAFETY: each row index is visited once, rows are disjoint.
+        f(i, unsafe { std::slice::from_raw_parts_mut((base as *mut f64).add(i * chunk), chunk) });
+    });
 }
 
 fn hann(n: usize) -> Vec<f32> {
@@ -966,20 +1091,24 @@ pub fn stft(x: &[f32], nf: usize, hop: usize) -> (Vec<f32>, usize) {
     p.extend((0..pad).map(|i| x[n - 2 - i]));
     let frames = 1 + n / hop;
     let w = hann(nf);
+    let (ct, st) = trig_tables(nf);
     let mut out = vec![0f32; 2 * bins * frames];
-    for f in 0..frames {
+    let ob = out.as_mut_ptr() as usize;
+    par_jobs(frames, 64, |f| {
         let seg: Vec<f32> = (0..nf).map(|i| p[f * hop + i] * w[i]).collect();
         for b in 0..bins {
             let (mut re, mut im) = (0f64, 0f64);
             for (i, &v) in seg.iter().enumerate() {
-                let a = 2.0 * std::f64::consts::PI * (b * i % nf) as f64 / nf as f64;
-                re += f64::from(v) * a.cos();
-                im -= f64::from(v) * a.sin();
+                re += f64::from(v) * ct[b * i % nf];
+                im -= f64::from(v) * st[b * i % nf];
             }
-            out[b * frames + f] = (re * re + im * im).sqrt() as f32;
-            out[(bins + b) * frames + f] = im.atan2(re) as f32;
+            // SAFETY: every frame writes its own column of each row.
+            unsafe {
+                *(ob as *mut f32).add(b * frames + f) = (re * re + im * im).sqrt() as f32;
+                *(ob as *mut f32).add((bins + b) * frames + f) = im.atan2(re) as f32;
+            }
         }
-    }
+    });
     (out, frames)
 }
 
@@ -988,23 +1117,33 @@ pub fn istft(mag: &[f32], phase: &[f32], frames: usize, nf: usize, hop: usize) -
     let bins = nf / 2 + 1;
     let w = hann(nf);
     let len = nf + hop * (frames - 1);
+    let (ct, st) = trig_tables(nf);
+    let mut vals = vec![0f64; frames * nf];
+    par_jobs_rows(&mut vals, nf, |f, row| {
+        let mut re = vec![0f64; bins];
+        let mut im = vec![0f64; bins];
+        for b in 0..bins {
+            let m = f64::from(mag[b * frames + f]);
+            let ph = f64::from(phase[b * frames + f]);
+            (re[b], im[b]) = (m * ph.cos(), m * ph.sin());
+        }
+        for (i, o) in row.iter_mut().enumerate() {
+            let mut acc = 0f64;
+            for b in 0..bins {
+                // c2r ignores the imaginary parts of the first and last bin
+                let wgt = if b == 0 || b == bins - 1 { 1.0 } else { 2.0 };
+                let (c, s) = (ct[b * i % nf], st[b * i % nf]);
+                let term = if b == 0 || b == bins - 1 { re[b] * c } else { re[b] * c - im[b] * s };
+                acc += wgt * term;
+            }
+            *o = acc / nf as f64 * f64::from(w[i]);
+        }
+    });
     let mut y = vec![0f64; len];
     let mut env = vec![0f64; len];
     for f in 0..frames {
         for i in 0..nf {
-            let mut acc = 0f64;
-            for b in 0..bins {
-                let m = f64::from(mag[b * frames + f]);
-                let ph = f64::from(phase[b * frames + f]);
-                let a = 2.0 * std::f64::consts::PI * (b * i % nf) as f64 / nf as f64;
-                // c2r ignores the imaginary parts of the first and last bin
-                let wgt = if b == 0 || b == bins - 1 { 1.0 } else { 2.0 };
-                let (re, im) = (m * ph.cos(), m * ph.sin());
-                let term = if b == 0 || b == bins - 1 { re * a.cos() } else { re * a.cos() - im * a.sin() };
-                acc += wgt * term;
-            }
-            let v = acc / nf as f64 * f64::from(w[i]);
-            y[f * hop + i] += v;
+            y[f * hop + i] += vals[f * nf + i];
             env[f * hop + i] += f64::from(w[i]) * f64::from(w[i]);
         }
     }

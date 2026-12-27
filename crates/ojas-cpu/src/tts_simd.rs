@@ -58,6 +58,21 @@ mod x86 {
         }
     }
 
+    /// Snake over the whole eight-lane prefix of `row`; returns how many elements were done.
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn snake(row: &mut [f32], a: f32) -> usize {
+        let n8 = row.len() & !7;
+        let (av, inv) = (_mm256_set1_ps(a), _mm256_set1_ps(1.0 / a));
+        let mut i = 0;
+        while i < n8 {
+            let v = _mm256_loadu_ps(row.as_ptr().add(i));
+            let s = super::x86_sin::sin8(_mm256_mul_ps(av, v));
+            _mm256_storeu_ps(row.as_mut_ptr().add(i), _mm256_fmadd_ps(_mm256_mul_ps(s, s), inv, v));
+            i += 8;
+        }
+        n8
+    }
+
     /// Dot products of `MT` rows of x with `MN` rows of w over `k` elements.
     #[target_feature(enable = "avx2,fma")]
     pub unsafe fn dots<const MT: usize, const MN: usize>(x: *const f32, w: *const f32, k: usize, out: &mut [[f32; MN]; MT]) {
@@ -191,3 +206,77 @@ pub fn linear(x: &[f32], t: usize, k: usize, w: &[f32], bias: Option<&[f32]>, n:
     };
     parallel(threads().min(jobs).max(1), &body);
 }
+
+/// `v += sin(a v)^2 / a` over a row (the Snake activation).
+pub fn snake_row(row: &mut [f32], a: f32) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if have_avx() {
+        // SAFETY: feature detected above; the function reads and writes within `row`.
+        done = unsafe { x86::snake(row, a) };
+    }
+    for v in &mut row[done..] {
+        let s = (a * *v).sin();
+        *v += s * s / a;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_sin {
+    use std::arch::x86_64::*;
+
+    /// sin of eight lanes: reduction by multiples of pi/2 in three parts, then the sine and cosine
+    /// polynomials of the reduced argument (relative error about 1e-7 for |x| below a few hundred).
+    #[target_feature(enable = "avx2,fma")]
+    pub unsafe fn sin8(x: __m256) -> __m256 {
+        let k = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(0.636_619_77)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        let mut r = _mm256_fnmadd_ps(k, _mm256_set1_ps(1.570_312_5), x);
+        r = _mm256_fnmadd_ps(k, _mm256_set1_ps(4.837_512_97e-4), r);
+        r = _mm256_fnmadd_ps(k, _mm256_set1_ps(7.549_789_95e-8), r);
+        let r2 = _mm256_mul_ps(r, r);
+        let mut sp = _mm256_set1_ps(-1.951_529_589_1e-4);
+        sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(8.332_160_873_6e-3));
+        sp = _mm256_fmadd_ps(sp, r2, _mm256_set1_ps(-1.666_665_461_1e-1));
+        sp = _mm256_fmadd_ps(_mm256_mul_ps(sp, r2), r, r);
+        let mut cp = _mm256_set1_ps(2.443_315_711_809_948e-5);
+        cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(-1.388_731_625_493_765e-3));
+        cp = _mm256_fmadd_ps(cp, r2, _mm256_set1_ps(4.166_664_568_298_827e-2));
+        cp = _mm256_mul_ps(_mm256_mul_ps(cp, r2), r2);
+        cp = _mm256_fnmadd_ps(r2, _mm256_set1_ps(0.5), cp);
+        cp = _mm256_add_ps(cp, _mm256_set1_ps(1.0));
+        let ki = _mm256_cvtps_epi32(k);
+        let odd = _mm256_cmpeq_epi32(_mm256_and_si256(ki, _mm256_set1_epi32(1)), _mm256_set1_epi32(1));
+        let v = _mm256_blendv_ps(sp, cp, _mm256_castsi256_ps(odd));
+        let neg = _mm256_slli_epi32(_mm256_and_si256(ki, _mm256_set1_epi32(2)), 30);
+        _mm256_xor_ps(v, _mm256_castsi256_ps(neg))
+    }
+}
+
+
+/// `g[r] += w[r][:] . h` for the `g.len()` rows of `w` (`k` columns each), on the calling thread.
+pub fn matvec_add(w: &[f32], k: usize, h: &[f32], g: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if have_avx() {
+        let n = g.len();
+        let mut r = 0;
+        // SAFETY: feature detected; every access stays inside `w`, `h` and `g`.
+        unsafe {
+            while r + 4 <= n {
+                let mut o = [[0f32; 4]; 1];
+                x86::dots::<1, 4>(h.as_ptr(), w[r * k..].as_ptr(), k, &mut o);
+                for c in 0..4 {
+                    g[r + c] += o[0][c];
+                }
+                r += 4;
+            }
+        }
+        for r in r..n {
+            g[r] += w[r * k..(r + 1) * k].iter().zip(h).map(|(a, b)| a * b).sum::<f32>();
+        }
+        return;
+    }
+    for (r, gv) in g.iter_mut().enumerate() {
+        *gv += w[r * k..(r + 1) * k].iter().zip(h).map(|(a, b)| a * b).sum::<f32>();
+    }
+}
+
