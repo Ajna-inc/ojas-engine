@@ -704,12 +704,12 @@ extern "C" __global__ void wh_patch_s2_h(const __half* h, __half* out, unsigned 
 // the sums before the epilogue. A k step is 64 bytes, the bytes of 32 halves, so the tile
 // copies and fragment loads are those of wh_gemm. K is a multiple of 16.
 // ---------------------------------------------------------------------------------------
-template <int EPI, int BNT, int BM>
+template <int EPI, int BNT, int BM, int MI>
 __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char* w, const float* xs,
     const float* ws, void* o0, void* o1, void* o2, const float* bias, int K, int N, int M, int lda, int ldw) {
     // tiles of BM rows by BNT columns, a warp 32 by BNT / 2; 96 rows make 1500 rows 16 tiles, so the
     // grids of the 1280-wide products come out at one wave of two blocks on each of the 82 multiprocessors
-    constexpr int NWM = BM / 32, NT = NWM * 64, NI = BNT / 16, WNW = BNT / 2, STG = (BM + BNT) * 64;
+    constexpr int NWM = BM / (16 * MI), NT = NWM * 64, NI = BNT / 16, WNW = BNT / 2, STG = (BM + BNT) * 64;
     extern __shared__ __align__(16) __half wg_smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, R = lane >> 2, Q = lane & 3;
     const int nN = gridDim.x, nM = gridDim.y;
@@ -723,9 +723,9 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
     const int wm = warp % NWM, wn = warp / NWM;
     const int nk = (K + 63) / 64;
 
-    int acc[2][NI][4];
+    int acc[MI][NI][4];
     #pragma unroll
-    for (int a = 0; a < 2; a++)
+    for (int a = 0; a < MI; a++)
         #pragma unroll
         for (int b = 0; b < NI; b++)
             #pragma unroll
@@ -766,10 +766,10 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
         const unsigned char* B = A + BM * 64;
         #pragma unroll
         for (int ks = 0; ks < 2; ks++) {
-            unsigned a[2][4], b[NI][2];
+            unsigned a[MI][4], b[NI][2];
             #pragma unroll
-            for (int mi = 0; mi < 2; mi++) {
-                const int row = wm * 32 + mi * 16 + (lane & 15), ch = ks * 2 + (lane >> 4);
+            for (int mi = 0; mi < MI; mi++) {
+                const int row = wm * (16 * MI) + mi * 16 + (lane & 15), ch = ks * 2 + (lane >> 4);
                 unsigned sa = (unsigned)__cvta_generic_to_shared(A + row * 64 + ((ch ^ ((row >> 1) & 3)) * 16));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(a[mi][0]), "=r"(a[mi][1]), "=r"(a[mi][2]), "=r"(a[mi][3]) : "r"(sa));
@@ -782,7 +782,7 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
                     : "=r"(b[ni][0]), "=r"(b[ni][1]), "=r"(b[ni + 1][0]), "=r"(b[ni + 1][1]) : "r"(sb));
             }
             #pragma unroll
-            for (int mi = 0; mi < 2; mi++)
+            for (int mi = 0; mi < MI; mi++)
                 #pragma unroll
                 for (int ni = 0; ni < NI; ni++)
                     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
@@ -792,10 +792,10 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
     }
     const int dq = N / 3;
     #pragma unroll
-    for (int mi = 0; mi < 2; mi++)
+    for (int mi = 0; mi < MI; mi++)
         #pragma unroll
         for (int hh = 0; hh < 2; hh++) {
-            int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
+            int m = m0 + wm * (16 * MI) + mi * 16 + hh * 8 + R;
             if (m >= M) continue;
             float sx = xs[m];
             #pragma unroll
@@ -825,13 +825,13 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
         }
 }
 
-#define WG8_ENTRY(NAME, EPI, BNT, BM) extern "C" __global__ void __launch_bounds__(BM * 2, 2) NAME(const signed char* x, \
+#define WG8_ENTRY(NAME, EPI, BNT, BM, MI) extern "C" __global__ void __launch_bounds__(BM * 4 / MI, 2) NAME(const signed char* x, \
     const signed char* w, const float* xs, const float* ws, void* o0, void* o1, void* o2, const float* bias, \
-    int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT, BM>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
-WG8_ENTRY(wh_gemm8_f32, WG_F32, 128, 96)
-WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128, 128)
-WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128, 128)
-WG8_ENTRY(wh_gemm8_kv, WG_KV, 128, 128)
+    int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT, BM, MI>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
+WG8_ENTRY(wh_gemm8_f32, WG_F32, 128, 96, 2)
+WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128, 128, 2)
+WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128, 96, 2)
+WG8_ENTRY(wh_gemm8_kv, WG_KV, 128, 128, 2)
 
 __device__ __forceinline__ float wh_block_max(float v, float* red) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
