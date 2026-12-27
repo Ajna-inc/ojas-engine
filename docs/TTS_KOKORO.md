@@ -12,9 +12,9 @@ Kokoro package on the same machine (RTX 3090 Ti, Ryzen 9 7900X), same phonemes.
 
 | device | text | Ojas | PyTorch | ratio |
 |---|---|---|---|---|
-| card | short | 278x | 141x | 2.0x |
-| card | medium | 358x | 186x | 1.9x |
-| card | long | 353x | 184x (one 27 s piece) | 1.9x |
+| card | short | 509x | 140x | 3.6x |
+| card | medium | 629x | 185x | 3.4x |
+| card | long | 622x | 183x (one 27 s piece) | 3.4x |
 | host | short | 11.2x | 10.7x | 1.05x |
 | host | medium | 11.0x | 4.8x | 2.3x |
 
@@ -28,13 +28,22 @@ Memory: card path about 1.1 to 1.4 GB of video memory and 1.1 GB resident; host 
 
 ## What makes it fast
 
-Card: convolutions are implicit products on the tensor cores (f16 operands, f32 sums) with a
-128 x 64 tile, f16 weights prepared at load, the next slab's loads in flight and the input offsets
-in a table; the instance-norm statistics and the f16 preparation of the next convolution's input
-are one kernel; the dense layers and the attention (scores, softmax, context) are batched tensor
-products in which every operand is carried as a high and a low f16 part (three passes), which
-keeps the encoder at 2e-5 against the reference; the recurrence runs on 64 blocks that meet at a
-counter after every step instead of two blocks.
+Card: every convolution and every matrix product of the encoder, the prosody stack and the recurrent
+inputs is one implicit product on the tensor cores (`tts_cv*` tiles of 64 x 64 to 128 x 128 over 2 to 8
+warps, 3 or 4 stages of 16-byte `cp.async` into 64-byte rows swizzled by chunk, `ldmatrix`, m16n8k16
+steps). The input is channel-last f16 with a zero border (one pass that applies the style norm's scale and
+shift and the Snake or leaky activation while it transposes), the weights are f16 rows with the taps
+outermost, prepared at load; the tile and the split of K come from a fitted cost rule (`vae::cv_search`).
+The epilogue goes through shared memory and writes the f32 output in rows with bias, residual, scale and
+accumulate, and adds the per-channel sums of the values and of their squares (f64) that the next instance
+norm needs, so no statistics pass reads the output again. Products of 128 inputs are added in f16 before
+they join the f32 sums in the convolutions of 256 inputs or more (`OJAS_TTS_HSUM=off` keeps f32 sums
+throughout; the stage errors below are with them on). The dense layers carry every operand as a high and a
+low f16 part (`[hi|lo|hi]` against `[hi|hi|lo]`, one product of 3k inputs, about 20 bits of each factor).
+The recurrence runs on 64 blocks that pass the hidden state as 64-bit words carrying the step number, so a
+step costs one write and one read of the level-2 cache. Freed buffers stay in the stream-ordered pool (the
+default hands them back at every synchronisation and the next pass maps them again, about 10 ms of a
+24 s pass).
 
 Host: register-tiled AVX2 products for the convolutions (the padded input rows are the right
 operand), the transposed convolutions (a product followed by an overlap-add) and the dense
@@ -43,7 +52,9 @@ STFT and inverse STFT driven by tables of the trigonometric values and run on th
 the recurrence's matrix-vector products vectorised; freed tensors stay in the process heap.
 
 `OJAS_TTS_SUMS=f32` runs the card path with the original f32 kernels; `OJAS_TTS_SUMS=f16` keeps
-the tensor-core convolutions but drops the three-pass split of the dense layers.
+the tensor-core convolutions but drops the split of the dense layers (the encoder then misses the bound);
+`OJAS_TTS_CV=off` returns the convolutions to the previous 128 x 64 kernel, `OJAS_TTS_CV=split` sends every
+product through the parts of a split K.
 
 ## Accuracy
 
@@ -51,11 +62,11 @@ Stage errors are relative L2 against the reference on the golden file (bound 2e-
 
 | stage | f32 kernels | tensor cores |
 |---|---|---|
-| encoder | 3e-6 | 1.8e-5 (split), 2.3e-3 (single f16 pass, over the bound) |
-| duration | 1e-6 | 3.7e-6 |
-| F0, N | 4e-5, 5e-5 | 4e-5, 5e-5 |
-| decoder encode, decode | 3.7e-4 | 3.8e-4 |
-| audio against the reference | 9e-2 | 1.5e-1 (bound 0.3) |
+| encoder | 3e-6 | 4.5e-6 (split), 2.3e-3 (single f16 pass, over the bound) |
+| duration | 1e-6 | 1.0e-6 |
+| F0, N | 5e-7, 3e-7 | 4.0e-5, 5.1e-5 |
+| decoder encode, decode | 1e-6 | 3.7e-4, 3.7e-4 |
+| audio against the reference | 9e-2 | 1.45e-1 (bound 0.3) |
 
 The audio figure is a waveform comparison of a vocoder whose harmonics depend on phase, so small
 differences in pitch accumulate into it; it is not a perceptual measure. Word error rate of the
@@ -67,9 +78,12 @@ three texts read back by Ojas's own speech model (whisper-small, CPU), against t
 | medium (78 words) | 2.6% | 0.0% | 2.6% |
 | long (209 words) | 0.0% | 0.0% | 0.0% |
 
-## Where the time is (card, 24 s text, about 68 ms)
+## Where the time is (card, 24 s text, about 38 ms)
 
-About 31 ms convolutions (the large ones run at roughly 45 TFLOPS, about half of the card's
-f16-with-f32-sums peak), 9 ms dense layers and attention, 8 ms statistics and preparation, 5 ms
-recurrence, the rest small kernels. The duration read-back splits the pass in two; the first part
-(encoder and duration) is about 12 ms and is limited by the GPU, not the launches.
+Kernel time of a pass is about 37 ms with the card to ourselves: about 17 ms in the convolutions (the
+128-channel ones at the generator's full length run at 55 to 60 TFLOPS against about 80 for the card's
+f16 products with f32 sums, measured with a loop of `mma.sync` alone: `examples/mma_peak.rs`), 4 ms in the
+recurrence, 4 ms preparing the next convolution's input, 5 ms in the dense layers and attention, the rest
+small kernels. The duration read-back splits the pass in two (the first part, encoder and duration, is
+about 8 ms). `examples/tts_conv_bench.rs` times every distinct convolution of a pass on its own and prints
+the rate and the share of the peak. Cold start with an empty kernel cache is about 8 s.
