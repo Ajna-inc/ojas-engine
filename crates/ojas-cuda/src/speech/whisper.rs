@@ -644,7 +644,7 @@ impl CudaWhisper {
             self.gemm8("wh_gemm8_qkv", &r8.h, &r8.hs, &q.qkv, [(&r.q, 0), (kb, ko), (vb, vo)], &b.qkv_b, m)?;
             let att = att.or_else(|| r.tiles.as_ref().map(|t| (t, &r.span, r.n_tiles)));
             let aname = match (hd, self.att.as_str()) { (64, "q2") => "attention_m_mma_span_64".to_string(), (64, "x1") => "attention_m_mma_span_64_x1".to_string(),
-                (64, "hh") => "attention_m_mma_span_64_x1hh".to_string(), (64, _) => "attention_m_mma_span_64_x1pv".to_string(), _ => format!("attention_m_mma_span_{hd}") };
+                (64, "pv64") => "attention_m_mma_span_64_x1pv".to_string(), (64, "hh") => "attention_m_mma_span_64_x1hh".to_string(), (64, _) => "attention_m_mma_span_64_x1pv32".to_string(), _ => format!("attention_m_mma_span_{hd}") };
             match att {
                 Some((tiles, span, n_tiles)) => self.k(&aname, &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (tiles, 0), (span, 0)],
                     &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32, m32], [n_tiles as u32, n_head as u32, 1], [128, 1, 1])?,

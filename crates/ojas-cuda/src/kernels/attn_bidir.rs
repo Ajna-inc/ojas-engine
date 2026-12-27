@@ -450,7 +450,8 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64(const 
     mma_bidir_core<64, 64, 4, true, true>(q, kc, vc, out, tiles, span, kvdim, total, group, scale, n_head, mtok);
 }
 
-// hd 64 spans with Q in f16 alone (no residual product): _x1 sums in f32, _x1pv sums P V in f16 per tile,
+// hd 64 spans with Q in f16 alone (no residual product): _x1 sums in f32, _x1pv sums P V in f16 per tile
+// (_x1pv32: tiles of 32 keys, which lets four blocks share a multiprocessor),
 // _x1hh sums Q K^T in f16 as well. For callers whose reference runs its attention on f16 inputs.
 extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64_x1(const float* q,
     const __half* kc, const __half* vc, float* out, const uint4* tiles, const uint2* span,
@@ -465,6 +466,13 @@ extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64_x1pv(c
     unsigned mtok) {
     (void)hd;
     mma_bidir_core<64, 64, 4, true, false, float, float, false, true>(q, kc, vc, out, tiles, span, kvdim, total, group, scale, n_head, mtok);
+}
+extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64_x1pv32(const float* q,
+    const __half* kc, const __half* vc, float* out, const uint4* tiles, const uint2* span,
+    unsigned hd, unsigned kvdim, unsigned total, unsigned group, float scale, unsigned n_head,
+    unsigned mtok) {
+    (void)hd;
+    mma_bidir_core<64, 32, 4, true, false, float, float, false, true>(q, kc, vc, out, tiles, span, kvdim, total, group, scale, n_head, mtok);
 }
 extern "C" __global__ void __launch_bounds__(128) attention_m_mma_span_64_x1hh(const float* q,
     const __half* kc, const __half* vc, float* out, const uint4* tiles, const uint2* span,
@@ -549,6 +557,7 @@ pub const NAMES: &[&str] = &[
     "attention_m_mma_span_64_x1",
     "attention_m_mma_span_64_x1pv",
     "attention_m_mma_span_64_x1hh",
+    "attention_m_mma_span_64_x1pv32",
     "attention_m_mma_span_128",
 ];
 
