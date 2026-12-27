@@ -55,3 +55,23 @@ two disjoint sets (2 against 2 for the full run, 1 against 3 for `--quick`), the
 difference is collected over 40 draws. Kokoro is deterministic except for the vocoder's noise: its noise is the spread of the
 differences between two PyTorch runs. With a baseline checked in, the test is the regression from the baseline (a change
 that makes the engine worse than it was, by more than the limit); without one, the test is the excess over the reference.
+
+## Results so far (27 Dec 2026, shared card; the card was not free for timing)
+
+New audio-token int4 kernel (lane/speech-lm 86c94755 and 114a9e09) against the old one, Veena int4, 61 sentences x 3 seeds,
+transcribed by Ojas's Whisper large-v3-turbo, spectral distance to the PyTorch bf16 reference (limits are 3 sigma of sampling
+noise or the floor): error rate en 4.4% old, 4.8% new (reference 3.3%, limit on the difference 2.5 points), hi 10.0% / 9.9%
+(reference 9.2%), Roman Hinglish 65.6% / 60.0% (reference 56.0%; the judge cannot score Roman Hinglish, only differences count);
+spectral distance 1.35 / 1.33 (en), 1.47 / 1.47 (hi), 1.42 / 1.37 (hinglish) against reference-to-reference 1.23 / 1.37 / 1.26;
+duration ratio to the reference 1.02 to 1.06; clicks at most 0.02 per second, no clipping, no DC. New minus old is inside the limit on
+every metric: PASS. Svara int4 (10 sentences x 3 seeds, no reference): Hindi 26.1% old, 25.0% new, English 68% / 84% on
+both builds with clips running to the token limit: plain Svara int4 is not usable for English, with either kernel.
+
+## Bugs found with the corpus
+
+Fixed: Veena stopped every text at 700 tokens (8.5 s of audio), so sentences of 20 or more words were cut mid-way in the CLI
+and the server route (error 22 to 62% on the long sentences); the limit is now 2800 tokens with a floor of 16 frames, so a one-word
+input is no longer cut at 5 frames. Kokoro read "$249.99" as "249,999" digits without cents; it now says dollars and cents.
+Open: Kokoro spells names missing from the lexicon letter by letter (Priya, Rajesh, Aarav: 6 to 8 s instead of 4.5 s); Kokoro
+"555 0134" drops the leading zero (the reference does the same); Veena int4 garbles two-word Hindi inputs ("ठीक है", "धन्यवाद");
+Svara int4 English (above).

@@ -99,22 +99,22 @@ def gen_ojas(model, jobs, outdir, quant=None, weights=None, env=None, extra=None
     have = {}
     if resume and sj.exists():
         have = {s["id"]: s for s in json_lines(sj.read_text()) if (outdir / f"{s['id']}.wav").exists()}
-    todo = [j for j in jobs if j["id"] not in have]
-    if not todo:
+    pending = [j for j in jobs if j["id"] not in have]
+    if not pending:
         return have
-    if resume and len(todo) > 30:
+    if resume and len(pending) > 30:
         # slices of thirty clips, the card lock released between them
-        for i in range(0, len(todo), 30):
-            have.update(gen_ojas_slice(model, todo[i:i + 30], outdir, quant, weights, env, extra, driver, sj))
+        for i in range(0, len(pending), 30):
+            have.update(gen_ojas_slice(model, pending[i:i + 30], outdir, quant, weights, env, extra, driver, sj))
         return have
-    return {**have, **gen_ojas_slice(model, todo, outdir, quant, weights, env, extra, driver, sj if resume else None)}
+    return {**have, **gen_ojas_slice(model, pending, outdir, quant, weights, env, extra, driver, sj if resume else None)}
 
 
-def gen_ojas_slice(model, todo, outdir, quant, weights, env, extra, driver, sj):
+def gen_ojas_slice(model, pending, outdir, quant, weights, env, extra, driver, sj):
     d = target_dir()
     exe = os.environ.get("OJAS_BIN") or str(d / "ojas")  # OJAS_BIN: the engine binary to test, when it is not the one of the target dir
     jf = outdir / "jobs.jsonl"
-    write_jobs(jf, todo)
+    write_jobs(jf, pending)
     e = dict(env or {})
     if driver == "own":
         e["OJAS_CUDA_DRIVER"] = "own"
