@@ -87,6 +87,11 @@ mod tests {
             // the transposed-weight multiply of the Qwen-Image speed work: made by the compiler, not in a pack yet
             ("src/conv.rs", "kept_pipeline(intern(format!(\"#define OJAS_TN_MATMUL", 1),
             ("src/conv.rs", "kept_pipeline(intern(crate::kernels::q8::source())", 2),
+            // the speech models' own kernels (text to speech, the audio codec, the audio-token language
+            // model): made by the compiler, not in a pack yet
+            ("src/snac.rs", "kept_pipeline(SRC, e)", 1),
+            ("src/tts.rs", "kept_pipeline(SRC, e)", 1),
+            ("src/tts_llm.rs", "kept_pipeline(SRC, e)", 1),
             // the 128-row tile stands in
             ("src/vae.rs", "kept_pipeline(&source, &entry)", 1),
             // the device's own plumbing
