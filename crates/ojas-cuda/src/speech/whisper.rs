@@ -580,11 +580,12 @@ impl CudaWhisper {
 
     /// `outs = x · Wᵀ + bias` over int8 rows with a scale each.
     fn gemm8(&self, entry: &str, x: &CuBuf, xs: &CuBuf, w: &Q8, outs: [(&CuBuf, u64); 3], bias: &CuBuf, rows: usize) -> Result<()> {
+        // row tiles: 96 for the 1280-wide products (see the kernel), 128 for the wide ones
+        let bm = if entry == "wh_gemm8_f32" { 96 } else { 128 };
         self.enc.gpu.dispatch_profiled(&self.enc.profile, entry,
             &[(x, 0), (&w.w, 0), (xs, 0), (&w.s, 0), outs[0], outs[1], outs[2], (bias, 0)],
             &[w.k as u32, w.n as u32, rows as u32, w.k as u32, w.k as u32],
-            // the products 1280 wide use 64-column tiles, to fill the card's waves
-            [blocks(w.n, if entry == "wh_gemm8_f32" { 64 } else { 128 }), blocks(rows, 128), 1], [256, 1, 1])
+            [blocks(w.n, 128), blocks(rows, bm), 1], [bm as u32 * 2, 1, 1])
             .with_context(|| format!("launching {entry}"))
     }
 

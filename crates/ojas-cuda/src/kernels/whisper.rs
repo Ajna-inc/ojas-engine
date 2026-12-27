@@ -28,6 +28,8 @@ pub const NAMES: &[&str] = &[
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
 pub const GEMM_SHARED: u32 = 3 * 2 * 128 * 40 * 2;
+/// The 8-bit matmul entries: three stages of 96 rows and 128 rows of 64 bytes.
+pub const GEMM8_SHARED: u32 = 3 * (128 + 128) * 64;
 
 pub const BODY: &str = r#"
 #define WH_NFFT 400
@@ -457,9 +459,12 @@ extern "C" __global__ void wh_patch_s2_h(const __half* h, __half* out, unsigned 
 // the sums before the epilogue. A k step is 64 bytes, the bytes of 32 halves, so the tile
 // copies and fragment loads are those of wh_gemm. K is a multiple of 16.
 // ---------------------------------------------------------------------------------------
-template <int EPI, int BNT>
+template <int EPI, int BNT, int BM>
 __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char* w, const float* xs,
     const float* ws, void* o0, void* o1, void* o2, const float* bias, int K, int N, int M, int lda, int ldw) {
+    // tiles of BM rows by BNT columns, a warp 32 by BNT / 2; 96 rows make 1500 rows 16 tiles, so the
+    // grids of the 1280-wide products come out at one wave of two blocks on each of the 82 multiprocessors
+    constexpr int NWM = BM / 32, NT = NWM * 64, NI = BNT / 16, WNW = BNT / 2, STG = (BM + BNT) * 64;
     extern __shared__ __align__(16) __half wg_smem[];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, R = lane >> 2, Q = lane & 3;
     const int nN = gridDim.x, nM = gridDim.y;
@@ -468,12 +473,11 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
     const int first_m = (lin / per_group) * 8;
     const int gsz = min(nM - first_m, 8);
     const int in_g = lin % per_group;
-    const int m0 = (first_m + in_g % gsz) * 128;
+    const int m0 = (first_m + in_g % gsz) * BM;
     const int n0 = (in_g / gsz) * BNT;
-    const int wm = warp & 3, wn = warp >> 2;
+    const int wm = warp % NWM, wn = warp / NWM;
     const int nk = (K + 63) / 64;
 
-    constexpr int NI = BNT / 16, WNW = BNT / 2;
     int acc[2][NI][4];
     #pragma unroll
     for (int a = 0; a < 2; a++)
@@ -482,21 +486,27 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
             #pragma unroll
             for (int c = 0; c < 4; c++) acc[a][b][c] = 0;
 
+    // each thread's 16-byte chunks of the A and B tiles: where they come from, where they go
+    constexpr int SL = ((BM + BNT) * 4 + NT - 1) / NT;
+    const signed char* gp[SL];
+    unsigned so[SL];
+    bool gok[SL];
+    #pragma unroll
+    for (int i = 0; i < SL; i++) {
+        const int idx = tid + i * NT;
+        const bool isb = idx >= BM * 4;
+        const int cc = isb ? idx - BM * 4 : idx, r = cc >> 2, seg = cc & 3;
+        const int rowg = (isb ? n0 : m0) + r;
+        gok[i] = idx < (BM + BNT) * 4 && rowg < (isb ? N : M);
+        gp[i] = (isb ? w : x) + (gok[i] ? (long long)rowg * (isb ? ldw : lda) + seg * 16 : 0);
+        // 64-byte rows, the 16-byte chunks of a row permuted by the row pair: ldmatrix reads stay conflict free
+        so[i] = (unsigned)__cvta_generic_to_shared(wg_smem) + (isb ? BM * 64 : 0) + r * 64 + ((seg ^ ((r >> 1) & 3)) * 16);
+    }
     auto load = [&](int st, int k0) {
-        __half* sA = wg_smem + st * WG_STAGE;
-        __half* sB = sA + 128 * WG_SROW;
         #pragma unroll
-        for (int i = 0; i < 2; i++) {
-            int idx = tid + i * 256, r = idx >> 2, seg = idx & 3, k = k0 + seg * 16;
-            int m = m0 + r, n = n0 + r;
-            int ba = (m < M && k < K) ? 16 : 0, bb = (r < BNT && n < N && k < K) ? 16 : 0;
-            const signed char* sa = x + (ba ? (long long)m * lda + k : 0);
-            const signed char* sb = w + (bb ? (long long)n * ldw + k : 0);
-            unsigned da = (unsigned)__cvta_generic_to_shared(&sA[r * WG_SROW + seg * 8]);
-            unsigned db = (unsigned)__cvta_generic_to_shared(&sB[r * WG_SROW + seg * 8]);
-            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(da), "l"(sa), "r"(ba));
-            if (r < BNT) asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(db), "l"(sb), "r"(bb));
-        }
+        for (int i = 0; i < SL; i++)
+            if (tid + i * NT < (BM + BNT) * 4)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(so[i] + st * STG), "l"(gp[i] + k0), "r"(gok[i] ? 16 : 0));
     };
     load(0, 0);
     asm volatile("cp.async.commit_group;\n" ::);
@@ -507,23 +517,22 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
         __syncthreads();
         if (kt + 2 < nk) load((kt + 2) % 3, (kt + 2) * 64);
         asm volatile("cp.async.commit_group;\n" ::);
-        const __half* A = wg_smem + (kt % 3) * WG_STAGE;
-        const __half* B = A + 128 * WG_SROW;
+        const unsigned char* A = (const unsigned char*)wg_smem + (kt % 3) * STG;
+        const unsigned char* B = A + BM * 64;
         #pragma unroll
-        for (int ks = 0; ks < 32; ks += 16) {
+        for (int ks = 0; ks < 2; ks++) {
             unsigned a[2][4], b[NI][2];
             #pragma unroll
             for (int mi = 0; mi < 2; mi++) {
-                const __half* ap = A + (wm * 32 + mi * 16 + (lane & 15)) * WG_SROW + ks + (lane >> 4) * 8;
-                unsigned sa = (unsigned)__cvta_generic_to_shared(ap);
+                const int row = wm * 32 + mi * 16 + (lane & 15), ch = ks * 2 + (lane >> 4);
+                unsigned sa = (unsigned)__cvta_generic_to_shared(A + row * 64 + ((ch ^ ((row >> 1) & 3)) * 16));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(a[mi][0]), "=r"(a[mi][1]), "=r"(a[mi][2]), "=r"(a[mi][3]) : "r"(sa));
             }
             #pragma unroll
             for (int ni = 0; ni < NI; ni += 2) {
-                const __half* bp = B + (wn * WNW + ni * 8 + (lane >> 4) * 8 + (lane & 7)) * WG_SROW
-                    + ks + ((lane >> 3) & 1) * 8;
-                unsigned sb = (unsigned)__cvta_generic_to_shared(bp);
+                const int row = wn * WNW + ni * 8 + (lane >> 4) * 8 + (lane & 7), ch = ks * 2 + ((lane >> 3) & 1);
+                unsigned sb = (unsigned)__cvta_generic_to_shared(B + row * 64 + ((ch ^ ((row >> 1) & 3)) * 16));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                     : "=r"(b[ni][0]), "=r"(b[ni][1]), "=r"(b[ni + 1][0]), "=r"(b[ni + 1][1]) : "r"(sb));
             }
@@ -566,12 +575,12 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
         }
 }
 
-#define WG8_ENTRY(NAME, EPI, BNT) extern "C" __global__ void __launch_bounds__(256) NAME(const signed char* x, \
+#define WG8_ENTRY(NAME, EPI, BNT, BM) extern "C" __global__ void __launch_bounds__(BM * 2, 2) NAME(const signed char* x, \
     const signed char* w, const float* xs, const float* ws, void* o0, void* o1, void* o2, const float* bias, \
-    int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
-WG8_ENTRY(wh_gemm8_f32, WG_F32, 64)
-WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128)
-WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128)
+    int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT, BM>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
+WG8_ENTRY(wh_gemm8_f32, WG_F32, 128, 96)
+WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128, 128)
+WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128, 128)
 
 __device__ __forceinline__ float wh_block_max(float v, float* red) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
