@@ -64,6 +64,7 @@ mod snac_kernels;
 pub mod tts;
 pub mod tts_llm;
 mod tts_llm_kernels;
+mod tts_mio_kernels;
 mod tts_kernels;
 pub mod model_pack;
 pub mod unet;

@@ -8,6 +8,7 @@
 
 use crate::qwen35::{blocks, f32_bytes};
 use crate::tts_llm_kernels::SRC;
+use crate::tts_mio_kernels::SRC as MIO_SRC;
 use crate::{CuBuf, CudaGpu, Recorded};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ojas_formats::flat::{Dtype, Flat, FlatWriter};
@@ -32,6 +33,9 @@ pub struct LlmConfig {
     pub rope_scaling: Option<(f64, f64, f64, f64)>,
     /// Set for the Cohere-style models (LayerNorm, attention and MLP side by side, some layers without rotation).
     pub rumik: Option<RumikSpec>,
+    /// Qwen3-style blocks: an RMS norm of every query and key head before the rotation, and a query width
+    /// (heads times head width) that may differ from the model width.
+    pub qk_norm: bool,
 }
 
 /// What the Rumik-OSS-1 checkpoint (CC BY-NC 4.0, non-commercial; a research model: keep it replaceable) adds to the
@@ -79,6 +83,7 @@ impl LlmConfig {
             rope_theta: v["rope_theta"].as_f64().unwrap_or(10000.0),
             rope_scaling,
             rumik: None,
+            qk_norm: v["model_type"].as_str() == Some("qwen3"),
         };
         ensure!(c.head_dim == 128, "the attention kernel takes 128-wide heads");
         ensure!(c.hidden % 256 == 0 && c.inter % 256 == 0, "widths must be multiples of 256");
@@ -128,6 +133,7 @@ impl LlmConfig {
                 audio_end: n("audio_end_token_id")?,
                 min_new: 8,
             }),
+            qk_norm: false,
         };
         ensure!(c.head_dim == 128, "the attention kernel takes 128-wide heads");
         ensure!(c.hidden % 256 == 0 && c.inter % 256 == 0, "widths must be multiples of 256");
@@ -211,6 +217,8 @@ struct Layer {
     gate: Wt,
     up: Wt,
     down: Wt,
+    /// the query and key head norms of the Qwen3-style blocks
+    qkn: Option<(CuBuf, CuBuf)>,
 }
 
 const ENTRIES: [&str; 30] = [
@@ -269,6 +277,8 @@ pub struct TtsLlm {
     /// the rotation frequencies of the layers that carry none (all zero), for the Cohere-style models
     no_rot: Option<CuBuf>,
     stop: Option<StopHead>,
+    /// token ids `from..=to` the choice must never take (the ids between the end token and the audio units)
+    mask: Option<(usize, usize)>,
     /// keep only this many best candidates when sampling (0: all)
     pub top_k: usize,
     kc: Vec<CuBuf>,
@@ -549,9 +559,13 @@ impl TtsLlm {
         for e in ENTRIES.iter().filter(|e| !e.is_empty()) {
             pipes.insert(*e, gpu.kept_pipeline(&src, e).with_context(|| format!("compiling {e}"))?);
         }
+        if cfg.qk_norm {
+            pipes.insert("mio_qknorm", gpu.kept_pipeline(MIO_SRC, "mio_qknorm").context("compiling mio_qknorm")?);
+        }
         let d = cfg.hidden;
         let kvd = cfg.kv_heads * cfg.head_dim;
-        let qkv_n = d + 2 * kvd;
+        let qd = cfg.heads * cfg.head_dim;
+        let qkv_n = qd + 2 * kvd;
         let max_steps = maxlen;
         let mut m = TtsLlm {
             dummy: gpu.alloc_bytes(64)?,
@@ -561,12 +575,13 @@ impl TtsLlm {
             inv_freq: gpu.upload_bytes(f32_bytes(&cfg.inv_freq()))?,
             no_rot: if cfg.rumik.is_some() { Some(gpu.upload_bytes(f32_bytes(&vec![0f32; cfg.head_dim / 2]))?) } else { None },
             stop: None,
+            mask: None,
             top_k: 0,
             kc: vec![],
             vc: vec![],
             h: gpu.alloc_uninit(8 * d)?,
             qkv: gpu.alloc_uninit(8 * qkv_n)?,
-            att: gpu.alloc_uninit(8 * d)?,
+            att: gpu.alloc_uninit(8 * qd)?,
             act: gpu.alloc_uninit(8 * cfg.inter)?,
             xn: gpu.alloc_uninit(8 * d)?,
             logits: gpu.alloc_uninit(rows)?,
@@ -665,6 +680,7 @@ impl TtsLlm {
                 gate: self.packed_w(p, &format!("l{l}.gate"), edge)?,
                 up: self.packed_w(p, &format!("l{l}.up"), edge)?,
                 down: self.packed_w(p, &format!("l{l}.down"), edge)?,
+                qkn: None,
             };
             self.layers.push(layer);
             let kv_bytes = self.cfg.kv_heads * self.maxlen * self.cfg.head_dim * 2;
@@ -676,7 +692,9 @@ impl TtsLlm {
         let (lo, d) = (self.range.lo, self.cfg.hidden);
         let emb = p.slice("embed", lo * d * 2, self.range.rows * d * 2)?;
         self.weight_bytes += emb.len();
-        self.embed = self.gpu.upload_bytes(emb)?;
+        let mut spare = emb.to_vec();
+        spare.resize(spare.len() + d * 2, 0);
+        self.embed = self.gpu.upload_bytes(&spare)?;
         Ok(())
     }
 
@@ -688,10 +706,12 @@ impl TtsLlm {
         }
         let (d, inter) = (self.cfg.hidden, self.cfg.inter);
         let kvd = self.cfg.kv_heads * self.cfg.head_dim;
+        let qd = self.cfg.heads * self.cfg.head_dim;
         for l in 0..self.cfg.layers {
             let p = format!("model.layers.{l}");
             let edge = self.quant == Quant::Int4Edges && (l < 2 || l + 2 >= self.cfg.layers);
             let nm = |n: &str| format!("{p}.{n}.weight");
+            let nm_n = |n: &str| format!("{p}.self_attn.{n}.weight");
             let (mut q, mut k) = (self.raw_bf16(&nm("self_attn.q_proj"))?, self.raw_bf16(&nm("self_attn.k_proj"))?);
             if self.cfg.rumik.is_some() {
                 q = deinterleave_rows(&q, self.cfg.heads, self.cfg.head_dim, d);
@@ -704,10 +724,10 @@ impl TtsLlm {
             let layer = Layer {
                 in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
                 post_norm: if self.cfg.rumik.is_some() { self.gpu.alloc_bytes(64)? } else { self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))? },
-                qkv: self.upload_named(&["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"].map(|n| strip(nm(n))), &qkv, d + 2 * kvd, d, edge)?,
+                qkv: self.upload_named(&["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"].map(|n| strip(nm(n))), &qkv, qd + 2 * kvd, d, edge)?,
                 o: {
                     let r = self.raw_bf16(&nm("self_attn.o_proj"))?;
-                    self.upload_named(&[strip(nm("self_attn.o_proj"))], &r, d, d, edge)?
+                    self.upload_named(&[strip(nm("self_attn.o_proj"))], &r, d, qd, edge)?
                 },
                 gate: {
                     let r = self.raw_bf16(&nm("mlp.gate_proj"))?;
@@ -721,6 +741,7 @@ impl TtsLlm {
                     let r = self.raw_bf16(&nm("mlp.down_proj"))?;
                     self.upload_named(&[strip(nm("mlp.down_proj"))], &r, d, inter, edge)?
                 },
+                qkn: if self.cfg.qk_norm { Some((self.norm_vec(&nm_n("q_norm"))?, self.norm_vec(&nm_n("k_norm"))?)) } else { None },
             };
             ensure!(layer.gate.kind == layer.up.kind, "layer {l}: gate and up must share a weight format");
             self.layers.push(layer);
@@ -736,8 +757,10 @@ impl TtsLlm {
         let head_name = if self.index.as_ref().is_some_and(|i| i.contains("lm_head.weight")) { "lm_head.weight".to_string() } else { self.embed_name.clone() };
         let head = self.rows_bf16(&head_name, lo, rows, d)?;
         self.head = self.upload_w(&head, rows, d, true)?;
-        let emb = self.rows_bf16(&self.embed_name.clone(), lo, rows, d)?;
+        let mut emb = self.rows_bf16(&self.embed_name.clone(), lo, rows, d)?;
         self.weight_bytes += emb.len();
+        // one spare row after the head's range: the prompt's last token when it is outside the range
+        emb.resize(emb.len() + d * 2, 0);
         self.embed = self.gpu.upload_bytes(&emb)?;
         Ok(())
     }
@@ -834,6 +857,7 @@ impl TtsLlm {
         let (d, inter) = (self.cfg.hidden, self.cfg.inter);
         let (nh, kv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
         let qkv_n = (nh + 2 * kv) * hd;
+        let qd = nh * hd;
         for (l, ly) in self.layers.iter().enumerate().take(upto) {
             if self.cfg.rumik.is_some() {
                 // one LayerNorm feeds attention and MLP; both add to the stream
@@ -841,13 +865,13 @@ impl TtsLlm {
                 self.gemv(nb, "", &ly.qkv, None, &self.xn, None, &self.qkv, &self.dummy, d, qkv_n, true)?;
                 self.attention(l, nb, t)?;
                 self.gemv(nb, "g", &ly.gate, Some(&ly.up), &self.xn, None, &self.act, &self.dummy, d, inter, true)?;
-                self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, d, d, true)?;
+                self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, qd, d, true)?;
                 self.gemv(nb, "r", &ly.down, None, &self.act, None, &self.dummy, &self.h, inter, d, true)?;
                 continue;
             }
             self.gemv(nb, "", &ly.qkv, None, &self.h, Some(&ly.in_norm), &self.qkv, &self.dummy, d, qkv_n, true)?;
             self.attention(l, nb, t)?;
-            self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, d, d, true)?;
+            self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, qd, d, true)?;
             self.gemv(nb, "g", &ly.gate, Some(&ly.up), &self.h, Some(&ly.post_norm), &self.act, &self.dummy, d, inter, true)?;
             self.gemv(nb, "r", &ly.down, None, &self.act, None, &self.dummy, &self.h, inter, d, true)?;
         }
@@ -858,6 +882,9 @@ impl TtsLlm {
     fn attention(&self, l: usize, nb: usize, t: usize) -> Result<()> {
         let (nh, kv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
         let per = (nh + 2 * kv) * hd / 2;
+        if let Some((qn, kn)) = &self.layers[l].qkn {
+            self.launch("mio_qknorm", &[(&self.qkv, 0), (qn, 0), (kn, 0)], &[nh as u32, kv as u32, bits(self.cfg.eps)], [(nh + kv) as u32, t as u32, 1], 128, 0)?;
+        }
         let rotates = self.cfg.rumik.as_ref().is_none_or(|r| r.layer_rope[l]);
         let freq = match (&self.no_rot, rotates) {
             (Some(z), false) => z,
@@ -923,7 +950,16 @@ impl TtsLlm {
             seen[i] = 1;
         }
         self.gpu.write_bytes(&mut self.seen, 0, &seen)?;
-        self.set_state(n as i32, ids[n] as i32, 0, sampling.seed as i32)?;
+        let last = ids[n];
+        let first = if (self.range.lo..self.range.lo + self.range.rows).contains(&last) {
+            last
+        } else {
+            let row = self.embed_rows(&[last])?;
+            let bytes: Vec<u8> = row.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+            self.gpu.write_bytes(&mut self.embed, self.range.rows * d * 2, &bytes)?;
+            self.range.lo + self.range.rows
+        };
+        self.set_state(n as i32, first as i32, 0, sampling.seed as i32)?;
         Ok(())
     }
 
@@ -948,12 +984,21 @@ impl TtsLlm {
         } else {
             self.gemv(1, "", &self.head, None, &self.h, Some(&self.final_norm), &self.logits, &self.dummy, d, self.range.rows, true)?;
         }
+        if let Some((from, to)) = self.mask {
+            self.launch("rumik_mask", &[(&self.logits, 0), (&self.state, 0)], &[self.range.lo as u32, self.range.rows as u32, from as u32, to as u32, 0, 0], [blocks(self.range.rows, 256), 1, 1], 256, 0)?;
+        }
         self.launch("llm_pick1", &[(&self.logits, 0), (&self.seen, 0), (&self.cv, 0), (&self.ci, 0)], &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep)], [128, 1, 1], 256, 0)?;
         self.launch("llm_pick2", &[(&self.cv, 0), (&self.ci, 0), (&self.state, 0), (&self.seen, 0), (&self.out_tokens, 0)], &[bits(sp.temp), bits(sp.top_p), 1, self.top_k as u32], [1, 1, 1], 1024, 0)?;
         if let (Some(rk), Some(st)) = (&self.cfg.rumik, &self.stop) {
             self.launch("rumik_apply_stop", &[(&self.state, 0), (&self.out_tokens, 0), (&st.flag, 0)], &[rk.audio_end as u32, rk.min_new as u32], [1, 1, 1], 32, 0)?;
         }
         Ok(())
+    }
+
+    /// Ids `from..=to` can never be chosen (they lie inside the head's range but are neither audio nor the end token).
+    pub fn set_mask(&mut self, from: usize, to: usize) {
+        self.mask = Some((from, to));
+        *self.graph.borrow_mut() = None;
     }
 
     /// Keep only the `k` best candidates when sampling (0: all); the recorded step is made again.
