@@ -107,6 +107,10 @@ pub struct RunOpts {
     pub tts_lang: Option<String>,
     pub tts_max_tokens: Option<usize>,
     pub tts_frames: Option<String>,
+    /// `tts-llm` with Indic-Mio: decode in pieces as the codes arrive (running group-norm statistics) instead of the whole
+    /// utterance at the end; and the weight, in codes, of the voice's primed statistics in that estimate.
+    pub tts_stream: bool,
+    pub tts_gn_prior: Option<f32>,
     /// `tts` and `tts-llm`: a file of jobs (one JSON object per line: id, text, and for `tts-llm` seed, voice, lang) run
     /// with one load of the models, the audio written as `<id>.wav` under the `--out` directory; and a file of calibrated
     /// four-bit weights for `tts-llm` (see `ojas tts-quantise`).
@@ -192,6 +196,8 @@ impl Default for RunOpts {
             tts_lang: None,
             tts_max_tokens: None,
             tts_frames: None,
+            tts_stream: false,
+            tts_gn_prior: None,
             batch: None,
             tts_weights: None,
             size: None,
@@ -488,6 +494,8 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "--lang" => o.tts_lang = Some(take(&mut i)?),
             "--tts-max-tokens" => o.tts_max_tokens = Some(num!(&mut i)),
             "--tts-frames" => o.tts_frames = Some(take(&mut i)?),
+            "--tts-stream" => o.tts_stream = true,
+            "--tts-gn-prior" => o.tts_gn_prior = Some(num!(&mut i)),
             "--batch" => o.batch = Some(take(&mut i)?),
             "--tts-weights" => o.tts_weights = Some(take(&mut i)?),
             "--size" => o.size = Some(take(&mut i)?),

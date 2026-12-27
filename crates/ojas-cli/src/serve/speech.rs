@@ -193,6 +193,8 @@ impl Speaker for MioSpeaker {
         r.map(|_| ())
     }
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
+        // a streamed reply starts early and uses running statistics; a whole one is decoded with the utterance's own
+        self.mio.live = w.stream;
         self.mio.speak(&w.text, w.voice.as_deref(), w.seed, cancel, sink).map(|_| ())
     }
 }

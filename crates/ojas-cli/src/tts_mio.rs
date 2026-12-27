@@ -8,7 +8,8 @@
 use crate::flags::RunOpts;
 use crate::tts_llm::StreamStats;
 use anyhow::{bail, ensure, Context, Result};
-use ojas_cpu::miocodec::{builtin_voice, builtin_voice_names, parse_voice, Joiner, Norm, Plan, VOICE_DIM};
+use ojas_cpu::miocodec::{builtin_voice, builtin_voice_names, parse_voice, Joiner, Piece, Plan, VOICE_DIM};
+use ojas_cuda::miocodec::GnMode;
 use ojas_tokenize::Bpe;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -153,6 +154,9 @@ pub fn quant_of(opts: &RunOpts) -> Result<ojas_cuda::tts_llm::Quant> {
     })
 }
 
+/// Weight of the primed group-norm statistics, in codes, when speech is streamed.
+const DEFAULT_PRIOR: f32 = 25.0;
+
 /// The model's card sampling: temperature 0.9, nucleus 0.9, no repetition penalty.
 pub fn default_sampling(seed: u32) -> ojas_cuda::tts_llm::Sampling {
     ojas_cuda::tts_llm::Sampling { temp: 0.9, top_p: 0.9, rep: 1.0, seed }
@@ -166,6 +170,11 @@ pub struct Mio {
     pub plan: Plan,
     voice: Option<String>,
     pub max_new: usize,
+    /// Hand audio over as it is made (pieces decoded with running group-norm statistics) rather than once, after the last
+    /// code, decoded as one utterance with its own statistics, which is what the reference decoder does.
+    pub live: bool,
+    /// Weight, in codes, of the voice's primed statistics in the running estimate.
+    pub prior: f32,
 }
 
 impl Mio {
@@ -183,7 +192,7 @@ impl Mio {
             ensure!(v.len() == 4 || v.len() == 5, "--tts-frames first,chunk,left,right[,first_right] (codes)");
             plan = Plan { first: v[0].max(1), chunk: v[1].max(1), left: v[2], right: v[3], first_right: v.get(4).copied().unwrap_or(plan.first_right) };
         }
-        Ok(Mio { pr, llm, codec, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024) })
+        Ok(Mio { pr, llm, codec, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024), live: opts.tts_stream, prior: opts.tts_gn_prior.unwrap_or(DEFAULT_PRIOR) })
     }
 
     pub fn set_voice(&mut self, name: Option<&str>) -> Result<()> {
@@ -195,7 +204,7 @@ impl Mio {
         Ok(())
     }
 
-    /// Speak `ids`: generate the codes and hand the waveform to `sink` in pieces; `cancel` is read before every token and
+    /// Speak `ids`: generate the codes and hand the waveform to `sink` (in pieces when `live`, else whole at the end); `cancel` is read before every token and
     /// `sink` returning false also ends the run.
     pub fn stream(&mut self, ids: &[usize], sp: &ojas_cuda::tts_llm::Sampling, max_new: usize, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<StreamStats> {
         use std::sync::atomic::Ordering;
@@ -204,6 +213,9 @@ impl Mio {
         let prefill = t1.elapsed().as_secs_f64();
         let (mut codes, mut joiner) = (Vec::<u32>::new(), Joiner::new(self.plan));
         let (mut first, mut n_tok, mut stopped) = (None, 0usize, false);
+        self.codec.reset_running()?;
+        let prior = self.prior;
+        let running = |pc: &Piece| GnMode::Running { lo: pc.from - pc.a, hi: pc.to - pc.a, prior };
         loop {
             if cancel.load(Ordering::Relaxed) {
                 stopped = true;
@@ -215,8 +227,9 @@ impl Mio {
             if (AUDIO_BASE..AUDIO_BASE + CODES).contains(&tok) {
                 codes.push((tok - AUDIO_BASE) as u32);
             }
-            while let Some(pc) = joiner.next(codes.len(), false) {
-                let pcm = self.codec.decode(&codes[pc.a..pc.b], Norm::Fixed)?;
+            while self.live {
+                let Some(pc) = joiner.next(codes.len(), false) else { break };
+                let pcm = self.codec.decode_with(&codes[pc.a..pc.b], running(&pc))?;
                 let keep = sink(&joiner.push(pc, &pcm));
                 first.get_or_insert(t1.elapsed().as_secs_f64());
                 if !keep {
@@ -228,12 +241,16 @@ impl Mio {
                 break;
             }
         }
-        if !stopped {
+        if !stopped && self.live {
             while let Some(pc) = joiner.next(codes.len(), true) {
-                let pcm = self.codec.decode(&codes[pc.a..pc.b], Norm::Fixed)?;
+                let pcm = self.codec.decode_with(&codes[pc.a..pc.b], running(&pc))?;
                 sink(&joiner.push(pc, &pcm));
                 first.get_or_insert(t1.elapsed().as_secs_f64());
             }
+        } else if !stopped && !codes.is_empty() {
+            let pcm = self.codec.decode_with(&codes, GnMode::Own)?;
+            sink(&pcm);
+            first = Some(t1.elapsed().as_secs_f64());
         }
         Ok(StreamStats { prefill, tokens: n_tok, first_audio: first, stopped })
     }
