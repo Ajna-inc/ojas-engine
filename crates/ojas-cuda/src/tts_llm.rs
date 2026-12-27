@@ -93,6 +93,25 @@ impl LlmConfig {
 pub enum Quant {
     Bf16,
     Int8,
+    /// Four bits per layer weight (a bfloat16 scale per 64 inputs); the output head stays int8.
+    Int4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Bf,
+    I8,
+    Q4,
+}
+
+impl Kind {
+    fn fam(self) -> &'static str {
+        match self {
+            Kind::Bf => "bf",
+            Kind::I8 => "i8",
+            Kind::Q4 => "q4",
+        }
+    }
 }
 
 /// What the token choice does: `temp <= 0` takes the best token.
@@ -107,6 +126,7 @@ pub struct Sampling {
 struct Wt {
     w: CuBuf,
     s: Option<CuBuf>,
+    kind: Kind,
 }
 
 struct Layer {
@@ -119,10 +139,11 @@ struct Layer {
     down: Wt,
 }
 
-const ENTRIES: [&str; 22] = [
-    "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g",
+const ENTRIES: [&str; 25] = [
+    "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g", "llm_gemv_q4_8", "llm_gemv_q4_8r", "llm_gemv_q4_8g",
+    "llm_gemv1_q4_0", "llm_gemv1_q4_1", "llm_gemv1_q4_2",
     "llm_gemv1_bf_0", "llm_gemv1_bf_1", "llm_gemv1_bf_2", "llm_gemv1_i8_0", "llm_gemv1_i8_1", "llm_gemv1_i8_2",
-    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "llm_rmsnorm", "", "", "", "",
+    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "llm_rmsnorm", "llm_attn1",
 ];
 
 /// Token ids from `lo` the head can choose.
@@ -200,6 +221,68 @@ fn bf16_rows_to_i8(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
     (q, sc)
 }
 
+/// Four-bit rows: two's-complement nibbles in the order the kernel reads them (see `W4` in the
+/// kernels) and a bfloat16 scale per 64 inputs, chosen from a few clipping levels for the least
+/// squared error.
+fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let per_row_q = k / 2;
+    let per_row_s = (k / 64) * 2;
+    let mut q = vec![0u8; rows * per_row_q];
+    let mut sc = vec![0u8; rows * per_row_s];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let per = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        for ((qc, sc_c), raw_c) in q.chunks_mut(per * per_row_q).zip(sc.chunks_mut(per * per_row_s)).zip(raw.chunks(per * k * 2)) {
+            s.spawn(move || {
+                let mut row = vec![0f32; k];
+                let mut nib = vec![0u8; k];
+                for r in 0..qc.len() / per_row_q {
+                    for (j, v) in row.iter_mut().enumerate() {
+                        *v = f32::from_bits(u32::from(u16::from_le_bytes([raw_c[(r * k + j) * 2], raw_c[(r * k + j) * 2 + 1]])) << 16);
+                    }
+                    for g in 0..k / 64 {
+                        let blk = &row[g * 64..g * 64 + 64];
+                        let amax = blk.iter().fold(0f32, |m, v| m.max(v.abs()));
+                        let mut best = (f32::MAX, 1f32);
+                        for clip in [1.0f32, 0.92, 0.85, 0.78, 0.7] {
+                            let scale = if amax > 0.0 { f32::from_bits((amax * clip / 7.0).to_bits() & 0xffff_0000) } else { 1.0 };
+                            let err: f32 = blk.iter().map(|v| (v - scale * (v / scale).round().clamp(-8.0, 7.0)).powi(2)).sum();
+                            if err < best.0 {
+                                best = (err, scale);
+                            }
+                        }
+                        let scale = best.1;
+                        // the scale as bfloat16, in the layout [step][lane / 8][word] of 16 groups
+                        let (it, within) = (g / 16, g % 16);
+                        let (w, qd) = (within / 4, within % 4);
+                        let at = r * per_row_s + (it * 16 + qd * 4 + w) * 2;
+                        sc_c[at..at + 2].copy_from_slice(&((scale.to_bits() >> 16) as u16).to_le_bytes());
+                        for (j, v) in blk.iter().enumerate() {
+                            nib[g * 64 + j] = ((v / scale).round().clamp(-8.0, 7.0) as i8 as u8) & 15;
+                        }
+                    }
+                    // element e of a 1024-step: word (e / 8) of the step is lane e / 8 % 32 of word e / 256
+                    let rq = &mut qc[r * per_row_q..(r + 1) * per_row_q];
+                    for it in 0..k / 1024 {
+                        for wd in 0..4 {
+                            for l in 0..32 {
+                                let src = it * 1024 + (wd * 32 + l) * 8;
+                                let mut word = 0u32;
+                                for j in 0..8 {
+                                    word |= u32::from(nib[src + j]) << (4 * j);
+                                }
+                                let at = ((it * 32 + l) * 4 + wd) * 4;
+                                rq[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, sc)
+}
+
 impl TtsLlm {
     /// Load `dir` (config.json and safetensors) with the head restricted to token ids
     /// `lo .. lo + rows`. `maxlen` is the longest sequence (prompt and speech).
@@ -219,7 +302,7 @@ impl TtsLlm {
         let mut m = TtsLlm {
             dummy: gpu.alloc_bytes(64)?,
             embed: gpu.alloc_bytes(1)?,
-            head: Wt { w: gpu.alloc_bytes(1)?, s: None },
+            head: Wt { w: gpu.alloc_bytes(1)?, s: None, kind: Kind::Bf },
             final_norm: gpu.alloc_bytes(1)?,
             inv_freq: gpu.upload_bytes(f32_bytes(&cfg.inv_freq()))?,
             kc: vec![],
@@ -257,16 +340,27 @@ impl TtsLlm {
         &self.gpu
     }
 
-    fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize) -> Result<Wt> {
-        match self.quant {
-            Quant::Bf16 => {
+    fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize, head: bool) -> Result<Wt> {
+        let kind = match (self.quant, head) {
+            (Quant::Bf16, _) => Kind::Bf,
+            (Quant::Int8, _) | (Quant::Int4, true) => Kind::I8,
+            (Quant::Int4, false) => Kind::Q4,
+        };
+        match kind {
+            Kind::Bf => {
                 self.weight_bytes += raw.len();
-                Ok(Wt { w: self.gpu.upload_bytes(raw)?, s: None })
+                Ok(Wt { w: self.gpu.upload_bytes(raw)?, s: None, kind })
             }
-            Quant::Int8 => {
+            Kind::I8 => {
                 let (q, s) = bf16_rows_to_i8(raw, rows, k);
                 self.weight_bytes += q.len() + s.len() * 4;
-                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(f32_bytes(&s))?) })
+                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(f32_bytes(&s))?), kind })
+            }
+            Kind::Q4 => {
+                ensure!(k % 1024 == 0, "4-bit weights need inputs in multiples of 1024");
+                let (q, s) = bf16_rows_to_q4(raw, rows, k);
+                self.weight_bytes += q.len() + s.len();
+                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(&s)?), kind })
             }
         }
     }
@@ -287,22 +381,22 @@ impl TtsLlm {
             let layer = Layer {
                 in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
                 post_norm: self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))?,
-                qkv: self.upload_w(&qkv, d + 2 * kvd, d)?,
+                qkv: self.upload_w(&qkv, d + 2 * kvd, d, false)?,
                 o: {
                     let r = self.raw_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
-                    self.upload_w(&r, d, d)?
+                    self.upload_w(&r, d, d, false)?
                 },
                 gate: {
                     let r = self.raw_bf16(&format!("{p}.mlp.gate_proj.weight"))?;
-                    self.upload_w(&r, inter, d)?
+                    self.upload_w(&r, inter, d, false)?
                 },
                 up: {
                     let r = self.raw_bf16(&format!("{p}.mlp.up_proj.weight"))?;
-                    self.upload_w(&r, inter, d)?
+                    self.upload_w(&r, inter, d, false)?
                 },
                 down: {
                     let r = self.raw_bf16(&format!("{p}.mlp.down_proj.weight"))?;
-                    self.upload_w(&r, d, inter)?
+                    self.upload_w(&r, d, inter, false)?
                 },
             };
             self.layers.push(layer);
@@ -314,7 +408,7 @@ impl TtsLlm {
         let (lo, rows) = (self.range.lo, self.range.rows);
         let head_name = if self.index.contains("lm_head.weight") { "lm_head.weight".to_string() } else { self.embed_name.clone() };
         let head = self.rows_bf16(&head_name, lo, rows, d)?;
-        self.head = self.upload_w(&head, rows, d)?;
+        self.head = self.upload_w(&head, rows, d, true)?;
         let emb = self.rows_bf16(&self.embed_name.clone(), lo, rows, d)?;
         self.weight_bytes += emb.len();
         self.embed = self.gpu.upload_bytes(&emb)?;
@@ -358,7 +452,7 @@ impl TtsLlm {
 
     #[allow(clippy::too_many_arguments)]
     fn gemv(&self, nb: usize, epi: &str, w: &Wt, w2: Option<&Wt>, x: &CuBuf, nw: Option<&CuBuf>, y: &CuBuf, res: &CuBuf, k: usize, n: usize, rnd: bool) -> Result<()> {
-        let fam = if self.quant == Quant::Bf16 { "bf" } else { "i8" };
+        let fam = w.kind.fam();
         let s = w.s.as_ref().unwrap_or(&self.dummy);
         let (w2b, s2) = match w2 {
             Some(t) => (&t.w, t.s.as_ref().unwrap_or(&self.dummy)),
@@ -396,22 +490,33 @@ impl TtsLlm {
         let per = (nh + 2 * kv) * hd / 2;
         for (l, ly) in self.layers.iter().enumerate() {
             self.gemv(nb, "", &ly.qkv, None, &self.h, Some(&ly.in_norm), &self.qkv, &self.dummy, d, qkv_n, true)?;
-            self.launch(
-                "llm_rope_kv",
-                &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.inv_freq, 0)],
-                &[nh as u32, kv as u32, hd as u32, self.maxlen as u32],
-                [blocks(per, 256), t as u32, 1],
-                256,
-                0,
-            )?;
-            self.launch(
-                "llm_attn",
-                &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.att, 0)],
-                &[nh as u32, kv as u32, self.maxlen as u32, bits(1.0 / (hd as f32).sqrt())],
-                [nh as u32, t as u32, 1],
-                256,
-                ((self.maxlen + 128) * 4) as u32,
-            )?;
+            if nb == 1 {
+                self.launch(
+                    "llm_attn1",
+                    &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.inv_freq, 0), (&self.att, 0)],
+                    &[nh as u32, kv as u32, self.maxlen as u32, bits(1.0 / (hd as f32).sqrt())],
+                    [nh as u32, 1, 1],
+                    256,
+                    ((self.maxlen + 3 & !3) + 128 + 16 * 128) as u32 * 4,
+                )?;
+            } else {
+                self.launch(
+                    "llm_rope_kv",
+                    &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.inv_freq, 0)],
+                    &[nh as u32, kv as u32, hd as u32, self.maxlen as u32],
+                    [blocks(per, 256), t as u32, 1],
+                    256,
+                    0,
+                )?;
+                self.launch(
+                    "llm_attn",
+                    &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.att, 0)],
+                    &[nh as u32, kv as u32, self.maxlen as u32, bits(1.0 / (hd as f32).sqrt())],
+                    [nh as u32, t as u32, 1],
+                    256,
+                    ((self.maxlen + 128) * 4) as u32,
+                )?;
+            }
             self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, d, d, true)?;
             self.gemv(nb, "g", &ly.gate, Some(&ly.up), &self.h, Some(&ly.post_norm), &self.act, &self.dummy, d, inter, true)?;
             self.gemv(nb, "r", &ly.down, None, &self.act, None, &self.dummy, &self.h, inter, d, true)?;
