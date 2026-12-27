@@ -39,6 +39,12 @@ pub fn sources() -> Vec<(String, String)> {
     all.push(("text to speech".into(), crate::tts_kernels::SRC.to_string()));
     all.push(("audio codec".into(), crate::snac_kernels::SRC.to_string()));
     all.push(("audio-token language model".into(), crate::tts_llm_kernels::SRC.to_string()));
+    // the same kernels with the rotation in 32-bit floats, which the Rumik model asks for
+    all.push(("audio-token language model, 32-bit rotation".into(), format!("#define ROPE_F32 1\n{}", crate::tts_llm_kernels::SRC)));
+    // the Mimi codec (built on the codec source above), the MioCodec decoder, and the Qwen3 head norms
+    all.push(("audio codec, Mimi".into(), format!("{}\n{}", crate::snac_kernels::SRC, crate::mimi_kernels::SRC)));
+    all.push(("audio codec, Mio".into(), crate::miocodec_kernels::SRC.to_string()));
+    all.push(("audio-token language model, head norms".into(), crate::tts_mio_kernels::SRC.to_string()));
     all
 }
 
@@ -112,7 +118,10 @@ mod tests {
             // model): one source each, in `sources`
             ("src/snac.rs", "kept_pipeline(SRC, e)", 1),
             ("src/tts.rs", "kept_pipeline(SRC, e)", 1),
-            ("src/tts_llm.rs", "kept_pipeline(SRC, e)", 1),
+            ("src/tts_llm.rs", "kept_pipeline(&src, e)", 1),
+            ("src/tts_llm.rs", "kept_pipeline(MIO_SRC, \"mio_qknorm\")", 1),
+            ("src/mimi.rs", "kept_pipeline(&src, e)", 1),
+            ("src/miocodec.rs", "kept_pipeline(SRC, e)", 1),
             // the 128-row tile stands in
             ("src/vae.rs", "kept_pipeline(&source, &entry)", 1),
             // the device's own plumbing
