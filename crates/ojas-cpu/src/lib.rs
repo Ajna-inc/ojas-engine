@@ -16,6 +16,7 @@ pub mod cpu_seq2seq;
 pub mod cpu_ssm;
 pub mod cpu_tts;
 pub mod mimi;
+pub mod miocodec;
 pub mod snac;
 pub mod cpu_vit;
 pub mod cpu_whisper;
