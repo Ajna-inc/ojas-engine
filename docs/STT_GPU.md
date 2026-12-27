@@ -68,6 +68,10 @@ is read.
 
 The CPU wait uses the driver's blocking synchronisation, so a thread sleeps while the card
 works. With `OJAS_STT_SPIN=1` it spins and CPU time rises to 70 to 160 ms per run.
+On the own driver (`OJAS_CUDA_DRIVER=own`) the same switch makes a wait spin 100 us and then nap
+20 us at a time (timer slack 2 us): the 3 s clip costs 2.7 ms of CPU per request instead of 24.7 ms
+(the whole wall time), and takes 24.5 ms against 24.7 ms spinning (card quiet, 15 runs). On a
+shared card, 30 s: 8 ms CPU per request.
 
 ## Accuracy
 
