@@ -23,7 +23,7 @@ pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
-    "wh_patch_s2_h",
+    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -137,25 +137,37 @@ extern "C" __global__ void wh_qkv_put(const float* qkv, const float* bias, float
 }
 
 // One query row against `len` cached keys, one block per head; len = fixed, or position + 1
-// when fixed is 0, or the window's encoded frames when fixed is 1.
+// when fixed is 0, or the window's encoded frames when fixed is 1. A thread owns a key for
+// the scores (16-byte loads of its row, the query in shared memory) and a warp owns a value
+// row for the weighted sum, a lane two of its dims. Head width a multiple of 8, at most 64.
 extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const __half* K, const __half* V,
     float* out, const int* ctl, unsigned hd, unsigned d, unsigned fixed, float scale) {
     __shared__ float sc[1536];
+    __shared__ float qs[64];
     __shared__ float red[8];
-    __shared__ float part[4][64];
+    __shared__ float part[8][64];
     unsigned len = fixed > 1 ? fixed : (fixed == 1 ? (unsigned)ctl[2] : (unsigned)ctl[1] + 1);
     unsigned h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float* qh = q + (unsigned long long)h * hd;
-    for (unsigned u = warp; u < len; u += 8) {
-        const __half* k = K + (unsigned long long)u * d + (unsigned long long)h * hd;
-        float s = 0.0f;
-        for (unsigned i = lane; i < hd; i += 32) s += qh[i] * __half2float(k[i]);
-        s = warp_sum(s);
-        if (lane == 0) sc[u] = s * scale;
-    }
+    if (threadIdx.x < hd) qs[threadIdx.x] = q[(unsigned long long)h * hd + threadIdx.x] * scale;
     __syncthreads();
     float mx = -3.0e38f;
-    for (unsigned u = threadIdx.x; u < len; u += 256) mx = fmaxf(mx, sc[u]);
+    for (unsigned u = threadIdx.x; u < len; u += 256) {
+        const uint4* kp = (const uint4*)(K + (unsigned long long)u * d + (unsigned long long)h * hd);
+        float s = 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) {
+            if (j * 8 >= hd) break;
+            uint4 v = kp[j];
+            const __half2* hp = (const __half2*)&v;
+            #pragma unroll
+            for (unsigned i = 0; i < 4; i++) {
+                float2 f = __half22float2(hp[i]);
+                s += qs[j * 8 + 2 * i] * f.x + qs[j * 8 + 2 * i + 1] * f.y;
+            }
+        }
+        sc[u] = s;
+        mx = fmaxf(mx, s);
+    }
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     if (lane == 0) red[warp] = mx;
     __syncthreads();
@@ -169,17 +181,25 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
     __syncthreads();
     den = 0.0f;
     for (int i = 0; i < 8; i++) den += red[i];
-    // 4 groups of 64 threads: each takes every fourth key for one output dim
-    unsigned grp = threadIdx.x >> 6, dim = threadIdx.x & 63;
-    float acc = 0.0f;
-    if (dim < hd) {
-        for (unsigned u = grp; u < len; u += 4)
-            acc += sc[u] * __half2float(V[(unsigned long long)u * d + (unsigned long long)h * hd + dim]);
+    float a0 = 0.0f, a1 = 0.0f;
+    if (2 * lane < hd) {
+        const __half* vp = V + (unsigned long long)h * hd + 2 * lane;
+        #pragma unroll 4
+        for (unsigned u = warp; u < len; u += 8) {
+            float2 f = __half22float2(*(const __half2*)(vp + (unsigned long long)u * d));
+            float e = sc[u];
+            a0 += e * f.x; a1 += e * f.y;
+        }
     }
-    part[grp][dim] = acc;
+    part[warp][2 * lane] = a0;
+    part[warp][2 * lane + 1] = a1;
     __syncthreads();
-    if (grp == 0 && dim < hd)
-        out[(unsigned long long)h * hd + dim] = (part[0][dim] + part[1][dim] + part[2][dim] + part[3][dim]) / den;
+    if (threadIdx.x < hd) {
+        float t = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; w++) t += part[w][threadIdx.x];
+        out[(unsigned long long)h * hd + threadIdx.x] = t / den;
+    }
 }
 
 // the exact GELU, 0.5 g (1 + erf(g / sqrt 2)), as the reference model evaluates it
@@ -259,6 +279,7 @@ extern "C" __global__ void __launch_bounds__(1024) wh_pick(const float* logits, 
 #define WG_QKV 2
 #define WG_H 3
 #define WG_POS 4
+#define WG_F32 5
 
 template <int EPI>
 __device__ __forceinline__ void wh_gemm(const __half* x, const __half* w, void* o0, void* o1, void* o2,
@@ -381,15 +402,17 @@ WG_ENTRY(wh_gemm_qkv, WG_QKV)
 WG_ENTRY(wh_gemm_h, WG_H)
 WG_ENTRY(wh_gemm_pos, WG_POS)
 
-// LayerNorm of f32 rows into f16 rows (the next matmul's input); one block per row.
-extern "C" __global__ void __launch_bounds__(256) wh_ln_h(const float* x, const float* w, const float* b,
-    __half* out, unsigned d, float eps) {
+// LayerNorm of f32 rows into f16 rows (the next matmul's input); one block per row. With
+// has_add the row is first x + add, stored back into x.
+extern "C" __global__ void __launch_bounds__(256) wh_ln_h(float* x, const float* add, const float* w, const float* b,
+    __half* out, unsigned d, float eps, unsigned has_add) {
     __shared__ float part[256];
     __shared__ float part2[256];
     unsigned m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x;
-    const float* xm = x + (unsigned long long)m * d;
+    float* xm = x + (unsigned long long)m * d;
+    const float* am = add + (unsigned long long)m * d;
     float s = 0.0f;
-    for (unsigned i = lid; i < d; i += ts) s += xm[i];
+    for (unsigned i = lid; i < d; i += ts) { if (has_add) xm[i] += am[i]; s += xm[i]; }
     part[lid] = s; __syncthreads();
     for (unsigned off = ts / 2u; off > 0u; off >>= 1u) { if (lid < off) part[lid] += part[lid + off]; __syncthreads(); }
     float mean = part[0] / (float)d;
@@ -426,5 +449,192 @@ extern "C" __global__ void wh_patch_s2_h(const __half* h, __half* out, unsigned 
     unsigned kk = r / d, c = r % d;
     long long s = 2LL * t + kk - 1;
     out[g] = (s >= 0 && s < frames_in) ? h[(unsigned long long)s * d + c] : __float2half(0.0f);
+}
+
+// ---------------------------------------------------------------------------------------
+// wh_gemm8_*: the same product over int8 rows and int8 weights with int32 sums on m16n8k32
+// tensor cores. Rows carry one scale each (`xs`), weight rows one each (`ws`), applied to
+// the sums before the epilogue. A k step is 64 bytes, the bytes of 32 halves, so the tile
+// copies and fragment loads are those of wh_gemm. K is a multiple of 16.
+// ---------------------------------------------------------------------------------------
+template <int EPI, int BNT>
+__device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char* w, const float* xs,
+    const float* ws, void* o0, void* o1, void* o2, const float* bias, int K, int N, int M, int lda, int ldw) {
+    extern __shared__ __align__(16) __half wg_smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, R = lane >> 2, Q = lane & 3;
+    const int nN = gridDim.x, nM = gridDim.y;
+    const int lin = blockIdx.y * nN + blockIdx.x;
+    const int per_group = 8 * nN;
+    const int first_m = (lin / per_group) * 8;
+    const int gsz = min(nM - first_m, 8);
+    const int in_g = lin % per_group;
+    const int m0 = (first_m + in_g % gsz) * 128;
+    const int n0 = (in_g / gsz) * BNT;
+    const int wm = warp & 3, wn = warp >> 2;
+    const int nk = (K + 63) / 64;
+
+    constexpr int NI = BNT / 16, WNW = BNT / 2;
+    int acc[2][NI][4];
+    #pragma unroll
+    for (int a = 0; a < 2; a++)
+        #pragma unroll
+        for (int b = 0; b < NI; b++)
+            #pragma unroll
+            for (int c = 0; c < 4; c++) acc[a][b][c] = 0;
+
+    auto load = [&](int st, int k0) {
+        __half* sA = wg_smem + st * WG_STAGE;
+        __half* sB = sA + 128 * WG_SROW;
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int idx = tid + i * 256, r = idx >> 2, seg = idx & 3, k = k0 + seg * 16;
+            int m = m0 + r, n = n0 + r;
+            int ba = (m < M && k < K) ? 16 : 0, bb = (r < BNT && n < N && k < K) ? 16 : 0;
+            const signed char* sa = x + (ba ? (long long)m * lda + k : 0);
+            const signed char* sb = w + (bb ? (long long)n * ldw + k : 0);
+            unsigned da = (unsigned)__cvta_generic_to_shared(&sA[r * WG_SROW + seg * 8]);
+            unsigned db = (unsigned)__cvta_generic_to_shared(&sB[r * WG_SROW + seg * 8]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(da), "l"(sa), "r"(ba));
+            if (r < BNT) asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(db), "l"(sb), "r"(bb));
+        }
+    };
+    load(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (nk > 1) load(1, 64);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int kt = 0; kt < nk; kt++) {
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        if (kt + 2 < nk) load((kt + 2) % 3, (kt + 2) * 64);
+        asm volatile("cp.async.commit_group;\n" ::);
+        const __half* A = wg_smem + (kt % 3) * WG_STAGE;
+        const __half* B = A + 128 * WG_SROW;
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            unsigned a[2][4], b[NI][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                const __half* ap = A + (wm * 32 + mi * 16 + (lane & 15)) * WG_SROW + ks + (lane >> 4) * 8;
+                unsigned sa = (unsigned)__cvta_generic_to_shared(ap);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[mi][0]), "=r"(a[mi][1]), "=r"(a[mi][2]), "=r"(a[mi][3]) : "r"(sa));
+            }
+            #pragma unroll
+            for (int ni = 0; ni < NI; ni += 2) {
+                const __half* bp = B + (wn * WNW + ni * 8 + (lane >> 4) * 8 + (lane & 7)) * WG_SROW
+                    + ks + ((lane >> 3) & 1) * 8;
+                unsigned sb = (unsigned)__cvta_generic_to_shared(bp);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(b[ni][0]), "=r"(b[ni][1]), "=r"(b[ni + 1][0]), "=r"(b[ni + 1][1]) : "r"(sb));
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++)
+                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+r"(acc[mi][ni][0]), "+r"(acc[mi][ni][1]), "+r"(acc[mi][ni][2]), "+r"(acc[mi][ni][3])
+                        : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(b[ni][0]), "r"(b[ni][1]));
+        }
+    }
+    const int dq = N / 3;
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
+            if (m >= M) continue;
+            float sx = xs[m];
+            #pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+                int n = n0 + wn * WNW + ni * 8 + 2 * Q;
+                if (n >= N) continue;
+                float v0 = (float)acc[mi][ni][hh * 2] * sx * ws[n] + bias[n];
+                float v1 = (float)acc[mi][ni][hh * 2 + 1] * sx * ws[n + 1] + bias[n + 1];
+                if (EPI == WG_RESID) {
+                    float2* p = (float2*)((float*)o0 + (long long)m * N + n);
+                    float2 o = *p; *p = make_float2(o.x + v0, o.y + v1);
+                } else if (EPI == WG_GELU_H) {
+                    *(__half2*)((__half*)o0 + (long long)m * N + n) = __floats2half2_rn(wh_gelu(v0), wh_gelu(v1));
+                } else if (EPI == WG_F32) {
+                    *(float2*)((float*)o0 + (long long)m * N + n) = make_float2(v0, v1);
+                } else {
+                    if (n < dq) *(float2*)((float*)o0 + (long long)m * dq + n) = make_float2(v0, v1);
+                    else if (n < 2 * dq) *(__half2*)((__half*)o1 + (long long)m * dq + n - dq) = __floats2half2_rn(v0, v1);
+                    else *(__half2*)((__half*)o2 + (long long)m * dq + n - 2 * dq) = __floats2half2_rn(v0, v1);
+                }
+            }
+        }
+}
+
+#define WG8_ENTRY(NAME, EPI, BNT) extern "C" __global__ void __launch_bounds__(256) NAME(const signed char* x, \
+    const signed char* w, const float* xs, const float* ws, void* o0, void* o1, void* o2, const float* bias, \
+    int K, int N, int M, int lda, int ldw) { wh_gemm8<EPI, BNT>(x, w, xs, ws, o0, o1, o2, bias, K, N, M, lda, ldw); }
+WG8_ENTRY(wh_gemm8_f32, WG_F32, 128)
+WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128)
+WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128)
+
+__device__ __forceinline__ float wh_block_max(float v, float* red) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    float r = red[0];
+    for (unsigned i = 1; i < (blockDim.x >> 5); i++) r = fmaxf(r, red[i]);
+    __syncthreads();
+    return r;
+}
+
+// LayerNorm of f32 rows into int8 rows with a scale each (absmax / 127); one block per row.
+// With has_add the row is first x + add, stored back into x.
+extern "C" __global__ void __launch_bounds__(256) wh_ln_q(float* x, const float* add, const float* w, const float* b,
+    signed char* out, float* scale, unsigned d, float eps, unsigned has_add) {
+    __shared__ float part[256];
+    __shared__ float part2[256];
+    __shared__ float red[8];
+    unsigned m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x;
+    float* xm = x + (unsigned long long)m * d;
+    const float* am = add + (unsigned long long)m * d;
+    float s = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) { if (has_add) xm[i] += am[i]; s += xm[i]; }
+    part[lid] = s; __syncthreads();
+    for (unsigned off = ts / 2u; off > 0u; off >>= 1u) { if (lid < off) part[lid] += part[lid + off]; __syncthreads(); }
+    float mean = part[0] / (float)d;
+    float s2 = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) { float v = xm[i] - mean; s2 += v * v; }
+    part2[lid] = s2; __syncthreads();
+    for (unsigned off = ts / 2u; off > 0u; off >>= 1u) { if (lid < off) part2[lid] += part2[lid + off]; __syncthreads(); }
+    float inv = rsqrtf(part2[0] / (float)d + eps);
+    float mx = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) mx = fmaxf(mx, fabsf((xm[i] - mean) * inv * w[i] + b[i]));
+    mx = wh_block_max(mx, red);
+    float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    for (unsigned i = lid; i < d; i += ts)
+        out[(unsigned long long)m * d + i] = (signed char)__float2int_rn(((xm[i] - mean) * inv * w[i] + b[i]) / sc);
+    if (lid == 0) scale[m] = sc;
+}
+
+// Rows of f32 into int8 with a scale each.
+extern "C" __global__ void __launch_bounds__(256) wh_quant_f(const float* x, signed char* out, float* scale, unsigned n) {
+    __shared__ float red[8];
+    const float* xm = x + (unsigned long long)blockIdx.x * n;
+    float mx = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, fabsf(xm[i]));
+    mx = wh_block_max(mx, red);
+    float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
+        out[(unsigned long long)blockIdx.x * n + i] = (signed char)__float2int_rn(xm[i] / sc);
+    if (threadIdx.x == 0) scale[blockIdx.x] = sc;
+}
+
+// Rows of f16 into int8 with a scale each.
+extern "C" __global__ void __launch_bounds__(256) wh_quant_h(const __half* x, signed char* out, float* scale, unsigned n) {
+    __shared__ float red[8];
+    const __half* xm = x + (unsigned long long)blockIdx.x * n;
+    float mx = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, fabsf(__half2float(xm[i])));
+    mx = wh_block_max(mx, red);
+    float sc = mx > 0.0f ? mx / 127.0f : 1.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x)
+        out[(unsigned long long)blockIdx.x * n + i] = (signed char)__float2int_rn(__half2float(xm[i]) / sc);
+    if (threadIdx.x == 0) scale[blockIdx.x] = sc;
 }
 "#;

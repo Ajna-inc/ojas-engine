@@ -1204,6 +1204,9 @@ impl KernelProfile {
     }
 
     /// Print the time per kernel since the last report, most first, to stderr.
+    /// Whether launches are being timed.
+    pub fn on(&self) -> bool { self.launches.borrow().is_some() }
+
     pub fn report(&self, gpu: &CudaGpu, what: &str) {
         if self.launches.borrow().is_none() { return; }
         self.fold(gpu);

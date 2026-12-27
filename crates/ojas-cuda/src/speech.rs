@@ -94,12 +94,13 @@ fn f16_bytes(v: &[f32]) -> Vec<u8> {
 impl CudaSpeechEncoder {
     /// The encoder of the speech model in `g`, on device `ordinal`.
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaSpeechEncoder> {
-        Self::load_with(ordinal, g, GemmMode::from_env(), false)
+        Self::load_with(ordinal, g, GemmMode::from_env(), false, true)
     }
 
     /// [`Self::load`] with the matmul mode given. `lean` leaves out the f32 scratch only
-    /// [`Self::encode`] uses, for a caller that runs the blocks itself on f16 rows.
-    pub fn load_with(ordinal: usize, g: &mut Gguf, gemm: GemmMode, lean: bool) -> Result<CudaSpeechEncoder> {
+    /// [`Self::encode`] uses, for a caller that runs the blocks itself on f16 rows. Without
+    /// `f16_weights` the blocks' matrices are not uploaded (the caller holds them another way).
+    pub fn load_with(ordinal: usize, g: &mut Gguf, gemm: GemmMode, lean: bool, f16_weights: bool) -> Result<CudaSpeechEncoder> {
         let arch = g.arch();
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("{arch}.{k}")).unwrap_or(0) as usize;
         let (d, layers, n_head, frames) = (mu(g, "d_model"), mu(g, "encoder_layers"), mu(g, "attention.head_count"), mu(g, "max_source_positions"));
@@ -115,12 +116,14 @@ impl CudaSpeechEncoder {
         let t0 = std::time::Instant::now();
         // `[n, k]` f16 from one or more `[n_i, k]` tensors stacked along n.
         let lin = |g: &mut Gguf, names: &[String], k: usize| -> Result<Lin> {
-            let mut w = Vec::new();
+            let (mut w, mut n) = (Vec::new(), 0usize);
             for name in names {
                 let info = g.tensors.get(name).with_context(|| format!("missing tensor {name}"))?;
                 ensure!(info.dims.first().copied() == Some(k as u64), "{name} is {:?}, expected [{k}, n]", info.dims);
-                w.extend(read_f32_tensor(g, name)?);
+                n += info.dims.iter().skip(1).product::<u64>() as usize;
+                if f16_weights { w.extend(read_f32_tensor(g, name)?); }
             }
+            if !f16_weights { return Lin::f16(&gpu, &[0u8; 2], n, k); }
             Lin::f16(&gpu, &f16_bytes(&w), w.len() / k, k)
         };
         let vf = |g: &mut Gguf, name: &str, n: usize| -> Result<Vec<f32>> {
@@ -180,6 +183,7 @@ impl CudaSpeechEncoder {
         })
     }
 
+    pub(crate) fn span_bytes(&self) -> usize { (2 + 4) * self.frames * 4 * 2 }
     pub fn width(&self) -> usize { self.d }
     pub fn layers(&self) -> usize { self.blocks.len() }
     pub fn gemm(&self) -> GemmMode { self.gemm }
