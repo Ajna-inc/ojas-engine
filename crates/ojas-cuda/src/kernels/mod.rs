@@ -54,6 +54,7 @@ pub mod esr;
 pub mod textenc;
 pub mod vision;
 pub mod wan;
+pub mod whisper;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -122,6 +123,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("textenc", textenc::BODY, textenc::NAMES),
     ("minimax", minimax::BODY, minimax::NAMES),
     ("wan", wan::BODY, wan::NAMES),
+    ("whisper", whisper::BODY, whisper::NAMES),
     ("lora", lora::BODY, lora::NAMES),
     ("spec", spec::BODY, spec::NAMES),
     ("replay", replay::BODY, replay::NAMES),

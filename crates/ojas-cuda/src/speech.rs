@@ -28,9 +28,9 @@ const ACT_GELU_TANH: u32 = 1;
 const EPS: f32 = 1e-5;
 
 /// A LayerNorm's weight and bias.
-struct Norm {
-    w: CuBuf,
-    b: CuBuf,
+pub(crate) struct Norm {
+    pub(crate) w: CuBuf,
+    pub(crate) b: CuBuf,
 }
 
 struct Block {
@@ -48,8 +48,8 @@ struct Block {
 }
 
 /// Row buffers for `frames` rows.
-struct Rows {
-    x: CuBuf,
+pub(crate) struct Rows {
+    pub(crate) x: CuBuf,
     h: CuBuf,
     qkv: CuBuf,
     q: CuBuf,
@@ -180,12 +180,12 @@ impl CudaSpeechEncoder {
     /// Wall time of the passes so far, seconds.
     pub fn gpu_seconds(&self) -> f64 { self.gpu_s.get() }
 
-    fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
+    pub(crate) fn k(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]) -> Result<()> {
         self.gpu.dispatch_profiled(&self.profile, name, bufs, consts, grid, block).with_context(|| format!("launching {name}"))
     }
 
     /// `y[rows, n] (+)= x[rows, :] · W[n, :]`.
-    fn mm(&self, r: &Rows, x: &CuBuf, w: &Lin, y: &CuBuf, rows: usize, accum: bool) -> Result<()> {
+    pub(crate) fn mm(&self, r: &Rows, x: &CuBuf, w: &Lin, y: &CuBuf, rows: usize, accum: bool) -> Result<()> {
         let (k, n) = (w.k as u32, w.n as u32);
         let el = |t: usize| [blocks(t, 256), 1, 1];
         let Repr::F16(wb) = &w.w else { bail!("the encoder's weights are held in f16") };
@@ -212,7 +212,7 @@ impl CudaSpeechEncoder {
         Ok(())
     }
 
-    fn layernorm(&self, src: &CuBuf, dst: &CuBuf, n: &Norm, rows: usize) -> Result<()> {
+    pub(crate) fn layernorm(&self, src: &CuBuf, dst: &CuBuf, n: &Norm, rows: usize) -> Result<()> {
         self.k("bert_layernorm_m", &[(src, 0), (&n.w, 0), (dst, 0), (&n.b, 0)], &[self.d as u32, EPS.to_bits(), 1], [rows as u32, 1, 1], [256, 1, 1])
     }
 
@@ -221,18 +221,12 @@ impl CudaSpeechEncoder {
         self.k("add_rowbias_m", &[(y, 0), (b, 0)], &[n as u32, t as u32], [blocks(t, 256), 1, 1], [256, 1, 1])
     }
 
-    /// The encoder over `x`, the stem's frames with their positions added (`[rows, d]`,
-    /// at most the model's source positions): every block, then the final LayerNorm.
-    pub fn encode(&self, x: &[f32]) -> Result<Vec<f32>> {
+
+    /// The blocks and final norm over the `m` frames already in `r.x`, left there.
+    pub(crate) fn run_blocks(&self, r: &mut Rows, m: usize) -> Result<()> {
         let (d, n_head, ffn) = (self.d, self.n_head, self.ffn);
-        ensure!(!x.is_empty() && x.len() % d == 0 && x.len() / d <= self.frames,
-            "encode: {} values are not 1..={} frames of {d}", x.len(), self.frames);
-        let m = x.len() / d;
         let (hd, d32, m32) = (d / n_head, d as u32, m as u32);
         let el = |t: usize| [blocks(t, 256), 1, 1];
-        let t0 = std::time::Instant::now();
-        let r = &mut *self.rows.borrow_mut();
-        self.gpu.write_bytes(&mut r.x, 0, &f32_bytes(x))?;
         let span = [0u32, m32].repeat(m);
         self.gpu.write_bytes(&mut r.span, 0, &u32s_bytes(&span))?;
         if let Some(tiles) = r.tiles.as_mut() {
@@ -266,6 +260,21 @@ impl CudaSpeechEncoder {
             self.bias(&r.x, &b.down_b, d, m)?;
         }
         self.layernorm(&r.x, &r.x, &self.post_norm, m)?;
+        Ok(())
+    }
+
+    /// The encoder over `x`, the stem's frames with their positions added (`[rows, d]`,
+    /// at most the model's source positions): every block, then the final LayerNorm.
+    pub fn encode(&self, x: &[f32]) -> Result<Vec<f32>> {
+        let d = self.d;
+        ensure!(!x.is_empty() && x.len() % d == 0 && x.len() / d <= self.frames,
+            "encode: {} values are not 1..={} frames of {d}", x.len(), self.frames);
+        let m = x.len() / d;
+        let t0 = std::time::Instant::now();
+        let r = &mut *self.rows.borrow_mut();
+        self.gpu.write_bytes(&mut r.x, 0, &f32_bytes(x))?;
+        self.run_blocks(r, m)?;
+        let r: &Rows = r;
         let mut out = vec![0u8; m * d * 4];
         self.gpu.read_bytes(&r.x, 0, &mut out)?;
         let s = t0.elapsed().as_secs_f64();
@@ -274,3 +283,6 @@ impl CudaSpeechEncoder {
         Ok(bytes_f32(&out))
     }
 }
+
+mod whisper;
+pub use whisper::CudaWhisper;
