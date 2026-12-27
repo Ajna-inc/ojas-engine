@@ -50,7 +50,7 @@ const SMS: usize = 84;
 /// cost fitted above, against the 256 x 128 tile's, which fills the card (125 TFLOPS with sums in f16) when
 /// there are blocks enough and none to spare.
 fn cv_rule(m: usize, n: usize, k: usize, half: bool) -> Option<(u16, u16, u16, u16)> {
-    let (cost, tile) = cv_search(m, n, k, half)?;
+    let (cost, tile) = cv_search(m, n, k, half, &[])?;
     let c0 = if half { 9.468 } else { 9.203 };
     // the 256 x 128 tile, where this product has the shape for it
     if m >= WIDE_PIXELS && n >= 128 && n % 8 == 0 {
@@ -64,8 +64,9 @@ fn cv_rule(m: usize, n: usize, k: usize, half: bool) -> Option<(u16, u16, u16, u
     Some(tile)
 }
 
-/// The cheapest `cnn_cv` tile and split of K by the fitted cost, and that cost in microseconds.
-pub(crate) fn cv_search(m: usize, n: usize, k: usize, half: bool) -> Option<(f64, (u16, u16, u16, u16))> {
+/// The cheapest `cnn_cv` tile and split of K by the fitted cost, and that cost in microseconds. Without a split
+/// of K only the tiles in `whole` are looked at, when it is not empty.
+pub(crate) fn cv_search(m: usize, n: usize, k: usize, half: bool, whole: &[(u16, u16, u16)]) -> Option<(f64, (u16, u16, u16, u16))> {
     // the older tiles keep what is thin: a few channels, a short K
     if n < 64 || k < 128 {
         return None;
@@ -78,6 +79,9 @@ pub(crate) fn cv_search(m: usize, n: usize, k: usize, half: bool) -> Option<(f64
         let blocks = m.div_ceil(usize::from(bm)) * n.div_ceil(usize::from(bn));
         for parts in [1usize, 2, 3, 4, 6, 8, 12, 16] {
             if parts > 1 && (n % 8 != 0 || parts * 128 > k) {
+                continue;
+            }
+            if parts == 1 && !whole.is_empty() && !whole.contains(&(bm, bn, stages)) {
                 continue;
             }
             let all = blocks * parts;

@@ -311,6 +311,187 @@ extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __
     out[i] = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
 }
 
+// A convolution as one product: M = output rows (time), N = output channels, K = taps x channels, the
+// input channel-last f16 with a zero border (`tts_prep_t`), the weights `[cout][kpad]` f16 with the taps
+// outermost. The main loop is the `cnn_cv` tile's: BM x BN over (BM/32) x (BN/64) warps of m16n8k16 steps,
+// ST stages of 16-byte cp.async into rows of 64 bytes swizzled by chunk ^ ((row >> 1) & 3), ldmatrix, the
+// next k16 step's fragments loaded before this one's products, f32 sums. The epilogue goes through shared
+// memory so that the f32 output `out [cout][M]` is written in rows (bias, residual `R [n][m / rdiv]`, scale,
+// accumulate into out), and, when asked, the per-channel sums of the values and of their squares go to
+// `stats` (two f64 per channel) for the normalisation that follows.
+template <int BM, int BN, int ST, bool MT>
+__device__ __forceinline__ void tts_cv_impl(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w,
+    float* __restrict__ out, const int* __restrict__ xoff, const int* __restrict__ toff, const float* __restrict__ bias,
+    const float* __restrict__ R, double* __restrict__ stats, int M, int N, int K, int kpad, int cin,
+    int ldc, int rld, int rdiv, int flags, float oscale) {
+    constexpr int WM = BM / 32, WN = BN / 64, TH = 32 * WM * WN, MI = 2, NI = 8, BK = 32;
+    constexpr int AS = BM * 64, BS = BN * 64, IA = BM * 4 / TH, IB = BN * 4 / TH, RS = TH / 4;
+    static_assert(IA >= 1 && IB >= 1, "copies per thread");
+    extern __shared__ __align__(128) unsigned char smem_t[];
+    const unsigned sbase = (unsigned)__cvta_generic_to_shared(smem_t);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp % WM, wn = warp / WM;
+    const bool nfirst = M > N && (M + BM - 1) / BM <= 65535;
+    const int m0 = (nfirst ? blockIdx.y : blockIdx.x) * BM, n0 = (nfirst ? blockIdx.x : blockIdx.y) * BN;
+    const int ch = tid & 3, rr = tid >> 2;
+    const int nk = (K + BK - 1) / BK;
+    const unsigned short* asrc[IA]; bool aval[IA]; unsigned adst[IA];
+    #pragma unroll
+    for (int it = 0; it < IA; it++) {
+        int r = rr + it * RS, m = m0 + r;
+        aval[it] = m < M;
+        long long ro = !aval[it] ? 0 : MT ? (long long)xoff[m] : (long long)m * cin;
+        asrc[it] = x + ro + ch * 8;
+        adst[it] = sbase + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    const unsigned short* bsrc[IB]; int bbytes[IB]; unsigned bdst[IB];
+    #pragma unroll
+    for (int it = 0; it < IB; it++) {
+        int r = rr + it * RS, n = n0 + r;
+        bbytes[it] = n < N ? 16 : 0;
+        bsrc[it] = w + (long long)(n < N ? n : 0) * kpad + ch * 8;
+        bdst[it] = sbase + ST * AS + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    #define CV_LOAD(stage, k0) do { \
+        int kk = (k0) + ch * 8, koff = (k0), abytes = kk < K ? 16 : 0; \
+        if (MT) { int tap = kk / cin; koff = toff[tap] + (k0) - tap * cin; } \
+        _Pragma("unroll") \
+        for (int it = 0; it < IA; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(adst[it] + (stage) * AS), "l"(asrc[it] + koff), "r"(aval[it] ? abytes : 0)); \
+        _Pragma("unroll") \
+        for (int it = 0; it < IB; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bdst[it] + (stage) * BS), "l"(bsrc[it] + (k0)), "r"(bbytes[it])); \
+        asm volatile("cp.async.commit_group;\n" ::); \
+    } while (0)
+    float acc[MI][NI][4];
+    #pragma unroll
+    for (int a = 0; a < MI; a++)
+        #pragma unroll
+        for (int b = 0; b < NI; b++)
+            #pragma unroll
+            for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
+    #pragma unroll
+    for (int s = 0; s < ST - 1; s++) { if (s < nk) { CV_LOAD(s, s * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
+    const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
+    unsigned aaddr[2], baddr[2];
+    #pragma unroll
+    for (int q = 0; q < 2; q++) {
+        aaddr[q] = sbase + (wm * 32 + (lane & 15)) * 64 + (((2 * q + (lane >> 4)) ^ xa) << 4);
+        baddr[q] = sbase + ST * AS + (wn * 64 + (lane >> 4) * 8 + (lane & 7)) * 64 + (((2 * q + ((lane >> 3) & 1)) ^ xb) << 4);
+    }
+    unsigned fa[2][MI][4], fb[2][NI][2];
+    #define CV_FRAGS(buf, stage, q) do { \
+        _Pragma("unroll") \
+        for (int mi = 0; mi < MI; mi++) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fa[buf][mi][0]), "=r"(fa[buf][mi][1]), "=r"(fa[buf][mi][2]), "=r"(fa[buf][mi][3]) : "r"(aaddr[q] + (stage) * AS + mi * 16 * 64)); \
+        _Pragma("unroll") \
+        for (int ni = 0; ni < NI; ni += 2) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fb[buf][ni][0]), "=r"(fb[buf][ni][1]), "=r"(fb[buf][ni + 1][0]), "=r"(fb[buf][ni + 1][1]) : "r"(baddr[q] + (stage) * BS + ni * 8 * 64)); \
+    } while (0)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+    __syncthreads();
+    CV_FRAGS(0, 0, 0);
+    int cur = 0;
+    #pragma unroll 2
+    for (int kt = 0; kt < nk; ++kt) {
+        #pragma unroll
+        for (int q = 0; q < 2; q++) {
+            if (q == 0) {
+                int nx = kt + ST - 1;
+                if (nx < nk) { CV_LOAD(cur == 0 ? ST - 1 : cur - 1, nx * BK); } else { asm volatile("cp.async.commit_group;\n" ::); }
+                CV_FRAGS(1, cur, 1);
+            } else if (kt + 1 < nk) {
+                asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+                __syncthreads();
+                CV_FRAGS(0, cur + 1 == ST ? 0 : cur + 1, 0);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                        : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+        }
+        cur = cur + 1 == ST ? 0 : cur + 1;
+    }
+    #undef CV_LOAD
+    #undef CV_FRAGS
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    constexpr int EP = BM + 4;
+    float* et = (float*)smem_t;
+    const int Rr = lane >> 2, Q = lane & 3;
+    #pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++)
+            #pragma unroll
+            for (int ni = 0; ni < NI; ni++)
+                #pragma unroll
+                for (int e = 0; e < 2; e++)
+                    et[(wn * 64 + ni * 8 + 2 * Q + e) * EP + wm * 32 + mi * 16 + hh * 8 + Rr] = acc[mi][ni][hh * 2 + e];
+    __syncthreads();
+    constexpr int CPR = BM / 4, RP = TH / CPR;
+    const int ml = (tid % CPR) * 4, m = m0 + ml;
+    const bool vec = (ldc & 3) == 0 && m + 3 < M;
+    for (int r = tid / CPR; r < BN; r += RP) {
+        const int n = n0 + r;
+        float4 v = *(const float4*)(et + r * EP + ml);
+        float vv[4] = {v.x, v.y, v.z, v.w};
+        float s1 = 0.f, s2 = 0.f;
+        if (n < N) {
+            const float b = (flags & 1) ? bias[n] : 0.f;
+            long long o = (long long)n * ldc + m;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                if (m + j < M) {
+                    float t = vv[j] + b;
+                    if (flags & 2) t += R[(long long)n * rld + (m + j) / rdiv];
+                    t *= oscale;
+                    s1 += t; s2 += t * t;
+                    if (flags & 16) t += out[o + j];
+                    vv[j] = t;
+                }
+            }
+            if (vec) *(float4*)(out + o) = make_float4(vv[0], vv[1], vv[2], vv[3]);
+            else
+                #pragma unroll
+                for (int j = 0; j < 4; j++) if (m + j < M) out[o + j] = vv[j];
+        }
+        if (flags & 32) {
+            #pragma unroll
+            for (int d = CPR / 2; d > 0; d >>= 1) { s1 += __shfl_xor_sync(0xffffffffu, s1, d); s2 += __shfl_xor_sync(0xffffffffu, s2, d); }
+            if ((tid % CPR) == 0 && n < N) { atomicAdd(stats + n, (double)s1); atomicAdd(stats + N + n, (double)s2); }
+        }
+    }
+}
+#define TTS_CV_ENTRY(BM, BN, ST, NAME) \
+extern "C" __global__ void __launch_bounds__((BM / 32) * (BN / 64) * 32, 1) NAME(const unsigned short* x, const unsigned short* w, \
+    float* out, const int* xoff, const int* toff, const float* bias, const float* R, double* stats, int M, int N, int K, int kpad, \
+    int cin, int ntaps, int ldc, int rld, int rdiv, int flags, float oscale) { \
+    if (ntaps == 1) tts_cv_impl<BM, BN, ST, false>(x, w, out, xoff, toff, bias, R, stats, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+    else tts_cv_impl<BM, BN, ST, true>(x, w, out, xoff, toff, bias, R, stats, M, N, K, kpad, cin, ldc, rld, rdiv, flags, oscale); \
+}
+TTS_CV_ENTRY(64, 64, 4, tts_cv64x64s4)
+TTS_CV_ENTRY(64, 128, 3, tts_cv64x128s3)
+TTS_CV_ENTRY(128, 64, 3, tts_cv128x64s3)
+TTS_CV_ENTRY(128, 128, 3, tts_cv128x128s3)
+
+// Per-channel scale and shift of an instance norm from the sums of a convolution's epilogue: `sums` holds C
+// sums then C sums of squares (f64) over T values, `fc[goff + c]`, `fc[goff + C + c]` the style's gamma and beta.
+extern "C" __global__ void tts_stats_fin(const double* __restrict__ sums, const float* __restrict__ fc, float* scsh,
+                                         int C, int T, int goff) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    double mean = sums[c] / T;
+    double var = fmax(sums[C + c] / T - mean * mean, 0.0);
+    float g = (1.0f + fc[goff + c]) * (float)rsqrt(var + 1e-5);
+    scsh[c] = g;
+    scsh[C + c] = fc[goff + C + c] - (float)mean * g;
+}
+
 // The input of an `tts_cv` convolution: x [c][t] through the affine map and activation of `tts_conv`,
 // rounded to f16 and written channel-last, xh[(pad + t) * cp + c], with `pad` rows of zeros on either side
 // and zeros for the channels from `C` to `cp`. Blocks: 64 channels x 32 rows of the padded volume.
