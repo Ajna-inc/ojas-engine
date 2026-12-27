@@ -25,7 +25,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_attn1p", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_ln_qw", "wh_quant_fw", "wh_quant_hw", "wh_restore", "wh_attn_part", "wh_attn_merge",
-    "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
+    "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_attn_part_v", "wh_attn_merge_v", "wh_attn1_v", "wh_ln_rows", "wh_gemv8m", "wh_gemv8m_gelu", "wh_gemv8m_bias", "wh_attn_part_m", "wh_gemv8v", "wh_gemv8v_res", "wh_gemv8v_gelu", "wh_gemv8v_bias", "wh_embed_v", "wh_qkv_put_v", "wh_pick_rows", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -153,7 +153,7 @@ __device__ __forceinline__ void wh_attn1_impl(const float* q, const float* bias,
     __shared__ float qs[64];
     __shared__ float red[8];
     __shared__ float part[8][64];
-    unsigned len = fixed > 1 ? fixed : (fixed == 1 ? (unsigned)ctl[2] : (unsigned)ctl[1] + 1);
+    unsigned len = fixed >= 0x80000000u ? (unsigned)ctl[1] + (fixed & 0xffffu) + 1u : (fixed > 1 ? fixed : (fixed == 1 ? (unsigned)ctl[2] : (unsigned)ctl[1] + 1));
     unsigned h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (threadIdx.x < hd) {
         unsigned long long i = (unsigned long long)h * hd + threadIdx.x;
@@ -219,6 +219,11 @@ __device__ __forceinline__ void wh_attn1_impl(const float* q, const float* bias,
     }
 }
 
+// The verifier's rows: grid [heads, rows]; row z attends to the cache up to position ctl[1] + z.
+extern "C" __global__ void __launch_bounds__(256) wh_attn1_v(const float* q, const __half* K, const __half* V,
+    float* out, const int* ctl, unsigned hd, unsigned d, float scale) {
+    wh_attn1_impl<false>(q + (unsigned long long)blockIdx.y * d, nullptr, K, V, nullptr, nullptr, out + (unsigned long long)blockIdx.y * d, ctl, hd, d, 0x80000000u | blockIdx.y, scale);
+}
 extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const __half* K, const __half* V,
     float* out, const int* ctl, unsigned hd, unsigned d, unsigned fixed, float scale) {
     wh_attn1_impl<false>(q, nullptr, K, V, nullptr, nullptr, out, ctl, hd, d, fixed, scale);
@@ -232,7 +237,7 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1p(const float* qkv, co
 // so the whole card reads the keys and values: grid [heads, chunks]. A chunk leaves its
 // unnormalised weighted values, its maximum score and its sum of weights in `part`
 // (hd + 2 floats); wh_attn_merge joins the chunks of a head.
-extern "C" __global__ void __launch_bounds__(128) wh_attn_part(const float* q, const __half* K, const __half* V,
+__device__ __forceinline__ void wh_attn_part_b(const float* q, const __half* K, const __half* V,
     float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale) {
     __shared__ float sc[96];
     __shared__ float qs[64];
@@ -290,8 +295,17 @@ extern "C" __global__ void __launch_bounds__(128) wh_attn_part(const float* q, c
     if (threadIdx.x == 0) { o[hd] = mx; o[hd + 1] = den; }
 }
 
+extern "C" __global__ void __launch_bounds__(128) wh_attn_part(const float* q, const __half* K, const __half* V,
+    float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale) {
+    wh_attn_part_b(q, K, V, part, ctl, hd, d, chunk, scale);
+}
+// The verifier's rows: grid [heads, chunks, rows], row z reads q row z and fills the part rows of its own.
+extern "C" __global__ void __launch_bounds__(128) wh_attn_part_v(const float* q, const __half* K, const __half* V,
+    float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale) {
+    wh_attn_part_b(q + (unsigned long long)blockIdx.z * d, K, V, part + (unsigned long long)blockIdx.z * (d / hd) * gridDim.y * (hd + 2), ctl, hd, d, chunk, scale);
+}
 // Joins the chunks of wh_attn_part: grid [heads], one thread a dimension.
-extern "C" __global__ void __launch_bounds__(64) wh_attn_merge(const float* part, float* out, unsigned hd, unsigned nch) {
+__device__ __forceinline__ void wh_attn_merge_b(const float* part, float* out, unsigned hd, unsigned nch) {
     unsigned h = blockIdx.x, i = threadIdx.x;
     const float* p = part + (unsigned long long)h * nch * (hd + 2);
     float mx = -3.0e38f;
@@ -303,6 +317,12 @@ extern "C" __global__ void __launch_bounds__(64) wh_attn_merge(const float* part
         if (i < hd) acc += w * p[c * (hd + 2) + i];
     }
     if (i < hd) out[(unsigned long long)h * hd + i] = acc / den;
+}
+extern "C" __global__ void __launch_bounds__(64) wh_attn_merge(const float* part, float* out, unsigned hd, unsigned nch) {
+    wh_attn_merge_b(part, out, hd, nch);
+}
+extern "C" __global__ void __launch_bounds__(64) wh_attn_merge_v(const float* part, float* out, unsigned hd, unsigned nch) {
+    wh_attn_merge_b(part + (unsigned long long)blockIdx.y * gridDim.x * nch * (hd + 2), out + (unsigned long long)blockIdx.y * gridDim.x * hd, hd, nch);
 }
 
 // the exact GELU, 0.5 g (1 + erf(g / sqrt 2)), as the reference model evaluates it
@@ -453,6 +473,9 @@ __device__ __forceinline__ void wh_gv8m(const float* x, const signed char* w, co
     const signed char* w, const float* ws, const float* b, float* y, const float* lw, const float* lb, \
     int K, int N, int M) { wh_gv8m<EPI, LN>(x, w, ws, b, y, lw, lb, K, N, M); }
 WH_GV8M_ENTRY(wh_gemv8m_res, 1, false)
+WH_GV8M_ENTRY(wh_gemv8m, 0, false)
+WH_GV8M_ENTRY(wh_gemv8m_gelu, 2, false)
+WH_GV8M_ENTRY(wh_gemv8m_bias, 3, false)
 WH_GV8M_ENTRY(wh_gemv8m_ln, 0, true)
 WH_GV8M_ENTRY(wh_gemv8m_ln_gelu, 2, true)
 WH_GV8M_ENTRY(wh_gemv8m_ln_bias, 3, true)
@@ -475,7 +498,217 @@ extern "C" __global__ void wh_qkv_put_m(const float* qkv, const float* bias, flo
     vc[at] = __float2half(row[2 * d + i] + bias[2 * d + i]);
 }
 
+// LayerNorm of rows, one block a row, into a buffer: the arithmetic of the norm that the single-row kernels do themselves.
+extern "C" __global__ void __launch_bounds__(256) wh_ln_rows(const float* x, const float* lw, const float* lb, float* y, int K) {
+    __shared__ float sxn[1280];
+    __shared__ float red[8];
+    wh_ln_smem(x + (unsigned long long)blockIdx.x * K, sxn, lw, lb, K, red);
+    for (int i = threadIdx.x; i < K; i += 256) y[(unsigned long long)blockIdx.x * K + i] = sxn[i];
+}
+
+__device__ __forceinline__ float2 wh_u2f2(unsigned u) { __half2 h; *(unsigned*)&h = u; return __half22float2(h); }
+// The verifier's cross attention: grid [heads, chunks], every block takes all `m` query rows against its chunk, so each
+// key and value row is read once. Row r's arithmetic is that of wh_attn_part; its parts land at part + r * heads * chunks * (hd + 2).
+extern "C" __global__ void __launch_bounds__(128) wh_attn_part_m(const float* q, const __half* K, const __half* V,
+    float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale, unsigned m) {
+    __shared__ float sc[8][96];
+    __shared__ float qs[8][64];
+    __shared__ float red[8][4];
+    __shared__ float mxs[8];
+    __shared__ float rd[8][4];
+    __shared__ float pv[4][8][64];
+    unsigned len = (unsigned)ctl[2];
+    unsigned h = blockIdx.x, c = blockIdx.y, nch = gridDim.y, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    unsigned lo = min(c * chunk, len), hi = min(lo + chunk, len);
+    for (unsigned r = 0; r < m; r++)
+        if (threadIdx.x < hd) qs[r][threadIdx.x] = q[(unsigned long long)r * d + (unsigned long long)h * hd + threadIdx.x] * scale;
+    __syncthreads();
+    const unsigned u = lo + threadIdx.x;
+    const bool live = u < hi;
+    uint4 kv[8];
+    if (live) {
+        const uint4* kp = (const uint4*)(K + (unsigned long long)u * d + (unsigned long long)h * hd);
+        #pragma unroll
+        for (unsigned j = 0; j < 8; j++) if (j * 8 < hd) kv[j] = kp[j];
+    }
+    #pragma unroll 1
+    for (unsigned r = 0; r < m; r++) {
+        float s = 0.0f, mx = -3.0e38f;
+        if (live) {
+            #pragma unroll
+            for (unsigned j = 0; j < 8; j++) {
+                if (j * 8 >= hd) break;
+                const unsigned vw[4] = {kv[j].x, kv[j].y, kv[j].z, kv[j].w};
+                #pragma unroll
+                for (unsigned i = 0; i < 4; i++) {
+                    float2 f = wh_u2f2(vw[i]);
+                    s += qs[r][j * 8 + 2 * i] * f.x + qs[r][j * 8 + 2 * i + 1] * f.y;
+                }
+            }
+            sc[r][u - lo] = s;
+            mx = s;
+        }
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        if (lane == 0) red[r][warp] = mx;
+    }
+    __syncthreads();
+    #pragma unroll 1
+    for (unsigned r = 0; r < m; r++) {
+        float mx = fmaxf(fmaxf(red[r][0], red[r][1]), fmaxf(red[r][2], red[r][3]));
+        float den = 0.0f;
+        if (live) { float e = __expf(sc[r][u - lo] - mx); sc[r][u - lo] = e; den = e; }
+        for (int o = 16; o > 0; o >>= 1) den += __shfl_xor_sync(0xffffffffu, den, o);
+        __syncwarp();
+        if (lane == 0) rd[r][warp] = den;
+        if (threadIdx.x == 0) mxs[r] = mx;
+    }
+    __syncthreads();
+    float a0[8], a1[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { a0[r] = 0.0f; a1[r] = 0.0f; }
+    if (2 * lane < hd) {
+        const __half* vp = V + (unsigned long long)h * hd + 2 * lane;
+        #pragma unroll 2
+        for (unsigned uu = lo + warp; uu < hi; uu += 4) {
+            float2 f = __half22float2(*(const __half2*)(vp + (unsigned long long)uu * d));
+            #pragma unroll
+            for (int r = 0; r < 8; r++) if (r < (int)m) { float e = sc[r][uu - lo]; a0[r] += e * f.x; a1[r] += e * f.y; }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; r++) { pv[warp][r][2 * lane] = a0[r]; pv[warp][r][2 * lane + 1] = a1[r]; }
+    __syncthreads();
+    for (unsigned r = 0; r < m; r++) {
+        float* o = part + (unsigned long long)r * gridDim.x * nch * (hd + 2) + ((unsigned long long)h * nch + c) * (hd + 2);
+        if (threadIdx.x < hd) o[threadIdx.x] = pv[0][r][threadIdx.x] + pv[1][r][threadIdx.x] + pv[2][r][threadIdx.x] + pv[3][r][threadIdx.x];
+        if (threadIdx.x == 0) { o[hd] = mxs[r]; o[hd + 1] = rd[r][0] + rd[r][1] + rd[r][2] + rd[r][3]; }
+    }
+}
+
+// y = x . W^T over `m` rows (at most 8) of x, int8 weights, one scale a row. A warp takes four rows of W and reads each
+// piece of x once for all four; a block of 4 warps is 16 rows. Every sum runs over the 16-byte pieces in the order of
+// wh_gv8m. EPI: 0 plain, 1 x += y + b, 2 gelu(y + b), 3 y + b.
+template <int EPI>
+__device__ __forceinline__ void wh_gv8v(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N, int M) {
+    const int n0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 4, lane = threadIdx.x & 31, K16 = K >> 4;
+    if (n0 >= N) return;
+    const uint4* rows[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) rows[i] = (const uint4*)(w + (long long)min(n0 + i, N - 1) * K);
+    float s[4][8];
+    #pragma unroll
+    for (int i = 0; i < 4; i++)
+        #pragma unroll
+        for (int r = 0; r < 8; r++) s[i][r] = 0.0f;
+    uint4 h[4];
+    if (lane < K16) {
+        #pragma unroll
+        for (int i = 0; i < 4; i++) h[i] = wh_ld16(rows[i] + lane);
+    }
+    for (int c = lane; c < K16; c += 32) {
+        uint4 cur[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) cur[i] = h[i];
+        if (c + 32 < K16) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) h[i] = wh_ld16(rows[i] + c + 32);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < M) {
+                const float4* xp = (const float4*)(x + (long long)r * K + 16 * c);
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    float4 xv = xp[t];
+                    #pragma unroll
+                    for (int i = 0; i < 4; i++) {
+                        const signed char* q = (const signed char*)&cur[i];
+                        s[i][r] = fmaf((float)q[4 * t], xv.x, s[i][r]); s[i][r] = fmaf((float)q[4 * t + 1], xv.y, s[i][r]);
+                        s[i][r] = fmaf((float)q[4 * t + 2], xv.z, s[i][r]); s[i][r] = fmaf((float)q[4 * t + 3], xv.w, s[i][r]);
+                    }
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            for (int o = 16; o > 0; o >>= 1) s[i][r] += __shfl_xor_sync(0xffffffffu, s[i][r], o);
+            const int n = n0 + i;
+            if (lane == 0 && r < M && n < N) {
+                float v = s[i][r] * ws[n];
+                float* yp = y + (long long)r * N + n;
+                if (EPI == 1) *yp += v + b[n];
+                else if (EPI == 2) *yp = wh_gelu(v + b[n]);
+                else if (EPI == 3) *yp = v + b[n];
+                else *yp = v;
+            }
+        }
+    }
+}
+#define WH_GV8V_ENTRY(NAME, EPI) extern "C" __global__ void __launch_bounds__(128) NAME(const float* x, const signed char* w, const float* ws, \
+    const float* b, float* y, int K, int N, int M) { wh_gv8v<EPI>(x, w, ws, b, y, K, N, M); }
+WH_GV8V_ENTRY(wh_gemv8v, 0)
+WH_GV8V_ENTRY(wh_gemv8v_res, 1)
+WH_GV8V_ENTRY(wh_gemv8v_gelu, 2)
+WH_GV8V_ENTRY(wh_gemv8v_bias, 3)
 extern "C" __global__ void wh_setpos(int* ctl, unsigned pos) { ctl[1] = (int)pos; }
+
+// The verifier's rows: tokens in ctl[8..] at positions ctl[1], ctl[1] + 1, ...
+extern "C" __global__ void wh_embed_v(const int* ctl, const __half* emb, const float* dpos, float* x, unsigned d) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= d) return;
+    x[(unsigned long long)r * d + i] = __half2float(emb[(unsigned long long)ctl[8 + r] * d + i]) + dpos[(unsigned long long)(ctl[1] + r) * d + i];
+}
+extern "C" __global__ void wh_qkv_put_v(const float* qkv, const float* bias, float* q, __half* kc, __half* vc, const int* ctl, unsigned d) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= d) return;
+    const float* row = qkv + (unsigned long long)r * 3 * d;
+    unsigned long long at = (unsigned long long)(ctl[1] + r) * d + i;
+    q[(unsigned long long)r * d + i] = row[i] + bias[i];
+    kc[at] = __float2half(row[d + i] + bias[d + i]);
+    vc[at] = __float2half(row[2 * d + i] + bias[2 * d + i]);
+}
+// One pick a row of the verifier's logits: the same choice and score as wh_pick (lowest index among equals).
+extern "C" __global__ void __launch_bounds__(1024) wh_pick_rows(const float* logits, float* out, unsigned n, unsigned vocab) {
+    __shared__ float rv[32];
+    __shared__ int ri[32];
+    __shared__ float best_s;
+    const float* lg = logits + (unsigned long long)blockIdx.x * vocab;
+    float bv = -3.0e38f; int bi = 0;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = lg[i];
+        if (v > bv) { bv = v; bi = (int)i; }
+    }
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { rv[warp] = bv; ri[warp] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = rv[0]; int i = ri[0];
+        for (unsigned w = 1; w < blockDim.x / 32; w++) if (rv[w] > v || (rv[w] == v && ri[w] < i)) { v = rv[w]; i = ri[w]; }
+        rv[0] = v; ri[0] = i; best_s = v;
+    }
+    __syncthreads();
+    float best = best_s, sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sum += expf(lg[i] - best);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    __syncthreads();
+    if (lane == 0) rv[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (unsigned w = 0; w < blockDim.x / 32; w++) t += rv[w];
+        out[2 * blockIdx.x] = __int_as_float(ri[0]);
+        out[2 * blockIdx.x + 1] = -logf(t);
+    }
+}
+
 
 #define WH_GV8_ENTRY(NAME, EPI, LN) extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, \
     const signed char* w, const float* ws, const float* b, float* y, const int* ctl, const float* lw, const float* lb, \

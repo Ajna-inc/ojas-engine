@@ -58,3 +58,25 @@ Measured on a shared RTX 3090 Ti (sm_86), Tara, 8-token clip, step about 2.7 ms.
 - Consequence: the step is bound by the dependent chain of small matrix-vector products, not by bytes
   (about 416 GB/s achieved against a 936 GB/s floor), so fewer bytes per token (int4) helps less than
   doing several tokens per pass over the weights (speculative verification), which is the open lever.
+
+## Verify pass (several tokens in one pass over the decoder weights)
+
+`CudaWhisper::verify(tokens, pos)` runs 2 to 8 rows through the 32 layers at positions pos, pos + 1, ... in one pass:
+the last accepted token first, then draft tokens. Each row attends to the cache up to itself and gets its own greedy
+pick (the same text-token range and tie rule as the single-step pick). A draft token stands when the pick of the row before
+it equals it; the pass's picks after the first mismatch are not used. Rollback costs nothing: cache rows past the accepted ones
+are overwritten by the next pass or step. Arithmetic per row matches the single-step kernels (same summation order).
+
+`whisper_gate --spec K` decodes through K-row passes with a draft that is the plain decode's own tokens with every fifth one
+made wrong, and checks the result against the plain decode: 48 of 48 clips (Tara, Hindi set) give identical tokens.
+
+Measured on a shared RTX 3090 Ti, Tara, per pass over a 17 s clip (single step 2.67 ms):
+
+| rows | ms per pass | single steps worth |
+|---|---|---|
+| 2 | 3.8 | 1.4 |
+| 4 | 5.0 | 1.9 |
+| 8 | 7.2 | 2.7 |
+
+Cost still has room: the 8-bit row kernels for several rows run about 1.6x a single-row kernel, and the cross attention is
+one launch for all rows.

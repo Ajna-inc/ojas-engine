@@ -45,7 +45,7 @@ fn main() -> Result<()> {
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
-            "--lang" | "--runs" | "--mel-out" | "--ctx" => i += 2,
+            "--lang" | "--runs" | "--mel-out" | "--ctx" | "--spec" => i += 2,
             s if s.starts_with("--") => i += 1,
             s => { clips.push(s.to_string()); i += 1; }
         }
@@ -91,6 +91,44 @@ fn main() -> Result<()> {
             Ok((toks, t.elapsed().as_secs_f64() * 1e3))
         };
         let (gpu_tokens, _) = run(&cuda)?;
+
+        // --spec K: the same greedy decode through verify passes of K rows. The draft is the plain decode's own tokens with every
+        // fifth one made wrong, so the pass has to reject; the result must still be the plain decode, token for token.
+        if let Some(k) = opt("--spec").map(|v| v.parse::<usize>()).transpose()? {
+            let mut prefix = vec![mt.sot];
+            prefix.extend(language);
+            prefix.extend(mixed);
+            prefix.extend([mt.transcribe, mt.no_timestamps]);
+            let want: Vec<u32> = gpu_tokens.clone();
+            let mut best = (f64::MAX, 0usize, Vec::new());
+            for _ in 0..runs.max(2) {
+                cuda.encode_window(&pcm[..pcm.len().min(480000)], None)?;
+                cuda.sync()?;
+                let t = Instant::now();
+                ensure!(cuda.prefill(&prefix)?, "prefill did not run");
+                let mut got = vec![cuda.greedy_run(1, mt.eot)?[0].0];
+                let mut passes = 0usize;
+                while !got.contains(&mt.eot) && got.len() < 440 {
+                    let pos = prefix.len() + got.len() - 1;
+                    if pos + k > mt.n_text_ctx { break; }
+                    let mut toks = vec![*got.last().unwrap()];
+                    for j in 0..k - 1 {
+                        let idx = got.len() + j;
+                        let t = want.get(idx).copied().unwrap_or(mt.eot);
+                        toks.push(if idx % 5 == 3 { t.wrapping_add(1) % mt.vocab as u32 } else { t });
+                    }
+                    let picks = cuda.verify(&toks, pos)?;
+                    passes += 1;
+                    let mut a = 0;
+                    while a < k - 1 && picks[a].0 == toks[a + 1] { a += 1; }
+                    got.extend(picks[..=a].iter().map(|p| p.0));
+                }
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                if ms < best.0 { best = (ms, passes, got); }
+            }
+            if let Some(e) = best.2.iter().position(|&t| t == mt.eot) { best.2.truncate(e); }
+            println!("{}", serde_json::json!({"file": clip, "spec_rows": k, "spec_ms_min": best.0, "passes": best.1, "tokens": best.2.len(), "same_as_plain": best.2 == want, "first_diff": best.2.iter().zip(&want).position(|(a, b)| a != b), "plain_len": want.len()}));
+        }
         let mut times = Vec::new();
         let (cpu0, wall0) = (cpu_ms(), Instant::now());
         for _ in 0..runs { times.push(run(&cuda)?.1); }

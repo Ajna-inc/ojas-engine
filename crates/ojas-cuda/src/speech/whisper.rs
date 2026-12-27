@@ -182,6 +182,7 @@ pub struct CudaWhisper {
     graph: RefCell<Option<Recorded>>,
     /// Four steps, each feeding the greedy pick of the one before.
     graph4: RefCell<Option<Recorded>>,
+    verify_graphs: RefCell<std::collections::HashMap<usize, Recorded>>,
     /// Encoded frames of the current window.
     frames: Cell<usize>,
     /// 0: the full window; else the encoder's context is the audio rounded up to this many seconds.
@@ -336,8 +337,8 @@ impl CudaWhisper {
         let dec_norm = norm(g, "dec_ln")?;
         let f = |n: usize| gpu.alloc_bytes(n * 4);
         let st = Step {
-            ctl: gpu.alloc_bytes(64)?, x: f(8 * d)?, h: f(d)?, qkv: f(24 * d)?, q: f(8 * d)?, ao: f(8 * d)?,
-            tmp: f(d)?, ffn: f(8 * ffn)?, logits: f(vocab)?, out: f(2 * (n_text + 8))?, part: f(n_head * XSPLIT * (hd + 2))?,
+            ctl: gpu.alloc_bytes(64)?, x: f(8 * d)?, h: f(8 * d)?, qkv: f(24 * d)?, q: f(8 * d)?, ao: f(8 * d)?,
+            tmp: f(d)?, ffn: f(8 * ffn)?, logits: f(8 * vocab)?, out: f(2 * (n_text + 8))?, part: f(8 * n_head * XSPLIT * (hd + 2))?,
         };
         let zero_bias = gpu.alloc_bytes(ffn.max(d) * 4)?;
         let r16 = Rows16 { h: gpu.alloc_bytes(enc.frames * d * 2)?, ffn: gpu.alloc_bytes(enc.frames * ffn * 2)? };
@@ -363,7 +364,7 @@ impl CudaWhisper {
         Ok(CudaWhisper {
             enc, meta, d, n_head, n_mel, ffn, hann, cos_t, sin_t, filters, conv1, conv1_b, conv2, conv2_b, enc_pos,
             emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, span_m: Cell::new(0), enc_graph: RefCell::new(None), zero_bias, q8, st: RefCell::new(st),
-            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8, skip_head: Cell::new(false), prefill_graphs: RefCell::new(Default::default()),
+            graph: RefCell::new(None), graph4: RefCell::new(None), verify_graphs: RefCell::new(Default::default()), frames: Cell::new(0), pad: RefCell::new(None), head8, skip_head: Cell::new(false), prefill_graphs: RefCell::new(Default::default()),
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
             att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
             pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"), no_prefetch: !ojas_core::config::flag("OJAS_STT_PREFETCH"),
@@ -806,6 +807,63 @@ impl CudaWhisper {
         self.k("wh_gemv8_head", &[(&s.h, 0), (&head.w, 0), (&head.s, 0), (&self.zero_bias, 0), (&s.logits, 0), (&s.ctl, 0), (&self.zero_bias, 0), (&self.zero_bias, 0), (&self.zero_bias, 0)], &[head.k as u32, head.n as u32, 0], [blocks(head.n, 8), 1, 1], [256, 1, 1])?;
         self.k("wh_pick", &[(&s.logits, 0), (&s.ctl, 0), (&s.out, 0)], &[self.meta.eot + 1, self.meta.n_text_ctx as u32 - 1], [1, 1, 1], [1024, 1, 1])?;
         self.k("wh_setpos", &[(&s.ctl, 0)], &[m as u32], [1, 1, 1], [1, 1, 1])
+    }
+
+    /// The launches that run `m` rows (2..=8) of tokens in ctl[8..] at the positions from ctl[1] on, the weights read once
+    /// for all of them: each row's attention sees the cache up to itself, and each row gets its own pick.
+    fn verify_body(&self, s: &Step, m: usize) -> Result<()> {
+        let (d, hd) = (self.d as u32, (self.d / self.n_head) as u32);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let gv = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf| -> Result<()> {
+            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0)], &[w.k as u32, w.n as u32, m as u32], [blocks(w.n, 16), 1, 1], [128, 1, 1])
+        };
+        let ln = |n: &Norm| self.k("wh_ln_rows", &[(&s.x, 0), (&n.w, 0), (&n.b, 0), (&s.h, 0)], &[d], [m as u32, 1, 1], [256, 1, 1]);
+        self.k("wh_embed_v", &[(&s.ctl, 0), (&self.emb, 0), (&self.dec_pos, 0), (&s.x, 0)], &[d], [blocks(d as usize, 256), m as u32, 1], [256, 1, 1])?;
+        for l in &self.layers {
+            let q = l.q8.as_ref().context("verify pass needs 8-bit decoder weights")?;
+            ln(&l.attn_norm)?;
+            gv("wh_gemv8v", &s.h, &q[0], &self.zero_bias, &s.qkv)?;
+            self.k("wh_qkv_put_v", &[(&s.qkv, 0), (&l.qkv_b, 0), (&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ctl, 0)], &[d], [blocks(d as usize, 256), m as u32, 1], [256, 1, 1])?;
+            self.k("wh_attn1_v", &[(&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ao, 0), (&s.ctl, 0)], &[hd, d, scale.to_bits()], [self.n_head as u32, m as u32, 1], [256, 1, 1])?;
+            gv("wh_gemv8v_res", &s.ao, &q[1], &l.out_b, &s.x)?;
+            ln(&l.x_norm)?;
+            gv("wh_gemv8v_bias", &s.h, &q[2], &l.xq_b, &s.q)?;
+            self.k("wh_attn_part_m", &[(&s.q, 0), (&l.xkc, 0), (&l.xvc, 0), (&s.part, 0), (&s.ctl, 0)], &[hd, d, 96, scale.to_bits(), m as u32], [self.n_head as u32, XSPLIT as u32, 1], [128, 1, 1])?;
+            self.k("wh_attn_merge_v", &[(&s.part, 0), (&s.ao, 0)], &[hd, XSPLIT as u32], [self.n_head as u32, m as u32, 1], [64, 1, 1])?;
+            gv("wh_gemv8v_res", &s.ao, &q[3], &l.xo_b, &s.x)?;
+            ln(&l.mlp_norm)?;
+            gv("wh_gemv8v_gelu", &s.h, &q[4], &l.up_b, &s.ffn)?;
+            gv("wh_gemv8v_res", &s.ffn, &q[5], &l.down_b, &s.x)?;
+        }
+        let head = self.head8.as_ref().context("verify pass needs the 8-bit output matrix")?;
+        ln(&self.dec_norm)?;
+        gv("wh_gemv8v", &s.h, head, &self.zero_bias, &s.logits)?;
+        self.k("wh_pick_rows", &[(&s.logits, 0), (&s.out, 0)], &[self.meta.eot + 1, self.meta.vocab as u32], [m as u32, 1, 1], [1024, 1, 1])
+    }
+
+    /// Run the tokens `toks` (2..=8: the last accepted token, then the draft) at the positions from `pos` on in one pass over
+    /// the weights. Returns the model's own pick after each row; the draft token `toks[r + 1]` stands when pick `r` equals it.
+    /// The cache rows past the accepted ones are stale and are written again by the next pass or step.
+    pub fn verify(&self, toks: &[u32], pos: usize) -> Result<Vec<(u32, f32)>> {
+        let m = toks.len();
+        ensure!((2..=8).contains(&m), "a verify pass runs 2 to 8 rows, not {m}");
+        ensure!(pos + m <= self.meta.n_text_ctx, "verify rows pass the {} positions of the decoder", self.meta.n_text_ctx);
+        ensure!(self.frames.get() > 0 && self.head8.is_some() && self.layers.iter().all(|l| l.q8.is_some()), "verify needs an encoded window and 8-bit decoder weights");
+        let st = &mut *self.st.borrow_mut();
+        let mut ctl = vec![toks[0], pos as u32, self.frames.get() as u32, 0, 0, 0, 0, 0];
+        ctl.extend(toks.iter().copied());
+        ctl.resize(16, 0);
+        self.enc.gpu.write_bytes(&mut st.ctl, 0, &ctl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
+        let mut g = self.verify_graphs.borrow_mut();
+        if !g.contains_key(&m) {
+            let s: &Step = st;
+            let rec = self.enc.gpu.capture(&mut |_| self.verify_body(s, m))?;
+            g.insert(m, rec.context("CUDA graph capture produced no graph")?);
+        }
+        self.enc.gpu.replay(&g[&m])?;
+        let mut b = vec![0u8; m * 8];
+        self.enc.gpu.read_bytes(&st.out, 0, &mut b)?;
+        Ok(b.chunks_exact(8).map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]]))).collect())
     }
 
     fn step_logits(&self, tok: u32, pos: usize, read: bool) -> Result<Option<Vec<f32>>> {
