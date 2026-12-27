@@ -25,7 +25,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_attn1p", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_ln_qw", "wh_quant_fw", "wh_quant_hw", "wh_restore", "wh_attn_part", "wh_attn_merge",
-    "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_attn_part_v", "wh_attn_merge_v", "wh_attn1_v", "wh_ln_rows", "wh_gemv8m", "wh_gemv8m_gelu", "wh_gemv8m_bias", "wh_attn_part_m", "wh_gemv8v", "wh_gemv8v_res", "wh_gemv8v_gelu", "wh_gemv8v_bias", "wh_embed_v", "wh_qkv_put_v", "wh_pick_rows", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
+    "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_attn_part_v", "wh_attn_merge_v", "wh_attn1_v", "wh_ln_rows", "wh_gemv8m", "wh_gemv8m_gelu", "wh_gemv8m_bias", "wh_attn_part_m", "wh_gemv8v_2", "wh_gemv8v_res_2", "wh_gemv8v_gelu_2", "wh_gemv8v_bias_2", "wh_gemv8v_4", "wh_gemv8v_res_4", "wh_gemv8v_gelu_4", "wh_gemv8v_bias_4", "wh_gemv8v_8", "wh_gemv8v_res_8", "wh_gemv8v_gelu_8", "wh_gemv8v_bias_8", "wh_embed_v", "wh_qkv_put_v", "wh_pick_rows", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -585,55 +585,83 @@ extern "C" __global__ void __launch_bounds__(128) wh_attn_part_m(const float* q,
     }
 }
 
-// y = x . W^T over `m` rows (at most 8) of x, int8 weights, one scale a row. A warp takes four rows of W and reads each
-// piece of x once for all four; a block of 4 warps is 16 rows. Every sum runs over the 16-byte pieces in the order of
-// wh_gv8m. EPI: 0 plain, 1 x += y + b, 2 gelu(y + b), 3 y + b.
-template <int EPI>
+// y = x . W^T over `m` rows (at most MM) of x, int8 weights, one scale a row. A warp takes four rows of W and reads each
+// piece of x once for all four; a block of 4 warps is 16 rows. The rows of x go through shared memory in tiles of 64
+// 16-value pieces, laid out so that a warp's reads (one piece a lane) meet no bank twice. Every sum runs over the pieces in
+// the order of wh_gv8m (lane l: pieces l, l + 32, ...). EPI: 0 plain, 1 x += y + b, 2 gelu(y + b), 3 y + b.
+template <int EPI, int MM, int TC>
 __device__ __forceinline__ void wh_gv8v(const float* x, const signed char* w, const float* ws, const float* b, float* y, int K, int N, int M) {
-    const int n0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * 4, lane = threadIdx.x & 31, K16 = K >> 4;
-    if (n0 >= N) return;
+    constexpr int JT = TC / 32;
+    __shared__ float4 xs[MM][TC * 9 / 2];
+    const int warp = threadIdx.x >> 5, n0 = (blockIdx.x * 4 + warp) * 4, lane = threadIdx.x & 31, K16 = K >> 4;
+    const bool live = n0 < N;
     const uint4* rows[4];
     #pragma unroll
-    for (int i = 0; i < 4; i++) rows[i] = (const uint4*)(w + (long long)min(n0 + i, N - 1) * K);
-    float s[4][8];
+    for (int i = 0; i < 4; i++) rows[i] = (const uint4*)(w + (long long)min(min(n0 + i, N - 1), N - 1) * K);
+    float s[4][MM];
     #pragma unroll
     for (int i = 0; i < 4; i++)
         #pragma unroll
-        for (int r = 0; r < 8; r++) s[i][r] = 0.0f;
-    uint4 h[4];
-    if (lane < K16) {
+        for (int r = 0; r < MM; r++) s[i][r] = 0.0f;
+    uint4 h[JT][4];
+    #pragma unroll
+    for (int j = 0; j < JT; j++)
         #pragma unroll
-        for (int i = 0; i < 4; i++) h[i] = wh_ld16(rows[i] + lane);
-    }
-    for (int c = lane; c < K16; c += 32) {
-        uint4 cur[4];
+        for (int i = 0; i < 4; i++) { int c = lane + 32 * j; if (live && c < K16) h[j][i] = wh_ld16(rows[i] + c); }
+    for (int base = 0; base < K16; base += TC) {
+        __syncthreads();
+        for (int r = 0; r < MM; r++) {
+            if (r < M) {
+                const float4* src = (const float4*)(x + (long long)r * K + 16 * base);
+                const int nf = min(TC, K16 - base) * 4;
+                for (int f = threadIdx.x; f < nf; f += 128) { int cl = f >> 2; xs[r][cl * 4 + (cl >> 1) + (f & 3)] = src[f]; }
+            }
+        }
+        __syncthreads();
+        uint4 cur[JT][4];
         #pragma unroll
-        for (int i = 0; i < 4; i++) cur[i] = h[i];
-        if (c + 32 < K16) {
+        for (int j = 0; j < JT; j++)
             #pragma unroll
-            for (int i = 0; i < 4; i++) h[i] = wh_ld16(rows[i] + c + 32);
+            for (int i = 0; i < 4; i++) cur[j][i] = h[j][i];
+        if (base + TC < K16) {
+            #pragma unroll
+            for (int j = 0; j < JT; j++)
+                #pragma unroll
+                for (int i = 0; i < 4; i++) { int c = base + TC + lane + 32 * j; if (live && c < K16) h[j][i] = wh_ld16(rows[i] + c); }
         }
         #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            if (r < M) {
-                const float4* xp = (const float4*)(x + (long long)r * K + 16 * c);
+        for (int j = 0; j < JT; j++) {
+            const int cl = lane + 32 * j;
+            if (live && base + cl < K16) {
                 #pragma unroll
                 for (int t = 0; t < 4; t++) {
-                    float4 xv = xp[t];
+                    float wf[4][4];
                     #pragma unroll
                     for (int i = 0; i < 4; i++) {
-                        const signed char* q = (const signed char*)&cur[i];
-                        s[i][r] = fmaf((float)q[4 * t], xv.x, s[i][r]); s[i][r] = fmaf((float)q[4 * t + 1], xv.y, s[i][r]);
-                        s[i][r] = fmaf((float)q[4 * t + 2], xv.z, s[i][r]); s[i][r] = fmaf((float)q[4 * t + 3], xv.w, s[i][r]);
+                        const signed char* q = (const signed char*)&cur[j][i];
+                        #pragma unroll
+                        for (int e = 0; e < 4; e++) wf[i][e] = (float)q[4 * t + e];
+                    }
+                    #pragma unroll
+                    for (int r = 0; r < MM; r++) {
+                        if (r < M) {
+                            float4 xv = xs[r][cl * 4 + (cl >> 1) + t];
+                            #pragma unroll
+                            for (int i = 0; i < 4; i++) {
+                                s[i][r] = fmaf(wf[i][0], xv.x, s[i][r]); s[i][r] = fmaf(wf[i][1], xv.y, s[i][r]);
+                                s[i][r] = fmaf(wf[i][2], xv.z, s[i][r]); s[i][r] = fmaf(wf[i][3], xv.w, s[i][r]);
+                            }
+                        }
                     }
                 }
             }
         }
     }
+    if (!live) return;
     #pragma unroll
     for (int i = 0; i < 4; i++) {
         #pragma unroll
-        for (int r = 0; r < 8; r++) {
+        for (int r = 0; r < MM; r++) {
             for (int o = 16; o > 0; o >>= 1) s[i][r] += __shfl_xor_sync(0xffffffffu, s[i][r], o);
             const int n = n0 + i;
             if (lane == 0 && r < M && n < N) {
@@ -647,12 +675,13 @@ __device__ __forceinline__ void wh_gv8v(const float* x, const signed char* w, co
         }
     }
 }
-#define WH_GV8V_ENTRY(NAME, EPI) extern "C" __global__ void __launch_bounds__(128) NAME(const float* x, const signed char* w, const float* ws, \
-    const float* b, float* y, int K, int N, int M) { wh_gv8v<EPI>(x, w, ws, b, y, K, N, M); }
-WH_GV8V_ENTRY(wh_gemv8v, 0)
-WH_GV8V_ENTRY(wh_gemv8v_res, 1)
-WH_GV8V_ENTRY(wh_gemv8v_gelu, 2)
-WH_GV8V_ENTRY(wh_gemv8v_bias, 3)
+#define WH_GV8V_ENTRY(NAME, EPI, MM, TC) extern "C" __global__ void __launch_bounds__(128) NAME(const float* x, const signed char* w, const float* ws, \
+    const float* b, float* y, int K, int N, int M) { wh_gv8v<EPI, MM, TC>(x, w, ws, b, y, K, N, M); }
+#define WH_GV8V_SET(MM, TC) WH_GV8V_ENTRY(wh_gemv8v_##MM, 0, MM, TC) WH_GV8V_ENTRY(wh_gemv8v_res_##MM, 1, MM, TC) \
+    WH_GV8V_ENTRY(wh_gemv8v_gelu_##MM, 2, MM, TC) WH_GV8V_ENTRY(wh_gemv8v_bias_##MM, 3, MM, TC)
+WH_GV8V_SET(2, 128)
+WH_GV8V_SET(4, 128)
+WH_GV8V_SET(8, 64)
 extern "C" __global__ void wh_setpos(int* ctl, unsigned pos) { ctl[1] = (int)pos; }
 
 // The verifier's rows: tokens in ctl[8..] at positions ctl[1], ctl[1] + 1, ...

@@ -78,5 +78,10 @@ Measured on a shared RTX 3090 Ti, Tara, per pass over a 17 s clip (single step 2
 | 4 | 5.0 | 1.9 |
 | 8 | 7.2 | 2.7 |
 
-Cost still has room: the 8-bit row kernels for several rows run about 1.6x a single-row kernel, and the cross attention is
-one launch for all rows.
+After tiling the row kernels (four weight rows a warp, x through shared memory, weights converted once per piece) the pass
+costs are 3.6 ms (2 rows), 4.2 (3), 4.4 (4), 5.7 (5) and 7.2 to 8 (8). In isolation the multi-row GEMV for the qkv matrix
+takes about 18 us against 9.8 us for the single-row kernel and 7.2 us for the loads alone: the weight loads and the arithmetic
+of all rows do not overlap, because every block starts together and the loads arrive before the sums begin.
+
+Projection with the turbo decoder as draft (0.5 ms a draft step, agreement probe on 40 Hindi clips): 3 drafts and 4 rows
+is about 1.9 ms a token against 2.67, about 1.4x on the decode steps; for a 6 s clip with the encoders in front, about 1.25x.

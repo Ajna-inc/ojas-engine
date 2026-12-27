@@ -814,8 +814,9 @@ impl CudaWhisper {
     fn verify_body(&self, s: &Step, m: usize) -> Result<()> {
         let (d, hd) = (self.d as u32, (self.d / self.n_head) as u32);
         let scale = 1.0 / (hd as f32).sqrt();
+        let mm = if m <= 2 { 2 } else if m <= 4 { 4 } else { 8 };
         let gv = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf| -> Result<()> {
-            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0)], &[w.k as u32, w.n as u32, m as u32], [blocks(w.n, 16), 1, 1], [128, 1, 1])
+            self.k(&format!("{entry}_{mm}"), &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0)], &[w.k as u32, w.n as u32, m as u32], [blocks(w.n, 16), 1, 1], [128, 1, 1])
         };
         let ln = |n: &Norm| self.k("wh_ln_rows", &[(&s.x, 0), (&n.w, 0), (&n.b, 0), (&s.h, 0)], &[d], [m as u32, 1, 1], [256, 1, 1]);
         self.k("wh_embed_v", &[(&s.ctl, 0), (&self.emb, 0), (&self.dec_pos, 0), (&s.x, 0)], &[d], [blocks(d as usize, 256), m as u32, 1], [256, 1, 1])?;
