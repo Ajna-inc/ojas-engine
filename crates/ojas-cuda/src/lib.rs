@@ -58,6 +58,8 @@ pub mod spec;
 pub mod speech;
 pub mod stable_diffusion;
 pub mod mimi;
+pub mod miocodec;
+mod miocodec_kernels;
 mod mimi_kernels;
 pub mod snac;
 mod snac_kernels;

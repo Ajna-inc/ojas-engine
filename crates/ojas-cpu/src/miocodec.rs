@@ -468,6 +468,24 @@ impl MioCodec {
         Ok(MioCodec { cfg, w: MioWeights::load(dir)?, fixed: fixed_stats() })
     }
 
+    /// The decoder's voice-dependent vectors: for each layer the attention norm's and the feed-forward norm's shift,
+    /// scale and gate (3 x 512 numbers each), then the final norm's shift and scale (2 x 512).
+    pub fn cond_vectors(&self, voice: &[f32]) -> Result<Vec<Vec<f32>>> {
+        ensure!(voice.len() == VOICE_DIM, "the voice vector has {VOICE_DIM} numbers");
+        let act: Vec<f32> = voice.iter().map(|a| silu(*a)).collect();
+        let d = self.cfg.decoder.dim;
+        let mut out = vec![];
+        let one = |name: &str, n: usize| -> Result<Vec<f32>> {
+            Ok(linear(&act, 1, VOICE_DIM, self.w.get(&format!("{name}.condition_proj.1.weight"))?, n, Some(self.w.get(&format!("{name}.condition_proj.1.bias"))?)))
+        };
+        for l in 0..self.cfg.decoder.layers {
+            out.push(one(&format!("wave_decoder.layers.{l}.attention_norm"), 3 * d)?);
+            out.push(one(&format!("wave_decoder.layers.{l}.ffn_norm"), 3 * d)?);
+        }
+        out.push(one("wave_decoder.norm", 2 * d)?);
+        Ok(out)
+    }
+
     /// Codes to samples (960 per code), with the fixed group-norm statistics.
     pub fn decode(&self, codes: &[u32], voice: &[f32]) -> Result<Vec<f32>> {
         Ok(self.decode_stages(codes, voice, Norm::Fixed)?.0)
