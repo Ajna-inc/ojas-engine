@@ -16,6 +16,15 @@ SOS, EOS, SOH, EOH, SOA, EOA, EOT, BOS = 128257, 128258, 128259, 128260, 128261,
 BASE = 128266
 
 
+T0 = time.time()
+BUDGET = float(os.environ.get("OJAS_REF_BUDGET_S", "0"))
+
+
+def out_of_time():
+    """True once a slice of the run has used its budget: the caller starts it again, so the card is free in between."""
+    return BUDGET > 0 and time.time() - T0 > BUDGET
+
+
 def jobs(path):
     return [json.loads(l) for l in open(path) if l.strip()]
 
@@ -38,6 +47,8 @@ def kokoro(model_dir, jobs_path, out):
     voice = f"{model_dir}/voices/af_heart.pt"
     os.makedirs(out, exist_ok=True)
     for j in jobs(jobs_path):
+        if out_of_time():
+            return
         if (old := done(out, j)):
             print(json.dumps(old), flush=True)
             continue
@@ -60,6 +71,8 @@ def llm(model_dir, snac_dir, jobs_path, out):
     audio_tok = tok.convert_tokens_to_ids("<|audio|>")
     os.makedirs(out, exist_ok=True)
     for j in jobs(jobs_path):
+        if out_of_time():
+            return
         if (old := done(out, j)):
             print(json.dumps(old), flush=True)
             continue

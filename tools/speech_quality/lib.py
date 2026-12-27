@@ -89,13 +89,31 @@ def make_jobs(model, rows, seeds):
     return jobs
 
 
-def gen_ojas(model, jobs, outdir, quant=None, weights=None, env=None, extra=None, driver="vendor"):
-    """Speak `jobs` with the engine: one process, one load. Returns the per-clip statistics by job id."""
+def gen_ojas(model, jobs, outdir, quant=None, weights=None, env=None, extra=None, driver="vendor", resume=False):
+    """Speak `jobs` with the engine: one process, one load. Returns the per-clip statistics by job id. With `resume` the
+    statistics of finished clips are kept in `stats.jsonl` and only the others are spoken, so a stopped run goes on."""
     d = target_dir()
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
+    sj = outdir / "stats.jsonl"
+    have = {}
+    if resume and sj.exists():
+        have = {s["id"]: s for s in json_lines(sj.read_text()) if (outdir / f"{s['id']}.wav").exists()}
+    todo = [j for j in jobs if j["id"] not in have]
+    if not todo:
+        return have
+    if resume and len(todo) > 30:
+        # slices of thirty clips, the card lock released between them
+        for i in range(0, len(todo), 30):
+            have.update(gen_ojas_slice(model, todo[i:i + 30], outdir, quant, weights, env, extra, driver, sj))
+        return have
+    return {**have, **gen_ojas_slice(model, todo, outdir, quant, weights, env, extra, driver, sj if resume else None)}
+
+
+def gen_ojas_slice(model, todo, outdir, quant, weights, env, extra, driver, sj):
+    d = target_dir()
     jf = outdir / "jobs.jsonl"
-    write_jobs(jf, jobs)
+    write_jobs(jf, todo)
     e = dict(env or {})
     if driver == "own":
         e["OJAS_CUDA_DRIVER"] = "own"
@@ -107,7 +125,12 @@ def gen_ojas(model, jobs, outdir, quant=None, weights=None, env=None, extra=None
             cmd += ["--tts-weights", str(weights)]
     cmd += extra or []
     out = run(cmd, env=e, log=outdir / "stderr.log")
-    return {s["id"]: s for s in json_lines(out)}
+    got = {s["id"]: s for s in json_lines(out)}
+    if sj:
+        with open(sj, "a") as f:
+            for s in got.values():
+                f.write(json.dumps(s) + "\n")
+    return got
 
 
 def gen_reference(model, jobs, outdir):
@@ -116,14 +139,19 @@ def gen_reference(model, jobs, outdir):
     outdir.mkdir(parents=True, exist_ok=True)
     jf = outdir / "jobs.jsonl"
     write_jobs(jf, jobs)
-    env = {"HF_HOME": str(TTS_DIR / ".hf-cache"), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_VERBOSITY": "error", "TOKENIZERS_PARALLELISM": "false"}
+    env = {"OJAS_REF_BUDGET_S": os.environ.get("OJAS_REF_BUDGET_S", "150"), "HF_HOME": str(TTS_DIR / ".hf-cache"), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_VERBOSITY": "error", "TOKENIZERS_PARALLELISM": "false"}
     script = str(HERE / "ref_tts.py")
     if model == "kokoro":
         cmd = [PY, script, "kokoro", str(MODEL_DIRS["kokoro"]), str(jf), str(outdir)]
     else:
         cmd = [PY, script, "llm", str(MODEL_DIRS[model]), str(SNAC), str(jf), str(outdir)]
-    out = run(["flock", HDD_LOCK] + cmd, env=env, log=outdir / "stderr.log")
-    return {s["id"]: s for s in json_lines(out)}
+    # slices of about three minutes, the card released in between, until every clip has been made
+    while True:
+        out = run(["flock", GPU_LOCK, "flock", HDD_LOCK] + cmd, env=env, lock=False, log=outdir / "stderr.log")
+        got = {s["id"]: s for s in json_lines(out)}
+        if all(j["id"] in got for j in jobs):
+            return got
+        time.sleep(20)
 
 
 def read_wav(path):
