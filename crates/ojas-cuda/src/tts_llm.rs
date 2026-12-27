@@ -1,0 +1,470 @@
+//! A Llama-architecture decoder that speaks audio tokens (the Indic text-to-speech language
+//! models), on the card: weights in bfloat16 or int8, one recorded graph per generated token,
+//! the choice of the token (penalty, temperature, nucleus) made on the card as well.
+//!
+//! Only the rows of the output head that can be audio or end tokens are kept: the model never
+//! chooses a text token after the speech marker, and the head is a seventh of the bytes read
+//! per token.
+
+use crate::qwen35::{blocks, f32_bytes};
+use crate::tts_llm_kernels::SRC;
+use crate::{CuBuf, CudaGpu, Recorded};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use ojas_formats::safetensors::SafeIndex;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::Path;
+
+type Pipe = crate::CuPipeline;
+
+#[derive(Clone, Debug)]
+pub struct LlmConfig {
+    pub hidden: usize,
+    pub layers: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub inter: usize,
+    pub vocab: usize,
+    pub eps: f32,
+    pub rope_theta: f64,
+    pub rope_scaling: Option<(f64, f64, f64, f64)>,
+}
+
+impl LlmConfig {
+    pub fn from_json(text: &str) -> Result<LlmConfig> {
+        let v: serde_json::Value = serde_json::from_str(text)?;
+        let n = |k: &str| v[k].as_u64().map(|x| x as usize).ok_or_else(|| anyhow!("config: {k} missing"));
+        let rs = &v["rope_scaling"];
+        let rope_scaling = if rs.is_object() && rs["rope_type"].as_str() == Some("llama3") {
+            let f = |k: &str| rs[k].as_f64().ok_or_else(|| anyhow!("rope_scaling.{k} missing"));
+            Some((f("factor")?, f("low_freq_factor")?, f("high_freq_factor")?, f("original_max_position_embeddings")?))
+        } else if rs.is_object() {
+            bail!("rope scaling {} is not supported", rs["rope_type"]);
+        } else {
+            None
+        };
+        let c = LlmConfig {
+            hidden: n("hidden_size")?,
+            layers: n("num_hidden_layers")?,
+            heads: n("num_attention_heads")?,
+            kv_heads: n("num_key_value_heads")?,
+            head_dim: v["head_dim"].as_u64().map_or_else(|| n("hidden_size").unwrap() / n("num_attention_heads").unwrap(), |x| x as usize),
+            inter: n("intermediate_size")?,
+            vocab: n("vocab_size")?,
+            eps: v["rms_norm_eps"].as_f64().unwrap_or(1e-5) as f32,
+            rope_theta: v["rope_theta"].as_f64().unwrap_or(10000.0),
+            rope_scaling,
+        };
+        ensure!(c.head_dim == 128, "the attention kernel takes 128-wide heads");
+        ensure!(c.hidden % 256 == 0 && c.inter % 256 == 0, "widths must be multiples of 256");
+        ensure!(v["hidden_act"].as_str().unwrap_or("silu") == "silu", "only SiLU is supported");
+        Ok(c)
+    }
+
+    /// The rotation frequencies of the half head, with the long-context rescaling applied.
+    pub fn inv_freq(&self) -> Vec<f32> {
+        let half = self.head_dim / 2;
+        (0..half)
+            .map(|i| {
+                let f = 1.0 / self.rope_theta.powf(2.0 * i as f64 / self.head_dim as f64);
+                match self.rope_scaling {
+                    None => f as f32,
+                    Some((factor, low, high, orig)) => {
+                        let wl = 2.0 * std::f64::consts::PI / f;
+                        let out = if wl < orig / high {
+                            f
+                        } else if wl > orig / low {
+                            f / factor
+                        } else {
+                            let s = (orig / wl - low) / (high - low);
+                            (1.0 - s) * f / factor + s * f
+                        };
+                        out as f32
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// How the weights sit in memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Quant {
+    Bf16,
+    Int8,
+}
+
+/// What the token choice does: `temp <= 0` takes the best token.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sampling {
+    pub temp: f32,
+    pub top_p: f32,
+    pub rep: f32,
+    pub seed: u32,
+}
+
+struct Wt {
+    w: CuBuf,
+    s: Option<CuBuf>,
+}
+
+struct Layer {
+    in_norm: CuBuf,
+    post_norm: CuBuf,
+    qkv: Wt,
+    o: Wt,
+    gate: Wt,
+    up: Wt,
+    down: Wt,
+}
+
+const ENTRIES: [&str; 20] = [
+    "llm_gemv_bf_1", "llm_gemv_bf_1r", "llm_gemv_bf_1g", "llm_gemv_bf_8", "llm_gemv_bf_8r", "llm_gemv_bf_8g",
+    "llm_gemv_i8_1", "llm_gemv_i8_1r", "llm_gemv_i8_1g", "llm_gemv_i8_8", "llm_gemv_i8_8r", "llm_gemv_i8_8g",
+    "llm_embed", "llm_rope_kv", "llm_attn", "llm_pick1", "llm_pick2", "", "", "",
+];
+
+/// Token ids from `lo` the head can choose.
+pub struct Range {
+    pub lo: usize,
+    pub rows: usize,
+}
+
+pub struct TtsLlm {
+    gpu: CudaGpu,
+    pub cfg: LlmConfig,
+    pub quant: Quant,
+    pub range: Range,
+    pipes: HashMap<&'static str, Pipe>,
+    layers: Vec<Layer>,
+    embed: CuBuf,
+    head: Wt,
+    final_norm: CuBuf,
+    inv_freq: CuBuf,
+    kc: Vec<CuBuf>,
+    vc: Vec<CuBuf>,
+    h: CuBuf,
+    qkv: CuBuf,
+    att: CuBuf,
+    act: CuBuf,
+    logits: CuBuf,
+    cv: CuBuf,
+    ci: CuBuf,
+    state: CuBuf,
+    seen: CuBuf,
+    out_tokens: CuBuf,
+    dummy: CuBuf,
+    pub maxlen: usize,
+    pub max_steps: usize,
+    pub weight_bytes: usize,
+    graph: RefCell<Option<(Sampling, Recorded)>>,
+    index: SafeIndex,
+    embed_name: String,
+    pub rounding: bool,
+}
+
+fn bits(v: f32) -> u32 {
+    v.to_bits()
+}
+
+fn bf16_rows_to_i8(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    let g = k / 128;
+    let mut q = vec![0u8; rows * k];
+    let mut sc = vec![0f32; rows * g];
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    let per = rows.div_ceil(threads);
+    std::thread::scope(|s| {
+        for ((qc, sc_c), raw_c) in q.chunks_mut(per * k).zip(sc.chunks_mut(per * g)).zip(raw.chunks(per * k * 2)) {
+            s.spawn(move || {
+                let mut buf = [0f32; 128];
+                for r in 0..qc.len() / k {
+                    for gi in 0..g {
+                        let o = (r * k + gi * 128) * 2;
+                        let mut mx = 0f32;
+                        for (j, b) in buf.iter_mut().enumerate() {
+                            *b = f32::from_bits(u32::from(u16::from_le_bytes([raw_c[o + 2 * j], raw_c[o + 2 * j + 1]])) << 16);
+                            mx = mx.max(b.abs());
+                        }
+                        let scale = if mx > 0.0 { mx / 127.0 } else { 1.0 };
+                        sc_c[r * g + gi] = scale;
+                        for (j, b) in buf.iter().enumerate() {
+                            qc[r * k + gi * 128 + j] = ((b / scale).round().clamp(-127.0, 127.0) as i8) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (q, sc)
+}
+
+impl TtsLlm {
+    /// Load `dir` (config.json and safetensors) with the head restricted to token ids
+    /// `lo .. lo + rows`. `maxlen` is the longest sequence (prompt and speech).
+    pub fn new(dir: &Path, quant: Quant, lo: usize, rows: usize, maxlen: usize) -> Result<TtsLlm> {
+        let gpu = CudaGpu::new(0)?;
+        let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
+        ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
+        let index = SafeIndex::open(dir)?;
+        let mut pipes = HashMap::new();
+        for e in ENTRIES.iter().filter(|e| !e.is_empty()) {
+            pipes.insert(*e, gpu.kept_pipeline(SRC, e).with_context(|| format!("compiling {e}"))?);
+        }
+        let d = cfg.hidden;
+        let kvd = cfg.kv_heads * cfg.head_dim;
+        let qkv_n = d + 2 * kvd;
+        let max_steps = maxlen;
+        let mut m = TtsLlm {
+            dummy: gpu.alloc_bytes(64)?,
+            embed: gpu.alloc_bytes(1)?,
+            head: Wt { w: gpu.alloc_bytes(1)?, s: None },
+            final_norm: gpu.alloc_bytes(1)?,
+            inv_freq: gpu.upload_bytes(f32_bytes(&cfg.inv_freq()))?,
+            kc: vec![],
+            vc: vec![],
+            h: gpu.alloc_uninit(8 * d)?,
+            qkv: gpu.alloc_uninit(8 * qkv_n)?,
+            att: gpu.alloc_uninit(8 * d)?,
+            act: gpu.alloc_uninit(8 * cfg.inter)?,
+            logits: gpu.alloc_uninit(rows)?,
+            cv: gpu.alloc_uninit(1024)?,
+            ci: gpu.alloc_uninit(1024)?,
+            state: gpu.alloc_bytes(16)?,
+            seen: gpu.alloc_bytes(cfg.vocab.div_ceil(4) * 4)?,
+            out_tokens: gpu.alloc_bytes(max_steps * 4)?,
+            layers: vec![],
+            pipes,
+            gpu,
+            quant,
+            range: Range { lo, rows },
+            maxlen,
+            max_steps,
+            weight_bytes: 0,
+            graph: RefCell::new(None),
+            embed_name: "model.embed_tokens.weight".into(),
+            index,
+            cfg,
+            rounding: true,
+        };
+        m.load()?;
+        Ok(m)
+    }
+
+    pub fn gpu(&self) -> &CudaGpu {
+        &self.gpu
+    }
+
+    fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize) -> Result<Wt> {
+        match self.quant {
+            Quant::Bf16 => {
+                self.weight_bytes += raw.len();
+                Ok(Wt { w: self.gpu.upload_bytes(raw)?, s: None })
+            }
+            Quant::Int8 => {
+                let (q, s) = bf16_rows_to_i8(raw, rows, k);
+                self.weight_bytes += q.len() + s.len() * 4;
+                Ok(Wt { w: self.gpu.upload_bytes(&q)?, s: Some(self.gpu.upload_bytes(f32_bytes(&s))?) })
+            }
+        }
+    }
+
+    fn norm_vec(&self, name: &str) -> Result<CuBuf> {
+        let v = self.index.read_f32(name)?;
+        self.gpu.upload_bytes(f32_bytes(&v))
+    }
+
+    fn load(&mut self) -> Result<()> {
+        let (d, inter) = (self.cfg.hidden, self.cfg.inter);
+        let kvd = self.cfg.kv_heads * self.cfg.head_dim;
+        for l in 0..self.cfg.layers {
+            let p = format!("model.layers.{l}");
+            let mut qkv = self.index.read_raw(&format!("{p}.self_attn.q_proj.weight"))?;
+            qkv.extend(self.index.read_raw(&format!("{p}.self_attn.k_proj.weight"))?);
+            qkv.extend(self.index.read_raw(&format!("{p}.self_attn.v_proj.weight"))?);
+            let layer = Layer {
+                in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
+                post_norm: self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))?,
+                qkv: self.upload_w(&qkv, d + 2 * kvd, d)?,
+                o: {
+                    let r = self.index.read_raw(&format!("{p}.self_attn.o_proj.weight"))?;
+                    self.upload_w(&r, d, d)?
+                },
+                gate: {
+                    let r = self.index.read_raw(&format!("{p}.mlp.gate_proj.weight"))?;
+                    self.upload_w(&r, inter, d)?
+                },
+                up: {
+                    let r = self.index.read_raw(&format!("{p}.mlp.up_proj.weight"))?;
+                    self.upload_w(&r, inter, d)?
+                },
+                down: {
+                    let r = self.index.read_raw(&format!("{p}.mlp.down_proj.weight"))?;
+                    self.upload_w(&r, d, inter)?
+                },
+            };
+            self.layers.push(layer);
+            let kv_bytes = self.cfg.kv_heads * self.maxlen * self.cfg.head_dim * 2;
+            self.kc.push(self.gpu.alloc_bytes(kv_bytes)?);
+            self.vc.push(self.gpu.alloc_bytes(kv_bytes)?);
+        }
+        self.final_norm = self.norm_vec("model.norm.weight")?;
+        let (lo, rows) = (self.range.lo, self.range.rows);
+        let head = self.index.read_slice("lm_head.weight", lo * d * 2, rows * d * 2)?;
+        self.head = self.upload_w(&head, rows, d)?;
+        let emb = self.index.read_slice(&self.embed_name, lo * d * 2, rows * d * 2)?;
+        self.weight_bytes += emb.len();
+        self.embed = self.gpu.upload_bytes(&emb)?;
+        Ok(())
+    }
+
+    /// Embedding rows of arbitrary token ids, from the checkpoint (the prompt).
+    pub fn embed_rows(&self, ids: &[usize]) -> Result<Vec<f32>> {
+        let d = self.cfg.hidden;
+        let mut out = Vec::with_capacity(ids.len() * d);
+        for &id in ids {
+            ensure!(id < self.cfg.vocab, "token {id} outside the vocabulary");
+            let b = self.index.read_slice(&self.embed_name, id * d * 2, d * 2)?;
+            out.extend(b.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)));
+        }
+        Ok(out)
+    }
+
+    fn launch(&self, name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: u32, smem: u32) -> Result<()> {
+        self.gpu.dispatch_pipeline(&self.pipes[name], bufs, consts, grid, [block, 1, 1], smem)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv(&self, nb: usize, epi: &str, w: &Wt, w2: Option<&Wt>, x: &CuBuf, nw: Option<&CuBuf>, y: &CuBuf, res: &CuBuf, k: usize, n: usize, rnd: bool) -> Result<()> {
+        let fam = if self.quant == Quant::Bf16 { "bf" } else { "i8" };
+        let name = format!("llm_gemv_{fam}_{nb}{epi}");
+        let s = w.s.as_ref().unwrap_or(&self.dummy);
+        let (w2b, s2) = match w2 {
+            Some(t) => (&t.w, t.s.as_ref().unwrap_or(&self.dummy)),
+            None => (&self.dummy, &self.dummy),
+        };
+        self.launch(
+            &name,
+            &[(&w.w, 0), (s, 0), (w2b, 0), (s2, 0), (x, 0), (nw.unwrap_or(&self.dummy), 0), (y, 0), (res, 0)],
+            &[k as u32, n as u32, bits(self.cfg.eps), u32::from(rnd && self.rounding), u32::from(nw.is_some())],
+            [blocks(n, 8), 1, 1],
+            256,
+            0,
+        )
+    }
+
+    /// One pass of all layers over `nb` (1 or 8) tokens held in `h`, `t` of them real.
+    fn layers_pass(&self, nb: usize, t: usize) -> Result<()> {
+        let (d, inter) = (self.cfg.hidden, self.cfg.inter);
+        let (nh, kv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
+        let qkv_n = (nh + 2 * kv) * hd;
+        let per = (nh + 2 * kv) * hd / 2;
+        for (l, ly) in self.layers.iter().enumerate() {
+            self.gemv(nb, "", &ly.qkv, None, &self.h, Some(&ly.in_norm), &self.qkv, &self.dummy, d, qkv_n, true)?;
+            self.launch(
+                "llm_rope_kv",
+                &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.inv_freq, 0)],
+                &[nh as u32, kv as u32, hd as u32, self.maxlen as u32],
+                [blocks(per, 256), t as u32, 1],
+                256,
+                0,
+            )?;
+            self.launch(
+                "llm_attn",
+                &[(&self.qkv, 0), (&self.kc[l], 0), (&self.vc[l], 0), (&self.state, 0), (&self.att, 0)],
+                &[nh as u32, kv as u32, self.maxlen as u32, bits(1.0 / (hd as f32).sqrt())],
+                [nh as u32, t as u32, 1],
+                256,
+                ((self.maxlen + 128) * 4) as u32,
+            )?;
+            self.gemv(nb, "r", &ly.o, None, &self.att, None, &self.dummy, &self.h, d, d, true)?;
+            self.gemv(nb, "g", &ly.gate, Some(&ly.up), &self.h, Some(&ly.post_norm), &self.act, &self.dummy, d, inter, true)?;
+            self.gemv(nb, "r", &ly.down, None, &self.act, None, &self.dummy, &self.h, inter, d, true)?;
+        }
+        Ok(())
+    }
+
+    fn set_state(&mut self, pos: i32, token: i32, step: i32, seed: i32) -> Result<()> {
+        let mut b: Vec<u8> = vec![];
+        for v in [pos, token, step, seed] {
+            b.extend(v.to_le_bytes());
+        }
+        self.gpu.write_bytes(&mut self.state, 0, &b)
+    }
+
+    /// Run the prompt `ids` through the layers except its last token (the first decode step takes
+    /// that one), filling the cache. Returns nothing: the first generated token comes from `step`.
+    pub fn prefill(&mut self, ids: &[usize], sampling: &Sampling) -> Result<()> {
+        ensure!(!ids.is_empty() && ids.len() + self.max_steps.min(64) <= self.maxlen + 64, "prompt of {} tokens", ids.len());
+        let d = self.cfg.hidden;
+        let emb = self.embed_rows(&ids[..ids.len() - 1])?;
+        let n = ids.len() - 1;
+        let mut pos = 0;
+        while pos < n {
+            let c = (n - pos).min(8);
+            let mut chunk = emb[pos * d..(pos + c) * d].to_vec();
+            chunk.resize(8 * d, 0.0);
+            self.set_state(pos as i32, 0, 0, sampling.seed as i32)?;
+            self.gpu.write_bytes(&mut self.h, 0, f32_bytes(&chunk))?;
+            self.layers_pass(8, c)?;
+            pos += c;
+        }
+        // the seen flags: every prompt token, then the state for the first decode step
+        let mut seen = vec![0u8; self.cfg.vocab.div_ceil(4) * 4];
+        for &i in ids {
+            seen[i] = 1;
+        }
+        self.gpu.write_bytes(&mut self.seen, 0, &seen)?;
+        self.set_state(n as i32, ids[n] as i32, 0, sampling.seed as i32)?;
+        Ok(())
+    }
+
+    fn decode_body(&self, sp: &Sampling) -> Result<()> {
+        let d = self.cfg.hidden;
+        let ids = &self.dummy;
+        self.launch("llm_embed", &[(&self.embed, 0), (ids, 0), (&self.state, 0), (&self.h, 0)], &[d as u32, 1, self.range.lo as u32], [blocks(d, 256), 1, 1], 256, 0)?;
+        self.layers_pass(1, 1)?;
+        self.gemv(1, "", &self.head, None, &self.h, Some(&self.final_norm), &self.logits, &self.dummy, d, self.range.rows, true)?;
+        self.launch("llm_pick1", &[(&self.logits, 0), (&self.seen, 0), (&self.cv, 0), (&self.ci, 0)], &[self.range.rows as u32, self.range.lo as u32, bits(sp.rep)], [128, 1, 1], 256, 0)?;
+        self.launch("llm_pick2", &[(&self.cv, 0), (&self.ci, 0), (&self.state, 0), (&self.seen, 0), (&self.out_tokens, 0)], &[bits(sp.temp), bits(sp.top_p), 1], [1, 1, 1], 1024, 0)?;
+        Ok(())
+    }
+
+    /// One generated token (after `prefill`, or the previous call). Uses a recorded graph.
+    pub fn step(&self, sp: &Sampling) -> Result<i32> {
+        let mut g = self.graph.borrow_mut();
+        if g.as_ref().is_none_or(|(s, _)| s != sp) {
+            *g = None;
+            // the recording does not run it: take one plain step first only when none was recorded
+            let rec = self.gpu.capture(&mut |_| self.decode_body(sp))?.context("no graph recorded")?;
+            *g = Some((*sp, rec));
+        }
+        self.gpu.replay(&g.as_ref().unwrap().1)?;
+        let mut b = [0u8; 4];
+        self.gpu.read_bytes(&self.state, 4, &mut b)?;
+        Ok(i32::from_le_bytes(b))
+    }
+
+    /// The same step without a graph (for timing the difference).
+    pub fn step_plain(&self, sp: &Sampling) -> Result<i32> {
+        self.decode_body(sp)?;
+        let mut b = [0u8; 4];
+        self.gpu.read_bytes(&self.state, 4, &mut b)?;
+        Ok(i32::from_le_bytes(b))
+    }
+
+    /// The logits of the last step, for the ids `range`.
+    pub fn logits(&self) -> Result<Vec<f32>> {
+        let mut b = vec![0u8; self.range.rows * 4];
+        self.gpu.read_bytes(&self.logits, 0, &mut b)?;
+        Ok(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    /// Run the whole prompt including the last token and return the logits of its position, with
+    /// no choice made (for the accuracy tests): the state is left at the prompt's end.
+    pub fn prompt_logits(&mut self, ids: &[usize], sp: &Sampling) -> Result<Vec<f32>> {
+        self.prefill(ids, sp)?;
+        self.decode_body(sp)?;
+        self.logits()
+    }
+}

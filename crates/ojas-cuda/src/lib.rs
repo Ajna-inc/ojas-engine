@@ -60,6 +60,8 @@ pub mod stable_diffusion;
 pub mod snac;
 mod snac_kernels;
 pub mod tts;
+pub mod tts_llm;
+mod tts_llm_kernels;
 mod tts_kernels;
 pub mod unet;
 pub mod vae;

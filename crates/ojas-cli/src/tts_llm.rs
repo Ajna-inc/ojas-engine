@@ -1,0 +1,260 @@
+//! `ojas tts-llm` — text to speech with the audio-token language models (Veena, Svara-TTS): the
+//! model writes the speech as codec tokens, the SNAC decoder turns them into a 24 kHz WAV, in
+//! pieces as they are written so the first audio comes early. The prompt and token layout of each
+//! model is described in `docs/TTS_INDIC.md`.
+
+use crate::flags::RunOpts;
+use anyhow::{bail, ensure, Context, Result};
+use ojas_tokenize::Bpe;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+const SOS: usize = 128257;
+const EOS: usize = 128258;
+const SOH: usize = 128259;
+const EOH: usize = 128260;
+const SOA: usize = 128261;
+const EOA: usize = 128262;
+const EOT: usize = 128009;
+const BOS: usize = 128000;
+const AUDIO_BASE: usize = 128266;
+const BOOK: usize = 4096;
+/// Samples of audio in one frame of seven tokens (the coarsest level steps 4 times 512 samples).
+const FRAME_SAMPLES: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Veena,
+    Svara,
+}
+
+/// The prompt ids and the rules around them for one model.
+pub struct Prompter {
+    pub kind: Kind,
+    bpe: Bpe,
+    added: Vec<(String, usize)>,
+}
+
+impl Prompter {
+    pub fn load(dir: &Path) -> Result<Prompter> {
+        let text = std::fs::read_to_string(dir.join("tokenizer.json")).context("tokenizer.json")?;
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        let vocab = v["model"]["vocab"].as_object().context("tokenizer vocabulary")?;
+        let mut tokens = vec![String::new(); vocab.len()];
+        for (t, id) in vocab {
+            let i = id.as_u64().context("token id")? as usize;
+            ensure!(i < tokens.len(), "token id {i} outside the vocabulary");
+            tokens[i] = t.clone();
+        }
+        let merges: Vec<(String, String)> = v["model"]["merges"]
+            .as_array()
+            .context("merges")?
+            .iter()
+            .map(|m| match m {
+                serde_json::Value::Array(p) => Ok((p[0].as_str().unwrap_or("").to_string(), p[1].as_str().unwrap_or("").to_string())),
+                serde_json::Value::String(s) => s.split_once(' ').map(|(a, b)| (a.to_string(), b.to_string())).context("merge"),
+                _ => bail!("merge entry"),
+            })
+            .collect::<Result<_>>()?;
+        let mut added: Vec<(String, usize)> = v["added_tokens"]
+            .as_array()
+            .context("added tokens")?
+            .iter()
+            .filter_map(|a| Some((a["content"].as_str()?.to_string(), a["id"].as_u64()? as usize)))
+            .collect();
+        added.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        let kind = if added.iter().any(|(s, _)| s.starts_with("<spk_")) { Kind::Veena } else { Kind::Svara };
+        Ok(Prompter { kind, bpe: Bpe::byte_level(tokens, &merges, "llama-bpe"), added })
+    }
+
+    pub fn id_of(&self, s: &str) -> Option<usize> {
+        self.added.iter().find(|(c, _)| c == s).map(|(_, i)| *i)
+    }
+
+    /// Text to ids, added tokens in the text taken whole.
+    pub fn encode(&self, text: &str) -> Vec<usize> {
+        let mut out = vec![];
+        let mut rest = text;
+        'outer: while !rest.is_empty() {
+            let mut best: Option<(usize, usize, usize)> = None; // (at, len, id)
+            for (s, id) in &self.added {
+                if let Some(at) = rest.find(s.as_str()) {
+                    if best.is_none_or(|(b, l, _)| at < b || (at == b && s.len() > l)) {
+                        best = Some((at, s.len(), *id));
+                    }
+                }
+            }
+            match best {
+                Some((at, len, id)) => {
+                    if at > 0 {
+                        out.extend(self.bpe.encode(&rest[..at]));
+                    }
+                    out.push(id);
+                    rest = &rest[at + len..];
+                    continue 'outer;
+                }
+                None => {
+                    out.extend(self.bpe.encode(rest));
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// The ids that start generation.
+    pub fn prompt(&self, text: &str, speaker: &str) -> Result<Vec<usize>> {
+        match self.kind {
+            Kind::Veena => {
+                let spk = self.id_of(&format!("<spk_{speaker}>")).with_context(|| format!("unknown speaker {speaker:?} (kavya, agastya, maitri, vinaya, ...)"))?;
+                let mut ids = vec![SOH, spk];
+                ids.extend(self.encode(&format!(" {text}")));
+                ids.extend([EOH, SOA, SOS]);
+                Ok(ids)
+            }
+            Kind::Svara => {
+                let audio = self.id_of("<|audio|>").context("<|audio|> token")?;
+                let mut ids = vec![BOS, SOH, audio];
+                ids.extend(self.encode(&format!("{speaker}: {text}")));
+                ids.extend([EOH, EOT, SOA, SOS]);
+                Ok(ids)
+            }
+        }
+    }
+}
+
+/// Split generated speech tokens into the codec's three levels.
+pub fn levels(tokens: &[usize]) -> Result<[Vec<i32>; 3]> {
+    ensure!(tokens.len() % 7 == 0, "{} audio tokens is not a whole number of frames", tokens.len());
+    let mut l: [Vec<i32>; 3] = [vec![], vec![], vec![]];
+    for f in tokens.chunks(7) {
+        let c = |i: usize| -> Result<i32> {
+            let v = f[i].checked_sub(AUDIO_BASE + i * BOOK).filter(|&v| v < BOOK).with_context(|| format!("token {} is not a code of slot {i}", f[i]))?;
+            Ok(v as i32)
+        };
+        l[0].push(c(0)?);
+        l[1].extend([c(1)?, c(4)?]);
+        l[2].extend([c(2)?, c(3)?, c(5)?, c(6)?]);
+    }
+    Ok(l)
+}
+
+fn rss_peak_mb() -> f64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok()))
+        .map_or(0.0, |kb| kb / 1024.0)
+}
+
+#[cfg(feature = "cuda")]
+pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
+    use ojas_cpu::snac::Noise;
+    use ojas_cuda::snac::CudaSnac;
+    use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
+    let dir = Path::new(dir);
+    let text = match (text, &opts.prompt_file) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.clone())?,
+        (None, None) => bail!("usage: ojas tts-llm <model dir> <text> [--voice NAME] [--lang LANGUAGE] [--snac DIR] [--tts-quant bf16|int8] [--out FILE.wav]"),
+    };
+    let t0 = Instant::now();
+    let pr = Prompter::load(dir)?;
+    let speaker = match (pr.kind, &opts.tts_lang, &opts.voice) {
+        (Kind::Veena, _, v) => v.clone().unwrap_or_else(|| "kavya".into()),
+        (Kind::Svara, Some(l), Some(v)) => format!("{l} ({v})"),
+        (Kind::Svara, None, Some(v)) => v.clone(),
+        (Kind::Svara, Some(l), None) => format!("{l} (Female)"),
+        (Kind::Svara, None, None) => "Hindi (Female)".into(),
+    };
+    let ids = pr.prompt(&text, &speaker)?;
+    let (def_t, def_p, def_r) = match pr.kind {
+        Kind::Veena => (0.4, 0.9, 1.05),
+        Kind::Svara => (0.75, 0.9, 1.1),
+    };
+    let sp = Sampling { temp: opts.tts_temp.unwrap_or(def_t), top_p: opts.tts_top_p.unwrap_or(def_p), rep: opts.tts_rep.unwrap_or(def_r), seed: opts.tts_seed };
+    let max_new = opts.tts_max_tokens.unwrap_or(match pr.kind {
+        Kind::Veena => ((text.chars().count() as f64 * 1.3) as usize * 7 + 21).min(700),
+        Kind::Svara => 2048,
+    });
+    let quant = match opts.tts_quant.as_deref() {
+        None | Some("bf16") => Quant::Bf16,
+        Some("int8") => Quant::Int8,
+        Some(q) => bail!("--tts-quant {q}: bf16 or int8"),
+    };
+    let snac_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
+    let (chunk0, chunk, left, right) = {
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,4,8,4").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
+        (v[0].max(1), v[1].max(1), v[2], v[3])
+    };
+    let mut llm = TtsLlm::new(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, ids.len() + max_new + 8)?;
+    let snac = CudaSnac::new(&snac_dir)?;
+    let load = t0.elapsed().as_secs_f64();
+    let rep = std::env::var("OJAS_TTS_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let mut results = vec![];
+    let mut audio: Vec<f32> = vec![];
+    for run in 0..=rep {
+        let t1 = Instant::now();
+        llm.prefill(&ids, &sp)?;
+        let prefill = t1.elapsed().as_secs_f64();
+        let mut audio_tokens: Vec<usize> = vec![];
+        let (mut emitted, mut first) = (0usize, None);
+        audio = vec![];
+        let mut n_tok = 0usize;
+        let decode = |emitted: usize, upto: usize, end: usize, audio: &mut Vec<f32>, toks: &[usize]| -> Result<()> {
+            // frames [emitted, upto) are final; decode from `emitted - left` to `end`
+            let a = emitted.saturating_sub(left);
+            let lv = levels(&toks[a * 7..end * 7])?;
+            let pcm = snac.decode(&lv, &Noise::Seed(u64::from(sp.seed)), a)?;
+            audio.extend_from_slice(&pcm[(emitted - a) * FRAME_SAMPLES..(upto - a) * FRAME_SAMPLES]);
+            Ok(())
+        };
+        loop {
+            let tok = llm.step(&sp)? as usize;
+            n_tok += 1;
+            let stop = tok == EOS || tok == EOA || n_tok >= max_new;
+            if (AUDIO_BASE..AUDIO_BASE + 7 * BOOK).contains(&tok) {
+                audio_tokens.push(tok);
+            }
+            let frames = audio_tokens.len() / 7;
+            let c = if emitted == 0 { chunk0 } else { chunk };
+            if !stop && frames >= emitted + c + right {
+                decode(emitted, emitted + c, emitted + c + right, &mut audio, &audio_tokens)?;
+                emitted += c;
+                first.get_or_insert(t1.elapsed().as_secs_f64());
+            }
+            if stop {
+                break;
+            }
+        }
+        let frames = audio_tokens.len() / 7;
+        if frames > emitted {
+            decode(emitted, frames, frames, &mut audio, &audio_tokens)?;
+            first.get_or_insert(t1.elapsed().as_secs_f64());
+        }
+        let total = t1.elapsed().as_secs_f64();
+        let secs = audio.len() as f64 / 24000.0;
+        results.push((total, first.unwrap_or(total), prefill, n_tok, secs));
+        if run == rep {
+            eprintln!(
+                "tts-llm {:?} {}: {} prompt tokens, {n_tok} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
+                pr.kind, if quant == Quant::Bf16 { "bf16" } else { "int8" }, ids.len(), secs / total, n_tok as f64 / total, prefill * 1e3, first.unwrap_or(total) * 1e3, rss_peak_mb()
+            );
+        }
+    }
+    if rep > 0 {
+        let mut warm: Vec<_> = results[1..].to_vec();
+        warm.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let m = warm[warm.len() / 2];
+        eprintln!("tts-llm warm median of {rep}: total {:.3} s, first audio {:.0} ms, prefill {:.0} ms, {:.2} s audio, {:.2}x real time, {:.1} tokens/s", m.0, m.1 * 1e3, m.2 * 1e3, m.4, m.4 / m.0, m.3 as f64 / m.0);
+    }
+    let out = opts.out.clone().unwrap_or_else(|| "tts.wav".into());
+    std::fs::write(&out, crate::tts::wav_bytes(&audio)).with_context(|| out.clone())?;
+    eprintln!("-> {out}");
+    Ok(())
+}
+
+#[cfg(not(feature = "cuda"))]
+pub fn tts_llm(_dir: &str, _text: Option<&str>, _opts: &RunOpts) -> Result<()> {
+    bail!("tts-llm needs the cuda feature")
+}
