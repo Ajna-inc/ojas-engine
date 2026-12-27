@@ -22,6 +22,7 @@ ojas-tokenize = { path = "../ojas-tokenize" }
 ojas-infer = { path = "../ojas-infer" }
 ojas-grammar = { path = "../ojas-grammar" }
 ojas-cpu = { path = "../ojas-cpu" }
+unicode-normalization = "0.1"
 ojas-vision = { path = "../ojas-vision" }
 # Decision models (`ojas decide`, `/v1/systemone`): backend-neutral; the Metal and CUDA
 # backends below implement its traits.

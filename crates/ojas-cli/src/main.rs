@@ -21,6 +21,7 @@ mod sched;
 mod serve;
 mod tts;
 mod tts_llm;
+mod tts_mio;
 mod tts_rumik;
 mod video;
 mod vserve;
@@ -42,7 +43,7 @@ usage:
   ojas video-serve <model folder>       the same over HTTP, models kept loaded (port 8731)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
   ojas tts    <model dir> <text>        text to speech, 24 kHz WAV (--voice --out --tts-device --tts-speed --raw)
-  ojas tts-llm <model dir> <text>       audio-token text to speech (Veena, Svara, Rumik), 24 kHz WAV (--voice --lang --snac --tts-quant --out)
+  ojas tts-llm <model dir> <text>       audio-token text to speech (Veena, Svara, Rumik, Indic-Mio), 24 kHz WAV (--voice --lang --snac --tts-quant --out)
   ojas pack-model <kokoro|snac|whisper|tts-llm> <model> <out>  write a speech model as the card loads it fastest (--tts-quant)
   ojas tokenize <model.gguf> [text]     show the token split
   ojas info   <model.gguf|.onnx>        architecture, tensors and metadata

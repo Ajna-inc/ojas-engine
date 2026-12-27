@@ -169,6 +169,34 @@ impl Speaker for Kokoro {
     }
 }
 
+/// Indic-Mio: the language model and the MioCodec decoder (`crate::tts_mio`).
+#[cfg(feature = "cuda")]
+struct MioSpeaker {
+    name: String,
+    mio: crate::tts_mio::Mio,
+}
+
+#[cfg(feature = "cuda")]
+impl Speaker for MioSpeaker {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn voices(&self) -> Vec<String> {
+        ojas_cpu::miocodec::builtin_voice_names()
+    }
+    fn warm_up(&mut self) -> Result<()> {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let (keep, max) = (self.mio.max_new, self.mio.max_new);
+        self.mio.max_new = 56.min(max);
+        let r = self.mio.speak("namaste", None, 1, &never, &mut |_| true);
+        self.mio.max_new = keep;
+        r.map(|_| ())
+    }
+    fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()> {
+        self.mio.speak(&w.text, w.voice.as_deref(), w.seed, cancel, sink).map(|_| ())
+    }
+}
+
 #[cfg(feature = "cuda")]
 struct AudioTokens {
     name: String,
@@ -268,6 +296,10 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
         let card = ojas_cuda::tts::CudaKokoro::new(dir)?;
         let g2p = ojas_cpu::tts_g2p::G2p::load(&dir.join("lexicon.tsv"))?;
         return Ok(Box::new(Kokoro { name, dir: dir.to_path_buf(), host, card, g2p, voices: Default::default() }));
+    }
+    if crate::tts_mio::is_mio(dir) {
+        let mio = crate::tts_mio::Mio::load(dir, opts, 2048 + 256)?;
+        return Ok(Box::new(MioSpeaker { name, mio }));
     }
     let pr = crate::tts_llm::Prompter::load(dir)?;
     let quant = match opts.tts_quant.as_deref() {

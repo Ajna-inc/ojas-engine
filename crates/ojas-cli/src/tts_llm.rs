@@ -277,15 +277,15 @@ pub(crate) fn probe_step(llm: &ojas_cuda::tts_llm::TtsLlm, sp: &ojas_cuda::tts_l
 }
 
 /// One utterance to speak: the batch file's lines, or the command line.
-struct Job {
-    id: String,
-    text: String,
-    seed: u32,
-    voice: Option<String>,
-    lang: Option<String>,
+pub(crate) struct Job {
+    pub(crate) id: String,
+    pub(crate) text: String,
+    pub(crate) seed: u32,
+    pub(crate) voice: Option<String>,
+    pub(crate) lang: Option<String>,
 }
 
-fn jobs_from(text: Option<&str>, opts: &RunOpts) -> Result<Vec<Job>> {
+pub(crate) fn jobs_from(text: Option<&str>, opts: &RunOpts) -> Result<Vec<Job>> {
     if let Some(f) = &opts.batch {
         let body = std::fs::read_to_string(f).with_context(|| f.clone())?;
         let mut jobs = vec![];
@@ -320,6 +320,9 @@ pub(crate) enum Codec {
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     use ojas_cuda::snac::CudaSnac;
     use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
+    if crate::tts_mio::is_mio(Path::new(dir)) {
+        return crate::tts_mio::run(dir, text, opts);
+    }
     let dir = Path::new(dir);
     let jobs = jobs_from(text, opts)?;
     ensure!(!jobs.is_empty(), "no jobs");
