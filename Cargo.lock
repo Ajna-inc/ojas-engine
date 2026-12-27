@@ -578,6 +578,8 @@ dependencies = [
  "anyhow",
  "half",
  "image",
+ "libc",
+ "memmap2",
  "ojas-arch",
  "ojas-core",
  "ojas-formats",

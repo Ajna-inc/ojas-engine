@@ -122,36 +122,12 @@ fn threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
 
-/// y[m][n] = sum_k x[m][k] w[n][k] + b[n]
+/// y[m][n] = sum_k x[m][k] w[n][k] + b[n], by the blocked float product (the weight is repacked per call, which costs
+/// little beside the products for the row counts of an utterance).
 fn linear(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, b: Option<&[f32]>) -> Vec<f32> {
     let mut y = vec![0f32; m * n];
-    let per = m.div_ceil(threads()).max(1);
-    std::thread::scope(|s| {
-        for (ci, yc) in y.chunks_mut(per * n).enumerate() {
-            s.spawn(move || {
-                for r in 0..yc.len() / n {
-                    let xr = &x[(ci * per + r) * k..(ci * per + r + 1) * k];
-                    for (c, o) in yc[r * n..(r + 1) * n].iter_mut().enumerate() {
-                        let wr = &w[c * k..(c + 1) * k];
-                        let mut acc = [0f32; 8];
-                        let mut i = 0;
-                        while i + 8 <= k {
-                            for j in 0..8 {
-                                acc[j] += xr[i + j] * wr[i + j];
-                            }
-                            i += 8;
-                        }
-                        let mut t: f32 = acc.iter().sum();
-                        while i < k {
-                            t += xr[i] * wr[i];
-                            i += 1;
-                        }
-                        *o = t + b.map_or(0.0, |b| b[c]);
-                    }
-                }
-            });
-        }
-    });
+    let fw = crate::igemm::FMat::from_rows(w, n, k);
+    crate::igemm::sgemm(&fw, x, m, k, &mut y, n, b);
     y
 }
 
