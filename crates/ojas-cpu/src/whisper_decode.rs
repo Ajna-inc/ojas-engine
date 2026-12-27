@@ -45,6 +45,9 @@ pub trait SpeechModel {
     fn reset_decoder(&self);
     /// Feed `tok` at `pos`; the vocabulary logits after it when `want_logits`.
     fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>>;
+    /// The whole prompt in one pass (positions 0, 1, ...) when the model has such a pass for this
+    /// many tokens; `false` leaves the caller to run it a step at a time.
+    fn prefill(&self, _tokens: &[u32]) -> Result<bool> { Ok(false) }
     /// A prompt token whose output nobody reads except after the last one: a model may skip the
     /// work that only produces the next token.
     fn prompt_step(&self, tok: u32, pos: usize, last: bool) -> Result<()> {
@@ -322,7 +325,8 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
     m.reset_decoder();
     let on_device = temperature <= 0.0 && !o.timestamps && m.device_greedy();
     let (mut last, mut no_speech_prob) = (None, 0.0);
-    for (pos, &t) in prefix.iter().enumerate() {
+    let prefilled = on_device && o.no_speech.is_none() && m.prefill(&prefix)?;
+    for (pos, &t) in prefix.iter().enumerate().take(if prefilled { 0 } else { usize::MAX }) {
         let want = (pos + 1 == prefix.len() && !on_device) || (pos == sot_at && o.no_speech.is_some());
         let logits = if want || !on_device { m.step(t, pos, want)? } else { m.prompt_step(t, pos, pos + 1 == prefix.len())?; None };
         if let (true, Some(ns), Some(l)) = (pos == sot_at, o.no_speech, &logits) {

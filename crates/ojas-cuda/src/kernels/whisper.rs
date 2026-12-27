@@ -24,7 +24,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_ln_qw", "wh_quant_fw", "wh_quant_hw", "wh_restore", "wh_attn_part", "wh_attn_merge",
-    "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
+    "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -292,6 +292,32 @@ __device__ __forceinline__ float wh_gelu(float g) {
 // gelu(y + b); y + b. With LN the row x is first normalised by the LayerNorm lw, lb (K = 1280
 // at most): every block does that itself, which costs less than a launch. Steps after the end
 // token (ctl[4]) do nothing.
+// One row of at most 1280 through the LayerNorm lw, lb into shared memory (256 threads).
+__device__ __forceinline__ void wh_ln_smem(const float* x, float* dst, const float* lw, const float* lb, int K, float* red) {
+    float t[5], sm = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; t[j] = i < K ? x[i] : 0.0f; sm += t[j]; }
+    for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sm;
+    __syncthreads();
+    float mean = 0.0f;
+    for (int i = 0; i < 8; i++) mean += red[i];
+    mean /= (float)K;
+    __syncthreads();
+    float sv = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) { float dv = t[j] - mean; sv += dv * dv; } }
+    for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sv;
+    __syncthreads();
+    float var = 0.0f;
+    for (int i = 0; i < 8; i++) var += red[i];
+    const float inv = rsqrtf(var / (float)K + 1e-5f);
+    #pragma unroll
+    for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) dst[i] = (t[j] - mean) * inv * lw[i] + lb[i]; }
+    __syncthreads();
+}
+
 template <int EPI, bool LN>
 __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
     float* y, const int* ctl, const float* lw, const float* lb, int K, int N) {
@@ -299,31 +325,7 @@ __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, con
     if (ctl[4] || (EPI == 4 && ctl[5])) return;
     __shared__ float sxn[1280];
     __shared__ float red[8];
-    if (LN) {
-        float t[5], sm = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; t[j] = i < K ? x[i] : 0.0f; sm += t[j]; }
-        for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
-        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sm;
-        __syncthreads();
-        float mean = 0.0f;
-        for (int i = 0; i < 8; i++) mean += red[i];
-        mean /= (float)K;
-        __syncthreads();
-        float sv = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) { float dv = t[j] - mean; sv += dv * dv; } }
-        for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
-        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sv;
-        __syncthreads();
-        float var = 0.0f;
-        for (int i = 0; i < 8; i++) var += red[i];
-        const float inv = rsqrtf(var / (float)K + 1e-5f);
-        #pragma unroll
-        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) sxn[i] = (t[j] - mean) * inv * lw[i] + lb[i]; }
-        __syncthreads();
-        x = sxn;
-    }
+    if (LN) { wh_ln_smem(x, sxn, lw, lb, K, red); x = sxn; }
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= N) return;
     const uint4* row = (const uint4*)(w + (long long)n * K);
@@ -362,6 +364,81 @@ __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, con
         else y[n] = v;
     }
 }
+// wh_gv8 over M rows of x (at most 8) with the weights read once: y[M][N].
+template <int EPI, bool LN>
+__device__ __forceinline__ void wh_gv8m(const float* x, const signed char* w, const float* ws, const float* b,
+    float* y, const float* lw, const float* lb, int K, int N, int M) {
+    __shared__ float sxn[8 * 1280];
+    __shared__ float red[8];
+    if (LN) {
+        for (int r = 0; r < M; r++) wh_ln_smem(x + (long long)r * K, sxn + r * K, lw, lb, K, red);
+        x = sxn;
+    }
+    const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (n >= N) return;
+    const uint4* row = (const uint4*)(w + (long long)n * K);
+    const int K16 = K >> 4;
+    float s[8];
+    #pragma unroll
+    for (int r = 0; r < 8; r++) s[r] = 0.0f;
+    for (int c = lane; c < K16; c += 32) {
+        uint4 v;
+        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(row + c));
+        const signed char* q = (const signed char*)&v;
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            if (r < M) {
+                const float4* xp = (const float4*)(x + (long long)r * K + 16 * c);
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    float4 xv = xp[j];
+                    s[r] = fmaf((float)q[4 * j], xv.x, s[r]); s[r] = fmaf((float)q[4 * j + 1], xv.y, s[r]);
+                    s[r] = fmaf((float)q[4 * j + 2], xv.z, s[r]); s[r] = fmaf((float)q[4 * j + 3], xv.w, s[r]);
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; r++) {
+        for (int o = 16; o > 0; o >>= 1) s[r] += __shfl_xor_sync(0xffffffffu, s[r], o);
+        if (lane == 0 && r < M) {
+            float v = s[r] * ws[n];
+            float* yp = y + (long long)r * N + n;
+            if (EPI == 1) *yp += v + b[n];
+            else if (EPI == 2) *yp = wh_gelu(v + b[n]);
+            else if (EPI == 3) *yp = v + b[n];
+            else *yp = v;
+        }
+    }
+}
+#define WH_GV8M_ENTRY(NAME, EPI, LN) extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, \
+    const signed char* w, const float* ws, const float* b, float* y, const float* lw, const float* lb, \
+    int K, int N, int M) { wh_gv8m<EPI, LN>(x, w, ws, b, y, lw, lb, K, N, M); }
+WH_GV8M_ENTRY(wh_gemv8m_res, 1, false)
+WH_GV8M_ENTRY(wh_gemv8m_ln, 0, true)
+WH_GV8M_ENTRY(wh_gemv8m_ln_gelu, 2, true)
+WH_GV8M_ENTRY(wh_gemv8m_ln_bias, 3, true)
+
+// The prompt's rows: embeddings of the tokens in ctl[8..], positions 0, 1, ...
+extern "C" __global__ void wh_embed_m(const int* ctl, const __half* emb, const float* dpos, float* x, unsigned d) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= d) return;
+    x[(unsigned long long)r * d + i] = __half2float(emb[(unsigned long long)ctl[8 + r] * d + i]) + dpos[(unsigned long long)r * d + i];
+}
+
+// wh_qkv_put for the prompt's rows (positions 0, 1, ...): qkv[r][3d] -> q[r][d] and cache row r.
+extern "C" __global__ void wh_qkv_put_m(const float* qkv, const float* bias, float* q, __half* kc, __half* vc, unsigned d) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (i >= d) return;
+    const float* row = qkv + (unsigned long long)r * 3 * d;
+    unsigned long long at = (unsigned long long)r * d + i;
+    q[at] = row[i] + bias[i];
+    kc[at] = __float2half(row[d + i] + bias[d + i]);
+    vc[at] = __float2half(row[2 * d + i] + bias[2 * d + i]);
+}
+
+extern "C" __global__ void wh_setpos(int* ctl, unsigned pos) { ctl[1] = (int)pos; }
+
 #define WH_GV8_ENTRY(NAME, EPI, LN) extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, \
     const signed char* w, const float* ws, const float* b, float* y, const int* ctl, const float* lw, const float* lb, \
     int K, int N) { wh_gv8<EPI, LN>(x, w, ws, b, y, ctl, lw, lb, K, N); }
