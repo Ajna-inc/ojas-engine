@@ -1,0 +1,291 @@
+"""Calibrated four-bit weights for the audio-token speech models (Veena, Svara).
+
+    quantise_tts.py seqs  <model dir> <out.pt> [--langs en,hi,...]      speech sequences of the bf16 model for the calibration sentences
+    quantise_tts.py gptq  <model dir> <seqs.pt> <out.safetensors> [--group 64]   GPTQ over all layer matrices, layer by layer
+    quantise_tts.py sense <model dir> <seqs.pt> <int4.safetensors> <out.safetensors> --keep N   keep the N most sensitive units in int8
+    quantise_tts.py eval  <model dir> <seqs.pt> [<int4.safetensors>|rtn]  logit error against bf16 on the held-out sequences
+
+The output holds, for each quantised matrix `<name>` (the checkpoint's tensor name without `.weight`), `<name>.q` (int8 codes
+-8..7, rows x inputs) and `<name>.s` (bfloat16 scale of every 64 inputs). `ojas tts-llm --tts-quant int4 --tts-weights FILE` reads
+it: a matrix group (q/k/v, o, gate+up, down of a layer) missing from the file is loaded as int8. Layers are quantised one after
+the other on the activations of the already quantised layers; every matrix sees the Hessian of its own inputs.
+"""
+import json
+import sys
+from pathlib import Path
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lib  # noqa: E402
+
+SOS, EOS, SOH, EOH, SOA, EOA, EOT, BOS, BASE = 128257, 128258, 128259, 128260, 128261, 128262, 128009, 128000, 128266
+DEV_EVERY = 6  # every 6th calibration sentence is held out for evaluation
+UNITS = {"qkv": ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"], "o": ["self_attn.o_proj"],
+         "gateup": ["mlp.gate_proj", "mlp.up_proj"], "down": ["mlp.down_proj"]}
+
+
+def load(model_dir):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16, device_map="cuda", trust_remote_code=True).eval()
+    return tok, m
+
+
+def calib_rows(langs=None):
+    rows = [json.loads(l) for l in open(lib.ROOT / "tools" / "speech_corpus" / "calibration.jsonl")]
+    return [r for r in rows if not langs or r["lang"] in langs]
+
+
+def prompt_ids(tok, row, veena):
+    t = row["text"]
+    if veena:
+        return [SOH] + tok.encode(f"<spk_kavya> {t}", add_special_tokens=False) + [EOH, SOA, SOS]
+    spk = lib.SVARA_VOICE[row["lang"]]
+    return [BOS, SOH, tok.convert_tokens_to_ids("<|audio|>")] + tok.encode(f"{spk}: {t}", add_special_tokens=False) + [EOH, EOT, SOA, SOS]
+
+
+def make_seqs(model_dir, out, langs):
+    tok, m = load(model_dir)
+    veena = any(t.startswith("<spk_") for t in tok.get_added_vocab())
+    temp, top_p, rep = (0.4, 0.9, 1.05) if veena else (0.75, 0.9, 1.1)
+    seqs = []
+    for i, r in enumerate(calib_rows(langs)):
+        ids = prompt_ids(tok, r, veena)
+        mx = min(max(int(len(r["text"]) * 1.3), 16) * 7 + 21, 2800) if veena else 1200
+        torch.manual_seed(100 + i)
+        x = torch.tensor([ids], device="cuda")
+        with torch.no_grad():
+            o = m.generate(x, max_new_tokens=mx, do_sample=True, temperature=temp, top_p=top_p, repetition_penalty=rep,
+                           eos_token_id=[EOS, EOA, EOT], pad_token_id=tok.pad_token_id)
+        seqs.append({"id": r["id"], "dev": i % DEV_EVERY == DEV_EVERY - 1, "ids": o[0].tolist(), "prompt": len(ids)})
+    torch.save(seqs, out)
+    print(len(seqs), "sequences", sum(len(s["ids"]) for s in seqs), "tokens")
+
+
+def gptq(W, H, group=64, block=128, damp=0.01):
+    """GPTQ with symmetric four-bit groups along the inputs. Returns (codes int8, scales bf16, error) for W (rows x inputs)."""
+    W = W.float().clone()
+    rows, cols = W.shape
+    H = H.clone()
+    dead = torch.diag(H) == 0
+    H[dead, dead] = 1
+    W[:, dead] = 0
+    H += damp * torch.mean(torch.diag(H)) * torch.eye(cols, device=W.device)
+    L = torch.linalg.cholesky(H)
+    Hinv = torch.linalg.cholesky(torch.cholesky_inverse(L), upper=True)
+    codes = torch.zeros_like(W, dtype=torch.int8)
+    scales = torch.zeros(rows, cols // group, device=W.device)
+    hd = torch.diag(H)
+    err_total = torch.zeros((), device=W.device)
+    for i1 in range(0, cols, block):
+        i2 = min(i1 + block, cols)
+        W1 = W[:, i1:i2].clone()
+        E1 = torch.zeros_like(W1)
+        Hi = Hinv[i1:i2, i1:i2]
+        for i in range(i2 - i1):
+            if (i1 + i) % group == 0:
+                blk = W1[:, i:i + group]
+                amax = blk.abs().amax(dim=1).clamp_min(1e-9)
+                wt = hd[i1 + i:i1 + i + group]
+                best = None
+                for clip in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65):
+                    s = (amax * clip / 7).to(torch.bfloat16).float()
+                    q = (blk / s[:, None]).round().clamp(-8, 7) * s[:, None]
+                    e = (((blk - q) ** 2) * wt).sum(1)
+                    if best is None:
+                        best, bs = e, s
+                    else:
+                        better = e < best
+                        best = torch.where(better, e, best)
+                        bs = torch.where(better, s, bs)
+                scale = bs
+                scales[:, (i1 + i) // group] = scale
+            w = W1[:, i]
+            c = (w / scale).round().clamp(-8, 7)
+            q = c * scale
+            codes[:, i1 + i] = c.to(torch.int8)
+            err = (w - q) / Hi[i, i]
+            err_total += (((w - q) ** 2) / Hi[i, i] ** 2).sum() / 2
+            W1[:, i:] -= err[:, None] @ Hi[i, i:][None, :]
+            E1[:, i] = err
+        W[:, i2:] -= E1 @ Hinv[i1:i2, i2:]
+    return codes, scales.to(torch.bfloat16), float(err_total)
+
+
+def rtn(W, group=64):
+    """Round to nearest with the engine's own scale search (five clipping levels)."""
+    rows, cols = W.shape
+    Wg = W.float().reshape(rows, cols // group, group)
+    amax = Wg.abs().amax(-1)
+    best = None
+    for clip in (1.0, 0.92, 0.85, 0.78, 0.7):
+        s = (amax * clip / 7).to(torch.bfloat16).float().clamp_min(1e-9)
+        q = (Wg / s[..., None]).round().clamp(-8, 7)
+        e = ((Wg - q * s[..., None]) ** 2).sum(-1)
+        if best is None:
+            best, bs, bq = e, s, q
+        else:
+            m = e < best
+            best, bs, bq = torch.where(m, e, best), torch.where(m, s, bs), torch.where(m[..., None], q, bq)
+    return bq.reshape(rows, cols).to(torch.int8), bs.to(torch.bfloat16)
+
+
+def dequant(codes, scales, group=64):
+    r, c = codes.shape
+    return (codes.float().reshape(r, c // group, group) * scales.float()[..., None]).reshape(r, c)
+
+
+def run_gptq(model_dir, seqs_path, out, group, mode="gptq"):
+    from safetensors.torch import save_file
+    tok, m = load(model_dir)
+    seqs = [s for s in torch.load(seqs_path) if not s["dev"]]
+    dev = "cuda"
+    # embeddings of every calibration sequence
+    hs = [m.model.embed_tokens(torch.tensor([s["ids"]], device=dev)) for s in seqs]
+    pos = [torch.arange(h.shape[1], device=dev)[None] for h in hs]
+    rot = m.model.rotary_emb
+    outt, report = {}, {}
+    for l, layer in enumerate(m.model.layers):
+        p = f"model.layers.{l}"
+        H = {}
+        inputs = {"qkv": layer.self_attn.q_proj, "o": layer.self_attn.o_proj, "gateup": layer.mlp.gate_proj, "down": layer.mlp.down_proj}
+        hooks = []
+        for u, mod in inputs.items():
+            def hook(mod_, inp, u=u):
+                x = inp[0].reshape(-1, inp[0].shape[-1]).float()
+                H[u] = H.get(u, 0) + x.T @ x
+            hooks.append(mod.register_forward_pre_hook(hook))
+        with torch.no_grad():
+            for h, ps in zip(hs, pos):
+                layer(h, position_ids=ps, position_embeddings=rot(h, ps))
+        for k in hooks:
+            k.remove()
+        n_tok = sum(h.shape[1] for h in hs)
+        for u, names in UNITS.items():
+            mats = [getattr(layer.self_attn if "self_attn" in n else layer.mlp, n.split(".")[1]) for n in names]
+            W = torch.cat([mm.weight.data for mm in mats], 0)
+            if mode == "gptq":
+                codes, scales, err = gptq(W, H[u] / n_tok, group)
+            else:
+                codes, scales = rtn(W, group)
+                err = 0.0
+            Wq = dequant(codes, scales, group)
+            Hn = H[u] / n_tok
+            d = (Wq - W.float())
+            rel = float(torch.einsum("ij,jk,ik->", d, Hn, d) / torch.einsum("ij,jk,ik->", W.float(), Hn, W.float()))
+            report[f"{p}.{u}"] = rel
+            r0 = 0
+            for n, mm in zip(names, mats):
+                rows = mm.weight.shape[0]
+                outt[f"{p}.{n}.q"] = codes[r0:r0 + rows].contiguous().cpu()
+                outt[f"{p}.{n}.s"] = scales[r0:r0 + rows].contiguous().cpu()
+                mm.weight.data = Wq[r0:r0 + rows].to(torch.bfloat16)
+                r0 += rows
+        del H
+        with torch.no_grad():
+            hs = [layer(h, position_ids=ps, position_embeddings=rot(h, ps)) for h, ps in zip(hs, pos)]
+            hs = [h[0] if isinstance(h, tuple) else h for h in hs]
+        print(f"layer {l}: " + " ".join(f"{u} {report[f'{p}.{u}']:.4f}" for u in UNITS), flush=True)
+    save_file(outt, out, metadata={"group": str(group), "mode": mode})
+    json.dump(report, open(str(out) + ".report.json", "w"), indent=1)
+
+
+def apply_file(m, path, keep_units=None):
+    """Replace the layer matrices of `m` by the dequantised codes of the file (units not in the file stay bf16: int8 is close enough
+    to bf16 that the evaluation treats them as unchanged)."""
+    from safetensors import safe_open
+    with safe_open(path, "pt") as f:
+        names = set(f.keys())
+        for l, layer in enumerate(m.model.layers):
+            for u, ns in UNITS.items():
+                for n in ns:
+                    k = f"model.layers.{l}.{n}"
+                    if f"{k}.q" in names and (keep_units is None or f"model.layers.{l}.{u}" in keep_units):
+                        mod = getattr(layer.self_attn if "self_attn" in n else layer.mlp, n.split(".")[1])
+                        mod.weight.data = dequant(f.get_tensor(f"{k}.q").cuda(), f.get_tensor(f"{k}.s").cuda()).to(torch.bfloat16)
+
+
+def eval_model(m, seqs, base_logits=None):
+    """Relative L2 of the audio logits and top-1 agreement against the bf16 model on the held-out sequences."""
+    outs = []
+    with torch.no_grad():
+        for s in seqs:
+            ids = torch.tensor([s["ids"]], device="cuda")
+            lg = m(ids).logits[0, s["prompt"] - 1:-1, SOS:BASE + 7 * 4096].float()
+            outs.append(lg)
+    if base_logits is None:
+        return outs, None
+    num = sum(float(((a - b) ** 2).sum()) for a, b in zip(outs, base_logits))
+    den = sum(float((b ** 2).sum()) for b in base_logits)
+    agree = sum(int((a.argmax(-1) == b.argmax(-1)).sum()) for a, b in zip(outs, base_logits)) / sum(len(b) for b in base_logits)
+    kl = sum(float(torch.nn.functional.kl_div(torch.log_softmax(a, -1), torch.log_softmax(b, -1), log_target=True, reduction="sum")) for a, b in zip(outs, base_logits)) / sum(len(b) for b in base_logits)
+    return outs, {"rel_l2": (num / den) ** 0.5, "top1": agree, "kl": kl}
+
+
+def sense(model_dir, seqs_path, int4, out, keep):
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    tok, m = load(model_dir)
+    dev = [s for s in torch.load(seqs_path) if s["dev"]]
+    base, _ = eval_model(m, dev)
+    orig = {n: p.data.clone() for n, p in m.named_parameters() if "layers" in n and "proj" in n}
+    apply_file(m, int4)
+    _, all4 = eval_model(m, dev, base)
+    print("all int4:", all4, flush=True)
+    gains = {}
+    for l in range(len(m.model.layers)):
+        for u, ns in UNITS.items():
+            saved = {}
+            for n in ns:
+                mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
+                saved[n] = mod.weight.data
+                mod.weight.data = orig[f"model.layers.{l}.{n}.weight"]
+            _, r = eval_model(m, dev, base)
+            gains[f"model.layers.{l}.{u}"] = all4["kl"] - r["kl"]
+            for n in ns:
+                mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
+                mod.weight.data = saved[n]
+        print(f"layer {l}", {u: round(gains[f'model.layers.{l}.{u}'], 4) for u in UNITS}, flush=True)
+    size = {"qkv": 5120 * 3072, "o": 3072 * 3072, "gateup": 16384 * 3072, "down": 3072 * 8192}
+    ranked = sorted(gains, key=lambda k: -gains[k] / size[k.rsplit(".", 1)[1]])
+    drop = set(ranked[:keep])
+    json.dump({"gains": gains, "int8_units": sorted(drop)}, open(str(out) + ".sense.json", "w"), indent=1)
+    t = {}
+    with safe_open(int4, "pt") as f:
+        for k in f.keys():
+            base_k = k.rsplit(".", 1)[0]
+            unit = next(f"{base_k.rsplit('.', 2)[0]}.{u}" for u, ns in UNITS.items() if base_k.endswith(ns[0]) or any(base_k.endswith(n) for n in ns))
+            if unit not in drop:
+                t[k] = f.get_tensor(k)
+        meta = f.metadata()
+    save_file(t, out, metadata=meta)
+    print("kept in int8:", len(drop), "units")
+
+
+def evaluate(model_dir, seqs_path, which):
+    tok, m = load(model_dir)
+    dev = [s for s in torch.load(seqs_path) if s["dev"]]
+    base, _ = eval_model(m, dev)
+    if which == "rtn":
+        for l, layer in enumerate(m.model.layers):
+            for n in sum(UNITS.values(), []):
+                mod = getattr(layer.self_attn if "self_attn" in n else layer.mlp, n.split(".")[1])
+                c, s = rtn(mod.weight.data)
+                mod.weight.data = dequant(c, s).to(torch.bfloat16)
+    else:
+        apply_file(m, which)
+    print(which, eval_model(m, dev, base)[1])
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    flag = lambda f, d=None: a[a.index(f) + 1] if f in a else d
+    if a[0] == "seqs":
+        make_seqs(a[1], a[2], flag("--langs").split(",") if flag("--langs") else None)
+    elif a[0] == "gptq":
+        run_gptq(a[1], a[2], a[3], int(flag("--group", 64)), flag("--mode", "gptq"))
+    elif a[0] == "sense":
+        sense(a[1], a[2], a[3], a[4], int(flag("--keep", 0)))
+    elif a[0] == "eval":
+        evaluate(a[1], a[2], a[3])
