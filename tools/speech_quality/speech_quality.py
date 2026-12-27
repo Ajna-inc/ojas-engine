@@ -9,6 +9,7 @@ limit; the limits are three standard deviations of what sampling alone moves the
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -85,7 +86,8 @@ def run_config(model, cfg, quick, driver, tag=None):
     rows = subset(model, lib.corpus(), quick)
     seeds = [0] if model == "kokoro" else [1] if quick else lib.TEST_SEEDS
     jobs = lib.make_jobs(model, rows, seeds)
-    out = lib.CACHE / "runs" / f"{model}-{cfg['name']}-{'quick' if quick else 'full'}"
+    tag = os.environ.get("OJAS_RUN_TAG", "")
+    out = lib.CACHE / "runs" / f"{model}-{cfg['name']}-{'quick' if quick else 'full'}{'-' + tag if tag else ''}"
     t0 = time.time()
     stats = lib.gen_ojas(model, jobs, out / "wav", quant=cfg.get("quant"), weights=cfg.get("weights"), env=cfg.get("env"), extra=cfg.get("extra"), driver=driver)
     t1 = time.time()

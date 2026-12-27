@@ -112,15 +112,16 @@ def gen_ojas(model, jobs, outdir, quant=None, weights=None, env=None, extra=None
 
 def gen_ojas_slice(model, todo, outdir, quant, weights, env, extra, driver, sj):
     d = target_dir()
+    exe = os.environ.get("OJAS_BIN") or str(d / "ojas")  # OJAS_BIN: the engine binary to test, when it is not the one of the target dir
     jf = outdir / "jobs.jsonl"
     write_jobs(jf, todo)
     e = dict(env or {})
     if driver == "own":
         e["OJAS_CUDA_DRIVER"] = "own"
     if model == "kokoro":
-        cmd = [str(d / "ojas"), "tts", str(MODEL_DIRS["kokoro"]), "--tts-device", "cuda", "--batch", str(jf), "--out", str(outdir)]
+        cmd = [exe, "tts", str(MODEL_DIRS["kokoro"]), "--tts-device", "cuda", "--batch", str(jf), "--out", str(outdir)]
     else:
-        cmd = [str(d / "ojas"), "tts-llm", str(MODEL_DIRS[model]), "--snac", str(SNAC), "--batch", str(jf), "--out", str(outdir), "--tts-quant", quant or "bf16"]
+        cmd = [exe, "tts-llm", str(MODEL_DIRS[model]), "--snac", str(SNAC), "--batch", str(jf), "--out", str(outdir), "--tts-quant", quant or "bf16"]
         if weights:
             cmd += ["--tts-weights", str(weights)]
     cmd += extra or []

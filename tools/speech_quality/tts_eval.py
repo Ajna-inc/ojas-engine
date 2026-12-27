@@ -183,38 +183,35 @@ def margins(sig, g, name, sigma_mult=3.0):
     return max(sigma_mult * s, floor)
 
 
+def _excess(name, kind, t, r):
+    """How much worse (positive) `t` is than `r` on one metric, and its label."""
+    if name == "dur":
+        return abs(math.log(t["dur"]) - math.log(r["dur"])), "duration ratio (log)"
+    if name == "band":
+        return max(abs(a - b) for a, b in zip(t["band"], r["band"])), "band energy dB"
+    if kind == "two":
+        return abs(t[name] - r[name]), name
+    return t[name] - r[name], name
+
+
 def compare(t, r, sig, base=None, g=None):
-    """Failures of one group's test metrics `t` against the reference `r` (and the checked-in baseline `base`)."""
+    """Failures of one group's test metrics `t`: against the checked-in baseline `base` when there is one (a regression of
+    the engine), else against the reference `r` (the excess over the PyTorch pipeline)."""
     fails = []
+    ref_point = base if base is not None else r
+    what = "the checked-in baseline" if base is not None else "the reference"
     for name, kind, floor in SPEC:
-        if t[name] != t[name] and name != "mel":
+        if name == "mel" and (t["mel"] != t["mel"] or ref_point["mel"] != ref_point["mel"]):
             continue
-        if name == "mel" and (t["mel"] != t["mel"] or r["mel"] != r["mel"]):
+        if t[name] != t[name] or ref_point[name] != ref_point[name]:
             continue
-        m = margins(sig, g, name)
-        if name == "dur":
-            d, label = abs(math.log(t["dur"]) - math.log(r["dur"])), "duration ratio"
-        elif name == "band":
-            d, label = max(abs(a - b) for a, b in zip(t["band"], r["band"])), "band energy dB"
-        elif kind == "two":
-            d, label = abs(t[name] - r[name]), name
-        else:
-            d, label = t[name] - r[name], name
         if name in ("clip", "dc", "gap", "repeat", "tail", "lead"):
             m = floor
-        if name == "dur":
+        elif name == "dur":
             m = max(3 * sig.get(g, {}).get("dur", 0.0), math.log(1 + floor))
+        else:
+            m = margins(sig, g, name)
+        d, label = _excess(name, kind, t, ref_point)
         if d > m:
-            fails.append(f"{label}: {d:+.3f} over reference (limit {m:.3f})")
-        if base is not None and name not in ("clip", "dc", "gap", "repeat", "tail", "lead"):
-            if name == "dur":
-                bd = abs(math.log(t["dur"]) - math.log(base["dur"]))
-            elif name == "band":
-                bd = max(abs(a - b) for a, b in zip(t["band"], base["band"]))
-            elif kind == "two":
-                bd = abs(t[name] - base[name])
-            else:
-                bd = t[name] - base[name]
-            if bd > 1.5 * m:
-                fails.append(f"{label}: {bd:+.3f} over the checked-in baseline (limit {1.5 * m:.3f})")
+            fails.append(f"{label}: {d:+.3f} over {what} (limit {m:.3f})")
     return fails
