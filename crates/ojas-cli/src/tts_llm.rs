@@ -228,7 +228,7 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     let text = match (text, &opts.prompt_file) {
         (Some(t), _) => t.to_string(),
         (None, Some(f)) => std::fs::read_to_string(f).with_context(|| f.clone())?,
-        (None, None) => bail!("usage: ojas tts-llm <model dir> <text> [--voice NAME] [--lang LANGUAGE] [--snac DIR] [--tts-quant bf16|int8|int4] [--out FILE.wav]"),
+        (None, None) => bail!("usage: ojas tts-llm <model dir> <text> [--voice NAME] [--lang LANGUAGE] [--snac DIR] [--tts-quant bf16|int8|int4|int4e] [--out FILE.wav]"),
     };
     let t0 = Instant::now();
     let pr = Prompter::load(dir)?;
@@ -253,7 +253,8 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         None | Some("bf16") => Quant::Bf16,
         Some("int8") => Quant::Int8,
         Some("int4") => Quant::Int4,
-        Some(q) => bail!("--tts-quant {q}: bf16, int8 or int4"),
+        Some("int4e") => Quant::Int4Edges,
+        Some(q) => bail!("--tts-quant {q}: bf16, int8, int4 or int4e"),
     };
     let snac_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
     let (chunk0, chunk, left, right) = {
@@ -297,7 +298,7 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
         if run == rep {
             eprintln!(
                 "tts-llm {:?} {}: {} prompt tokens, {n_tok} generated, {secs:.2} s of audio in {total:.3} s ({:.2}x real time, {:.1} tokens/s), prefill {:.0} ms, first audio {:.0} ms, load {load:.1} s, host peak {:.0} MB",
-                pr.kind, match quant { Quant::Bf16 => "bf16", Quant::Int8 => "int8", Quant::Int4 => "int4" }, ids.len(), secs / total, n_tok as f64 / total, prefill * 1e3, first.unwrap_or(total) * 1e3, rss_peak_mb()
+                pr.kind, match quant { Quant::Bf16 => "bf16", Quant::Int8 => "int8", Quant::Int4 => "int4", Quant::Int4Edges => "int4e" }, ids.len(), secs / total, n_tok as f64 / total, prefill * 1e3, first.unwrap_or(total) * 1e3, rss_peak_mb()
             );
         }
     }

@@ -95,6 +95,8 @@ pub enum Quant {
     Int8,
     /// Four bits per layer weight (a bfloat16 scale per 64 inputs); the output head stays int8.
     Int4,
+    /// As `Int4`, with the first two and last two layers in int8 (they carry most of the error).
+    Int4Edges,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -343,8 +345,8 @@ impl TtsLlm {
     fn upload_w(&mut self, raw: &[u8], rows: usize, k: usize, head: bool) -> Result<Wt> {
         let kind = match (self.quant, head) {
             (Quant::Bf16, _) => Kind::Bf,
-            (Quant::Int8, _) | (Quant::Int4, true) => Kind::I8,
-            (Quant::Int4, false) => Kind::Q4,
+            (Quant::Int8, _) | (Quant::Int4 | Quant::Int4Edges, true) => Kind::I8,
+            (Quant::Int4 | Quant::Int4Edges, false) => Kind::Q4,
         };
         match kind {
             Kind::Bf => {
@@ -375,28 +377,29 @@ impl TtsLlm {
         let kvd = self.cfg.kv_heads * self.cfg.head_dim;
         for l in 0..self.cfg.layers {
             let p = format!("model.layers.{l}");
+            let edge = self.quant == Quant::Int4Edges && (l < 2 || l + 2 >= self.cfg.layers);
             let mut qkv = self.raw_bf16(&format!("{p}.self_attn.q_proj.weight"))?;
             qkv.extend(self.raw_bf16(&format!("{p}.self_attn.k_proj.weight"))?);
             qkv.extend(self.raw_bf16(&format!("{p}.self_attn.v_proj.weight"))?);
             let layer = Layer {
                 in_norm: self.norm_vec(&format!("{p}.input_layernorm.weight"))?,
                 post_norm: self.norm_vec(&format!("{p}.post_attention_layernorm.weight"))?,
-                qkv: self.upload_w(&qkv, d + 2 * kvd, d, false)?,
+                qkv: self.upload_w(&qkv, d + 2 * kvd, d, edge)?,
                 o: {
                     let r = self.raw_bf16(&format!("{p}.self_attn.o_proj.weight"))?;
-                    self.upload_w(&r, d, d, false)?
+                    self.upload_w(&r, d, d, edge)?
                 },
                 gate: {
                     let r = self.raw_bf16(&format!("{p}.mlp.gate_proj.weight"))?;
-                    self.upload_w(&r, inter, d, false)?
+                    self.upload_w(&r, inter, d, edge)?
                 },
                 up: {
                     let r = self.raw_bf16(&format!("{p}.mlp.up_proj.weight"))?;
-                    self.upload_w(&r, inter, d, false)?
+                    self.upload_w(&r, inter, d, edge)?
                 },
                 down: {
                     let r = self.raw_bf16(&format!("{p}.mlp.down_proj.weight"))?;
-                    self.upload_w(&r, d, inter, false)?
+                    self.upload_w(&r, d, inter, edge)?
                 },
             };
             self.layers.push(layer);

@@ -19,13 +19,17 @@ exclusive window as well. "Whole path" is language model plus SNAC decode.
 | Veena | Ojas bf16 | 139.9 | 1.70x | 203 ms | 6.1 GB | 0.68 GB |
 | Veena | Ojas int8 | 224.7 | 2.73x | 154 ms | 3.4 GB | 0.68 GB |
 | Veena | Ojas int4 | 331.2 | 4.02x | 102 ms | 2.1 GB | 0.69 GB |
+| Veena | Ojas int4e | 312.0 | 3.79x | 109 ms | 2.3 GB | 0.69 GB |
 | Svara | PyTorch bf16 (no streaming) | 85.5 | 1.04x | 3.05 s (whole clip) | 6.8 GB | n/a |
 | Svara | Ojas bf16 | 138.6 | 1.68x | 218 ms | 6.1 GB | 0.68 GB |
 | Svara | Ojas int8 | 220.7 | 2.68x | 173 ms | 3.4 GB | 0.68 GB |
 | Svara | Ojas int4 | 323.8 | 3.93x | 114 ms | 2.1 GB | 0.69 GB |
+| Svara | Ojas int4e | 306.4 | 3.72x | 121 ms | 2.3 GB | 0.69 GB |
+
+`int4e` is `int4` with the first two and last two layers kept in int8.
 
 Against PyTorch: int4 is 3.9x (Veena) and 3.8x (Svara) in real-time factor and 3.9x / 3.8x in tokens per
-second; int8 is 2.6x; bf16 is 1.65x (the bf16 weights are at 93 % of the 150 tokens/s bandwidth
+second (int4e 3.7x / 3.6x); int8 is 2.6x; bf16 is 1.65x (the bf16 weights are at 93 % of the 150 tokens/s bandwidth
 ceiling, so bf16 cannot reach 2x on this card). First sound is measured from the start of the request
 (prefill included) to the first PCM chunk; PyTorch as run here does not stream, so its first sound is
 the whole clip. The PyTorch SNAC decode is 5 ms warm (0.3 s on the first call).
@@ -70,6 +74,8 @@ SNAC is about 4 % of a clip (33 ms of 785), so moving it to a second stream coul
 
 ## Accuracy
 
+**Veena: int4 is fine. Svara: plain int4 is not; use int8, or int4e which is close but not proven equal.**
+
 Veena, 10 sentences (5 Hindi, 5 English), 3 sampling seeds, whisper-small as the judge, word error rate
 with per-sentence errors capped at the reference length (the judge sometimes loops):
 
@@ -84,6 +90,22 @@ The judge is weak on Hindi (even bf16 is near 30 %), so only the differences bet
 anything, and a single seed moves a row by several points; over three seeds int4 is not worse than bf16
 or int8. Audio level: mean RMS 0.076 (bf16), 0.078 (int8), 0.087 (int4), peaks 0.4-0.75 in all; the share
 of energy by band is the same within 1 point.
+
+Svara, 5 Hindi sentences, 2 seeds, same judge and cap (10 clips per row, so a row moves by several
+points between seeds):
+
+| Weights | Hindi |
+|---|---|
+| int8 | 28.0 % (47/168) |
+| int4 | 53.0 % (89/168), clips run long and open with a spurious word |
+| int4e | 32.7 % (55/168) |
+
+Against the same model in bfloat16 the logits at six points of a generated sequence are off by a
+relative L2 of 1.3e-2 (int8), 1.0e-1 to 1.1e-1 (int4) and 6.5e-2 to 7.4e-2 (int4e); keeping only the
+down projections in int8 gave 8.5e-2. Refitting the group scales by least squares after the clipping
+search changed little (1.13e-1 -> 1.02e-1 without the edge layers). `tests/tts_llm_quant_probe.rs` prints
+this comparison. int4e is therefore the nearest to int8 that stays near 3.7x, but its Hindi error is still
+4.7 points above int8's on this small set; a calibrated quantiser (GPTQ style) is the next thing to try.
 
 Language-model golden test (`tts_llm_golden`, relative L2 of the logits of the last prompt position
 over the 28,681 audio rows, argmax always the reference's token 128983):

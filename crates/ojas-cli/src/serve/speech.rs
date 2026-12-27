@@ -250,6 +250,7 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
     let quant = match opts.tts_quant.as_deref() {
         Some("bf16") => ojas_cuda::tts_llm::Quant::Bf16,
         Some("int4") => ojas_cuda::tts_llm::Quant::Int4,
+        Some("int4e") => ojas_cuda::tts_llm::Quant::Int4Edges,
         _ => ojas_cuda::tts_llm::Quant::Int8,
     };
     let snac_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
