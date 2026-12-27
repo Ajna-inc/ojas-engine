@@ -109,6 +109,31 @@ struct Rows8 {
     fs: CuBuf,
 }
 
+/// What a window of silence leaves in the first encoder layers, so a short clip runs those
+/// layers over only its own rows while the rest of the window keeps its silent keys, values
+/// and residual rows; the later layers run over the whole window.
+struct Pad {
+    /// layers run over the clip's rows alone
+    layers: usize,
+    /// keys and values of those layers for the window, `[layers * 2][frames + 64][d]` f16:
+    /// the working copy a clip overwrites from the top, and the silent original
+    kvw: CuBuf,
+    kvs: CuBuf,
+    /// the residual rows and the last product at the end of those layers, for silence, `[frames, d]` f32
+    sx: CuBuf,
+    sh: CuBuf,
+    /// attention spans and tiles of a clip's rows over every key
+    tiles: CuBuf,
+    span: CuBuf,
+    n_tiles: Cell<usize>,
+    /// the row count the spans were made for
+    span_w: Cell<usize>,
+    /// rows of `kvw` that no longer hold silence start below this
+    kv_dirty: Cell<usize>,
+    /// the clip's encoder, recorded, by rows
+    graphs: RefCell<std::collections::HashMap<usize, Recorded>>,
+}
+
 /// The audio staging and mel buffers of the frontend.
 struct Front {
     pcm: CuBuf,
@@ -153,6 +178,13 @@ pub struct CudaWhisper {
     frames: Cell<usize>,
     /// 0: the full window; else the encoder's context is the audio rounded up to this many seconds.
     ctx_step: Cell<usize>,
+    /// Short clips encode only their own rows over the silence's keys and values.
+    pad: RefCell<Option<Pad>>,
+    pad_on: bool,
+    /// log-mel maximum the silent window is encoded with
+    pad_level: f32,
+    /// encoder layers a short clip runs over its own rows only
+    pad_layers: usize,
     /// Audio streamed in so far: (samples on the card, mel frames done, in use).
     stream: Cell<(usize, usize, bool)>,
 }
@@ -302,7 +334,10 @@ impl CudaWhisper {
         Ok(CudaWhisper {
             enc, meta, d, n_head, n_mel, ffn, hann, cos_t, sin_t, filters, conv1, conv1_b, conv2, conv2_b, enc_pos,
             emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, span_m: Cell::new(0), enc_graph: RefCell::new(None), zero_bias, q8, st: RefCell::new(st),
-            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)),
+            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None),
+            pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
+            pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"),
+            pad_level: ojas_core::config::var("OJAS_STT_PADLEVEL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.5), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)),
         })
     }
 
@@ -385,10 +420,13 @@ impl CudaWhisper {
             if trace { let _ = self.enc.gpu.sync(); eprintln!("  stt {what}: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3); t0 = Instant::now(); }
         };
         lap("mel");
+        let m_full = WINDOW_FRAMES / 2;
+        let pad_w = if self.pad_on && self.ctx_step.get() == 0 && !trace { Some((have.div_ceil(2) + 2).div_ceil(64) * 64).filter(|w| *w + 64 <= m_full) } else { None };
+        if let Some(w) = pad_w { return self.encode_short(fr, w, have); }
         // convolution 1's input: patches of three normalised frames
         self.k("wh_mel_patch_h", &[(&fr.mel, 0), (&fr.mx, 0), (&self.r16.h, 0)], &[n_mel as u32, have as u32, t as u32], el(t * 3 * n_mel), [256, 1, 1])?;
         let r = &mut *self.enc.rows.borrow_mut();
-        if self.span_m.get() != m { self.set_span(r, m)?; self.span_m.set(m); }
+        if self.span_m.get() != m * 4096 + m { self.set_span(r, m, m)?; self.span_m.set(m * 4096 + m); }
         let r: &Rows = r;
         // the full window is the same launches every time: recorded once, replayed
         let graphed = t == WINDOW_FRAMES && !trace && !self.enc.profile.on() && std::env::var("OJAS_CUDA_GRAPH").map_or(true, |v| v != "0");
@@ -404,6 +442,88 @@ impl CudaWhisper {
             if trace { self.enc.profile.report(&self.enc.gpu, &format!("whisper encoder, {m} frames")); }
         }
         self.frames.set(m);
+        Ok(())
+    }
+
+    /// Copy rows `lo..hi` of every slab (`slab` rows of `row` halves) of `src` into `dst`.
+    fn restore(&self, dst: &CuBuf, src: &CuBuf, slabs: usize, slab: usize, row: usize, lo: usize, hi: usize) -> Result<()> {
+        if hi <= lo || slabs == 0 { return Ok(()); }
+        self.k("wh_restore", &[(dst, 0), (src, 0)], &[slab as u32, row as u32, lo as u32, hi as u32], [blocks((hi - lo) * row / 8, 256).min(256), slabs as u32, 1], [256, 1, 1])
+    }
+
+    /// The spans and tiles of `m` query rows over `nk` keys, into `tiles` and `span`; the tile count.
+    fn make_spans(&self, tiles: &mut CuBuf, span: &mut CuBuf, m: usize, nk: usize) -> Result<usize> {
+        let sp = [0u32, nk as u32].repeat(m);
+        self.enc.gpu.write_bytes(span, 0, &u32s_bytes(&sp))?;
+        let t = mma_span_tiles(&[m], &sp);
+        self.enc.gpu.write_bytes(tiles, 0, &u32s_bytes(&t))?;
+        Ok(t.len() / 4)
+    }
+
+    /// The silent window through the first `pad_layers` layers, once.
+    fn build_pad(&self, fr: &mut Front, r: &mut Rows) -> Result<Pad> {
+        let gpu = &self.enc.gpu;
+        let (f, d, l) = (self.enc.frames, self.d, self.pad_layers.min(self.enc.layers()));
+        let slab = (f + 64) * d * 2;
+        let pad = Pad {
+            layers: l,
+            kvw: gpu.alloc_bytes((l * 2 * slab).max(16))?, kvs: gpu.alloc_bytes((l * 2 * slab).max(16))?,
+            sx: gpu.alloc_bytes(f * d * 4)?, sh: gpu.alloc_bytes(f * d * 4)?,
+            tiles: gpu.alloc_bytes(4 * 4 * (f / crate::kernels::attn_bidir::MMA_SPAN_BQ as usize + f))?, span: gpu.alloc_bytes(f * 8)?,
+            n_tiles: Cell::new(0), span_w: Cell::new(0), kv_dirty: Cell::new(0), graphs: RefCell::new(Default::default()),
+        };
+        gpu.write_bytes(&mut fr.mx, 0, &self.pad_level.to_le_bytes())?;
+        let (t, m) = (WINDOW_FRAMES, WINDOW_FRAMES / 2);
+        self.k("wh_mel_patch_h", &[(&fr.mel, 0), (&fr.mx, 0), (&self.r16.h, 0)], &[self.n_mel as u32, 0, t as u32], [blocks(t * 3 * self.n_mel, 256), 1, 1], [256, 1, 1])?;
+        if self.span_m.get() != m * 4096 + m { self.set_span(r, m, m)?; self.span_m.set(m * 4096 + m); }
+        self.stem(r, t, m)?;
+        self.blocks8(r, m, m, Some(&pad.kvw), 0..l, None, false)?;
+        self.restore(&pad.kvs, &pad.kvw, l * 2, f + 64, d, 0, f)?;
+        self.restore(&pad.sx, &r.x, 1, f, 2 * d, 0, f)?;
+        self.restore(&pad.sh, &r.h, 1, f, 2 * d, 0, f)?;
+        gpu.sync()?;
+        Ok(pad)
+    }
+
+    /// A clip of at most `w` encoder rows (`have` mel frames): the first layers compute only those rows.
+    fn encode_short(&self, fr: &mut Front, w: usize, have: usize) -> Result<()> {
+        let n_mel = self.n_mel;
+        let mut rb = self.enc.rows.borrow_mut();
+        let mut pb = self.pad.borrow_mut();
+        if pb.is_none() {
+            // the silent window is encoded with the level it assumes, then this clip's own max is put back
+            let p = self.build_pad(fr, &mut rb)?;
+            *pb = Some(p);
+            self.k("wh_mel_max", &[(&fr.mel, 0), (&fr.mx, 0)], &[(have * n_mel) as u32], [1, 1, 1], [1024, 1, 1])?;
+        }
+        let (f, d) = (self.enc.frames, self.d);
+        let t = 2 * w + 1;
+        self.k("wh_mel_patch_h", &[(&fr.mel, 0), (&fr.mx, 0), (&self.r16.h, 0)], &[n_mel as u32, have as u32, t as u32], [blocks(t * 3 * n_mel, 256), 1, 1], [256, 1, 1])?;
+        if self.span_m.get() != f * 4096 + f { self.set_span(&mut rb, f, f)?; self.span_m.set(f * 4096 + f); }
+        let pad = pb.as_mut().expect("built");
+        // rows a clip left behind go back to silence
+        self.restore(&pad.kvw, &pad.kvs, pad.layers * 2, f + 64, d, w, pad.kv_dirty.get())?;
+        pad.kv_dirty.set(w);
+        if pad.span_w.get() != w {
+            let n = self.make_spans(&mut pad.tiles, &mut pad.span, w, f)?;
+            pad.n_tiles.set(n);
+            pad.span_w.set(w);
+        }
+        let (r, pad): (&Rows, &Pad) = (&rb, pad);
+        let mut g = pad.graphs.borrow_mut();
+        if !g.contains_key(&w) {
+            let rec = self.enc.gpu.capture(&mut |_| {
+                self.stem(r, t, w)?;
+                self.blocks8(r, w, f, Some(&pad.kvw), 0..pad.layers, Some((&pad.tiles, &pad.span, pad.n_tiles.get())), false)?;
+                self.restore(&r.x, &pad.sx, 1, f, 2 * d, w, f)?;
+                self.restore(&r.h, &pad.sh, 1, f, 2 * d, w, f)?;
+                self.blocks8(r, f, f, None, pad.layers..self.enc.layers(), None, true)?;
+                self.cross_keys(f)
+            })?;
+            g.insert(w, rec.context("CUDA graph capture produced no graph")?);
+        }
+        self.enc.gpu.replay(&g[&w])?;
+        self.frames.set(f);
         Ok(())
     }
 
@@ -447,8 +567,8 @@ impl CudaWhisper {
     }
 
     /// Every frame attends to every frame: the spans and tiles of the attention kernel for `m` of them.
-    fn set_span(&self, r: &mut Rows, m: usize) -> Result<()> {
-        let span = [0u32, m as u32].repeat(m);
+    fn set_span(&self, r: &mut Rows, m: usize, nk: usize) -> Result<()> {
+        let span = [0u32, nk as u32].repeat(m);
         self.enc.gpu.write_bytes(&mut r.span, 0, &u32s_bytes(&span))?;
         if let Some(tiles) = r.tiles.as_mut() {
             let t = mma_span_tiles(&[m], &span);
@@ -459,9 +579,9 @@ impl CudaWhisper {
     }
 
     /// `outs = x · Wᵀ + bias` over int8 rows with a scale each.
-    fn gemm8(&self, entry: &str, x: &CuBuf, xs: &CuBuf, w: &Q8, outs: [&CuBuf; 3], bias: &CuBuf, rows: usize) -> Result<()> {
+    fn gemm8(&self, entry: &str, x: &CuBuf, xs: &CuBuf, w: &Q8, outs: [(&CuBuf, u64); 3], bias: &CuBuf, rows: usize) -> Result<()> {
         self.enc.gpu.dispatch_profiled(&self.enc.profile, entry,
-            &[(x, 0), (&w.w, 0), (xs, 0), (&w.s, 0), (outs[0], 0), (outs[1], 0), (outs[2], 0), (bias, 0)],
+            &[(x, 0), (&w.w, 0), (xs, 0), (&w.s, 0), outs[0], outs[1], outs[2], (bias, 0)],
             &[w.k as u32, w.n as u32, rows as u32, w.k as u32, w.k as u32],
             // the products 1280 wide use 64-column tiles, to fill the card's waves
             [blocks(w.n, if entry == "wh_gemm8_f32" { 64 } else { 128 }), blocks(rows, 128), 1], [256, 1, 1])
@@ -470,7 +590,8 @@ impl CudaWhisper {
 
     /// [`Self::blocks16`] with the four matmuls of a block on int8 rows and weights: rows are
     /// quantised as they leave the LayerNorm and the attention (a scale a row), sums are int32.
-    fn blocks8(&self, r: &Rows, m: usize) -> Result<()> {
+    fn blocks8(&self, r: &Rows, m: usize, nk: usize, kv: Option<&CuBuf>, layers: std::ops::Range<usize>,
+        att: Option<(&CuBuf, &CuBuf, usize)>, last: bool) -> Result<()> {
         let e = &self.enc;
         let (d, n_head, ffn) = (e.d, e.n_head, e.ffn);
         let (hd, d32, m32) = (d / n_head, d as u32, m as u32);
@@ -480,45 +601,60 @@ impl CudaWhisper {
         // x + (the last product) -> LayerNorm -> int8 rows; the first of all has nothing to add
         let ln = |n: &Norm, add: bool| self.k("wh_ln_q", &[(&r.x, 0), (&r.h, 0), (&n.w, 0), (&n.b, 0), (&r8.h, 0), (&r8.hs, 0)],
             &[d32, 1e-5f32.to_bits(), add as u32], [m32, 1, 1], [256, 1, 1]);
-        for (i, (b, q)) in e.blocks.iter().zip(qb).enumerate() {
+        for (i, (b, q)) in e.blocks.iter().zip(qb).enumerate().skip(layers.start).take(layers.len()) {
             ln(&b.attn_norm, i > 0)?;
-            self.gemm8("wh_gemm8_qkv", &r8.h, &r8.hs, &q.qkv, [&r.q, &r.kh, &r.vh], &b.qkv_b, m)?;
-            match &r.tiles {
-                Some(tiles) => self.k(&format!("attention_m_mma_span_{hd}"), &[(&r.q, 0), (&r.kh, 0), (&r.vh, 0), (&r.h, 0), (tiles, 0), (&r.span, 0)],
-                    &[hd as u32, d32, m32, 1, scale.to_bits(), n_head as u32, m32], [r.n_tiles as u32, n_head as u32, 1], [128, 1, 1])?,
-                None => self.k("attention_m_bidir_span", &[(&r.q, 0), (&r.kh, 0), (&r.vh, 0), (&r.h, 0), (&r.span, 0)],
-                    &[hd as u32, d32, m32, 1, scale.to_bits(), n_head as u32], [(m * n_head) as u32, 1, 1], [256, 1, 1])?,
+            // keys and values: the shared scratch, or this layer's slabs of the silence-backed buffer
+            let slab = ((self.enc.frames + 64) * d * 2) as u64;
+            let (kb, ko, vb, vo) = match kv { Some(b) => (b, 2 * i as u64 * slab, b, (2 * i as u64 + 1) * slab), None => (&r.kh, 0, &r.vh, 0) };
+            self.gemm8("wh_gemm8_qkv", &r8.h, &r8.hs, &q.qkv, [(&r.q, 0), (kb, ko), (vb, vo)], &b.qkv_b, m)?;
+            let att = att.or_else(|| r.tiles.as_ref().map(|t| (t, &r.span, r.n_tiles)));
+            match att {
+                Some((tiles, span, n_tiles)) => self.k(&format!("attention_m_mma_span_{hd}"), &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (tiles, 0), (span, 0)],
+                    &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32, m32], [n_tiles as u32, n_head as u32, 1], [128, 1, 1])?,
+                None => self.k("attention_m_bidir_span", &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (&r.span, 0)],
+                    &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32], [(m * n_head) as u32, 1, 1], [256, 1, 1])?,
             }
             self.k("wh_quant_f", &[(&r.h, 0), (&r8.h, 0), (&r8.hs, 0)], &[d32], [m32, 1, 1], [256, 1, 1])?;
             // the products land in r.h, which the next LayerNorm adds to x
-            self.gemm8("wh_gemm8_f32", &r8.h, &r8.hs, &q.out, [&r.h, &r.h, &r.h], &b.out_b, m)?;
+            self.gemm8("wh_gemm8_f32", &r8.h, &r8.hs, &q.out, [(&r.h, 0); 3], &b.out_b, m)?;
             ln(&b.mlp_norm, true)?;
-            self.gemm8("wh_gemm8_gelu_h", &r8.h, &r8.hs, &q.up, [f16b, f16b, f16b], &b.up_b, m)?;
+            self.gemm8("wh_gemm8_gelu_h", &r8.h, &r8.hs, &q.up, [(f16b, 0); 3], &b.up_b, m)?;
             self.k("wh_quant_h", &[(f16b, 0), (&r8.f, 0), (&r8.fs, 0)], &[ffn as u32], [m32, 1, 1], [256, 1, 1])?;
-            self.gemm8("wh_gemm8_f32", &r8.f, &r8.fs, &q.down, [&r.h, &r.h, &r.h], &b.down_b, m)?;
+            self.gemm8("wh_gemm8_f32", &r8.f, &r8.fs, &q.down, [(&r.h, 0); 3], &b.down_b, m)?;
         }
+        if !last { return Ok(()); }
         self.k("wh_ln_h", &[(&r.x, 0), (&r.h, 0), (&e.post_norm.w, 0), (&e.post_norm.b, 0), (&self.r16.h, 0)], &[d32, 1e-5f32.to_bits(), 1], [m32, 1, 1], [256, 1, 1])
+    }
+
+    /// The two convolutions and the positions: `m` rows of residual in `r.x` from the first
+    /// convolution's `t` input patches in `r16.h`.
+    fn stem(&self, r: &Rows, t: usize, m: usize) -> Result<()> {
+        let d = self.d;
+        let f16b = &self.r16.ffn;
+        self.gemm("wh_gemm_gelu_h", &self.r16.h, &self.conv1, [f16b, f16b, f16b], Some(&self.conv1_b), t)?;
+        // convolution 2, stride 2, GELU and the positions in its epilogue
+        self.k("wh_patch_s2_h", &[(f16b, 0), (&r.qkv, 0)], &[d as u32, t as u32, m as u32], [blocks(m * 3 * d, 256), 1, 1], [256, 1, 1])?;
+        self.gemm("wh_gemm_pos", &r.qkv, &self.conv2, [&r.x, &self.enc_pos, &r.x], Some(&self.conv2_b), m)
+    }
+
+    /// The decoder layers' cross-attention keys and values of the `m` encoded rows in `r16.h`,
+    /// straight into their f16 caches.
+    fn cross_keys(&self, m: usize) -> Result<()> {
+        for l in &self.layers {
+            self.gemm("wh_gemm_h", &self.r16.h, &l.xk, [&l.xkc, &l.xkc, &l.xkc], None, m)?;
+            self.gemm("wh_gemm_h", &self.r16.h, &l.xv, [&l.xvc, &l.xvc, &l.xvc], Some(&l.xv_b), m)?;
+        }
+        Ok(())
     }
 
     /// The stem, the blocks and the decoder's cross keys and values, from the first convolution's
     /// input patches in `r16.h`.
     fn encoder_body(&self, r: &Rows, t: usize, m: usize, lap: &mut dyn FnMut(&str)) -> Result<()> {
-        let (d, n_mel) = (self.d, self.n_mel);
-        let el = |c: usize| [blocks(c, 256), 1, 1];
-        let (h16, f16b) = (&self.r16.h, &self.r16.ffn);
-        let _ = n_mel;
-        self.gemm("wh_gemm_gelu_h", h16, &self.conv1, [f16b, f16b, f16b], Some(&self.conv1_b), t)?;
-        // convolution 2, stride 2, GELU and the positions in its epilogue
-        self.k("wh_patch_s2_h", &[(f16b, 0), (&r.qkv, 0)], &[d as u32, t as u32, m as u32], el(m * 3 * d), [256, 1, 1])?;
-        self.gemm("wh_gemm_pos", &r.qkv, &self.conv2, [&r.x, &self.enc_pos, &r.x], Some(&self.conv2_b), m)?;
+        self.stem(r, t, m)?;
         lap("stem");
-        if self.q8.is_some() { self.blocks8(r, m)?; } else { self.blocks16(r, m)?; }
+        if self.q8.is_some() { self.blocks8(r, m, m, None, 0..self.enc.layers(), None, true)?; } else { self.blocks16(r, m)?; }
         lap("blocks");
-        // the decoder layers' cross-attention keys and values straight into their f16 caches
-        for l in &self.layers {
-            self.gemm("wh_gemm_h", h16, &l.xk, [&l.xkc, &l.xkc, &l.xkc], None, m)?;
-            self.gemm("wh_gemm_h", h16, &l.xv, [&l.xvc, &l.xvc, &l.xvc], Some(&l.xv_b), m)?;
-        }
+        self.cross_keys(m)?;
         lap("cross keys");
         Ok(())
     }

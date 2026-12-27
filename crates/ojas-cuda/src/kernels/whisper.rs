@@ -23,7 +23,7 @@ pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
-    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h",
+    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -610,6 +610,16 @@ extern "C" __global__ void __launch_bounds__(256) wh_ln_q(float* x, const float*
     for (unsigned i = lid; i < d; i += ts)
         out[(unsigned long long)m * d + i] = (signed char)__float2int_rn(((xm[i] - mean) * inv * w[i] + b[i]) / sc);
     if (lid == 0) scale[m] = sc;
+}
+
+// Rows [lo, hi) of every slab (blocks of `slab` rows of `row` halves, `row` a multiple of 8)
+// copied from src to dst: blockIdx.y picks the slab.
+extern "C" __global__ void __launch_bounds__(256) wh_restore(__half* dst, const __half* src, unsigned slab,
+    unsigned row, unsigned lo, unsigned hi) {
+    unsigned long long n = (unsigned long long)(hi - lo) * row / 8;
+    unsigned long long base = ((unsigned long long)blockIdx.y * slab + lo) * row;
+    for (unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (unsigned long long)gridDim.x * blockDim.x)
+        ((uint4*)(dst + base))[i] = ((const uint4*)(src + base))[i];
 }
 
 // Rows of f32 into int8 with a scale each.
