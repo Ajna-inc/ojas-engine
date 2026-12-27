@@ -515,6 +515,39 @@ extern "C" __global__ void tts_stats(const float* __restrict__ x, const float* _
     }
 }
 
+// `tts_stats` and the preparation of the following tensor-core convolution in one pass over each
+// channel: after the scale and shift are known the channel's row is written again as f16 through
+// them and the activation (act 1 leaky(slope), 2 Snake(alpha[c])). Sums are taken about the first
+// element so one pass gives the variance.
+extern "C" __global__ void __launch_bounds__(512) tts_stats_prep(const float* __restrict__ x, const float* __restrict__ fc, float* scsh,
+                                     const float* __restrict__ alpha, unsigned short* xh,
+                                     int C, int T, int xld, int goff, int act, float slope) {
+    __shared__ float red[32];
+    int c = blockIdx.x;
+    const float* r = x + (long long)c * xld;
+    float p0 = r[0];
+    float s1 = 0.f, s2 = 0.f;
+    for (int t = threadIdx.x; t < T; t += blockDim.x) { float d = r[t] - p0; s1 += d; s2 += d * d; }
+    s1 = tts_block_sum(s1, red);
+    s2 = tts_block_sum(s2, red);
+    float md = s1 / (float)T;
+    float mean = p0 + md;
+    float var = fmaxf(s2 / (float)T - md * md, 0.f);
+    float rstd = rsqrtf(var + 1e-5f);
+    float g = (1.0f + fc[goff + c]) * rstd;
+    float sh = fc[goff + C + c] - mean * g;
+    if (threadIdx.x == 0) { scsh[c] = g; scsh[C + c] = sh; }
+    float al = act == 2 ? alpha[c] : 1.f;
+    float ial = 1.0f / al;
+    unsigned short* o = xh + (long long)c * T;
+    for (int t = threadIdx.x; t < T; t += blockDim.x) {
+        float v = r[t] * g + sh;
+        if (act == 1) { if (v < 0.f) v *= slope; }
+        else if (act == 2) { float sn = sinf(al * v); v += sn * sn * ial; }
+        o[t] = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
+    }
+}
+
 // out = act(sc*x + sh): act 1 leaky(slope), 2 Snake(alpha)
 extern "C" __global__ void tts_affine_act(const float* __restrict__ x, const float* __restrict__ sc,
                                           const float* __restrict__ sh, const float* __restrict__ alpha,

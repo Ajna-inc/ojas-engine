@@ -32,6 +32,8 @@ struct Cv<'a> {
     bias: Option<&'a CuBuf>,
     r: Option<(&'a Dev, usize, usize)>,
     affine: Option<&'a Dev>,
+    /// the input already prepared (f16, through the affine map and activation) by `stats_prep`
+    xh: Option<&'a Dev>,
     alpha: Option<&'a CuBuf>,
     cin: usize,
     cout: usize,
@@ -68,8 +70,8 @@ pub struct CudaKokoro {
     split: bool,
 }
 
-const ENTRIES: [&str; 27] = [
-    "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
+const ENTRIES: [&str; 28] = [
+    "tts_gemm", "tts_gemm_mma", "tts_softmax", "tts_conv", "tts_conv_mma", "tts_conv_mma2", "tts_prep", "tts_stats", "tts_stats_prep", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
     "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
 ];
@@ -280,15 +282,22 @@ impl CudaKokoro {
             c.tin as u32, c.tout as u32, rld as u32, rdiv as u32, flags, c.act, bits(c.slope), bits(c.oscale),
         ];
         if self.tensor {
-            let xh = self.dev((c.cin * c.tin).div_ceil(2))?;
-            self.launch(
-                "tts_prep",
-                &[(&c.x.buf, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0), (&xh.buf, 0)],
-                &[c.cin as u32, c.tin as u32, c.affine.is_some() as u32, c.act, bits(c.slope)],
-                [blocks(c.cin * c.tin, 256), 1, 1],
-                256,
-                0,
-            )?;
+            let own;
+            let xh = match c.xh {
+                Some(h) => h,
+                None => {
+                    own = self.dev((c.cin * c.tin).div_ceil(2))?;
+                    self.launch(
+                        "tts_prep",
+                        &[(&c.x.buf, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0), (&own.buf, 0)],
+                        &[c.cin as u32, c.tin as u32, c.affine.is_some() as u32, c.act, bits(c.slope)],
+                        [blocks(c.cin * c.tin, 256), 1, 1],
+                        256,
+                        0,
+                    )?;
+                    &own
+                }
+            };
             let consts = [
                 c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
                 c.tout as u32, rld as u32, rdiv as u32, flags, bits(c.oscale),
@@ -329,7 +338,7 @@ impl CudaKokoro {
     fn conv_of(&self, name: &str, x: &Dev, cin: usize, cout: usize, kw: usize, stride: usize, pad: usize, dil: usize, tin: usize, tout: usize, bias: bool) -> Result<Dev> {
         let out = self.dev(cout * tout)?;
         let b = if bias { Some(self.wt(&format!("{name}.bias"))?) } else { None };
-        self.conv(&Cv { x, w: self.wt(&format!("{name}.weight"))?, out: &out, bias: b, r: None, affine: None, alpha: None, cin, cout, kw, stride, pad, dil, tin, tout, act: 0, slope: 1.0, oscale: 1.0, accum: false })?;
+        self.conv(&Cv { x, w: self.wt(&format!("{name}.weight"))?, out: &out, bias: b, r: None, xh: None, affine: None, alpha: None, cin, cout, kw, stride, pad, dil, tin, tout, act: 0, slope: 1.0, oscale: 1.0, accum: false })?;
         Ok(out)
     }
 
@@ -339,6 +348,27 @@ impl CudaKokoro {
         let out = self.dev(2 * c)?;
         self.launch("tts_stats", &[(&x.buf, 0), (&fc[g].buf, 0), (&out.buf, 0)], &[c as u32, t as u32, t as u32, off as u32], [c as u32, 1, 1], 256, 0)?;
         Ok(out)
+    }
+
+    /// `stats` for a layer whose output feeds a tensor-core convolution: also returns the input
+    /// prepared for it. Without tensor cores the second value is `None`.
+    #[allow(clippy::too_many_arguments)]
+    fn stats_prep(&self, x: &Dev, c: usize, t: usize, fc: &[Dev; 2], fc_name: &str, act: u32, slope: f32, alpha: Option<&CuBuf>) -> Result<(Dev, Option<Dev>)> {
+        if !self.tensor {
+            return Ok((self.stats(x, c, t, fc, fc_name)?, None));
+        }
+        let (g, off) = *self.fc_at.get(fc_name).ok_or_else(|| anyhow!("style projection {fc_name} missing"))?;
+        let out = self.dev(2 * c)?;
+        let xh = self.dev((c * t).div_ceil(2))?;
+        self.launch(
+            "tts_stats_prep",
+            &[(&x.buf, 0), (&fc[g].buf, 0), (&out.buf, 0), (alpha.unwrap_or(&self.dummy), 0), (&xh.buf, 0)],
+            &[c as u32, t as u32, t as u32, off as u32, act, bits(slope)],
+            [c as u32, 1, 1],
+            512,
+            0,
+        )?;
+        Ok((out, Some(xh)))
     }
 
     fn affine_act(&self, x: &Dev, ss: &Dev, c: usize, t: usize, act: u32, slope: f32, alpha: Option<&CuBuf>) -> Result<Dev> {
@@ -351,7 +381,7 @@ impl CudaKokoro {
     /// `AdainResBlk1d`.
     #[allow(clippy::too_many_arguments)]
     fn res_blk(&self, p: &str, x: &Dev, din: usize, dout: usize, t: usize, up: bool, fc: &[Dev; 2]) -> Result<(Dev, usize)> {
-        let ss1 = self.stats(x, din, t, fc, &format!("{p}.norm1"))?;
+        let (ss1, xh1) = if up { (self.stats(x, din, t, fc, &format!("{p}.norm1"))?, None) } else { self.stats_prep(x, din, t, fc, &format!("{p}.norm1"), 1, 0.2, None)? };
         let tt = if up { 2 * t } else { t };
         let c1 = self.dev(dout * tt)?;
         let w1 = self.wt(&format!("{p}.conv1.weight"))?;
@@ -360,11 +390,11 @@ impl CudaKokoro {
             let a = self.affine_act(x, &ss1, din, t, 1, 0.2, None)?;
             let pool = self.dev(din * tt)?;
             self.launch("tts_dw_convt", &[(&a.buf, 0), (self.wt(&format!("{p}.pool.weight"))?, 0), (self.wt(&format!("{p}.pool.bias"))?, 0), (&pool.buf, 0)], &[din as u32, t as u32], [blocks(din * tt, 256), 1, 1], 256, 0)?;
-            self.conv(&Cv { x: &pool, w: w1, out: &c1, bias: b1, r: None, affine: None, alpha: None, cin: din, cout: dout, kw: 3, stride: 1, pad: 1, dil: 1, tin: tt, tout: tt, act: 0, slope: 1.0, oscale: 1.0, accum: false })?;
+            self.conv(&Cv { x: &pool, w: w1, out: &c1, bias: b1, r: None, xh: None, affine: None, alpha: None, cin: din, cout: dout, kw: 3, stride: 1, pad: 1, dil: 1, tin: tt, tout: tt, act: 0, slope: 1.0, oscale: 1.0, accum: false })?;
         } else {
-            self.conv(&Cv { x, w: w1, out: &c1, bias: b1, r: None, affine: Some(&ss1), alpha: None, cin: din, cout: dout, kw: 3, stride: 1, pad: 1, dil: 1, tin: t, tout: t, act: 1, slope: 0.2, oscale: 1.0, accum: false })?;
+            self.conv(&Cv { x, w: w1, out: &c1, bias: b1, r: None, xh: xh1.as_ref(), affine: Some(&ss1), alpha: None, cin: din, cout: dout, kw: 3, stride: 1, pad: 1, dil: 1, tin: t, tout: t, act: 1, slope: 0.2, oscale: 1.0, accum: false })?;
         }
-        let ss2 = self.stats(&c1, dout, tt, fc, &format!("{p}.norm2"))?;
+        let (ss2, xh2) = self.stats_prep(&c1, dout, tt, fc, &format!("{p}.norm2"), 1, 0.2, None)?;
         let sc: Option<Dev> = if din != dout {
             Some(self.conv_of(&format!("{p}.conv1x1"), x, din, dout, 1, 1, 0, 1, t, t, false)?)
         } else {
@@ -377,7 +407,7 @@ impl CudaKokoro {
             None => (x, t),
         };
         self.conv(&Cv {
-            x: &c1, w: self.wt(&format!("{p}.conv2.weight"))?, out: &out, bias: Some(self.wt(&format!("{p}.conv2.bias"))?), r: Some((rsrc, rld, rdiv)), affine: Some(&ss2), alpha: None,
+            x: &c1, w: self.wt(&format!("{p}.conv2.weight"))?, out: &out, bias: Some(self.wt(&format!("{p}.conv2.bias"))?), r: Some((rsrc, rld, rdiv)), xh: xh2.as_ref(), affine: Some(&ss2), alpha: None,
             cin: dout, cout: dout, kw: 3, stride: 1, pad: 1, dil: 1, tin: tt, tout: tt, act: 1, slope: 0.2, oscale: std::f32::consts::FRAC_1_SQRT_2, accum: false,
         })?;
         Ok((out, tt))
@@ -389,18 +419,18 @@ impl CudaKokoro {
         let r = self.dev(ch * t)?;
         let mut cur: &Dev = x_in;
         for i in 0..3 {
-            let ss1 = self.stats(cur, ch, t, fc, &format!("{p}.adain1.{i}"))?;
-            let mid = self.dev(ch * t)?;
             let (a1, a2) = (self.wt(&format!("{p}.alpha1.{i}"))?, self.wt(&format!("{p}.alpha2.{i}"))?);
+            let (ss1, xh1) = self.stats_prep(cur, ch, t, fc, &format!("{p}.adain1.{i}"), 2, 1.0, Some(a1))?;
+            let mid = self.dev(ch * t)?;
             self.conv(&Cv {
-                x: cur, w: self.wt(&format!("{p}.convs1.{i}.weight"))?, out: &mid, bias: Some(self.wt(&format!("{p}.convs1.{i}.bias"))?), r: None, affine: Some(&ss1), alpha: Some(a1),
+                x: cur, w: self.wt(&format!("{p}.convs1.{i}.weight"))?, out: &mid, bias: Some(self.wt(&format!("{p}.convs1.{i}.bias"))?), r: None, xh: xh1.as_ref(), affine: Some(&ss1), alpha: Some(a1),
                 cin: ch, cout: ch, kw: k, stride: 1, pad: (k * dil[i] - dil[i]) / 2, dil: dil[i], tin: t, tout: t, act: 2, slope: 1.0, oscale: 1.0, accum: false,
             })?;
-            let ss2 = self.stats(&mid, ch, t, fc, &format!("{p}.adain2.{i}"))?;
+            let (ss2, xh2) = self.stats_prep(&mid, ch, t, fc, &format!("{p}.adain2.{i}"), 2, 1.0, Some(a2))?;
             let last = i == 2;
             let (out, os, ac) = if last { (dst, scale, accum) } else { (&r, 1.0, false) };
             self.conv(&Cv {
-                x: &mid, w: self.wt(&format!("{p}.convs2.{i}.weight"))?, out, bias: Some(self.wt(&format!("{p}.convs2.{i}.bias"))?), r: Some((cur, t, 1)), affine: Some(&ss2), alpha: Some(a2),
+                x: &mid, w: self.wt(&format!("{p}.convs2.{i}.weight"))?, out, bias: Some(self.wt(&format!("{p}.convs2.{i}.bias"))?), r: Some((cur, t, 1)), xh: xh2.as_ref(), affine: Some(&ss2), alpha: Some(a2),
                 cin: ch, cout: ch, kw: k, stride: 1, pad: (k - 1) / 2, dil: 1, tin: t, tout: t, act: 2, slope: 1.0, oscale: os, accum: ac,
             })?;
             cur = &r;
@@ -707,7 +737,7 @@ impl CudaKokoro {
         let xf = cur_x.expect("two stages");
         let post = self.dev((nf + 2) * t)?;
         self.conv(&Cv {
-            x: &xf, w: self.wt(&g("conv_post.weight"))?, out: &post, bias: Some(self.wt(&g("conv_post.bias"))?), r: None, affine: None, alpha: None,
+            x: &xf, w: self.wt(&g("conv_post.weight"))?, out: &post, bias: Some(self.wt(&g("conv_post.bias"))?), r: None, xh: None, affine: None, alpha: None,
             cin: ch, cout: nf + 2, kw: 7, stride: 1, pad: 3, dil: 1, tin: t, tout: t, act: 1, slope: 0.01, oscale: 1.0, accum: false,
         })?;
         let samples = c.hop * (t - 1);
