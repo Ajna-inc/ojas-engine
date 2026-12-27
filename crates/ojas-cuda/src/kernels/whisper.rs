@@ -24,7 +24,7 @@ pub const NAMES: &[&str] = &[
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
-    "wh_gemv8", "wh_gemv8_res", "wh_gemv8_gelu", "wh_gemv8_bias",
+    "wh_gemv8", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
 /// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
@@ -205,13 +205,13 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
     }
 }
 
-// The cross attention over the window's frames in key chunks of at most 192, one block each,
+// The cross attention over the window's frames in key chunks of at most 96, one block each,
 // so the whole card reads the keys and values: grid [heads, chunks]. A chunk leaves its
 // unnormalised weighted values, its maximum score and its sum of weights in `part`
 // (hd + 2 floats); wh_attn_merge joins the chunks of a head.
 extern "C" __global__ void __launch_bounds__(128) wh_attn_part(const float* q, const __half* K, const __half* V,
     float* part, const int* ctl, unsigned hd, unsigned d, unsigned chunk, float scale) {
-    __shared__ float sc[192];
+    __shared__ float sc[96];
     __shared__ float qs[64];
     __shared__ float red[4];
     __shared__ float pv[4][64];
@@ -289,11 +289,40 @@ __device__ __forceinline__ float wh_gelu(float g) {
 
 // y = x . W^T over int8 rows with one f32 scale a row (weights only: x stays f32), a warp a
 // row, 8 rows a block; K a multiple of 16. Epilogues: plain; x += y + b (the residual add);
-// gelu(y + b); y + b.
-template <int EPI>
+// gelu(y + b); y + b. With LN the row x is first normalised by the LayerNorm lw, lb (K = 1280
+// at most): every block does that itself, which costs less than a launch. Steps after the end
+// token (ctl[4]) do nothing.
+template <int EPI, bool LN>
 __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
-    float* y, const int* ctl, int K, int N) {
+    float* y, const int* ctl, const float* lw, const float* lb, int K, int N) {
     if (ctl[4]) return;
+    __shared__ float sxn[1280];
+    __shared__ float red[8];
+    if (LN) {
+        float t[5], sm = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; t[j] = i < K ? x[i] : 0.0f; sm += t[j]; }
+        for (int o = 16; o > 0; o >>= 1) sm += __shfl_xor_sync(0xffffffffu, sm, o);
+        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sm;
+        __syncthreads();
+        float mean = 0.0f;
+        for (int i = 0; i < 8; i++) mean += red[i];
+        mean /= (float)K;
+        __syncthreads();
+        float sv = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) { float dv = t[j] - mean; sv += dv * dv; } }
+        for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sv;
+        __syncthreads();
+        float var = 0.0f;
+        for (int i = 0; i < 8; i++) var += red[i];
+        const float inv = rsqrtf(var / (float)K + 1e-5f);
+        #pragma unroll
+        for (int j = 0; j < 5; j++) { int i = threadIdx.x + 256 * j; if (i < K) sxn[i] = (t[j] - mean) * inv * lw[i] + lb[i]; }
+        __syncthreads();
+        x = sxn;
+    }
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (n >= N) return;
     const uint4* row = (const uint4*)(w + (long long)n * K);
@@ -332,10 +361,14 @@ __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, con
         else y[n] = v;
     }
 }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<0>(x, w, ws, b, y, ctl, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_res(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<1>(x, w, ws, b, y, ctl, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_gelu(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<2>(x, w, ws, b, y, ctl, K, N); }
-extern "C" __global__ void __launch_bounds__(256) wh_gemv8_bias(const float* x, const signed char* w, const float* ws, const float* b, float* y, const int* ctl, int K, int N) { wh_gv8<3>(x, w, ws, b, y, ctl, K, N); }
+#define WH_GV8_ENTRY(NAME, EPI, LN) extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, \
+    const signed char* w, const float* ws, const float* b, float* y, const int* ctl, const float* lw, const float* lb, \
+    int K, int N) { wh_gv8<EPI, LN>(x, w, ws, b, y, ctl, lw, lb, K, N); }
+WH_GV8_ENTRY(wh_gemv8, 0, false)
+WH_GV8_ENTRY(wh_gemv8_res, 1, false)
+WH_GV8_ENTRY(wh_gemv8_ln, 0, true)
+WH_GV8_ENTRY(wh_gemv8_ln_gelu, 2, true)
+WH_GV8_ENTRY(wh_gemv8_ln_bias, 3, true)
 
 extern "C" __global__ void wh_bias_gelu(float* y, const float* b, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
