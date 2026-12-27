@@ -1230,7 +1230,7 @@ impl CudaGpu {
         match &self.imp {
             Imp::Cuda(c) => c.ctx.set_blocking_synchronize().is_ok(),
             #[cfg(target_os = "linux")]
-            Imp::Own(_) => false,
+            Imp::Own(g) => g.set_sleepy(true).is_ok(),
         }
     }
 

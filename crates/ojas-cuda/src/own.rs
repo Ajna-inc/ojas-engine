@@ -253,6 +253,8 @@ impl Held {
 struct Kernels {
     /// Made at the first launch, and made again if a later module needs more stack.
     channel: Option<ComputeChannel<'static>>,
+    /// Waits spin briefly, then nap (kept across a channel made again).
+    sleepy: bool,
     /// Modules in video memory. They live as long as the process, as chains borrow them.
     modules: Vec<&'static Module<'static>>,
     /// Compiled and not yet loaded; module `modules.len() + i` is `pending[i]`.
@@ -276,6 +278,7 @@ impl Kernels {
             self.generation += 1;
         }
         let channel = self.channel.as_mut().expect("just made");
+        channel.set_sleepy(self.sleepy);
         while !self.pending.is_empty() {
             let module = channel.load(gpu, self.pending.remove(0)).context("loading a module")?;
             self.modules.push(Box::leak(Box::new(module)));
@@ -1248,6 +1251,16 @@ impl OwnGpu {
     }
 
     /// Whether recordings make use of declarations.
+    /// Make the waits for the card spin briefly and then nap, so a request costs next to no CPU.
+    pub(crate) fn set_sleepy(&self, on: bool) -> Result<()> {
+        let mut state = lock(&self.core.state)?;
+        state.kernels.sleepy = on;
+        if let Some(c) = state.kernels.channel.as_mut() {
+            c.set_sleepy(on);
+        }
+        Ok(())
+    }
+
     pub(crate) fn declares(&self) -> bool { self.overlap.is_some() }
 
     /// While recording: say what the launches recorded from now on read and write, until the

@@ -23,6 +23,22 @@ const DEADLINE: Duration = Duration::from_secs(2);
 /// How long a wait for the video decoder spins before it sleeps between looks, and for how long.
 const DECODER_SPINS: u32 = 2000;
 const DECODER_NAP: Duration = Duration::from_micros(60);
+/// A compute wait asked to be sleepy spins this long, then naps between looks.
+const SLEEPY_SPIN: Duration = Duration::from_micros(100);
+const SLEEPY_NAP: Duration = Duration::from_micros(20);
+
+/// Shorten this thread's timer slack, once, so a short nap lasts about as long as asked
+/// (the default adds 50 us).
+fn tight_slack() {
+    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    DONE.with(|d| {
+        if !d.replace(true) {
+            // SAFETY: PR_SET_TIMERSLACK takes a number of nanoseconds and touches nothing else.
+            unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 2000 as libc::c_ulong, 0, 0, 0) };
+        }
+    });
+}
+
 /// `OJAS_VIDEO_SPIN=1`: wait for the decoder by spinning only, to measure what the naps cost.
 fn spin_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -188,6 +204,9 @@ pub(crate) struct Channel<'g> {
     read_back: bool,
     /// Sleep between looks once a wait has lasted: the video decoder's channels.
     naps: bool,
+    /// Spin a short while, then nap between looks, in every wait: a caller that would rather
+    /// leave the core to others than shave the last tens of microseconds.
+    pub(crate) sleepy: bool,
     /// Read the error notifier after every completion too, not only while waiting.
     check_each: bool,
 }
@@ -211,7 +230,7 @@ impl<'g> Channel<'g> {
             }
         };
         // From here on `Drop` frees both objects.
-        let mut c = Channel { gpu, group, usermode_object, doorbell: None, token: 0, ring, notifier, push, semaphore, put: 0, sequence: 0, broken: false, read_back: read_back(engine, classes.generation), naps: matches!(engine, Engine::Video), check_each: classes.generation == Generation::Blackwell || std::env::var("OJAS_GPU_CHECK").is_ok_and(|v| v == "1") };
+        let mut c = Channel { gpu, group, usermode_object, doorbell: None, token: 0, ring, notifier, push, semaphore, put: 0, sequence: 0, broken: false, read_back: read_back(engine, classes.generation), naps: matches!(engine, Engine::Video), sleepy: false, check_each: classes.generation == Generation::Blackwell || std::env::var("OJAS_GPU_CHECK").is_ok_and(|v| v == "1") };
         let context_share = gpu.rm.alloc(group, FERMI_CONTEXT_SHARE_A, &mut context_share(engine, classes.generation, gpu.vaspace)).context("context share")?;
         let mut userd_memory = [0; 8];
         let mut userd_offset = [0; 8];
@@ -303,6 +322,7 @@ impl<'g> Channel<'g> {
         ensure!(!self.broken, "the channel failed earlier and takes no more work");
         let start = Instant::now();
         let mut spins = 0u32;
+        let mut napping = false;
         loop {
             if self.semaphore.read_volatile(0) >= sequence {
                 std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
@@ -328,6 +348,10 @@ impl<'g> Channel<'g> {
             // frame: a thread that spun through that would hold a core per waiting stream.
             if self.naps && spins > DECODER_SPINS && !spin_only() {
                 std::thread::sleep(DECODER_NAP);
+            } else if self.sleepy && (napping || (spins % 64 == 0 && start.elapsed() > SLEEPY_SPIN)) {
+                napping = true;
+                tight_slack();
+                std::thread::sleep(SLEEPY_NAP);
             } else {
                 std::hint::spin_loop();
             }

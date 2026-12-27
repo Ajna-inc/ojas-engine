@@ -497,6 +497,10 @@ impl<'g> ComputeChannel<'g> {
         Ok(sequence)
     }
 
+    /// With `on`, every wait on this channel spins briefly and then naps between looks, so a
+    /// waiting thread burns next to no CPU; a wait ends up to a few tens of microseconds late.
+    pub fn set_sleepy(&mut self, on: bool) { self.channel.sleepy = on; }
+
     /// Whether the batch that gave `sequence` has finished; a failure shows only in `wait`.
     pub fn done(&self, sequence: u32) -> bool { self.channel.done(sequence) }
 
