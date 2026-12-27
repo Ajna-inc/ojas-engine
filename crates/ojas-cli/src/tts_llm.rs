@@ -320,6 +320,7 @@ pub(crate) enum Codec {
 pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     use ojas_cuda::snac::CudaSnac;
     use ojas_cuda::tts_llm::{Quant, Sampling, TtsLlm};
+    #[cfg(feature = "cuda")]
     if crate::tts_mio::is_mio(Path::new(dir)) {
         return crate::tts_mio::run(dir, text, opts);
     }

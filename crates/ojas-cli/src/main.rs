@@ -21,6 +21,7 @@ mod sched;
 mod serve;
 mod tts;
 mod tts_llm;
+#[cfg(feature = "cuda")]
 mod tts_mio;
 mod tts_rumik;
 mod video;
@@ -42,6 +43,7 @@ usage:
   ojas video  <model folder> <prompt>   LTX audio-video (CUDA; --image --enhance --size --frames --out)
   ojas video-serve <model folder>       the same over HTTP, models kept loaded (port 8731)
   ojas ocr    <model.gguf> <page|dir>   transcribe page images (needs --mmproj)
+  ojas transcribe <model> <clip.wav|clip.f32>  speech to text for one clip (--lang, --device)
   ojas tts    <model dir> <text>        text to speech, 24 kHz WAV (--voice --out --tts-device --tts-speed --raw)
   ojas tts-llm <model dir> <text>       audio-token text to speech (Veena, Svara, Rumik, Indic-Mio), 24 kHz WAV (--voice --lang --snac --tts-quant --out)
   ojas pack-model <kokoro|snac|whisper|tts-llm> <model> <out>  write a speech model as the card loads it fastest (--tts-quant)
@@ -158,6 +160,7 @@ fn main() -> Result<()> {
         Some("tokenize") => cmds::tokenize(need(2)?, &opts, positional(3)),
         Some("video") => video::video(need(2)?, positional(3), &opts),
         Some("video-serve") => video::video_serve(need(2)?, &opts),
+        Some("transcribe") => serve::transcribe_file(need(2)?, need(3)?, &opts),
         Some("tts") => tts::tts(need(2)?, positional(3), &opts),
         Some("tts-llm") => tts_llm::tts_llm(need(2)?, positional(3), &opts),
         Some("pack-model") => pack_model::pack_model(need(2)?, need(3)?, need(4)?, &opts),

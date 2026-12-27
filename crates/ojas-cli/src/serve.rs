@@ -42,6 +42,7 @@ mod voice;
 mod ws;
 mod endpoint;
 mod transcribe;
+pub(crate) use transcribe::transcribe_file;
 mod translate;
 pub(crate) use conn::{drain_on_sigterm, Conn};
 /// Marks a request body that arrived on the Messages API route.

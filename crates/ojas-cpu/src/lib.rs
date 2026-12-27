@@ -20,6 +20,8 @@ pub mod miocodec;
 pub mod snac;
 pub mod cpu_vit;
 pub mod cpu_whisper;
+pub mod fastops;
+pub mod igemm;
 pub mod seq2seq_beam;
 pub mod tts_g2p;
 pub mod tts_simd;

@@ -410,6 +410,49 @@ impl Speech {
     }
 }
 
+/// `ojas transcribe <model> <audio>`: speech to text for one clip (a WAV file, or raw little-endian f32
+/// samples at 16 kHz in a `.f32` file) with the model loaded as `serve` loads it. `OJAS_STT_REPEAT=n`
+/// times n further warm passes and reports their median.
+pub(crate) fn transcribe_file(path: &str, clip: &str, opts: &RunOpts) -> Result<()> {
+    let t0 = Instant::now();
+    let speech = Speech::load(path, opts.device)?;
+    let load = t0.elapsed().as_secs_f64();
+    let bytes = std::fs::read(clip).with_context(|| clip.to_string())?;
+    let o = Options { language: opts.tts_lang.clone(), mixed: false, prompt: String::new(), format: Format::Text, temperature: 0.0, timeout: None };
+    let audio = if clip.ends_with(".f32") {
+        let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let data: Vec<u8> = pcm.iter().flat_map(|&v| ((v.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect();
+        let rate = SAMPLE_RATE as u32;
+        let mut w = Vec::with_capacity(44 + data.len());
+        for part in [&b"RIFF"[..], &(36 + data.len() as u32).to_le_bytes(), b"WAVEfmt ", &16u32.to_le_bytes(), &1u16.to_le_bytes(), &1u16.to_le_bytes(),
+                     &rate.to_le_bytes(), &(rate * 2).to_le_bytes(), &2u16.to_le_bytes(), &16u16.to_le_bytes(), b"data", &(data.len() as u32).to_le_bytes(), &data] {
+            w.extend_from_slice(part);
+        }
+        w
+    } else {
+        bytes
+    };
+    let reps = std::env::var("OJAS_STT_REPEAT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let mut times = vec![];
+    let mut out = None;
+    for _ in 0..=reps {
+        let t = Instant::now();
+        let r = speech.transcribe(&audio, &o, None).map_err(|(status, msg)| anyhow::anyhow!("{status}: {msg}"))?;
+        times.push(t.elapsed().as_secs_f64());
+        out = Some(r);
+    }
+    let out = out.expect("one pass");
+    let text: String = out.pieces.iter().map(|p| p.text.trim()).collect::<Vec<_>>().join(" ");
+    println!("{text}");
+    let first = times[0];
+    let warm = if reps > 0 { let mut w = times[1..].to_vec(); w.sort_by(|a, b| a.total_cmp(b)); w[w.len() / 2] } else { first };
+    let rss = std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|s| s.lines().find(|l| l.starts_with("VmHWM:")).and_then(|l| l.split_whitespace().nth(1)?.parse::<f64>().ok())).unwrap_or(0.0) / 1024.0;
+    eprintln!("transcribe {}: {:.2} s of audio, load {load:.2} s, first pass {first:.3} s, warm {warm:.3} s ({:.1}x real time), peak RSS {rss:.0} MB",
+        speech.backend(), out.duration, f64::from(out.duration) / warm);
+    Ok(())
+}
+
 /// Write a reply on its own thread, so a client slow to read holds up no one.
 fn reply(mut stream: Conn, result: Result<(&'static str, String), Refusal>) {
     std::thread::spawn(move || match result {
