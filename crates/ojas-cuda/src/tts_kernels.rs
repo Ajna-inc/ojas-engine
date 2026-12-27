@@ -151,6 +151,115 @@ extern "C" __global__ void tts_conv(const float* __restrict__ x, const float* __
         }
 }
 
+__device__ __forceinline__ unsigned tts_pk(float lo, float hi) {
+    unsigned r;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+// The input of a tensor-core convolution: x [c][t] through the affine map and activation of
+// `tts_conv`, rounded to f16.
+extern "C" __global__ void tts_prep(const float* __restrict__ x, const float* __restrict__ sc,
+                                    const float* __restrict__ sh, const float* __restrict__ alpha,
+                                    unsigned short* out, int C, int T, int affine, int act, float slope) {
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)C * T) return;
+    int c = (int)(i / T);
+    float v = x[i];
+    if (affine) v = v * sc[c] + sh[c];
+    if (act == 1) { if (v < 0.f) v *= slope; }
+    else if (act == 2) { float al = alpha[c]; float s = sinf(al * v); v += s * s / al; }
+    out[i] = (unsigned short)(tts_pk(v, 0.f) & 0xffffu);
+}
+
+// `tts_conv` on the tensor cores: x is the f16 output of `tts_prep`, the weights are rounded to f16
+// on their way into shared memory, the sums stay f32, the epilogue is `tts_conv`'s. One block of 4
+// warps computes 64 x 64 outputs, each warp 32 x 32 with m16n8k16 steps over a K slab of 32.
+extern "C" __global__ void __launch_bounds__(128) tts_conv_mma(const unsigned short* __restrict__ x, const float* __restrict__ w, float* out,
+                                    const float* __restrict__ bias, const float* __restrict__ R,
+                                    int cin, int cout, int kw, int stride,
+                                    int pad, int dil, int tin, int tout, int ldc, int rld, int rdiv,
+                                    int flags, float oscale) {
+    __shared__ __align__(16) unsigned short As[64][40];
+    __shared__ __align__(16) unsigned short Bs[64][40];
+    int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    int wm = (warp & 1) * 32, wn = (warp >> 1) * 32;
+    int g = lane >> 2, tq = lane & 3;
+    int bm = blockIdx.y * 64, bn = blockIdx.x * 64;
+    int K = cin * kw;
+    unsigned long long magic = (0x100000000ull + kw - 1) / kw;
+    float acc[2][4][4];
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) acc[i][j][e] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        #pragma unroll
+        for (int r = 0; r < 16; r++) {
+            int e = tid + r * 128;
+            int kk = e & 31, m = e >> 5;
+            int gm = bm + m, gk = k0 + kk;
+            float a = (gm < cout && gk < K) ? w[(long long)gm * K + gk] : 0.f;
+            As[m][kk] = (unsigned short)(tts_pk(a, 0.f) & 0xffffu);
+            int n = e & 63, kb = e >> 6;
+            int gn = bn + n, gkb = k0 + kb;
+            unsigned short v = 0;
+            if (gn < tout && gkb < K) {
+                int ci = (int)(((unsigned long long)gkb * magic) >> 32), tap = gkb - ci * kw;
+                int ti = gn * stride + tap * dil - pad;
+                if (ti >= 0 && ti < tin) v = x[(long long)ci * tin + ti];
+            }
+            Bs[n][kb] = v;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            unsigned af[2][4], bf[4][2];
+            #pragma unroll
+            for (int i = 0; i < 2; i++) {
+                const unsigned short* ap = &As[wm + i * 16 + g][ks + 2 * tq];
+                af[i][0] = *(const unsigned*)(ap);
+                af[i][1] = *(const unsigned*)(ap + 8 * 40);
+                af[i][2] = *(const unsigned*)(ap + 8);
+                af[i][3] = *(const unsigned*)(ap + 8 * 40 + 8);
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                const unsigned short* bp = &Bs[wn + j * 8 + g][ks + 2 * tq];
+                bf[j][0] = *(const unsigned*)(bp);
+                bf[j][1] = *(const unsigned*)(bp + 8);
+            }
+            #pragma unroll
+            for (int i = 0; i < 2; i++)
+                #pragma unroll
+                for (int j = 0; j < 4; j++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[i][j][0]), "+f"(acc[i][j][1]), "+f"(acc[i][j][2]), "+f"(acc[i][j][3])
+                        : "r"(af[i][0]), "r"(af[i][1]), "r"(af[i][2]), "r"(af[i][3]), "r"(bf[j][0]), "r"(bf[j][1]));
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; i++)
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int e = 0; e < 4; e++) {
+                int m = bm + wm + i * 16 + g + (e >> 1) * 8, n = bn + wn + j * 8 + 2 * tq + (e & 1);
+                if (m < cout && n < tout) {
+                    float v = acc[i][j][e];
+                    if (flags & 1) v += bias[m];
+                    if (flags & 2) v += R[(long long)m * rld + n / rdiv];
+                    v *= oscale;
+                    long long o = (long long)m * ldc + n;
+                    if (flags & 16) v += out[o];
+                    out[o] = v;
+                }
+            }
+}
+
 // Instance-norm statistics of every channel of x [C][T] with the style's scale and shift folded in:
 // sc[c] = (1+gamma) / sqrt(var+eps), sh[c] = beta - mean*sc[c]; gamma and beta are fc[goff+c], fc[goff+C+c].
 extern "C" __global__ void tts_stats(const float* __restrict__ x, const float* __restrict__ fc, float* scsh,
@@ -402,6 +511,60 @@ extern "C" __global__ void __launch_bounds__(1024) tts_lstm(const float* __restr
         }
         __syncthreads();
         cur ^= 1;
+    }
+}
+
+// `tts_lstm` spread over 64 blocks: 32 per direction, each owning 8 hidden units (their 32 gate
+// columns of the recurrent weights stay in shared memory). After every step the blocks of one
+// direction meet at a counter in global memory; `hbuf` [2][2][256] holds the hidden state of the
+// last two steps, `ctr` the two counters (both zeroed before the launch).
+extern "C" __global__ void __launch_bounds__(256) tts_lstm_coop(const float* __restrict__ gx, const float* __restrict__ whht, float* out,
+                                    float* hbuf, int* ctr, int T, int ldo, int cm) {
+    __shared__ float Ws[256][32];
+    __shared__ float hs[256];
+    __shared__ float part[8][32];
+    __shared__ float gs[32];
+    int dir = blockIdx.x >> 5, blk = blockIdx.x & 31, tid = threadIdx.x;
+    int c = tid & 31, s = tid >> 5;
+    for (int e = tid; e < 256 * 32; e += 256) {
+        int k = e >> 5, cc = e & 31;
+        Ws[k][cc] = whht[((long long)dir * 256 + k) * 1024 + (cc & 3) * 256 + blk * 8 + (cc >> 2)];
+    }
+    float* hb = hbuf + dir * 512;
+    float cell = 0.f;
+    for (int step = 0; step < T; step++) {
+        int t = dir ? T - 1 - step : step;
+        hs[tid] = step == 0 ? 0.f : __ldcg(&hb[((step - 1) & 1) * 256 + tid]);
+        __syncthreads();
+        float a = 0.f;
+        #pragma unroll
+        for (int kk = 0; kk < 32; kk++) a += Ws[s * 32 + kk][c] * hs[s * 32 + kk];
+        part[s][c] = a;
+        __syncthreads();
+        if (tid < 32) {
+            float g = 0.f;
+            #pragma unroll
+            for (int q = 0; q < 8; q++) g += part[q][tid];
+            gs[tid] = g + gx[((long long)t * 2 + dir) * 1024 + (tid & 3) * 256 + blk * 8 + (tid >> 2)];
+        }
+        __syncthreads();
+        if (tid < 8) {
+            float ig = tts_sigmoid(gs[tid * 4]), fg = tts_sigmoid(gs[tid * 4 + 1]), gg = tanhf(gs[tid * 4 + 2]),
+                  og = tts_sigmoid(gs[tid * 4 + 3]);
+            cell = fg * cell + ig * gg;
+            float hv = og * tanhf(cell);
+            int u = blk * 8 + tid;
+            __stcg(&hb[(step & 1) * 256 + u], hv);
+            if (cm) out[((long long)dir * 256 + u) * T + t] = hv;
+            else out[(long long)t * ldo + dir * 256 + u] = hv;
+            __threadfence();
+        }
+        __syncthreads();
+        if (tid == 0) {
+            atomicAdd(ctr + dir, 1);
+            while (*(volatile int*)(ctr + dir) < 32 * (step + 1)) { }
+        }
+        __syncthreads();
     }
 }
 

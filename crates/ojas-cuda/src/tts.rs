@@ -60,12 +60,14 @@ pub struct CudaKokoro {
     fc_rows: [usize; 2],
     fc_at: HashMap<String, (usize, usize)>,
     pub weight_bytes: usize,
+    /// convolutions on the tensor cores (f16 operands, f32 sums); `OJAS_TTS_SUMS=f32` turns it off
+    tensor: bool,
 }
 
-const ENTRIES: [&str; 21] = [
-    "tts_gemm", "tts_conv", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
+const ENTRIES: [&str; 24] = [
+    "tts_gemm", "tts_conv", "tts_conv_mma", "tts_prep", "tts_stats", "tts_affine_act", "tts_dw_convt", "tts_col2im", "tts_ln", "tts_ln_cm",
     "tts_gather", "tts_transpose", "tts_copy2d", "tts_fill_cols", "tts_expand_rows", "tts_expand_cols",
-    "tts_duration", "tts_attn", "tts_lstm", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
+    "tts_duration", "tts_attn", "tts_lstm", "tts_lstm_coop", "tts_src_phase", "tts_source", "tts_stft", "tts_istft",
 ];
 
 fn bits(v: f32) -> u32 {
@@ -94,6 +96,7 @@ impl CudaKokoro {
             fc_rows: [0, 0],
             fc_at: HashMap::new(),
             weight_bytes: 0,
+            tensor: std::env::var("OJAS_TTS_SUMS").map_or(true, |v| v != "f32"),
         };
         k.upload_weights(&hw)?;
         Ok(k)
@@ -236,6 +239,29 @@ impl CudaKokoro {
             c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
             c.tin as u32, c.tout as u32, rld as u32, rdiv as u32, flags, c.act, bits(c.slope), bits(c.oscale),
         ];
+        if self.tensor {
+            let xh = self.dev((c.cin * c.tin).div_ceil(2))?;
+            self.launch(
+                "tts_prep",
+                &[(&c.x.buf, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0), (&xh.buf, 0)],
+                &[c.cin as u32, c.tin as u32, c.affine.is_some() as u32, c.act, bits(c.slope)],
+                [blocks(c.cin * c.tin, 256), 1, 1],
+                256,
+                0,
+            )?;
+            let consts = [
+                c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
+                c.tout as u32, rld as u32, rdiv as u32, flags, bits(c.oscale),
+            ];
+            return self.launch(
+                "tts_conv_mma",
+                &[(&xh.buf, 0), (c.w, 0), (&c.out.buf, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0)],
+                &consts,
+                [blocks(c.tout, 64), blocks(c.cout, 64), 1],
+                128,
+                0,
+            );
+        }
         self.launch(
             "tts_conv",
             &[(&c.x.buf, 0), (c.w, 0), (&c.out.buf, 0), (c.bias.unwrap_or(&self.dummy), 0), (rb, 0), sc, sh, (c.alpha.unwrap_or(&self.dummy), 0)],
@@ -350,7 +376,13 @@ impl CudaKokoro {
         let gx = self.dev(t * 2048)?;
         self.gemm(&x.buf, 0, self.wt(&format!("{p}.wih"))?, 0, &gx.buf, 0, Some(self.wt(&format!("{p}.bg"))?), t, 2048, input, (input, 1), (1, input), 2048, 2, 0, 1.0)?;
         let out = self.dev(t * 512)?;
-        self.launch("tts_lstm", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0)], &[t as u32, 512, u32::from(cm)], [2, 1, 1], 1024, 0)?;
+        if self.tensor {
+            let sync = self.dev(1026)?;
+            self.gpu.zero_bytes(&sync.buf, 0, 1026 * 4)?;
+            self.launch("tts_lstm_coop", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0), (&sync.buf, 0), (&sync.buf, 4096)], &[t as u32, 512, u32::from(cm)], [64, 1, 1], 256, 0)?;
+        } else {
+            self.launch("tts_lstm", &[(&gx.buf, 0), (self.wt(&format!("{p}.whht"))?, 0), (&out.buf, 0)], &[t as u32, 512, u32::from(cm)], [2, 1, 1], 1024, 0)?;
+        }
         Ok(out)
     }
 
