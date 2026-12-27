@@ -435,6 +435,9 @@ pub enum PreSplit {
     Llama3,
     Qwen2,
     Qwen35,
+    /// The Command / Aya family's pattern: digits in groups of three from the right, words
+    /// split by case with combining marks counted as letters of either case.
+    Cohere,
 }
 
 impl PreSplit {
@@ -449,6 +452,7 @@ impl PreSplit {
 
     pub fn for_pre(pre: &str) -> Self {
         if pre == "qwen35" { Self::Qwen35 }
+        else if pre == "cohere" { Self::Cohere }
         else if Self::QWEN2.contains(&pre) { Self::Qwen2 }
         else if Self::GPT2.contains(&pre) { Self::Gpt2 }
         else { Self::Llama3 }
@@ -540,8 +544,116 @@ impl PreSplit {
     }
 }
 
+mod cohere {
+    //! The pre-tokenizer of the Command / Aya vocabularies: first digit runs are cut into
+    //! groups of three counted from the right (`\d{1,3}(?=(?:\d{3})*\b)`), then each stretch
+    //! is cut by
+    //! `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?`
+    //! `|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:...)?`
+    //! `|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`,
+    //! each alternative tried in order with the engine's backtracking.
+    use unicode_general_category::{get_general_category, GeneralCategory as G};
+
+    fn mark(c: char) -> bool { matches!(get_general_category(c), G::NonspacingMark | G::SpacingMark | G::EnclosingMark) }
+    fn letter(c: char) -> bool { matches!(get_general_category(c), G::UppercaseLetter | G::LowercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter) }
+    fn number(c: char) -> bool { matches!(get_general_category(c), G::DecimalNumber | G::LetterNumber | G::OtherNumber) }
+    fn digit(c: char) -> bool { get_general_category(c) == G::DecimalNumber }
+    fn upper(c: char) -> bool { matches!(get_general_category(c), G::UppercaseLetter | G::TitlecaseLetter | G::ModifierLetter | G::OtherLetter) || mark(c) }
+    fn lower(c: char) -> bool { matches!(get_general_category(c), G::LowercaseLetter | G::ModifierLetter | G::OtherLetter) || mark(c) }
+    fn word(c: char) -> bool { letter(c) || number(c) || mark(c) || c == '_' }
+    fn newline(c: char) -> bool { c == '\r' || c == '\n' }
+    /// The optional lead of a word: anything but a newline, a letter or a number.
+    fn lead(c: char) -> bool { !newline(c) && !letter(c) && !number(c) }
+
+    fn contraction(ch: &[char], i: usize) -> usize {
+        if ch.get(i) != Some(&'\'') { return 0; }
+        let at = |k: usize| ch.get(i + k).map(|c| c.to_ascii_lowercase());
+        match (at(1), at(2)) {
+            (Some('l'), Some('l')) | (Some('r'), Some('e')) | (Some('v'), Some('e')) => 3,
+            (Some('s' | 't' | 'm' | 'd'), _) => 2,
+            _ => 0,
+        }
+    }
+
+    fn run(ch: &[char], mut k: usize, f: impl Fn(char) -> bool) -> usize {
+        while k < ch.len() && f(ch[k]) { k += 1; }
+        k
+    }
+
+    /// Length of the piece starting at `ch[i]`.
+    fn piece_len(ch: &[char], i: usize) -> usize {
+        let n = ch.len();
+        // words, with and without the lead character
+        let starts: Vec<usize> = if lead(ch[i]) { vec![i + 1, i] } else { vec![i] };
+        for &j in &starts {
+            // upper* lower+ : give back upper characters until a lower one follows
+            let r1 = run(ch, j, upper);
+            let mut e1 = r1 + 1;
+            while e1 > j {
+                e1 -= 1;
+                if e1 < n && lower(ch[e1]) {
+                    let e2 = run(ch, e1, lower);
+                    return e2 + contraction(ch, e2) - i;
+                }
+            }
+        }
+        for &j in &starts {
+            let e1 = run(ch, j, upper);
+            if e1 > j {
+                let e2 = run(ch, e1, lower);
+                return e2 + contraction(ch, e2) - i;
+            }
+        }
+        if number(ch[i]) { return run(ch, i, number).min(i + 3) - i; }
+        let s = if ch[i] == ' ' { i + 1 } else { i };
+        if s < n && !ch[s].is_whitespace() && !letter(ch[s]) && !number(ch[s]) {
+            let k = run(ch, s, |c| !c.is_whitespace() && !letter(c) && !number(c));
+            return run(ch, k, |c| newline(c) || c == '/') - i;
+        }
+        let j = run(ch, i, char::is_whitespace);
+        if let Some(last) = (i..j).rev().find(|&k| newline(ch[k])) { return last + 1 - i; }
+        if j == n || j - i < 2 { j - i } else { j - i - 1 }
+    }
+
+    /// Split a stretch by the main pattern, leaving what no alternative matches as single characters.
+    fn split_main(ch: &[char], out: &mut Vec<String>) {
+        let mut i = 0;
+        while i < ch.len() {
+            let len = piece_len(ch, i).max(1);
+            out.push(ch[i..i + len].iter().collect());
+            i += len;
+        }
+    }
+
+    pub fn pretokenize(text: &str) -> Vec<String> {
+        let ch: Vec<char> = text.chars().collect();
+        let mut out = vec![];
+        let (mut start, mut i) = (0, 0);
+        while i < ch.len() {
+            if !digit(ch[i]) { i += 1; continue; }
+            // a digit run [i, b): grouped from the right when a word boundary follows it
+            let b = run(&ch, i, digit);
+            if b < ch.len() && word(ch[b]) { i = b; continue; }
+            if start < i { split_main(&ch[start..i], &mut out); }
+            let first = match (b - i) % 3 { 0 => 3, r => r };
+            let mut p = i;
+            let mut len = first;
+            while p < b {
+                out.push(ch[p..p + len].iter().collect());
+                p += len;
+                len = 3;
+            }
+            start = b;
+            i = b;
+        }
+        if start < ch.len() { split_main(&ch[start..], &mut out); }
+        out
+    }
+}
+
 /// Split `text` into the pieces BPE merges within, by the vocabulary's pattern.
 fn pretokenize(text: &str, split: PreSplit) -> Vec<String> {
+    if split == PreSplit::Cohere { return cohere::pretokenize(text); }
     let ch: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;

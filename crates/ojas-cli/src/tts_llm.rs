@@ -17,6 +17,7 @@ const SOA: usize = 128261;
 const EOA: usize = 128262;
 const EOT: usize = 128009;
 const BOS: usize = 128000;
+pub(crate) const RUMIK_BOS: usize = 2;
 pub(crate) const AUDIO_BASE: usize = 128266;
 pub(crate) const BOOK: usize = 4096;
 /// Samples of audio in one frame of seven tokens (the coarsest level steps 4 times 512 samples).
@@ -26,6 +27,8 @@ const FRAME_SAMPLES: usize = 2048;
 pub enum Kind {
     Veena,
     Svara,
+    /// Rumik-OSS-1 (CC BY-NC 4.0, non-commercial): Cohere-style blocks writing eight Mimi codebooks per frame.
+    Rumik,
 }
 
 /// The prompt ids and the rules around them for one model.
@@ -63,8 +66,16 @@ impl Prompter {
             .filter_map(|a| Some((a["content"].as_str()?.to_string(), a["id"].as_u64()? as usize)))
             .collect();
         added.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
-        let kind = if added.iter().any(|(s, _)| s.starts_with("<spk_")) { Kind::Veena } else { Kind::Svara };
-        Ok(Prompter { kind, bpe: Bpe::byte_level(tokens, &merges, "llama-bpe"), added })
+        let rumik = std::fs::read_to_string(dir.join("config.json")).ok().and_then(|c| serde_json::from_str::<serde_json::Value>(&c).ok()).is_some_and(|c| c["model_type"].as_str() == Some("rumik_oss"));
+        let kind = if rumik {
+            Kind::Rumik
+        } else if added.iter().any(|(s, _)| s.starts_with("<spk_")) {
+            Kind::Veena
+        } else {
+            Kind::Svara
+        };
+        let pre = if rumik { "cohere" } else { "llama-bpe" };
+        Ok(Prompter { kind, bpe: Bpe::byte_level(tokens, &merges, pre), added })
     }
 
     pub fn id_of(&self, s: &str) -> Option<usize> {
@@ -110,6 +121,12 @@ impl Prompter {
                 let mut ids = vec![SOH, spk];
                 ids.extend(self.encode(&format!(" {text}")));
                 ids.extend([EOH, SOA, SOS]);
+                Ok(ids)
+            }
+            Kind::Rumik => {
+                // [BOS] <text>Speaker: text <audio>; the description and inline tags are part of the text
+                let mut ids = vec![RUMIK_BOS];
+                ids.extend(self.encode(&format!("<text>{speaker}: {text}<audio>")));
                 Ok(ids)
             }
             Kind::Svara => {

@@ -25,6 +25,14 @@ __device__ __forceinline__ unsigned short f2b(float x) { return (unsigned short)
 
 struct St { int pos; int token; int step; int seed; };
 
+// The rotation of a pair: each product and the sum rounded to bfloat16 (the Llama reference's arithmetic), or with
+// ROPE_F32 computed in float32 and rounded once (the Cohere reference's).
+#ifdef ROPE_F32
+#define ROTATE(a, b, c, s, oa, ob) { oa = bfr(__fadd_rn(__fmul_rn(a, c), __fmul_rn(-(b), s))); ob = bfr(__fadd_rn(__fmul_rn(b, c), __fmul_rn(a, s))); }
+#else
+#define ROTATE(a, b, c, s, oa, ob) { oa = bfr(bfr(a * c) + bfr(-(b) * s)); ob = bfr(bfr(b * c) + bfr(a * s)); }
+#endif
+
 // ---- weight readers: eight inputs of one row per call -------------------------------------------
 struct WB {   // bfloat16, 16 bytes = 8 values per lane step
     typedef float Sc;
@@ -452,8 +460,8 @@ extern "C" __global__ void llm_rope_kv(float* qkv, unsigned short* kc, unsigned 
         float ang = (float)pos * inv_freq[i];
         float c = bfr(cosf(ang)), s = bfr(sinf(ang));
         float a = p[i], b = p[i + half];
-        float oa = bfr(bfr(a * c) + bfr(-b * s));
-        float ob = bfr(bfr(b * c) + bfr(a * s));
+        float oa, ob;
+        ROTATE(a, b, c, s, oa, ob);
         p[i] = oa; p[i + half] = ob;
         if (h >= NH) {
             int kh = h - NH;
@@ -539,12 +547,15 @@ extern "C" __global__ void __launch_bounds__(256) llm_attn1(const float* __restr
         float c = bfr(cosf(ang)), s = bfr(sinf(ang));
         const float* qp = qkv + h * 128;
         float a = qp[tid], b = qp[tid + 64];
-        qs[tid] = bfr(bfr(a * c) + bfr(-b * s));
-        qs[tid + 64] = bfr(bfr(b * c) + bfr(a * s));
+        float oa, ob;
+        ROTATE(a, b, c, s, oa, ob);
+        qs[tid] = oa;
+        qs[tid + 64] = ob;
         const float* kp = qkv + (NH + kh) * 128;
         a = kp[tid]; b = kp[tid + 64];
-        kb[(long long)pos * 128 + tid] = f2b(bfr(bfr(a * c) + bfr(-b * s)));
-        kb[(long long)pos * 128 + tid + 64] = f2b(bfr(bfr(b * c) + bfr(a * s)));
+        ROTATE(a, b, c, s, oa, ob);
+        kb[(long long)pos * 128 + tid] = f2b(oa);
+        kb[(long long)pos * 128 + tid + 64] = f2b(ob);
     } else if (tid < 192) {
         int d = tid - 64;
         vb[(long long)pos * 128 + d] = f2b(qkv[(NH + KV + kh) * 128 + d]);
@@ -658,7 +669,7 @@ extern "C" __global__ void __launch_bounds__(256) llm_pick1(const float* logits,
 // Second stage: sort the 1024 candidates, then greedy choice (temp <= 0) or temperature, top-p and a
 // random draw. Writes the token to the state, marks it seen, and advances the step and position.
 extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, const int* ci, St* st, unsigned char* seen,
-                                                            int* out_tokens, float temp, float top_p, int advance) {
+                                                            int* out_tokens, float temp, float top_p, int advance, int top_k) {
     __shared__ float v[1024];
     __shared__ int id[1024];
     __shared__ float pr[1024];
@@ -685,7 +696,7 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
     int lane = t & 31, wp = t >> 5;
     if (temp > 0.f) {
         float m = v[0];
-        float e = (v[t] > -1e38f) ? expf((v[t] - m) / temp) : 0.f;
+        float e = (v[t] > -1e38f && (top_k <= 0 || t < top_k)) ? expf((v[t] - m) / temp) : 0.f;
         pr[t] = e;
         float x = e;
         for (int o = 1; o < 32; o <<= 1) { float y = __shfl_up_sync(0xffffffffu, x, o); if (lane >= o) x += y; }
@@ -729,6 +740,105 @@ extern "C" __global__ void __launch_bounds__(1024) llm_pick2(const float* cv, co
         out_tokens[st->step] = chosen;
         st->step += 1;
         if (advance) st->pos += 1;
+    }
+}
+
+// ---- Cohere-style blocks (Rumik) ---------------------------------------------------------------------
+
+// y[t] = bfloat16(weight * layernorm(x[t])) (no bias), the statistics in float32. grid (tokens).
+extern "C" __global__ void __launch_bounds__(256) llm_layernorm(const float* x, const float* nw, float* y, int K, float eps) {
+    __shared__ float red[8];
+    __shared__ float stat[2];
+    const float* xr = x + (long long)blockIdx.x * K;
+    float s = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) s += xr[k];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; w++) t += red[w]; stat[0] = t / (float)K; }
+    __syncthreads();
+    float mean = stat[0];
+    float v = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) { float d = xr[k] - mean; v += d * d; }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; w++) t += red[w]; stat[1] = rsqrtf(t / (float)K + eps); }
+    __syncthreads();
+    float inv = stat[1];
+    for (int k = threadIdx.x; k < K; k += 256) y[(long long)blockIdx.x * K + k] = bfr(nw[k] * ((xr[k] - mean) * inv));
+}
+
+// The stop predictor's first layer: LayerNorm (weight, bias) of the final hidden state x [K], a linear map to
+// H outputs and GELU, into hid [H]. p holds the norm weight [K], bias [K], then W1 [H][K] as bfloat16 halves
+// (after 2K floats), then b1 [H] as floats. One warp per output; grid (H / 8) blocks of 256 threads.
+extern "C" __global__ void __launch_bounds__(256) rumik_stop1(const float* x, const float* p, const unsigned short* w1, const float* b1, float* hid, int K, int H, float eps) {
+    extern __shared__ float hn[];
+    __shared__ float red[8];
+    __shared__ float stat[2];
+    float s = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) s += x[k];
+    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; w++) t += red[w]; stat[0] = t / (float)K; }
+    __syncthreads();
+    float mean = stat[0], v = 0.f;
+    for (int k = threadIdx.x; k < K; k += 256) { float d = x[k] - mean; v += d * d; }
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) { float t = 0.f; for (int w = 0; w < 8; w++) t += red[w]; stat[1] = rsqrtf(t / (float)K + eps); }
+    __syncthreads();
+    float inv = stat[1];
+    for (int k = threadIdx.x; k < K; k += 256) hn[k] = bfr(p[k] * ((x[k] - mean) * inv) + p[K + k]);
+    __syncthreads();
+    int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int n = blockIdx.x * 8 + warp;
+    if (n >= H) return;
+    float a = 0.f;
+    for (int k = lane; k < K; k += 32) a = fmaf(b2f(w1[(long long)n * K + k]), hn[k], a);
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if (lane == 0) {
+        float h = bfr(bfr(a) + b1[n]);
+        hid[n] = bfr(0.5f * h * (1.0f + erff(h * 0.70710678118f)));
+    }
+}
+
+// The stop predictor's second layer and the decision: flag = (sigmoid(w2 . hid + b2) > 0.5). One block.
+extern "C" __global__ void __launch_bounds__(256) rumik_stop2(const float* hid, const float* w2, float* flag, int H, float b2) {
+    __shared__ float red[8];
+    float a = 0.f;
+    for (int k = threadIdx.x; k < H; k += 256) a += hid[k] * w2[k];
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = a;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.f;
+        for (int w = 0; w < 8; w++) t += red[w];
+        t = bfr(t + b2);
+        flag[0] = t > 0.f ? 1.f : 0.f;
+        flag[1] = t;
+    }
+}
+
+// Before the choice: ids that are not audio units or the end token cannot be chosen, and the end token not
+// before `min_new` tokens have been written (logits cover ids lo .. lo + rows).
+extern "C" __global__ void rumik_mask(float* logits, const St* st, int lo, int rows, int from, int to, int end_id, int min_new) {
+    int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    int id = lo + r;
+    if ((id >= from && id <= to) || (id == end_id && st->step < min_new)) logits[r] = -3.0e38f;
+}
+
+// After the choice: when the stop predictor fired at a step past `min_new`, the token written is the end token.
+extern "C" __global__ void rumik_apply_stop(St* st, int* out_tokens, const float* flag, int end_id, int min_new) {
+    int s = st->step - 1;
+    if (threadIdx.x == 0 && flag[0] > 0.5f && s >= min_new) {
+        st->token = end_id;
+        out_tokens[s] = end_id;
     }
 }
 "#;
