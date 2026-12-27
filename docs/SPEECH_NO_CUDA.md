@@ -63,3 +63,46 @@ A run on a pack is the same run: the packs hold the bytes the load computes (sam
 toolkit directories are empty and, with `--no-libcuda`, the vendor library is replaced by an empty file, and sets
 `OJAS_NVRTC=0` and `OJAS_KERNEL_CACHE=0`. Nothing on the machine changes. `scripts/speech/cold_start.sh` times
 the models cold (page cache emptied) and warm.
+
+## Start-up time
+
+Process start to the first result, RTX 3090 Ti, the toolkit hidden, kernels from the pack, the card quiet
+(only the desktop's own use). "Cold" is the page cache emptied (`posix_fadvise DONTNEED`) just before the run;
+the packs and the Whisper and audio-token models are on a USB hard disk (exFAT), Kokoro's checkpoint on an NVMe drive.
+"Warm" is the run straight after.
+
+| model | files read | cold | warm |
+|---|---|---|---|
+| Kokoro | `.pth` pickle, 327 MB (NVMe) | 2.4 s | 2.2 s |
+| Kokoro | pack 327 MB, hard disk | 4.1 s | 0.85 s |
+| Kokoro | pack 327 MB, NVMe | 1.06 s | 0.88 s |
+| Whisper turbo | f32 GGUF 3.24 GB | 22.2 s | 3.7 s |
+| Whisper turbo | packed GGUF 1.18 GB | 9.3 s | 1.7 s |
+| Veena int4 (and codec) | safetensors 7.6 GB + codec pickle | 43.9 s | 7.5 s |
+| Veena int4 (and codec) | pack 2.55 GB + codec pack 80 MB | 12.7 s | 1.3 s |
+
+With the cache off and the compiler (the first start before kernel packs) Kokoro took 7.5 s on the same machine.
+Kokoro's own load (the part inside the process) is 0.3 to 0.5 s from a pack; the rest is the card's context and
+the kernel modules.
+
+The cold figures of the packed files are limited by the disk (about 200 MB/s): the bytes read fell by a factor of 3
+(Veena, Whisper), and the host work that remained was the quantisation (50 s of processor time for Veena at
+load, 1.8 s now). Sizes: Whisper turbo 3.24 GB to 1.18 GB, small 0.97 GB to 0.56 GB, Veena and Svara
+7.6 GB to 2.55 GB (the whole bfloat16 token table is in it, 0.96 GB, of which a run reads the rows of its
+prompt), Kokoro 327 MB (the folded f32 weights), codec 80 MB.
+
+## What was checked
+
+With the toolkit hidden and `OJAS_NVRTC=0`, `OJAS_KERNEL_CACHE=0`:
+
+| run | vendor driver | own driver, no `libcuda` |
+|---|---|---|
+| `ojas tts` (Kokoro), wav bytes against the compiled path | identical | identical |
+| `ojas tts-llm` Veena int4, wav bytes | identical | identical |
+| `ojas tts-llm` Svara int4, pack against checkpoint | identical | not run |
+| Whisper turbo, tokens (`whisper_gate`) | identical | identical |
+| `ojas serve` of the packed Whisper GGUF, transcription of a clip | correct text | not run |
+| Kokoro, codec and audio-token golden tests | pass | not run |
+
+Libraries loaded (`LD_DEBUG=libs`): vendor driver, `libcuda.so` only; own driver, none beyond the C, maths and
+runtime libraries.
