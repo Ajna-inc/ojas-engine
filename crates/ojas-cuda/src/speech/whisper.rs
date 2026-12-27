@@ -181,6 +181,8 @@ pub struct CudaWhisper {
     /// Short clips encode only their own rows over the silence's keys and values.
     pad: RefCell<Option<Pad>>,
     pad_on: bool,
+    /// attention sums: "" (Q in f16, P V summed in f16 a tile at a time), "x1" (f32), "hh" (Q K^T in f16 too), "q2" (Q split in two f16 halves)
+    att: String,
     /// log-mel maximum the silent window is encoded with
     pad_level: f32,
     /// encoder layers a short clip runs over its own rows only
@@ -336,6 +338,7 @@ impl CudaWhisper {
             emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, span_m: Cell::new(0), enc_graph: RefCell::new(None), zero_bias, q8, st: RefCell::new(st),
             graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None),
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
+            att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
             pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"),
             pad_level: ojas_core::config::var("OJAS_STT_PADLEVEL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.5), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)),
         })
@@ -609,8 +612,10 @@ impl CudaWhisper {
             let (kb, ko, vb, vo) = match kv { Some(b) => (b, 2 * i as u64 * slab, b, (2 * i as u64 + 1) * slab), None => (&r.kh, 0, &r.vh, 0) };
             self.gemm8("wh_gemm8_qkv", &r8.h, &r8.hs, &q.qkv, [(&r.q, 0), (kb, ko), (vb, vo)], &b.qkv_b, m)?;
             let att = att.or_else(|| r.tiles.as_ref().map(|t| (t, &r.span, r.n_tiles)));
+            let aname = match (hd, self.att.as_str()) { (64, "q2") => "attention_m_mma_span_64".to_string(), (64, "x1") => "attention_m_mma_span_64_x1".to_string(),
+                (64, "hh") => "attention_m_mma_span_64_x1hh".to_string(), (64, _) => "attention_m_mma_span_64_x1pv".to_string(), _ => format!("attention_m_mma_span_{hd}") };
             match att {
-                Some((tiles, span, n_tiles)) => self.k(&format!("attention_m_mma_span_{hd}"), &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (tiles, 0), (span, 0)],
+                Some((tiles, span, n_tiles)) => self.k(&aname, &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (tiles, 0), (span, 0)],
                     &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32, m32], [n_tiles as u32, n_head as u32, 1], [128, 1, 1])?,
                 None => self.k("attention_m_bidir_span", &[(&r.q, 0), (kb, ko), (vb, vo), (&r.h, 0), (&r.span, 0)],
                     &[hd as u32, d32, nk as u32, 1, scale.to_bits(), n_head as u32], [(m * n_head) as u32, 1, 1], [256, 1, 1])?,
