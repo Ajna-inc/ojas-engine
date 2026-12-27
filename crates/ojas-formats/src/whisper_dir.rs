@@ -15,6 +15,20 @@ pub fn is_whisper_dir(dir: &str) -> bool {
         .is_some_and(|v| v["model_type"] == "whisper")
 }
 
+/// The checkpoint's weight files: `model.safetensors`, or the shards its index lists.
+pub fn weight_files(dir: &Path) -> Result<Vec<String>> {
+    let text = |p: std::path::PathBuf| p.to_str().map(str::to_string).ok_or_else(|| anyhow!("{}: path is not text", p.display()));
+    let single = dir.join("model.safetensors");
+    if single.exists() { return Ok(vec![text(single)?]); }
+    let index = dir.join("model.safetensors.index.json");
+    let v: Value = serde_json::from_slice(&std::fs::read(&index).with_context(|| format!("{}: no model.safetensors or index", dir.display()))?)?;
+    let mut shards: Vec<String> = v["weight_map"].as_object().into_iter().flatten().filter_map(|(_, f)| f.as_str().map(str::to_string)).collect();
+    shards.sort();
+    shards.dedup();
+    ensure!(!shards.is_empty(), "{}: the index lists no shard", index.display());
+    shards.into_iter().map(|f| text(dir.join(f))).collect()
+}
+
 /// Pairs of (name the loaders read, name in the checkpoint, without its `model.` prefix).
 pub fn tensor_names(encoder_layers: usize, decoder_layers: usize) -> Vec<(String, String)> {
     let mut v: Vec<(String, String)> = Vec::new();
@@ -95,9 +109,23 @@ pub struct Vocab {
     pub merges: Vec<String>,
 }
 
-pub fn read_vocab(dir: &Path, vocab_size: usize) -> Result<Vocab> {
+/// The tokenizer as `tokenizer.json` holds it; a folder with only `vocab.json`, `merges.txt` and
+/// `added_tokens.json` (a slow-tokenizer export) is put in the same shape.
+fn tokenizer_value(dir: &Path) -> Result<Value> {
     let path = dir.join("tokenizer.json");
-    let tok: Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)?;
+    if path.exists() { return Ok(serde_json::from_slice(&std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?)?); }
+    let read = |name: &str| std::fs::read(dir.join(name)).with_context(|| format!("{}: no tokenizer.json and no {name}", dir.display()));
+    let vocab: Value = serde_json::from_slice(&read("vocab.json")?)?;
+    let merges: Vec<Value> = String::from_utf8_lossy(&read("merges.txt")?).lines().filter(|l| !l.starts_with("#version") && !l.is_empty())
+        .map(|l| Value::String(l.to_string())).collect();
+    let added: Value = std::fs::read(dir.join("added_tokens.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    let mut added: Vec<Value> = added.as_object().into_iter().flatten().filter_map(|(t, i)| Some(serde_json::json!({"id": i.as_u64()?, "content": t}))).collect();
+    added.sort_by_key(|a| a["id"].as_u64());
+    Ok(serde_json::json!({"model": {"vocab": vocab, "merges": merges}, "added_tokens": added}))
+}
+
+pub fn read_vocab(dir: &Path, vocab_size: usize) -> Result<Vocab> {
+    let tok = tokenizer_value(dir)?;
     let mut tokens: Vec<Option<String>> = vec![None; vocab_size];
     let mut types = vec![1i64; vocab_size];
     for (t, i) in tok["model"]["vocab"].as_object().ok_or_else(|| anyhow!("tokenizer.json has no vocab"))? {

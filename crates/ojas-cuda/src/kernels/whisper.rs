@@ -15,13 +15,14 @@
 //! | wh_embed           | ctl, emb(half), dpos, x                              | d                               |
 //! | wh_qkv_put         | qkv, bias, q, kc(half), vc(half), ctl                | d                               |
 //! | wh_attn1           | q, K(half), V(half), out, ctl                        | hd, d, fixed, scale             |
+//! | wh_attn1p          | qkv, bias, K(half), V(half), out, ctl                | hd, d, scale                    |
 //! | wh_bias_gelu       | y, b                                                 | n                               |
 //! | wh_resid_bias      | x, y, b                                              | n                               |
 //! | wh_pick            | logits, ctl, out                                     | n, max_pos                      |
 
 pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
-    "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
+    "wh_qkv_put", "wh_attn1", "wh_attn1p", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
     "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_ln_qw", "wh_quant_fw", "wh_quant_hw", "wh_restore", "wh_attn_part", "wh_attn_merge",
     "wh_gemv8m_res", "wh_gemv8m_ln", "wh_gemv8m_ln_gelu", "wh_gemv8m_ln_bias", "wh_embed_m", "wh_qkv_put_m", "wh_setpos", "wh_gemv8", "wh_gemv8_head", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
@@ -143,7 +144,10 @@ extern "C" __global__ void wh_qkv_put(const float* qkv, const float* bias, float
 // when fixed is 0, or the window's encoded frames when fixed is 1. A thread owns a key for
 // the scores (16-byte loads of its row, the query in shared memory) and a warp owns a value
 // row for the weighted sum, a lane two of its dims. Head width a multiple of 8, at most 64.
-extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const __half* K, const __half* V,
+// With PUT the query comes from the fused projection `q` (q, k, v rows of d, `bias` the same length) and the head's
+// slice of this position's key and value is written into `Kw` and `Vw` first, as wh_qkv_put does.
+template <bool PUT>
+__device__ __forceinline__ void wh_attn1_impl(const float* q, const float* bias, const __half* K, const __half* V, __half* Kw, __half* Vw,
     float* out, const int* ctl, unsigned hd, unsigned d, unsigned fixed, float scale) {
     __shared__ float sc[1536];
     __shared__ float qs[64];
@@ -151,7 +155,17 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
     __shared__ float part[8][64];
     unsigned len = fixed > 1 ? fixed : (fixed == 1 ? (unsigned)ctl[2] : (unsigned)ctl[1] + 1);
     unsigned h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    if (threadIdx.x < hd) qs[threadIdx.x] = q[(unsigned long long)h * hd + threadIdx.x] * scale;
+    if (threadIdx.x < hd) {
+        unsigned long long i = (unsigned long long)h * hd + threadIdx.x;
+        if (PUT) {
+            qs[threadIdx.x] = (q[i] + bias[i]) * scale;
+            unsigned long long at = (unsigned long long)ctl[1] * d + i;
+            Kw[at] = __float2half(q[d + i] + bias[d + i]);
+            Vw[at] = __float2half(q[2 * d + i] + bias[2 * d + i]);
+        } else {
+            qs[threadIdx.x] = q[i] * scale;
+        }
+    }
     __syncthreads();
     float mx = -3.0e38f;
     for (unsigned u = threadIdx.x; u < len; u += 256) {
@@ -203,6 +217,15 @@ extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const
         for (int w = 0; w < 8; w++) t += part[w][threadIdx.x];
         out[(unsigned long long)h * hd + threadIdx.x] = t / den;
     }
+}
+
+extern "C" __global__ void __launch_bounds__(256) wh_attn1(const float* q, const __half* K, const __half* V,
+    float* out, const int* ctl, unsigned hd, unsigned d, unsigned fixed, float scale) {
+    wh_attn1_impl<false>(q, nullptr, K, V, nullptr, nullptr, out, ctl, hd, d, fixed, scale);
+}
+extern "C" __global__ void __launch_bounds__(256) wh_attn1p(const float* qkv, const float* bias, __half* K, __half* V,
+    float* out, const int* ctl, unsigned hd, unsigned d, float scale) {
+    wh_attn1_impl<true>(qkv, bias, K, V, K, V, out, ctl, hd, d, 0u, scale);
 }
 
 // The cross attention over the window's frames in key chunks of at most 96, one block each,
@@ -318,45 +341,60 @@ __device__ __forceinline__ void wh_ln_smem(const float* x, float* dst, const flo
     __syncthreads();
 }
 
+__device__ __forceinline__ uint4 wh_ld16(const uint4* p) {
+    uint4 h;
+    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h.x), "=r"(h.y), "=r"(h.z), "=r"(h.w) : "l"(p));
+    return h;
+}
+
+// y[n] (+)= x . w[n] * scale: a warp a row of 8-bit weights, the row read in groups of four 16-byte chunks per lane
+// that are all in flight before the first is used (and, for the entries with a layer norm, before the norm of x is
+// done). Each block also asks the L2 for its share of `pf`, the weights of the matrix the next launch reads, so
+// that launch finds them near. The sums run in the order of the chunks, as before.
 template <int EPI, bool LN>
 __device__ __forceinline__ void wh_gv8(const float* x, const signed char* w, const float* ws, const float* b,
-    float* y, const int* ctl, const float* lw, const float* lb, int K, int N) {
+    float* y, const int* ctl, const float* lw, const float* lb, int K, int N, const char* pf, unsigned pfn) {
     // ctl[5]: a prompt token before the last one, whose next-token logits nobody reads
     if (ctl[4] || (EPI == 4 && ctl[5])) return;
     __shared__ float sxn[1280];
     __shared__ float red[8];
-    if (LN) { wh_ln_smem(x, sxn, lw, lb, K, red); x = sxn; }
     const int n = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (n >= N) return;
-    const uint4* row = (const uint4*)(w + (long long)n * K);
+    const bool live = n < N;
     const int K16 = K >> 4;
+    const uint4* row = (const uint4*)(w + (long long)(live ? n : 0) * K);
+    if (pfn) {
+        const unsigned chunk = ((pfn + gridDim.x - 1) / gridDim.x + 127u) & ~127u;
+        const unsigned base = blockIdx.x * chunk;
+        for (unsigned off = threadIdx.x * 128u; off < chunk && base + off < pfn; off += 256u * 128u)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(pf + base + off));
+    }
+    uint4 h[4] = {};
+    #pragma unroll
+    for (int j = 0; j < 4; j++) { int c = lane + 32 * j; if (live && c < K16) h[j] = wh_ld16(row + c); }
+    if (LN) { wh_ln_smem(x, sxn, lw, lb, K, red); x = sxn; }
     float s = 0.0f;
-    auto dot16 = [&](uint4 v, int c) {
-        const float4* xp = (const float4*)(x + 16 * c);
-        const signed char* q = (const signed char*)&v;
+    for (int base = 0; base < K16; base += 128) {
         #pragma unroll
         for (int j = 0; j < 4; j++) {
-            float4 xv = xp[j];
-            s = fmaf((float)q[4 * j], xv.x, s); s = fmaf((float)q[4 * j + 1], xv.y, s);
-            s = fmaf((float)q[4 * j + 2], xv.z, s); s = fmaf((float)q[4 * j + 3], xv.w, s);
+            int c = base + lane + 32 * j;
+            if (c < K16) {
+                const float4* xp = (const float4*)(x + 16 * c);
+                const signed char* q = (const signed char*)&h[j];
+                #pragma unroll
+                for (int t = 0; t < 4; t++) {
+                    float4 xv = xp[t];
+                    s = fmaf((float)q[4 * t], xv.x, s); s = fmaf((float)q[4 * t + 1], xv.y, s);
+                    s = fmaf((float)q[4 * t + 2], xv.z, s); s = fmaf((float)q[4 * t + 3], xv.w, s);
+                }
+            }
         }
-    };
-    int c = lane;
-    for (; c + 96 < K16; c += 128) {
-        uint4 h0, h1, h2, h3;
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h0.x), "=r"(h0.y), "=r"(h0.z), "=r"(h0.w) : "l"(row + c));
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h1.x), "=r"(h1.y), "=r"(h1.z), "=r"(h1.w) : "l"(row + c + 32));
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h2.x), "=r"(h2.y), "=r"(h2.z), "=r"(h2.w) : "l"(row + c + 64));
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h3.x), "=r"(h3.y), "=r"(h3.z), "=r"(h3.w) : "l"(row + c + 96));
-        dot16(h0, c); dot16(h1, c + 32); dot16(h2, c + 64); dot16(h3, c + 96);
-    }
-    for (; c < K16; c += 32) {
-        uint4 h;
-        asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(h.x), "=r"(h.y), "=r"(h.z), "=r"(h.w) : "l"(row + c));
-        dot16(h, c);
+        if (base + 128 < K16) {
+            #pragma unroll
+            for (int j = 0; j < 4; j++) { int c = base + 128 + lane + 32 * j; if (live && c < K16) h[j] = wh_ld16(row + c); }
+        }
     }
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if (lane == 0) {
+    if (live && lane == 0) {
         float v = s * ws[n];
         if (EPI == 1) y[n] += v + b[n];
         else if (EPI == 2) y[n] = wh_gelu(v + b[n]);
@@ -441,7 +479,7 @@ extern "C" __global__ void wh_setpos(int* ctl, unsigned pos) { ctl[1] = (int)pos
 
 #define WH_GV8_ENTRY(NAME, EPI, LN) extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, \
     const signed char* w, const float* ws, const float* b, float* y, const int* ctl, const float* lw, const float* lb, \
-    int K, int N) { wh_gv8<EPI, LN>(x, w, ws, b, y, ctl, lw, lb, K, N); }
+    const char* pf, int K, int N, unsigned pfn) { wh_gv8<EPI, LN>(x, w, ws, b, y, ctl, lw, lb, K, N, pf, pfn); }
 WH_GV8_ENTRY(wh_gemv8, 0, false)
 WH_GV8_ENTRY(wh_gemv8_head, 4, false)
 WH_GV8_ENTRY(wh_gemv8_res, 1, false)

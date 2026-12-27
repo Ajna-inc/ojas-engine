@@ -154,7 +154,11 @@ pub(crate) const REVISION: &str = env!("OJAS_REVISION");
 impl Identity {
     /// Hash the model file on another thread, beside the model's load.
     pub(crate) fn start(path: &str) -> std::thread::JoinHandle<Result<Identity>> {
-        let path = path.to_string();
+        // a checkpoint folder is named by its folder and identified by its weights file
+        let (path, label) = match std::path::Path::new(path).is_dir() {
+            true => (format!("{}/model.safetensors", path.trim_end_matches('/')), std::path::Path::new(path.trim_end_matches('/')).file_name().map(|n| n.to_string_lossy().into_owned())),
+            false => (path.to_string(), None),
+        };
         std::thread::spawn(move || {
             use sha2::{Digest, Sha256};
             let mut file = std::fs::File::open(&path).with_context(|| format!("opening {path}"))?;
@@ -166,7 +170,7 @@ impl Identity {
                 hash.update(&buf[..n]);
             }
             let sha256 = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-            let file = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path);
+            let file = label.or_else(|| std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or(path);
             Ok(Identity { file, sha256 })
         })
     }

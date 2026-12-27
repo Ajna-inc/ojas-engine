@@ -303,42 +303,53 @@ impl Gguf {
     /// first; the header's `__metadata__` strings become the metadata. Tensors of a dtype
     /// with no GGUF type are left out.
     pub fn open_safetensors(path: &str, strip: &str) -> Result<Self> {
-        let mut file = File::open(path)?;
-        let length = file.metadata()?.len();
-        let mut n = [0u8; 8];
-        file.read_exact(&mut n)?;
-        let n = u64::from_le_bytes(n);
-        ensure!(n <= MAX_HEADER_BYTES && n + 8 <= length, "{path}: not a safetensors header");
-        let mut header = vec![0u8; n as usize];
-        file.read_exact(&mut header)?;
-        let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)?;
-        let data = 8 + n;
+        Self::open_safetensors_parts(&[path.to_string()], strip)
+    }
+
+    /// [`Self::open_safetensors`] over the shards of one checkpoint, in the order given.
+    pub fn open_safetensors_parts(paths: &[String], strip: &str) -> Result<Self> {
+        ensure!(!paths.is_empty(), "no safetensors file given");
         let (mut meta, mut tensors) = (HashMap::new(), HashMap::new());
-        for (name, v) in &header {
-            if name == "__metadata__" {
-                let strings = v.as_object().into_iter().flatten();
-                meta.extend(strings.filter_map(|(k, v)| Some((k.clone(), Meta::Str(v.as_str()?.to_string())))));
-                continue;
+        let (mut files, mut data_offsets) = (Vec::new(), Vec::new());
+        for (part, path) in paths.iter().enumerate() {
+            let mut file = File::open(path)?;
+            let length = file.metadata()?.len();
+            let mut n = [0u8; 8];
+            file.read_exact(&mut n)?;
+            let n = u64::from_le_bytes(n);
+            ensure!(n <= MAX_HEADER_BYTES && n + 8 <= length, "{path}: not a safetensors header");
+            let mut header = vec![0u8; n as usize];
+            file.read_exact(&mut header)?;
+            let header: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&header)?;
+            for (name, v) in &header {
+                if name == "__metadata__" {
+                    let strings = v.as_object().into_iter().flatten();
+                    meta.extend(strings.filter_map(|(k, v)| Some((k.clone(), Meta::Str(v.as_str()?.to_string())))));
+                    continue;
+                }
+                let ggml_type = match v["dtype"].as_str() {
+                    Some("F32") => 0,
+                    Some("F16") => 1,
+                    Some("I8") => 24,
+                    Some("BF16") => 30,
+                    // an fp8 weight with its scale in `<name>_scale` (the released LTX 2.3 fp8 file): read as f16
+                    Some("F8_E4M3") => FP8_SCALED,
+                    _ => continue,
+                };
+                let numbers = |key: &str| -> Option<Vec<u64>> { v[key].as_array()?.iter().map(serde_json::Value::as_u64).collect() };
+                let mut dims = numbers("shape").ok_or_else(|| anyhow!("{path}: {name} has no shape"))?;
+                dims.reverse();
+                let at = numbers("data_offsets").filter(|o| o.len() == 2).ok_or_else(|| anyhow!("{path}: {name} has no offsets"))?;
+                let bytes = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).and_then(|e| stored_bytes(ggml_type, e));
+                ensure!(bytes == at[1].checked_sub(at[0]), "{path}: {name} is not the size its shape says");
+                let name = name.strip_prefix(strip).unwrap_or(name).to_string();
+                ensure!(!tensors.contains_key(&name), "{path}: tensor {name} is in two shards");
+                tensors.insert(name, TensorInfo { dims, ggml_type, rel_offset: at[0], part });
             }
-            let ggml_type = match v["dtype"].as_str() {
-                Some("F32") => 0,
-                Some("F16") => 1,
-                Some("I8") => 24,
-                Some("BF16") => 30,
-                // an fp8 weight with its scale in `<name>_scale` (the released LTX 2.3 fp8 file): read as f16
-                Some("F8_E4M3") => FP8_SCALED,
-                _ => continue,
-            };
-            let numbers = |key: &str| -> Option<Vec<u64>> { v[key].as_array()?.iter().map(serde_json::Value::as_u64).collect() };
-            let mut dims = numbers("shape").ok_or_else(|| anyhow!("{path}: {name} has no shape"))?;
-            dims.reverse();
-            let at = numbers("data_offsets").filter(|o| o.len() == 2).ok_or_else(|| anyhow!("{path}: {name} has no offsets"))?;
-            let bytes = dims.iter().try_fold(1u64, |a, &d| a.checked_mul(d)).and_then(|e| stored_bytes(ggml_type, e));
-            ensure!(bytes == at[1].checked_sub(at[0]), "{path}: {name} is not the size its shape says");
-            let name = name.strip_prefix(strip).unwrap_or(name).to_string();
-            tensors.insert(name, TensorInfo { dims, ggml_type, rel_offset: at[0], part: 0 });
+            data_offsets.push(8 + n);
+            files.push(file);
         }
-        let model = Self { files: vec![file], path: path.to_string(), meta, tensors, data_offsets: vec![data], part_paths: vec![path.to_string()], sidecars: false, synthetic: HashMap::new() };
+        let model = Self { files, path: paths[0].clone(), meta, tensors, data_offsets, part_paths: paths.to_vec(), sidecars: false, synthetic: HashMap::new() };
         model.validate_extents()?;
         Ok(model)
     }
@@ -352,9 +363,7 @@ impl Gguf {
         use crate::whisper_dir as wd;
         let d = std::path::Path::new(dir);
         ensure!(wd::is_whisper_dir(dir), "{dir} is not a Whisper checkpoint folder (config.json with model_type whisper)");
-        let weights = d.join("model.safetensors");
-        let weights = weights.to_str().ok_or_else(|| anyhow!("{dir}: path is not text"))?;
-        let mut g = Self::open_safetensors(weights, "model.")?;
+        let mut g = Self::open_safetensors_parts(&wd::weight_files(d)?, "model.")?;
         let (dims, enc_layers, dec_layers) = wd::config_dims(d)?;
         let get = |k: &str| dims.iter().find(|(n, _)| *n == k).map_or(0, |(_, v)| *v as usize);
         for (loader, stored) in wd::tensor_names(enc_layers, dec_layers) {

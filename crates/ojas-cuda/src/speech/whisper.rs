@@ -191,6 +191,8 @@ pub struct CudaWhisper {
     /// the output matrix in 8 bits, with the decoder's layers
     head8: Option<Q8>,
     pad_on: bool,
+    /// `OJAS_STT_NO_PREFETCH=1`: the decode step's matmuls do not ask the L2 for the next matrix.
+    no_prefetch: bool,
     /// attention sums: "" (Q in f16, P V summed in f16 a tile at a time), "x1" (f32), "hh" (Q K^T in f16 too), "q2" (Q split in two f16 halves)
     att: String,
     /// log-mel maximum the silent window is encoded with
@@ -364,7 +366,7 @@ impl CudaWhisper {
             graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), pad: RefCell::new(None), head8, skip_head: Cell::new(false), prefill_graphs: RefCell::new(Default::default()),
             pad_layers: ojas_core::config::var("OJAS_STT_PADLAYERS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32),
             att: ojas_core::config::var("OJAS_STT_ATT").unwrap_or_default(),
-            pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"),
+            pad_on: int8 && ojas_core::config::flag("OJAS_STT_PAD"), no_prefetch: ojas_core::config::flag("OJAS_STT_NO_PREFETCH"),
             pad_level: ojas_core::config::var("OJAS_STT_PADLEVEL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(1.5), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)),
         })
     }
@@ -719,23 +721,25 @@ impl CudaWhisper {
         };
         let ln = |src: &CuBuf, n: &Norm| self.enc.layernorm(src, &s.h, n, 1);
         self.k("wh_embed", &[(&s.ctl, 0), (&self.emb, 0), (&self.dec_pos, 0), (&s.x, 0)], &[d], el(d as usize), [256, 1, 1])?;
-        // 8-bit weights: a warp a row, the bias, the residual add and the GELU in the epilogue
-        let gv8 = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf, ln: Option<&Norm>| -> Result<()> {
+        // 8-bit weights: a warp a row, the bias, the residual add and the GELU in the epilogue; `next` is the matrix the
+        // following launch reads, which the blocks ask the L2 for while they work
+        let gv8 = |entry: &str, x: &CuBuf, w: &Q8, b: &CuBuf, y: &CuBuf, ln: Option<&Norm>, next: Option<&Q8>| -> Result<()> {
             let (lw, lb) = ln.map_or((&self.zero_bias, &self.zero_bias), |n| (&n.w, &n.b));
-            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0), (&s.ctl, 0), (lw, 0), (lb, 0)], &[w.k as u32, w.n as u32], [blocks(w.n, 8), 1, 1], [256, 1, 1])
+            let (pf, pfn) = match next { Some(n) if !self.no_prefetch => (&n.w, (n.n * n.k).min(8 << 20) as u32), _ => (&self.zero_bias, 0) };
+            self.k(entry, &[(x, 0), (&w.w, 0), (&w.s, 0), (b, 0), (y, 0), (&s.ctl, 0), (lw, 0), (lb, 0), (pf, 0)], &[w.k as u32, w.n as u32, pfn], [blocks(w.n, 8), 1, 1], [256, 1, 1])
         };
-        for l in &self.layers {
+        for (li, l) in self.layers.iter().enumerate() {
             if let Some(q) = &l.q8 {
-                gv8("wh_gemv8_ln", &s.x, &q[0], &self.zero_bias, &s.qkv, Some(&l.attn_norm))?;
-                self.k("wh_qkv_put", &[(&s.qkv, 0), (&l.qkv_b, 0), (&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ctl, 0)], &[d], el(d as usize), [256, 1, 1])?;
-                self.k("wh_attn1", &[(&s.q, 0), (&l.kc, 0), (&l.vc, 0), (&s.ao, 0), (&s.ctl, 0)], &[hd, d, 0, scale.to_bits()], [self.n_head as u32, 1, 1], [256, 1, 1])?;
-                gv8("wh_gemv8_res", &s.ao, &q[1], &l.out_b, &s.x, None)?;
-                gv8("wh_gemv8_ln_bias", &s.x, &q[2], &l.xq_b, &s.q, Some(&l.x_norm))?;
+                let after = self.layers.get(li + 1).and_then(|n| n.q8.as_ref()).map(|n| &n[0]).or(self.head8.as_ref());
+                gv8("wh_gemv8_ln", &s.x, &q[0], &self.zero_bias, &s.qkv, Some(&l.attn_norm), Some(&q[1]))?;
+                self.k("wh_attn1p", &[(&s.qkv, 0), (&l.qkv_b, 0), (&l.kc, 0), (&l.vc, 0), (&s.ao, 0), (&s.ctl, 0)], &[hd, d, scale.to_bits()], [self.n_head as u32, 1, 1], [256, 1, 1])?;
+                gv8("wh_gemv8_res", &s.ao, &q[1], &l.out_b, &s.x, None, Some(&q[2]))?;
+                gv8("wh_gemv8_ln_bias", &s.x, &q[2], &l.xq_b, &s.q, Some(&l.x_norm), Some(&q[3]))?;
                 self.k("wh_attn_part", &[(&s.q, 0), (&l.xkc, 0), (&l.xvc, 0), (&s.part, 0), (&s.ctl, 0)], &[hd, d, 96, scale.to_bits()], [self.n_head as u32, XSPLIT as u32, 1], [128, 1, 1])?;
                 self.k("wh_attn_merge", &[(&s.part, 0), (&s.ao, 0)], &[hd, XSPLIT as u32], [self.n_head as u32, 1, 1], [64, 1, 1])?;
-                gv8("wh_gemv8_res", &s.ao, &q[3], &l.xo_b, &s.x, None)?;
-                gv8("wh_gemv8_ln_gelu", &s.x, &q[4], &l.up_b, &s.ffn, Some(&l.mlp_norm))?;
-                gv8("wh_gemv8_res", &s.ffn, &q[5], &l.down_b, &s.x, None)?;
+                gv8("wh_gemv8_res", &s.ao, &q[3], &l.xo_b, &s.x, None, Some(&q[4]))?;
+                gv8("wh_gemv8_ln_gelu", &s.x, &q[4], &l.up_b, &s.ffn, Some(&l.mlp_norm), Some(&q[5]))?;
+                gv8("wh_gemv8_res", &s.ffn, &q[5], &l.down_b, &s.x, None, after)?;
                 continue;
             }
             ln(&s.x, &l.attn_norm)?;
@@ -760,7 +764,7 @@ impl CudaWhisper {
         ln(&s.x, &self.dec_norm)?;
         let vocab = self.meta.vocab as u32;
         match &self.head8 {
-            Some(h) => gv8("wh_gemv8_head", &s.h, h, &self.zero_bias, &s.logits, None)?,
+            Some(h) => gv8("wh_gemv8_head", &s.h, h, &self.zero_bias, &s.logits, None, None)?,
             None => self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])?,
         }
         // the text tokens and the end token are the ids a plain transcript may pick
@@ -799,7 +803,7 @@ impl CudaWhisper {
         }
         let head = self.head8.as_ref().context("prompt pass needs the 8-bit output matrix")?;
         self.k("bert_layernorm_m", &[(&s.x, (m as u64 - 1) * dd), (&self.dec_norm.w, 0), (&s.h, 0), (&self.dec_norm.b, 0)], &[d, crate::speech::EPS.to_bits(), 1], [1, 1, 1], [256, 1, 1])?;
-        self.k("wh_gemv8_head", &[(&s.h, 0), (&head.w, 0), (&head.s, 0), (&self.zero_bias, 0), (&s.logits, 0), (&s.ctl, 0), (&self.zero_bias, 0), (&self.zero_bias, 0)], &[head.k as u32, head.n as u32], [blocks(head.n, 8), 1, 1], [256, 1, 1])?;
+        self.k("wh_gemv8_head", &[(&s.h, 0), (&head.w, 0), (&head.s, 0), (&self.zero_bias, 0), (&s.logits, 0), (&s.ctl, 0), (&self.zero_bias, 0), (&self.zero_bias, 0), (&self.zero_bias, 0)], &[head.k as u32, head.n as u32, 0], [blocks(head.n, 8), 1, 1], [256, 1, 1])?;
         self.k("wh_pick", &[(&s.logits, 0), (&s.ctl, 0), (&s.out, 0)], &[self.meta.eot + 1, self.meta.n_text_ctx as u32 - 1], [1, 1, 1], [1024, 1, 1])?;
         self.k("wh_setpos", &[(&s.ctl, 0)], &[m as u32], [1, 1, 1], [1, 1, 1])
     }
