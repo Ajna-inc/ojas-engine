@@ -85,3 +85,22 @@ of all rows do not overlap, because every block starts together and the loads ar
 
 Projection with the turbo decoder as draft (0.5 ms a draft step, agreement probe on 40 Hindi clips): 3 drafts and 4 rows
 is about 1.9 ms a token against 2.67, about 1.4x on the decode steps; for a 6 s clip with the encoders in front, about 1.25x.
+
+## Turbo-shaped Hindi fine-tunes (4 decoder layers) against Tara and stock turbo
+
+Engine output scored on the synthetic Hindi/Hinglish set (124 clips: 84 Hindi, 16 Hinglish with Devanagari text, 24 Hinglish in
+Roman script; clean and 8 kHz phone-band). The speech is synthetic, so this is weak evidence for recognition quality; no recorded
+Hindi audio is available locally. Time is the engine's warm minimum on a shared card with nothing else running.
+
+| model | Hindi CER / WER | Hindi phone CER | Devanagari Hinglish CER | Roman Hinglish CER | 3 s clip ms | 17 s clip ms | 3 s noise |
+|---|---|---|---|---|---|---|---|
+| Tara (default) | 5.8 / 6.3 | 5.9 | 64.6 (English words written in Devanagari) | not scorable | 155 | 685 | 207 tokens of invented names |
+| Tara (mixed-code mode) | 15.5 / 10.4 | 15.7 | 0.0 | not scorable | 160 | about 650 | |
+| stock turbo | 8.6 / 12.7 | 10.6 | 39.8 | not scorable | 43 | 130 | 4 tokens |
+| turbo Hindi fine-tune (LoRA, Monsoon data) | 18.1 / 17.4 | 18.9 | 1.9 | not scorable | 43 | 130 | 4 tokens |
+| turbo Hinglish fine-tune (Roman output) | not scorable (writes Roman) | | | 8.6 | 31 | 68 | 4 tokens |
+
+The Hindi fine-tune writes common English-origin words in Latin letters (20 of 42 clean clips contain some), which a pure
+Devanagari reference counts as errors; it also reads digits and currency less reliably. The Hinglish fine-tune answers Hindi
+speech in Roman script ("Aapka kul bill 2,430 rupe hai"), so it needs a Roman reference. Engine and PyTorch fp16 agree within a point
+of CER for all five. Long (over 10 s) Hindi clips: Tara CER 0.3, turbo 3.0, Hindi fine-tune 2.1.
