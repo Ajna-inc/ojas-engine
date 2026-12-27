@@ -171,6 +171,8 @@ struct AudioTokens {
     pr: crate::tts_llm::Prompter,
     llm: ojas_cuda::tts_llm::TtsLlm,
     snac: ojas_cuda::snac::CudaSnac,
+    /// Frames in the first piece, in later ones, and of context before and after each.
+    frames: (usize, usize, usize, usize),
 }
 
 #[cfg(feature = "cuda")]
@@ -204,7 +206,7 @@ impl Speaker for AudioTokens {
             Kind::Veena => ((w.text.chars().count() as f64 * 1.3) as usize * 7 + 21).min(700),
             Kind::Svara => 2048,
         };
-        crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, max_new, (2, 4, 8, 4), cancel, sink)?;
+        crate::tts_llm::stream_speech(&mut self.llm, &self.snac, &ids, &sp, max_new, self.frames, cancel, sink)?;
         Ok(())
     }
 }
@@ -228,7 +230,12 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
     let snac_dir = opts.snac.clone().map(std::path::PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
     let llm = ojas_cuda::tts_llm::TtsLlm::new(dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, 4096)?;
     let snac = ojas_cuda::snac::CudaSnac::new(&snac_dir).with_context(|| format!("the SNAC codec in {}", snac_dir.display()))?;
-    Ok(Box::new(AudioTokens { name, pr, llm, snac }))
+    let frames = {
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,4,8,4").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        anyhow::ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
+        (v[0].max(1), v[1].max(1), v[2], v[3])
+    };
+    Ok(Box::new(AudioTokens { name, pr, llm, snac, frames }))
 }
 
 #[cfg(feature = "cuda")]

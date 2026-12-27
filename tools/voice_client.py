@@ -185,6 +185,7 @@ def main():
     ap.add_argument("--interrupt-after-ms", type=int, default=800, help="after the first reply byte")
     ap.add_argument("--end-message", action="store_true", help="send end_of_speech instead of waiting for silence")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--start-ms", type=int, default=None, help="speech that opens an utterance (and interrupts a reply)")
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
@@ -195,8 +196,23 @@ def main():
         x = x / (np.max(np.abs(x)) + 1e-9) * 0.5
         return x if a.clean else phone(x, a.rate, a.snr, rng)
 
+    fr = a.rate * FRAME_MS // 1000
     speech = prep(a.wav)
-    other = prep(a.interrupt_wav) if a.interrupt_wav else None
+    # where the speech really ends: the last 20 ms frame with energy, before the file's own silence
+    clean, cr = read_wav(a.wav)
+    clean = resample(clean, cr, a.rate)
+    clean = clean / (np.max(np.abs(clean)) + 1e-9) * 0.5
+    loud = [i for i in range(0, len(clean) - fr, fr) if float(np.sqrt(np.mean(clean[i:i + fr] ** 2))) > 0.015]
+    speech_tail_s = (len(clean) - (loud[-1] + fr)) / a.rate if loud else 0.0
+    other = None
+    if a.interrupt_wav:
+        x, r = read_wav(a.interrupt_wav)
+        x = resample(x, r, a.rate)
+        x = x / (np.max(np.abs(x)) + 1e-9) * 0.5
+        # the interrupting speech starts at its first loud frame: cut the file's own lead-in silence
+        lead = next((i for i in range(0, len(x) - fr, fr) if float(np.sqrt(np.mean(x[i:i + fr] ** 2))) > 0.015), 0)
+        x = x[lead:]
+        other = x if a.clean else phone(x, a.rate, a.snr, rng)
     floor = 0.002
     ws = Ws(a.host, a.port)
     log = Log()
@@ -204,7 +220,7 @@ def main():
     th.start()
     start = {"type": "start", "sample_rate": a.rate}
     for k, v in (("system", a.system), ("voice", a.voice), ("language", a.language), ("stt_language", a.stt_language),
-                 ("silence_ms", a.silence_ms), ("early_ms", a.early_ms)):
+                 ("silence_ms", a.silence_ms), ("early_ms", a.early_ms), ("start_ms", a.start_ms)):
         if v is not None:
             start[k] = v
     ws.send(1, json.dumps(start).encode())
@@ -245,7 +261,10 @@ def main():
         with log.lock:
             ev = [(t, e) for t, e in log.events if t >= mark]
             au = list(log.audio[n_audio:])
+        t_voice_end = t_end - speech_tail_s
+        res["trailing_silence_in_file_ms"] = round(speech_tail_s * 1e3)
         if au:
+            res["first_byte_after_speech_end_ms"] = round((au[0][0] - t_voice_end) * 1e3)
             res["first_byte_after_last_speech_ms"] = round((au[0][0] - t_end) * 1e3)
             res["reply_audio_s"] = round(sum(len(d) for _, d in au) / 48000, 2)
         for t, e in ev:
@@ -267,9 +286,12 @@ def main():
                 "last_reply_byte_received_after_interrupt_ms": round((after[-1] - sent_int) * 1e3) if after else 0,
                 "reply_bytes_after_interrupt": sum(len(d) for t, d in au if t >= sent_int),
             }
-            sev = [e for _, e in ev if e["type"] == "interrupted"]
+            sev = [(t, e) for t, e in ev if e["type"] == "interrupted"]
             if sev:
-                res["interrupt"]["server_stop_ms"] = sev[0]["stop_ms"]
+                res["interrupt"]["server_stop_ms"] = sev[0][1]["stop_ms"]
+                res["interrupt"]["interrupted_event_after_first_frame_ms"] = round((sev[0][0] - sent_int) * 1e3)
+                res["interrupt"]["last_reply_byte_before_event_ms"] = round((sev[0][0] - max([t for t, _ in au if t <= sev[0][0]] or [sev[0][0]])) * 1e3)
+                res["interrupt"]["reply_bytes_after_event"] = sum(len(d) for t, d in au if t > sev[0][0])
         if a.out:
             os.makedirs(a.out, exist_ok=True)
             save_wav(os.path.join(a.out, f"reply_{turn}.wav"), b"".join(d for _, d in au))
@@ -283,7 +305,7 @@ def main():
     except OSError:
         pass
     if a.turns > 1 and not other:
-        for key in ("first_byte_after_last_speech_ms",):
+        for key in ("first_byte_after_speech_end_ms",):
             v = sorted(r[key] for r in results if key in r)
             if v:
                 print(json.dumps({"median_" + key: v[len(v) // 2], "n": len(v), "min": v[0], "max": v[-1]}))
