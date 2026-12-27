@@ -313,6 +313,7 @@ fn out_of_time(deadline: Option<Instant>) -> bool { deadline.is_some_and(|d| Ins
 fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, temperature: f32, rng: &mut u64) -> Result<Option<Pass>> {
     let mt = m.meta();
     let r = Rules { eot: mt.eot as usize, ts_begin: mt.ts_begin as usize, timestamps: o.timestamps };
+    // the previous-text prompt may take half the context; the transcript the rest (a Hindi sentence is several tokens a word)
     let budget = mt.n_text_ctx / 2;
     let mut prefix = Vec::new();
     if let (Some(prev), false) = (o.sot_prev, o.prompt.is_empty()) {
@@ -340,7 +341,7 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
     }
     if on_device {
         if out_of_time(o.deadline) { return Ok(None); }
-        let limit = budget.min(mt.n_text_ctx.saturating_sub(prefix.len()));
+        let limit = mt.n_text_ctx.saturating_sub(prefix.len() + 1);
         let (mut tokens, mut sum, mut steps) = (Vec::new(), 0.0f32, 0usize);
         for (tok, logp) in m.greedy_run(limit, mt.eot)? {
             sum += logp;
@@ -360,7 +361,7 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
         steps += 1;
         if tok == r.eot { break; }
         tokens.push(tok as u32);
-        if tokens.len() >= budget || pos >= mt.n_text_ctx { break; }
+        if tokens.len() + prefix.len() + 1 >= mt.n_text_ctx || pos >= mt.n_text_ctx { break; }
         logits = m.step(tok as u32, pos, true)?.unwrap_or_default();
         pos += 1;
     }
