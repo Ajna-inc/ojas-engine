@@ -64,6 +64,8 @@ struct DecLayer {
     xvc: CuBuf,
     /// the step's matrices in 8 bits a weight (rows: qkv, out, xq, xo, up, down), when used
     q8: Option<[Q8; 6]>,
+    /// the cross keys and values as one 8-bit matrix, and its bias (zeros, then the values')
+    xkv8: Option<(Q8, CuBuf)>,
 }
 
 /// One-token buffers of the decode step.
@@ -282,6 +284,7 @@ impl CudaWhisper {
         };
         let dec8 = int8 && d <= 1280 && !ojas_core::config::flag("OJAS_STT_DEC16");
         let emb_f = vf(g, "dec.tok_embd", vocab * d)?;
+        let cross8 = int8 && !ojas_core::config::flag("OJAS_STT_CROSS16");
         let head8 = if dec8 {
             let (mut q, mut sc) = (Vec::with_capacity(emb_f.len()), Vec::with_capacity(vocab));
             for row in emb_f.chunks_exact(d) {
@@ -325,6 +328,11 @@ impl CudaWhisper {
                     quant(g, &[p("attn_q.weight"), p("attn_k.weight"), p("attn_v.weight")], d)?, quant(g, &[p("attn_o.weight")], d)?,
                     quant(g, &[p("xattn_q.weight")], d)?, quant(g, &[p("xattn_o.weight")], d)?,
                     quant(g, &[p("fc1.weight")], d)?, quant(g, &[p("fc2.weight")], ffn)?]) } else { None },
+                xkv8: if cross8 {
+                    let mut b = vec![0f32; d];
+                    b.extend(vf(g, &p("xattn_v.bias"), d)?);
+                    Some((quant(g, &[p("xattn_k.weight"), p("xattn_v.weight")], d)?, up(&b)?))
+                } else { None },
                 kc: cache()?, vc: cache()?,
                 xkc: gpu.alloc_bytes(enc.frames * d * 2)?, xvc: gpu.alloc_bytes(enc.frames * d * 2)?,
             });
@@ -669,6 +677,15 @@ impl CudaWhisper {
     /// The decoder layers' cross-attention keys and values of the `m` encoded rows in `r16.h`,
     /// straight into their f16 caches.
     fn cross_keys(&self, m: usize) -> Result<()> {
+        if let (Some((_, r8)), true) = (self.q8.as_ref(), self.layers.iter().all(|l| l.xkv8.is_some())) {
+            // the rows in 8 bits once, then one product a layer into both of its caches
+            self.k("wh_quant_h", &[(&self.r16.h, 0), (&r8.h, 0), (&r8.hs, 0)], &[self.d as u32], [m as u32, 1, 1], [256, 1, 1])?;
+            for l in &self.layers {
+                let (w, b) = l.xkv8.as_ref().expect("checked");
+                self.gemm8("wh_gemm8_kv", &r8.h, &r8.hs, w, [(&l.xkc, 0), (&l.xkc, 0), (&l.xvc, 0)], b, m)?;
+            }
+            return Ok(());
+        }
         for l in &self.layers {
             self.gemm("wh_gemm_h", &self.r16.h, &l.xk, [&l.xkc, &l.xkc, &l.xkc], None, m)?;
             self.gemm("wh_gemm_h", &self.r16.h, &l.xv, [&l.xvc, &l.xvc, &l.xvc], Some(&l.xv_b), m)?;

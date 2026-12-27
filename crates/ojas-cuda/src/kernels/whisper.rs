@@ -23,7 +23,7 @@ pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
     "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
     "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
-    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
+    "wh_patch_s2_h", "wh_gemm8_f32", "wh_gemm8_gelu_h", "wh_gemm8_qkv", "wh_gemm8_kv", "wh_ln_q", "wh_quant_f", "wh_quant_h", "wh_restore", "wh_attn_part", "wh_attn_merge",
     "wh_gemv8", "wh_gemv8_res", "wh_gemv8_ln", "wh_gemv8_ln_gelu", "wh_gemv8_ln_bias",
 ];
 
@@ -446,6 +446,7 @@ extern "C" __global__ void __launch_bounds__(1024) wh_pick(const float* logits, 
 #define WG_H 3
 #define WG_POS 4
 #define WG_F32 5
+#define WG_KV 6
 
 template <int EPI>
 __device__ __forceinline__ void wh_gemm(const __half* x, const __half* w, void* o0, void* o1, void* o2,
@@ -728,6 +729,11 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
                     float2 o = *p; *p = make_float2(o.x + v0, o.y + v1);
                 } else if (EPI == WG_GELU_H) {
                     *(__half2*)((__half*)o0 + (long long)m * N + n) = __floats2half2_rn(wh_gelu(v0), wh_gelu(v1));
+                } else if (EPI == WG_KV) {
+                    // two matrices side by side: the first half of the columns to o1, the rest to o2
+                    const int hn = N / 2;
+                    if (n < hn) *(__half2*)((__half*)o1 + (long long)m * hn + n) = __floats2half2_rn(v0, v1);
+                    else *(__half2*)((__half*)o2 + (long long)m * hn + n - hn) = __floats2half2_rn(v0, v1);
                 } else if (EPI == WG_F32) {
                     *(float2*)((float*)o0 + (long long)m * N + n) = make_float2(v0, v1);
                 } else {
@@ -745,6 +751,7 @@ __device__ __forceinline__ void wh_gemm8(const signed char* x, const signed char
 WG8_ENTRY(wh_gemm8_f32, WG_F32, 128, 96)
 WG8_ENTRY(wh_gemm8_gelu_h, WG_GELU_H, 128, 128)
 WG8_ENTRY(wh_gemm8_qkv, WG_QKV, 128, 128)
+WG8_ENTRY(wh_gemm8_kv, WG_KV, 128, 128)
 
 __device__ __forceinline__ float wh_block_max(float v, float* red) {
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));

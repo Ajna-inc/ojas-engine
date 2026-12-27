@@ -200,7 +200,7 @@ pub(crate) fn dynamic_shared(entry: &str) -> u32 {
     match entry {
         "wh_gemm_resid" | "wh_gemm_gelu_h" | "wh_gemm_qkv" | "wh_gemm_h" | "wh_gemm_pos"
             => whisper::GEMM_SHARED,
-        "wh_gemm8_f32" | "wh_gemm8_gelu_h" | "wh_gemm8_qkv" => whisper::GEMM8_SHARED,
+        "wh_gemm8_f32" | "wh_gemm8_gelu_h" | "wh_gemm8_qkv" | "wh_gemm8_kv" => whisper::GEMM8_SHARED,
         "nv4_gemm" => nv4::GEMM_SHARED[0],
         "nv4_gemm_wide" | "nv4_gemm_wide_h" | "nv4_gemm_256" | "nv4_gemm_glu" => nv4::GEMM_SHARED[1],
         "nv4_ring8" => nv4::RING_SHARED[0],
