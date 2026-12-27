@@ -269,11 +269,15 @@ impl Markers {
 
 /// A loaded speech model and what it takes to turn its tokens into text.
 struct Speech {
-    model: CpuWhisper,
-    /// The transformer encoder on CUDA, when it runs there; the stem before it and the
-    /// decoder after it are the CPU model's.
+    /// The whole model on CUDA: mel frontend, stem, encoder, decoder. No CPU model is
+    /// loaded beside it.
     #[cfg(feature = "cuda")]
-    encoder: Option<ojas_cuda::CudaSpeechEncoder>,
+    gpu: Option<ojas_cuda::CudaWhisper>,
+    /// The CPU model, when the card does not run the speech model.
+    cpu: Option<CpuWhisper>,
+    meta: whisper_decode::WhisperMeta,
+    /// (encoder layers, decoder layers, width), for the banner.
+    shape: (usize, usize, usize),
     bpe: Bpe,
     markers: Markers,
     /// The id `/v1/models` carries.
@@ -283,41 +287,49 @@ struct Speech {
 impl Speech {
     fn load(path: &str, device: crate::backend::Device) -> Result<Speech> {
         let mut g = Gguf::open(path).with_context(|| format!("opening {path}"))?;
+        anyhow::ensure!(g.arch() == "whisper", "{path}: a speech model needs arch=whisper (got {})", g.arch());
         let bpe = Bpe::from_gguf(&g);
         let name = match g.meta.get("general.name") {
             Some(Meta::Str(s)) if !s.is_empty() => s.clone(),
             _ => std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| g.arch()),
         };
-        let model = CpuWhisper::load(&mut g).with_context(|| format!("loading {path} as a speech model"))?;
-        anyhow::ensure!(bpe.len() >= model.vocab && model.vocab > 0,
+        let meta = whisper_decode::WhisperMeta::from_gguf(&g);
+        let mu = |k: &str| g.meta_u32(&format!("whisper.{k}")).unwrap_or(0) as usize;
+        let shape = (mu("encoder_layers"), mu("decoder_layers"), mu("d_model"));
+        anyhow::ensure!(bpe.len() >= meta.vocab && meta.vocab > 0,
             "{path}: the file carries {} vocabulary entries (tokenizer.ggml.tokens) for a model of {}; \
-             a transcript cannot be turned into text without them", bpe.len(), model.vocab);
-        anyhow::ensure!(model.eot < model.ts_begin && (model.ts_begin as usize) < model.vocab,
+             a transcript cannot be turned into text without them", bpe.len(), meta.vocab);
+        anyhow::ensure!(meta.eot < meta.ts_begin && (meta.ts_begin as usize) < meta.vocab,
             "{path}: the end-of-text and first timestamp tokens are missing or out of order");
-        let markers = Markers::find(model.sot, model.eot, model.transcribe, model.ts_begin, |id| bpe.decode(id as usize));
+        let markers = Markers::find(meta.sot, meta.eot, meta.transcribe, meta.ts_begin, |id| bpe.decode(id as usize));
         #[cfg(feature = "cuda")]
-        let encoder = Self::cuda_encoder(path, device)?;
+        let gpu = Self::cuda_model(path, device)?;
+        #[cfg(feature = "cuda")]
+        let on_card = gpu.is_some();
         #[cfg(not(feature = "cuda"))]
-        let _ = device;
+        let on_card = { let _ = device; false };
+        let cpu = if on_card { None } else {
+            Some(CpuWhisper::load(&mut g).with_context(|| format!("loading {path} as a speech model"))?)
+        };
         Ok(Speech {
-            model, bpe, markers, name,
+            cpu, meta, shape, bpe, markers, name,
             #[cfg(feature = "cuda")]
-            encoder,
+            gpu,
         })
     }
 
-    /// The encoder on CUDA when `--device cuda` asks for it, and for `auto` where there
+    /// The whole model on CUDA when `--device cuda` asks for it, and for `auto` where there
     /// is no Metal and a device answers. Only an explicit request fails without one.
     #[cfg(feature = "cuda")]
-    fn cuda_encoder(path: &str, device: crate::backend::Device) -> Result<Option<ojas_cuda::CudaSpeechEncoder>> {
+    fn cuda_model(path: &str, device: crate::backend::Device) -> Result<Option<ojas_cuda::CudaWhisper>> {
         use crate::backend::Device;
         let auto = device == Device::Auto && cfg!(not(target_os = "macos"));
         if device != Device::Cuda && !auto { return Ok(None); }
-        match Gguf::open(path).and_then(|mut g| ojas_cuda::CudaSpeechEncoder::load(0, &mut g)) {
-            Ok(enc) => Ok(Some(enc)),
+        match Gguf::open(path).and_then(|mut g| ojas_cuda::CudaWhisper::load(0, &mut g)) {
+            Ok(m) => Ok(Some(m)),
             Err(e) if device == Device::Cuda => Err(e).context("--device cuda"),
             Err(e) => {
-                tracing::warn!("the speech encoder did not load on CUDA ({e:#}); it runs on the CPU");
+                tracing::warn!("the speech model did not load on CUDA ({e:#}); it runs on the CPU");
                 Ok(None)
             }
         }
@@ -326,7 +338,7 @@ impl Speech {
     /// Where the encoder runs.
     fn backend(&self) -> &'static str {
         #[cfg(feature = "cuda")]
-        if self.encoder.is_some() { return "cuda"; }
+        if self.gpu.is_some() { return "cuda"; }
         "cpu"
     }
 
@@ -356,7 +368,7 @@ impl Speech {
         let language = o.language.as_deref().map(|code| self.language(code)).transpose()?;
         // The prompt opens with a space, as text in the middle of a transcript does.
         let prompt: Vec<u32> = if o.prompt.is_empty() { Vec::new() }
-            else { self.bpe.encode(&format!(" {}", o.prompt)).into_iter().map(|t| t as u32).filter(|t| *t < self.model.eot).collect() };
+            else { self.bpe.encode(&format!(" {}", o.prompt)).into_iter().map(|t| t as u32).filter(|t| *t < self.meta.eot).collect() };
         let languages: Vec<u32> = self.markers.languages.iter().map(|(_, id)| *id).collect();
         // Timestamps when the answer shows them, and whenever audio spans windows:
         // they are what lets the next window start between words.
@@ -366,13 +378,13 @@ impl Speech {
             no_speech: self.markers.no_speech, timestamps, temperature: o.temperature, deadline,
         };
         #[cfg(feature = "cuda")]
-        let t = match &self.encoder {
-            Some(enc) => whisper_decode::transcribe_with(&self.model, &pcm, &decode, &|mel| enc.encode(&self.model.conv_stem(mel)).map(Some))
-                .map_err(|e| ("500 Internal Server Error", format!("{e:#}")))?,
-            None => whisper_decode::transcribe(&self.model, &pcm, &decode),
+        let t = match (&self.gpu, &self.cpu) {
+            (Some(gpu), _) => whisper_decode::transcribe_on(gpu, &pcm, &decode).map_err(|e| ("500 Internal Server Error", format!("{e:#}")))?,
+            (None, Some(cpu)) => whisper_decode::transcribe(cpu, &pcm, &decode),
+            (None, None) => return Err(("500 Internal Server Error", "no speech model is loaded".to_string())),
         };
         #[cfg(not(feature = "cuda"))]
-        let t = whisper_decode::transcribe(&self.model, &pcm, &decode);
+        let t = whisper_decode::transcribe(self.cpu.as_ref().expect("the CPU model"), &pcm, &decode);
         let t = t.ok_or(("504 Gateway Timeout", OUT_OF_TIME.to_string()))?;
         let language = t.language.and_then(|id| self.markers.languages.iter().find(|(_, l)| *l == id)).map(|(code, _)| code.clone());
         let pieces = t.segments.into_iter().map(|s| Piece {
@@ -401,16 +413,15 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading,
         "speech models run on the CPU; --device {:?} cannot serve one", opts.device);
     #[cfg(feature = "cuda")]
     anyhow::ensure!(matches!(opts.device, Device::Auto | Device::Cpu | Device::Cuda),
-        "speech models run on the CPU, their encoder on CUDA; --device {:?} cannot serve one", opts.device);
+        "speech models run on the CPU or on CUDA; --device {:?} cannot serve one", opts.device);
     let t = std::time::Instant::now();
     let speech = Speech::load(path, opts.device)?;
     let load_s = t.elapsed().as_secs_f64();
     let identity = Identity::finish(hashing)?;
     set_shared_headers(opts, &identity);
-    let m = &speech.model;
     eprintln!("  {} | speech model | {} | {} encoder + {} decoder layers, width {} | {} languages | loaded in {load_s:.1}s",
-        speech.name, if speech.backend() == "cuda" { "encoder on cuda, decoder on cpu" } else { "cpu" },
-        m.n_enc, m.n_dec, m.d, speech.markers.languages.len().max(1));
+        speech.name, if speech.backend() == "cuda" { "cuda" } else { "cpu" },
+        speech.shape.0, speech.shape.1, speech.shape.2, speech.markers.languages.len().max(1));
     eprintln!("  {} sha256 {} | engine {}", identity.file, identity.sha256, super::REVISION);
     eprintln!("  listening on {}  (one request at a time; {})", front.url(), front.auth.describe());
     eprintln!("  POST /v1/audio/transcriptions  GET /health  GET /ready  GET /v1/models  GET /props  GET /metrics");

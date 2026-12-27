@@ -17,11 +17,17 @@
 //! | wh_attn1           | q, K(half), V(half), out, ctl                        | hd, d, fixed, scale             |
 //! | wh_bias_gelu       | y, b                                                 | n                               |
 //! | wh_resid_bias      | x, y, b                                              | n                               |
+//! | wh_pick            | logits, ctl, out                                     | n, max_pos                      |
 
 pub const NAMES: &[&str] = &[
     "wh_mel_frames", "wh_mel_max", "wh_mel_patch", "wh_patch_s2", "wh_add_pos", "wh_embed",
-    "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias",
+    "wh_qkv_put", "wh_attn1", "wh_bias_gelu", "wh_resid_bias", "wh_pick",
+    "wh_gemm_resid", "wh_gemm_gelu_h", "wh_gemm_qkv", "wh_gemm_h", "wh_gemm_pos", "wh_ln_h", "wh_mel_patch_h",
+    "wh_patch_s2_h",
 ];
+
+/// Dynamic shared memory of the matmul entries: three stages of a 128 x 32 tile of each operand.
+pub const GEMM_SHARED: u32 = 3 * 2 * 128 * 40 * 2;
 
 pub const BODY: &str = r#"
 #define WH_NFFT 400
@@ -191,5 +197,235 @@ extern "C" __global__ void wh_bias_gelu(float* y, const float* b, unsigned n) {
 extern "C" __global__ void wh_resid_bias(float* x, const float* y, const float* b, unsigned n) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i] + b[i];
+}
+
+// Greedy choice on the card: the likeliest of the first n logits (the text tokens and the
+// end token, every other id being masked) and its log-probability among them. The next step's
+// token and position replace ctl[0] and ctl[1], and (token, log-prob) is appended to `out` at
+// ctl[3], so steps recorded one after another need no host between them.
+extern "C" __global__ void __launch_bounds__(1024) wh_pick(const float* logits, int* ctl, float* out,
+    unsigned n, unsigned max_pos) {
+    __shared__ float rv[32];
+    __shared__ int ri[32];
+    __shared__ float best_s;
+    float bv = -3.0e38f; int bi = 0;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = logits[i];
+        if (v > bv) { bv = v; bi = (int)i; }
+    }
+    unsigned lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) { rv[warp] = bv; ri[warp] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = rv[0]; int i = ri[0];
+        for (unsigned w = 1; w < blockDim.x / 32; w++) if (rv[w] > v || (rv[w] == v && ri[w] < i)) { v = rv[w]; i = ri[w]; }
+        rv[0] = v; ri[0] = i; best_s = v;
+    }
+    __syncthreads();
+    float best = best_s, sum = 0.0f;
+    for (unsigned i = threadIdx.x; i < n; i += blockDim.x) sum += expf(logits[i] - best);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    __syncthreads();
+    if (lane == 0) rv[warp] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.0f;
+        for (unsigned w = 0; w < blockDim.x / 32; w++) t += rv[w];
+        int k = ctl[3];
+        out[2 * k] = __int_as_float(ri[0]);
+        out[2 * k + 1] = -logf(t);
+        ctl[0] = ri[0];
+        ctl[1] = min((unsigned)ctl[1] + 1u, max_pos);
+        ctl[3] = k + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// wh_gemm_*: y[M,N] = x[M,K] . W[N,K]^T with f16 on both sides and f32 sums on m16n8k16
+// tensor cores. A 128 x 128 tile per block over k steps of 32, three cp.async stages, 8 warps
+// in a 4 x 2 grid of 32 x 64 (the fragment layout of gemm_mm_f16). K is a multiple of 8.
+// What a column becomes on the way out is the entry's: a bias and the residual added in
+// place, a bias and GELU as f16, the q/k/v split of a fused projection, an f16 copy, or a
+// bias, GELU and the positions.
+// ---------------------------------------------------------------------------------------
+#define WG_SROW 40
+#define WG_STAGE (2 * 128 * WG_SROW)
+#define WG_RESID 0
+#define WG_GELU_H 1
+#define WG_QKV 2
+#define WG_H 3
+#define WG_POS 4
+
+template <int EPI>
+__device__ __forceinline__ void wh_gemm(const __half* x, const __half* w, void* o0, void* o1, void* o2,
+    const float* bias, int K, int N, int M, int has_bias) {
+    extern __shared__ __align__(16) __half wg_smem[];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, R = lane >> 2, Q = lane & 3;
+    const int nN = gridDim.x, nM = gridDim.y;
+    const int lin = blockIdx.y * nN + blockIdx.x;
+    const int per_group = 8 * nN;
+    const int first_m = (lin / per_group) * 8;
+    const int gsz = min(nM - first_m, 8);
+    const int in_g = lin % per_group;
+    const int m0 = (first_m + in_g % gsz) * 128;
+    const int n0 = (in_g / gsz) * 128;
+    const int wm = warp & 3, wn = warp >> 2;
+    const int nk = (K + 31) / 32;
+
+    float acc[2][8][4];
+    #pragma unroll
+    for (int a = 0; a < 2; a++)
+        #pragma unroll
+        for (int b = 0; b < 8; b++)
+            #pragma unroll
+            for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
+
+    auto load = [&](int st, int k0) {
+        __half* sA = wg_smem + st * WG_STAGE;
+        __half* sB = sA + 128 * WG_SROW;
+        #pragma unroll
+        for (int i = 0; i < 2; i++) {
+            int idx = tid + i * 256, r = idx >> 2, seg = idx & 3, k = k0 + seg * 8;
+            int m = m0 + r, n = n0 + r;
+            int ba = (m < M && k < K) ? 16 : 0, bb = (n < N && k < K) ? 16 : 0;
+            const __half* sa = x + (ba ? (long long)m * K + k : 0);
+            const __half* sb = w + (bb ? (long long)n * K + k : 0);
+            unsigned da = (unsigned)__cvta_generic_to_shared(&sA[r * WG_SROW + seg * 8]);
+            unsigned db = (unsigned)__cvta_generic_to_shared(&sB[r * WG_SROW + seg * 8]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(da), "l"(sa), "r"(ba));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(db), "l"(sb), "r"(bb));
+        }
+    };
+    load(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::);
+    if (nk > 1) load(1, 32);
+    asm volatile("cp.async.commit_group;\n" ::);
+    for (int kt = 0; kt < nk; kt++) {
+        asm volatile("cp.async.wait_group 1;\n" ::);
+        __syncthreads();
+        if (kt + 2 < nk) load((kt + 2) % 3, (kt + 2) * 32);
+        asm volatile("cp.async.commit_group;\n" ::);
+        const __half* A = wg_smem + (kt % 3) * WG_STAGE;
+        const __half* B = A + 128 * WG_SROW;
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            unsigned a[2][4], b[8][2];
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++) {
+                const __half* ap = A + (wm * 32 + mi * 16 + (lane & 15)) * WG_SROW + ks + (lane >> 4) * 8;
+                unsigned sa = (unsigned)__cvta_generic_to_shared(ap);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(a[mi][0]), "=r"(a[mi][1]), "=r"(a[mi][2]), "=r"(a[mi][3]) : "r"(sa));
+            }
+            #pragma unroll
+            for (int ni = 0; ni < 8; ni += 2) {
+                const __half* bp = B + (wn * 64 + ni * 8 + (lane >> 4) * 8 + (lane & 7)) * WG_SROW
+                    + ks + ((lane >> 3) & 1) * 8;
+                unsigned sb = (unsigned)__cvta_generic_to_shared(bp);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(b[ni][0]), "=r"(b[ni][1]), "=r"(b[ni + 1][0]), "=r"(b[ni + 1][1]) : "r"(sb));
+            }
+            #pragma unroll
+            for (int mi = 0; mi < 2; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < 8; ni++)
+                    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                        : "r"(a[mi][0]), "r"(a[mi][1]), "r"(a[mi][2]), "r"(a[mi][3]), "r"(b[ni][0]), "r"(b[ni][1]));
+        }
+    }
+    const int dq = N / 3;
+    #pragma unroll
+    for (int mi = 0; mi < 2; mi++)
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++) {
+            int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
+            if (m >= M) continue;
+            #pragma unroll
+            for (int ni = 0; ni < 8; ni++) {
+                int n = n0 + wn * 64 + ni * 8 + 2 * Q;
+                if (n >= N) continue;
+                float v0 = acc[mi][ni][hh * 2], v1 = acc[mi][ni][hh * 2 + 1];
+                if (has_bias) { v0 += bias[n]; v1 += bias[n + 1]; }
+                if (EPI == WG_RESID) {
+                    float2* p = (float2*)((float*)o0 + (long long)m * N + n);
+                    float2 o = *p; *p = make_float2(o.x + v0, o.y + v1);
+                } else if (EPI == WG_GELU_H) {
+                    *(__half2*)((__half*)o0 + (long long)m * N + n) = __floats2half2_rn(wh_gelu(v0), wh_gelu(v1));
+                } else if (EPI == WG_H) {
+                    *(__half2*)((__half*)o0 + (long long)m * N + n) = __floats2half2_rn(v0, v1);
+                } else if (EPI == WG_POS) {
+                    const float* pos = (const float*)o1;
+                    *(float2*)((float*)o0 + (long long)m * N + n) = make_float2(
+                        wh_gelu(v0) + pos[(long long)m * N + n], wh_gelu(v1) + pos[(long long)m * N + n + 1]);
+                } else {
+                    // fused q | k | v: q stays f32, k and v go to the f16 rows attention reads
+                    if (n < dq) *(float2*)((float*)o0 + (long long)m * dq + n) = make_float2(v0, v1);
+                    else if (n < 2 * dq) *(__half2*)((__half*)o1 + (long long)m * dq + n - dq) = __floats2half2_rn(v0, v1);
+                    else *(__half2*)((__half*)o2 + (long long)m * dq + n - 2 * dq) = __floats2half2_rn(v0, v1);
+                }
+            }
+        }
+}
+
+#define WG_ENTRY(NAME, EPI) extern "C" __global__ void __launch_bounds__(256) NAME(const __half* x, \
+    const __half* w, void* o0, void* o1, void* o2, const float* bias, int K, int N, int M, int has_bias) { \
+    wh_gemm<EPI>(x, w, o0, o1, o2, bias, K, N, M, has_bias); }
+WG_ENTRY(wh_gemm_resid, WG_RESID)
+WG_ENTRY(wh_gemm_gelu_h, WG_GELU_H)
+WG_ENTRY(wh_gemm_qkv, WG_QKV)
+WG_ENTRY(wh_gemm_h, WG_H)
+WG_ENTRY(wh_gemm_pos, WG_POS)
+
+// LayerNorm of f32 rows into f16 rows (the next matmul's input); one block per row.
+extern "C" __global__ void __launch_bounds__(256) wh_ln_h(const float* x, const float* w, const float* b,
+    __half* out, unsigned d, float eps) {
+    __shared__ float part[256];
+    __shared__ float part2[256];
+    unsigned m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x;
+    const float* xm = x + (unsigned long long)m * d;
+    float s = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) s += xm[i];
+    part[lid] = s; __syncthreads();
+    for (unsigned off = ts / 2u; off > 0u; off >>= 1u) { if (lid < off) part[lid] += part[lid + off]; __syncthreads(); }
+    float mean = part[0] / (float)d;
+    float s2 = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) { float v = xm[i] - mean; s2 += v * v; }
+    part2[lid] = s2; __syncthreads();
+    for (unsigned off = ts / 2u; off > 0u; off >>= 1u) { if (lid < off) part2[lid] += part2[lid + off]; __syncthreads(); }
+    float inv = rsqrtf(part2[0] / (float)d + eps);
+    for (unsigned i = lid; i < d; i += ts)
+        out[(unsigned long long)m * d + i] = __float2half((xm[i] - mean) * inv * w[i] + b[i]);
+}
+
+// wh_mel_patch and wh_patch_s2 writing f16 rows (and reading f16 rows).
+extern "C" __global__ void wh_mel_patch_h(const float* mel, const float* mx, __half* out,
+    unsigned n_mel, unsigned have, unsigned total) {
+    unsigned long long g = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= (unsigned long long)total * 3 * n_mel) return;
+    unsigned t = (unsigned)(g / (3 * n_mel)), r = (unsigned)(g % (3 * n_mel));
+    unsigned kk = r / n_mel, c = r % n_mel;
+    long long s = (long long)t + kk - 1;
+    float v = 0.0f;
+    if (s >= 0 && s < total) {
+        float x = (unsigned)s < have ? mel[(unsigned long long)s * n_mel + c] : -10.0f;
+        v = (fmaxf(x, mx[0] - 8.0f) + 4.0f) / 4.0f;
+    }
+    out[g] = __float2half(v);
+}
+
+extern "C" __global__ void wh_patch_s2_h(const __half* h, __half* out, unsigned d, unsigned frames_in,
+    unsigned rows_out) {
+    unsigned long long g = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= (unsigned long long)rows_out * 3 * d) return;
+    unsigned t = (unsigned)(g / (3 * d)), r = (unsigned)(g % (3 * d));
+    unsigned kk = r / d, c = r % d;
+    long long s = 2LL * t + kk - 1;
+    out[g] = (s >= 0 && s < frames_in) ? h[(unsigned long long)s * d + c] : __float2half(0.0f);
 }
 "#;

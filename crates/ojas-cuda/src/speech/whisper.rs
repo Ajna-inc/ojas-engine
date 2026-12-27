@@ -10,12 +10,13 @@
 //! recorded once as a CUDA graph; the token, its position and the number of encoded frames
 //! are read from device memory, so one graph serves every step of every window.
 //!
-//! `set_short_context` runs the encoder over only the frames the audio needs (rounded up to
+//! `set_context_step` runs the encoder over only the frames the audio needs (rounded up to
 //! whole seconds) with the positions cut to that length, instead of the 30 s the model was
 //! trained on; the default is the full window.
 
 use super::{CudaSpeechEncoder, Norm, Rows};
-use crate::qwen35::{bytes_f32, blocks, f32_bytes, read_f32_tensor, Lin, Repr};
+use crate::kernels::attn_bidir::mma_span_tiles;
+use crate::qwen35::{bytes_f32, blocks, f32_bytes, read_f32_tensor, u32s_bytes, Lin, Repr};
 use crate::{CuBuf, Recorded};
 use anyhow::{bail, ensure, Context, Result};
 use ojas_cpu::whisper_decode::{SpeechModel, WhisperMeta};
@@ -29,7 +30,6 @@ const N_FREQ: usize = N_FFT / 2 + 1;
 const HOP: usize = 160;
 const WINDOW_FRAMES: usize = 3000;
 const WINDOW_SAMPLES: usize = WINDOW_FRAMES * HOP;
-const ACT_GELU_TANH: u32 = 1;
 
 fn f16_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| half::f16::from_f32(*x).to_bits().to_le_bytes()).collect()
@@ -74,6 +74,16 @@ struct Step {
     tmp: CuBuf,
     ffn: CuBuf,
     logits: CuBuf,
+    /// (token, log-probability) of each greedy pick, at ctl[3]
+    out: CuBuf,
+}
+
+/// f16 rows between the matmuls.
+struct Rows16 {
+    /// LayerNorm outputs, `[frames, d]`; the stem's first patches
+    h: CuBuf,
+    /// MLP hidden rows `[frames, ffn]`; the stem's first convolution output
+    ffn: CuBuf,
 }
 
 /// The audio staging and mel buffers of the frontend.
@@ -104,11 +114,17 @@ pub struct CudaWhisper {
     layers: Vec<DecLayer>,
     dec_norm: Norm,
     front: RefCell<Front>,
+    r16: Rows16,
     st: RefCell<Step>,
     graph: RefCell<Option<Recorded>>,
+    /// Four steps, each feeding the greedy pick of the one before.
+    graph4: RefCell<Option<Recorded>>,
     /// Encoded frames of the current window.
     frames: Cell<usize>,
-    short: Cell<bool>,
+    /// 0: the full window; else the encoder's context is the audio rounded up to this many seconds.
+    ctx_step: Cell<usize>,
+    /// Audio streamed in so far: (samples on the card, mel frames done, in use).
+    stream: Cell<(usize, usize, bool)>,
     /// Device bytes the model holds, for budgeting.
     vram: usize,
 }
@@ -116,7 +132,10 @@ pub struct CudaWhisper {
 impl CudaWhisper {
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaWhisper> {
         ensure!(g.arch() == "whisper", "CudaWhisper needs arch=whisper (got {})", g.arch());
-        let mut enc = CudaSpeechEncoder::load(ordinal, g)?;
+        // Activations rounded to f16 into the tensor cores with f32 sums, as the reference runs
+        // its half-precision model; `OJAS_CUDA_GEMM=split` keeps the f32 value of each activation.
+        let gemm = if std::env::var("OJAS_CUDA_GEMM").is_ok() { crate::qwen35::GemmMode::from_env() } else { crate::qwen35::GemmMode::Fast };
+        let mut enc = CudaSpeechEncoder::load_with(ordinal, g, gemm, true)?;
         enc.gpu.ensure_family("whisper").context("compiling CUDA family whisper")?;
         let gpu = &enc.gpu;
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("whisper.{k}")).unwrap_or(0) as usize;
@@ -212,8 +231,9 @@ impl CudaWhisper {
         let f = |n: usize| gpu.alloc_bytes(n * 4);
         let st = Step {
             ctl: gpu.alloc_bytes(16)?, x: f(d)?, h: f(d)?, qkv: f(3 * d)?, q: f(d)?, ao: f(d)?,
-            tmp: f(d)?, ffn: f(ffn)?, logits: f(vocab)?,
+            tmp: f(d)?, ffn: f(ffn)?, logits: f(vocab)?, out: f(2 * (n_text + 8))?,
         };
+        let r16 = Rows16 { h: gpu.alloc_bytes(enc.frames * d * 2)?, ffn: gpu.alloc_bytes(enc.frames * ffn * 2)? };
         let front = Front { pcm: f(WINDOW_SAMPLES)?, mel: f(WINDOW_FRAMES * n_mel)?, mx: f(4)? };
         let (hann, cos_t, sin_t, filters) = (up(&hann)?, up(&cos_t)?, up(&sin_t)?, up(&filters)?);
         gpu.sync()?;
@@ -222,19 +242,20 @@ impl CudaWhisper {
         let dec_bytes = n_dec * (4 + 4 + 8) * d * d * 2;
         vram += enc_bytes + dec_bytes + vocab * d * 2 + (conv1.n * conv1.k + conv2.n * conv2.k) * 2
             + (N_FFT * N_FREQ * 2 + n_mel * N_FREQ) * 4 + (enc.frames + n_text) * d * 4 + WINDOW_SAMPLES * 4 + WINDOW_FRAMES * n_mel * 4;
-        let short = ojas_core::config::var("OJAS_STT_CONTEXT").map(|v| v == "short").unwrap_or(false);
+        let step = ojas_core::config::var("OJAS_STT_CONTEXT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
         Ok(CudaWhisper {
             enc, meta, d, n_head, n_mel, ffn, hann, cos_t, sin_t, filters, conv1, conv1_b, conv2, conv2_b, enc_pos,
-            emb, dec_pos, layers, dec_norm, front: RefCell::new(front), st: RefCell::new(st),
-            graph: RefCell::new(None), frames: Cell::new(0), short: Cell::new(short), vram,
+            emb, dec_pos, layers, dec_norm, front: RefCell::new(front), r16, st: RefCell::new(st),
+            graph: RefCell::new(None), graph4: RefCell::new(None), frames: Cell::new(0), ctx_step: Cell::new(step), stream: Cell::new((0, 0, false)), vram,
         })
     }
 
     /// Wait for everything queued on the card.
     pub fn sync(&self) -> Result<()> { self.enc.gpu.sync() }
 
-    /// Encode only the frames the audio needs (whole seconds) instead of the full 30 s window.
-    pub fn set_short_context(&self, on: bool) { self.short.set(on); }
+    /// Encode only the frames the audio needs, rounded up to `seconds` (0: the full 30 s
+    /// window the model was trained on, which is the default).
+    pub fn set_context_step(&self, seconds: usize) { self.ctx_step.set(seconds); }
 
     /// Device memory the model holds, bytes: weights, caches and workspace, the encoder's
     /// scratch included.
@@ -274,42 +295,97 @@ impl CudaWhisper {
         let n = pcm.len().min(WINDOW_SAMPLES);
         ensure!(n > 0, "a window needs samples");
         // mel frames of the encoder's input: 3000 for the full window, whole seconds otherwise
-        let t = if self.short.get() { (n.div_ceil(HOP) + 1).div_ceil(100).max(1) * 100 } else { WINDOW_FRAMES }.min(WINDOW_FRAMES);
+        let t = if self.ctx_step.get() > 0 { (n.div_ceil(HOP) + 1).div_ceil(100 * self.ctx_step.get()).max(1) * 100 * self.ctx_step.get() } else { WINDOW_FRAMES }.min(WINDOW_FRAMES);
         let m = t / 2;
         // frames with any signal under them; the rest are the silence value
         let have = (n + N_FFT / 2).div_ceil(HOP).min(t);
         let fr = &mut *self.front.borrow_mut();
-        self.enc.gpu.write_bytes(&mut fr.pcm, 0, &f32_bytes(&pcm[..n]))?;
+        // what `feed` already put on the card is not sent or computed again
+        let (sent, done, live) = self.stream.replace((0, 0, false));
+        let (sent, done) = if live && sent <= n && done <= have { (sent, done) } else { (0, 0) };
+        self.enc.gpu.write_bytes(&mut fr.pcm, sent * 4, &f32_bytes(&pcm[sent..n]))?;
         let el = |c: usize| [blocks(c, 256), 1, 1];
-        self.k("wh_mel_frames", &[(&fr.pcm, 0), (&self.hann, 0), (&self.cos_t, 0), (&self.sin_t, 0), (&self.filters, 0), (&fr.mel, 0)],
-            &[n as u32, n_mel as u32, 0, have as u32], [have as u32, 1, 1], [256, 1, 1])?;
+        if have > done {
+            self.k("wh_mel_frames", &[(&fr.pcm, 0), (&self.hann, 0), (&self.cos_t, 0), (&self.sin_t, 0), (&self.filters, 0), (&fr.mel, 0)],
+                &[n as u32, n_mel as u32, done as u32, (have - done) as u32], [(have - done) as u32, 1, 1], [256, 1, 1])?;
+        }
         self.k("wh_mel_max", &[(&fr.mel, 0), (&fr.mx, 0)], &[(have * n_mel) as u32], [1, 1, 1], [1024, 1, 1])?;
+        let trace = ojas_core::config::flag("OJAS_STT_TRACE");
+        let mut t0 = Instant::now();
+        let mut lap = |what: &str| {
+            if trace { let _ = self.enc.gpu.sync(); eprintln!("  stt {what}: {:.2} ms", t0.elapsed().as_secs_f64() * 1e3); t0 = Instant::now(); }
+        };
+        lap("mel");
         let r = &mut *self.enc.rows.borrow_mut();
+        let (h16, f16b) = (&self.r16.h, &self.r16.ffn);
         {
             let r: &Rows = r;
-            // convolution 1 over patches of three frames
-            self.k("wh_mel_patch", &[(&fr.mel, 0), (&fr.mx, 0), (&r.qkv, 0)], &[n_mel as u32, have as u32, t as u32], el(t * 3 * n_mel), [256, 1, 1])?;
-            self.enc.mm(r, &r.qkv, &self.conv1, &r.ffn, t, false)?;
-            self.k("add_rowbias_m", &[(&r.ffn, 0), (&self.conv1_b, 0)], &[d as u32, (t * d) as u32], el(t * d), [256, 1, 1])?;
-            self.k("act_m", &[(&r.ffn, 0), (&r.ffn, 0)], &[(t * d) as u32, ACT_GELU_TANH], el(t * d), [256, 1, 1])?;
-            // convolution 2, stride 2
-            self.k("wh_patch_s2", &[(&r.ffn, 0), (&r.qkv, 0)], &[d as u32, t as u32, m as u32], el(m * 3 * d), [256, 1, 1])?;
-            self.enc.mm(r, &r.qkv, &self.conv2, &r.x, m, false)?;
-            self.k("add_rowbias_m", &[(&r.x, 0), (&self.conv2_b, 0)], &[d as u32, (m * d) as u32], el(m * d), [256, 1, 1])?;
-            self.k("act_m", &[(&r.x, 0), (&r.x, 0)], &[(m * d) as u32, ACT_GELU_TANH], el(m * d), [256, 1, 1])?;
-            self.k("wh_add_pos", &[(&r.x, 0), (&self.enc_pos, 0)], &[(m * d) as u32], el(m * d), [256, 1, 1])?;
+            // convolution 1 over patches of three frames, GELU in the matmul's epilogue
+            self.k("wh_mel_patch_h", &[(&fr.mel, 0), (&fr.mx, 0), (h16, 0)], &[n_mel as u32, have as u32, t as u32], el(t * 3 * n_mel), [256, 1, 1])?;
+            self.gemm("wh_gemm_gelu_h", h16, &self.conv1, [f16b, f16b, f16b], Some(&self.conv1_b), t)?;
+            // convolution 2, stride 2, GELU and the positions in its epilogue
+            self.k("wh_patch_s2_h", &[(f16b, 0), (&r.qkv, 0)], &[d as u32, t as u32, m as u32], el(m * 3 * d), [256, 1, 1])?;
+            self.gemm("wh_gemm_pos", &r.qkv, &self.conv2, [&r.x, &self.enc_pos, &r.x], Some(&self.conv2_b), m)?;
         }
-        self.enc.run_blocks(r, m)?;
-        let r: &Rows = r;
+        lap("stem");
+        self.blocks16(r, m)?;
+        lap("blocks");
+        if trace { self.enc.profile.report(&self.enc.gpu, &format!("whisper encoder, {m} frames")); }
+        // the decoder layers' cross-attention keys and values straight into their f16 caches
         for l in &self.layers {
-            self.enc.mm(r, &r.x, &l.xk, &r.kb, m, false)?;
-            self.enc.mm(r, &r.x, &l.xv, &r.vb, m, false)?;
-            self.k("add_rowbias_m", &[(&r.vb, 0), (&l.xv_b, 0)], &[d as u32, (m * d) as u32], el(m * d), [256, 1, 1])?;
-            self.k("copy_f32_half", &[(&r.kb, 0), (&l.xkc, 0)], &[(m * d) as u32], el(m * d), [256, 1, 1])?;
-            self.k("copy_f32_half", &[(&r.vb, 0), (&l.xvc, 0)], &[(m * d) as u32], el(m * d), [256, 1, 1])?;
+            self.gemm("wh_gemm_h", h16, &l.xk, [&l.xkc, &l.xkc, &l.xkc], None, m)?;
+            self.gemm("wh_gemm_h", h16, &l.xv, [&l.xvc, &l.xvc, &l.xvc], Some(&l.xv_b), m)?;
         }
+        lap("cross keys");
         self.frames.set(m);
         Ok(())
+    }
+
+    /// `outs = x · Wᵀ (+ bias)` over f16 rows, the epilogue being the entry's.
+    fn gemm(&self, entry: &str, x: &CuBuf, w: &Lin, outs: [&CuBuf; 3], bias: Option<&CuBuf>, rows: usize) -> Result<()> {
+        let Repr::F16(wb) = &w.w else { bail!("the weights are held in f16") };
+        let b = bias.unwrap_or(outs[0]);
+        self.enc.gpu.dispatch_profiled(&self.enc.profile, entry,
+            &[(x, 0), (wb, 0), (outs[0], 0), (outs[1], 0), (outs[2], 0), (b, 0)],
+            &[w.k as u32, w.n as u32, rows as u32, bias.is_some() as u32],
+            [blocks(w.n, 128), blocks(rows, 128), 1], [256, 1, 1])
+            .with_context(|| format!("launching {entry}"))
+    }
+
+    /// The encoder blocks and final LayerNorm over the `m` frames in `r.x`, on f16 rows with
+    /// f32 sums; the f16 result is left in `rows16.h`.
+    fn blocks16(&self, r: &mut Rows, m: usize) -> Result<()> {
+        let e = &self.enc;
+        let (d, n_head, ffn) = (e.d, e.n_head, e.ffn);
+        let (hd, d32, m32) = (d / n_head, d as u32, m as u32);
+        let span = [0u32, m32].repeat(m);
+        e.gpu.write_bytes(&mut r.span, 0, &u32s_bytes(&span))?;
+        if let Some(tiles) = r.tiles.as_mut() {
+            let t = mma_span_tiles(&[m], &span);
+            r.n_tiles = t.len() / 4;
+            e.gpu.write_bytes(tiles, 0, &u32s_bytes(&t))?;
+        }
+        let r: &Rows = r;
+        let (h16, f16b) = (&self.r16.h, &self.r16.ffn);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let ln = |src: &CuBuf, n: &Norm| self.k("wh_ln_h", &[(src, 0), (&n.w, 0), (&n.b, 0), (h16, 0)], &[d32, 1e-5f32.to_bits()], [m32, 1, 1], [256, 1, 1]);
+        for b in &e.blocks {
+            ln(&r.x, &b.attn_norm)?;
+            self.gemm("wh_gemm_qkv", h16, &b.qkv, [&r.q, &r.kh, &r.vh], Some(&b.qkv_b), m)?;
+            match &r.tiles {
+                Some(tiles) => self.k(&format!("attention_m_mma_span_{hd}"), &[(&r.q, 0), (&r.kh, 0), (&r.vh, 0), (&r.h, 0), (tiles, 0), (&r.span, 0)],
+                    &[hd as u32, d32, m32, 1, scale.to_bits(), n_head as u32, m32], [r.n_tiles as u32, n_head as u32, 1], [128, 1, 1])?,
+                None => self.k("attention_m_bidir_span", &[(&r.q, 0), (&r.kh, 0), (&r.vh, 0), (&r.h, 0), (&r.span, 0)],
+                    &[hd as u32, d32, m32, 1, scale.to_bits(), n_head as u32], [(m * n_head) as u32, 1, 1], [256, 1, 1])?,
+            }
+            let Repr::F16(ow) = &b.out.w else { bail!("the weights are held in f16") };
+            self.k("gemm_mm_f16_bias", &[(&r.h, 0), (ow, 0), (&r.x, 0), (&b.out_b, 0)], &[d32, d32, 1, m32], [blocks(d, 128), blocks(m, 128), 1], [256, 1, 1])?;
+            ln(&r.x, &b.mlp_norm)?;
+            self.gemm("wh_gemm_gelu_h", h16, &b.up, [f16b, f16b, f16b], Some(&b.up_b), m)?;
+            self.gemm("wh_gemm_resid", f16b, &b.down, [&r.x, &r.x, &r.x], Some(&b.down_b), m)?;
+        }
+        let _ = ffn;
+        ln(&r.x, &e.post_norm)
     }
 
     /// The launches of one decoder step.
@@ -344,14 +420,16 @@ impl CudaWhisper {
         }
         ln(&s.x, &self.dec_norm)?;
         let vocab = self.meta.vocab as u32;
-        self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])
+        self.k("gemv_m_f16", &[(&s.h, 0), (&self.emb, 0), (&s.logits, 0)], &[d, vocab, 1], [blocks(vocab as usize, 8), 1, 1], [256, 1, 1])?;
+        // the text tokens and the end token are the ids a plain transcript may pick
+        self.k("wh_pick", &[(&s.logits, 0), (&s.ctl, 0), (&s.out, 0)], &[self.meta.eot + 1, self.meta.n_text_ctx as u32 - 1], [1, 1, 1], [1024, 1, 1])
     }
 
     fn step_logits(&self, tok: u32, pos: usize, read: bool) -> Result<Option<Vec<f32>>> {
         ensure!(pos < self.meta.n_text_ctx, "position {pos} is past the {} positions of the decoder", self.meta.n_text_ctx);
         ensure!(self.frames.get() > 0, "no window is encoded");
         let st = &mut *self.st.borrow_mut();
-        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32];
+        let ctl = [tok, pos as u32, self.frames.get() as u32, 0u32]; // pick index 0: the step's own pick lands in out[0]
         self.enc.gpu.write_bytes(&mut st.ctl, 0, &ctl.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>())?;
         let mut g = self.graph.borrow_mut();
         if g.is_none() {
@@ -377,6 +455,50 @@ impl SpeechModel for CudaWhisper {
     }
 
     fn reset_decoder(&self) {}
+
+    fn device_greedy(&self) -> bool { self.meta.eot > 0 && !ojas_core::config::flag("OJAS_STT_HOST_GREEDY") }
+
+    fn greedy_run(&self, limit: usize, eot: u32) -> Result<Vec<(u32, f32)>> {
+        let st = &*self.st.borrow();
+        let read = |upto: usize| -> Result<Vec<(u32, f32)>> {
+            let mut b = vec![0u8; upto * 8];
+            self.enc.gpu.read_bytes(&st.out, 0, &mut b)?;
+            Ok(b.chunks_exact(8).map(|c| (u32::from_le_bytes([c[0], c[1], c[2], c[3]]), f32::from_le_bytes([c[4], c[5], c[6], c[7]]))).collect())
+        };
+        let mut have = 1usize;
+        loop {
+            let picks = read(have)?;
+            if let Some(at) = picks.iter().position(|p| p.0 == eot) { return Ok(picks[..=at].to_vec()); }
+            if have >= limit { return Ok(picks[..limit.min(have)].to_vec()); }
+            let mut g = self.graph4.borrow_mut();
+            if g.is_none() {
+                let rec = self.enc.gpu.capture(&mut |_| { for _ in 0..4 { self.step_body(st)?; } Ok(()) })?;
+                *g = Some(rec.context("CUDA graph capture produced no graph")?);
+            }
+            self.enc.gpu.replay(g.as_ref().expect("recorded"))?;
+            have += 4;
+        }
+    }
+
+    /// Upload the new samples and run the mel frames that are complete.
+    fn feed(&self, pcm: &[f32]) -> Result<()> {
+        let n = pcm.len().min(WINDOW_SAMPLES);
+        let (sent, done, live) = self.stream.get();
+        let (sent, done) = if live && sent <= n { (sent, done) } else { (0, 0) };
+        if n < N_FFT / 2 + 1 { return Ok(()); }
+        // frame f reads samples up to f * 160 + 199; the reflection at the start reads the first 200
+        let complete = ((n - N_FFT / 2) / HOP + 1).min(WINDOW_FRAMES);
+        let fr = &mut *self.front.borrow_mut();
+        self.enc.gpu.write_bytes(&mut fr.pcm, sent * 4, &f32_bytes(&pcm[sent..n]))?;
+        if complete > done {
+            self.k("wh_mel_frames", &[(&fr.pcm, 0), (&self.hann, 0), (&self.cos_t, 0), (&self.sin_t, 0), (&self.filters, 0), (&fr.mel, 0)],
+                &[n as u32, self.n_mel as u32, done as u32, (complete - done) as u32], [(complete - done) as u32, 1, 1], [256, 1, 1])?;
+        }
+        self.stream.set((n, complete.max(done), true));
+        Ok(())
+    }
+
+    fn stream_reset(&self) { self.stream.set((0, 0, false)); }
 
     fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>> {
         self.step_logits(tok, pos, want_logits)

@@ -94,6 +94,12 @@ fn f16_bytes(v: &[f32]) -> Vec<u8> {
 impl CudaSpeechEncoder {
     /// The encoder of the speech model in `g`, on device `ordinal`.
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaSpeechEncoder> {
+        Self::load_with(ordinal, g, GemmMode::from_env(), false)
+    }
+
+    /// [`Self::load`] with the matmul mode given. `lean` leaves out the f32 scratch only
+    /// [`Self::encode`] uses, for a caller that runs the blocks itself on f16 rows.
+    pub fn load_with(ordinal: usize, g: &mut Gguf, gemm: GemmMode, lean: bool) -> Result<CudaSpeechEncoder> {
         let arch = g.arch();
         let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("{arch}.{k}")).unwrap_or(0) as usize;
         let (d, layers, n_head, frames) = (mu(g, "d_model"), mu(g, "encoder_layers"), mu(g, "attention.head_count"), mu(g, "max_source_positions"));
@@ -103,7 +109,6 @@ impl CudaSpeechEncoder {
         // `attention_m_bidir_span` keeps a head in 16 accumulators per lane of a warp.
         ensure!(hd % 32 == 0 && hd <= 512, "{arch}: head_dim {hd} is not supported by the bidirectional attention kernels");
         let mut gpu = CudaGpu::new(ordinal)?;
-        let gemm = GemmMode::from_env();
         for fam in ["ops", "gemm_f16", "vision", "bert", "attn_bidir", "qwen35"] {
             gpu.ensure_family(fam).with_context(|| format!("compiling CUDA family {fam}"))?;
         }
@@ -156,10 +161,11 @@ impl CudaSpeechEncoder {
         let wide = d.max(ffn);
         let tiled = gpu.has_kernel(&format!("attention_m_mma_span_{hd}"));
         let rows = Rows {
-            x: f(frames * d)?, h: f(frames * d)?, qkv: f(frames * 3 * d)?, q: f(frames * d)?, kb: f(frames * d)?, vb: f(frames * d)?,
+            x: f(frames * d)?, h: f(frames * d)?, qkv: if lean { f(frames * 3 * d / 2)? } else { f(frames * 3 * d)? }, q: f(frames * d)?,
+            kb: if lean { f(1)? } else { f(frames * d)? }, vb: if lean { f(1)? } else { f(frames * d)? },
             kh: gpu.alloc_bytes((frames + 64) * d * 2)?, vh: gpu.alloc_bytes((frames + 64) * d * 2)?,
-            ffn: f(frames * ffn)?,
-            lo: if gemm == GemmMode::Split { Some(f(frames * wide)?) } else { None },
+            ffn: if lean { f(1)? } else { f(frames * ffn)? },
+            lo: if gemm == GemmMode::Split && !lean { Some(f(frames * wide)?) } else { None },
             tmp: if gemm == GemmMode::Exact { Some(f(frames * wide)?) } else { None },
             span: f(2 * frames)?,
             tiles: if tiled { Some(f(4 * (frames / MMA_SPAN_BQ + frames))?) } else { None },

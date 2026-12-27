@@ -24,6 +24,17 @@ pub struct WhisperMeta {
     pub n_text_ctx: usize,
 }
 
+impl WhisperMeta {
+    /// The ids and sizes a file carries, without loading its weights.
+    pub fn from_gguf(g: &ojas_formats::gguf::Gguf) -> WhisperMeta {
+        let mu = |k: &str| g.meta_u32(&format!("whisper.{k}")).unwrap_or(0);
+        let tok = |k: &str| mu(&format!("token.{k}"));
+        WhisperMeta { sot: tok("sot"), eot: tok("eot"), lang_en: tok("lang_en"), transcribe: tok("transcribe"),
+            no_timestamps: tok("no_timestamps"), ts_begin: tok("ts_begin"), vocab: mu("vocab_size") as usize,
+            n_text_ctx: mu("max_target_positions") as usize }
+    }
+}
+
 /// A speech model the segment decoder can drive, wherever its math runs.
 pub trait SpeechModel {
     fn meta(&self) -> WhisperMeta;
@@ -34,6 +45,45 @@ pub trait SpeechModel {
     fn reset_decoder(&self);
     /// Feed `tok` at `pos`; the vocabulary logits after it when `want_logits`.
     fn step(&self, tok: u32, pos: usize, want_logits: bool) -> Result<Option<Vec<f32>>>;
+    /// The audio of an utterance so far (all of it, each call extending the last): a model
+    /// may start on the part that is complete. Nothing to do by default.
+    fn feed(&self, _pcm: &[f32]) -> Result<()> { Ok(()) }
+    /// A new utterance begins: forget what `feed` was given.
+    fn stream_reset(&self) {}
+    /// Whether [`Self::greedy_run`] is there: the text-only greedy choice made on the model's
+    /// own device, so the host reads tokens in blocks instead of logits at every step.
+    fn device_greedy(&self) -> bool { false }
+    /// Greedy continuation after the prompt's last `step` (called with `want_logits` off):
+    /// `(token, log-probability among text tokens and the end token)` up to and including the
+    /// first `eot`, or `limit` of them when none comes.
+    fn greedy_run(&self, _limit: usize, _eot: u32) -> Result<Vec<(u32, f32)>> { anyhow::bail!("no device greedy decode") }
+}
+
+/// Audio arriving in chunks, for a caller that decides when the utterance ends. The model
+/// works on what has arrived while the speaker is still talking; `finish` then only has
+/// the tail left to do, and no window is run twice.
+#[derive(Default)]
+pub struct Utterance {
+    pcm: Vec<f32>,
+}
+
+impl Utterance {
+    pub fn new() -> Utterance { Utterance::default() }
+
+    /// 16 kHz mono samples that arrived.
+    pub fn push(&mut self, m: &dyn SpeechModel, chunk: &[f32]) -> Result<()> {
+        if self.pcm.is_empty() { m.stream_reset(); }
+        self.pcm.extend_from_slice(chunk);
+        m.feed(&self.pcm)
+    }
+
+    /// Seconds of audio so far.
+    pub fn seconds(&self) -> f32 { self.pcm.len() as f32 / SAMPLE_RATE as f32 }
+
+    /// The end of speech: the transcript of everything pushed.
+    pub fn finish(self, m: &dyn SpeechModel, o: &DecodeOpts) -> Result<Option<Transcript>> {
+        transcribe_on(m, &self.pcm, o)
+    }
 }
 
 impl SpeechModel for CpuWhisper {
@@ -264,14 +314,27 @@ fn decode_window(m: &dyn SpeechModel, o: &DecodeOpts, language: Option<u32>, tem
     if !o.timestamps { prefix.push(mt.no_timestamps); }
 
     m.reset_decoder();
+    let on_device = temperature <= 0.0 && !o.timestamps && m.device_greedy();
     let (mut last, mut no_speech_prob) = (None, 0.0);
     for (pos, &t) in prefix.iter().enumerate() {
-        let want = pos + 1 == prefix.len() || (pos == sot_at && o.no_speech.is_some());
+        let want = (pos + 1 == prefix.len() && !on_device) || (pos == sot_at && o.no_speech.is_some());
         let logits = m.step(t, pos, want)?;
         if let (true, Some(ns), Some(l)) = (pos == sot_at, o.no_speech, &logits) {
             no_speech_prob = (l[ns as usize] - log_sum_exp(l)).exp();
         }
         if pos + 1 == prefix.len() { last = logits; }
+    }
+    if on_device {
+        if out_of_time(o.deadline) { return Ok(None); }
+        let limit = budget.min(mt.n_text_ctx.saturating_sub(prefix.len()));
+        let (mut tokens, mut sum, mut steps) = (Vec::new(), 0.0f32, 0usize);
+        for (tok, logp) in m.greedy_run(limit, mt.eot)? {
+            sum += logp;
+            steps += 1;
+            if tok == mt.eot { break; }
+            tokens.push(tok);
+        }
+        return Ok(Some(Pass { tokens, avg_logprob: sum / steps.max(1) as f32, no_speech_prob, temperature }));
     }
     let mut logits = last.unwrap_or_default();
     let (mut tokens, mut sum, mut steps, mut pos) = (Vec::new(), 0.0f32, 0usize, prefix.len());

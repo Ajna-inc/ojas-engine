@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo run --release -p ojas-cuda --example whisper_gate -- <whisper.gguf> <clip.f32>... \
-//!     [--cpu] [--short] [--lang en] [--runs 3] [--mel]
+//!     [--cpu] [--ctx N] [--lang en] [--runs 3] [--mel]
 //! ```
 //!
 //! Clips are 16 kHz mono little-endian f32 (`ffmpeg -i in.wav -f f32le -ar 16000 -ac 1 clip.f32`).
@@ -23,6 +23,8 @@ fn median(v: &mut Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
+fn fastest(v: &[f64]) -> f64 { v.iter().cloned().fold(f64::MAX, f64::min) }
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let flag = |f: &str| a.iter().any(|x| x == f);
@@ -32,7 +34,7 @@ fn main() -> Result<()> {
     let mut i = 1;
     while i < a.len() {
         match a[i].as_str() {
-            "--lang" | "--runs" | "--mel-out" => i += 2,
+            "--lang" | "--runs" | "--mel-out" | "--ctx" => i += 2,
             s if s.starts_with("--") => i += 1,
             s => { clips.push(s.to_string()); i += 1; }
         }
@@ -45,7 +47,8 @@ fn main() -> Result<()> {
     let find = |name: &str| (0..bpe.len()).find(|&i| bpe.decode(i) == name).map(|i| i as u32);
     let language = if lang == "auto" { None } else { Some(find(&format!("<|{lang}|>")).with_context(|| format!("no language token {lang}"))?) };
     let cuda = CudaWhisper::load(0, &mut Gguf::open(&model)?)?;
-    cuda.set_short_context(flag("--short"));
+    let ctx: usize = opt("--ctx").map(|s| s.parse()).transpose()?.unwrap_or(0);
+    cuda.set_context_step(ctx);
     let mt = cuda.meta();
     let langs: Vec<u32> = if language.is_none() { (mt.sot + 1..mt.transcribe).collect() } else { Vec::new() };
     let opts = DecodeOpts { language, languages: &langs, prompt: &[], sot_prev: None, no_speech: None, timestamps: false, temperature: 0.0, deadline: None };
@@ -62,7 +65,7 @@ fn main() -> Result<()> {
         std::env::remove_var("OJAS_WHISPER_F32");
         Some(m)
     } else { None };
-    println!("{{\"event\":\"loaded\",\"vram_bytes\":{},\"short\":{}}}", cuda.vram_bytes(), flag("--short"));
+    println!("{{\"event\":\"loaded\",\"vram_bytes\":{},\"ctx\":{}}}", cuda.vram_bytes(), ctx);
     for clip in &clips {
         let bytes = std::fs::read(clip).with_context(|| format!("reading {clip}"))?;
         let pcm: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -88,8 +91,22 @@ fn main() -> Result<()> {
             cuda.step(mt.sot, 0, true)?;
             first_ms.push(t.elapsed().as_secs_f64() * 1e3);
         }
-        println!("{}", serde_json::json!({"file": clip, "backend": "cuda", "audio_s": secs, "ms": median(&mut times),
-            "encode_ms": median(&mut enc_ms), "step_ms": median(&mut first_ms), "tokens": gpu_tokens, "text": text(&gpu_tokens)}));
+        // audio pushed in 100 ms chunks as it would arrive; the time counted is from the end
+        // of the last chunk to the text, the card having worked on the rest meanwhile
+        let mut stream_ms = Vec::new();
+        let mut stream_tokens = Vec::new();
+        for _ in 0..runs {
+            let mut u = ojas_cpu::whisper_decode::Utterance::new();
+            for chunk in pcm.chunks(1600) { u.push(&cuda, chunk)?; }
+            cuda.sync()?;
+            let t = Instant::now();
+            let tr = u.finish(&cuda, &opts)?.context("deadline")?;
+            stream_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            stream_tokens = tr.segments.iter().flat_map(|s| s.tokens.iter().copied()).collect::<Vec<u32>>();
+        }
+        println!("{}", serde_json::json!({"file": clip, "backend": "cuda", "audio_s": secs, "ms_min": fastest(&times), "ms": median(&mut times),
+            "stream_end_ms": median(&mut stream_ms), "stream_same": stream_tokens == gpu_tokens,
+            "encode_ms_min": fastest(&enc_ms), "encode_ms": median(&mut enc_ms), "step_ms": median(&mut first_ms), "tokens": gpu_tokens, "text": text(&gpu_tokens)}));
         if let Some(cpu) = &cpu {
             if flag("--mel") {
                 let want = cpu.log_mel(&pcm[..pcm.len().min(480000)]);

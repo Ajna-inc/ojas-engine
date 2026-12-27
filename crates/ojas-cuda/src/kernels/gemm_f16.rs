@@ -228,6 +228,11 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16(const float* x, co
     float* y, int K, int N, int accum, int M) {
     gf_mm<GF_PLAIN>(x, w, y, nullptr, K, N, accum, M);
 }
+// y (+)= x · Wᵀ + bias over an f32 x
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16_bias(const float* x, const __half* w,
+    float* y, const float* bias, int K, int N, int accum, int M) {
+    gf_mm<GF_BIAS>(x, w, y, bias, K, N, accum, M);
+}
 // the three of them over an f16 x
 extern "C" __global__ void __launch_bounds__(256) gemm_mm_f16_h(const __half* x, const __half* w,
     float* y, int K, int N, int accum, int M) {
@@ -427,4 +432,4 @@ extern "C" __global__ void __launch_bounds__(256) gemv_m_f16(const float* x, con
 }
 "#;
 
-pub const NAMES: &[&str] = &["gemm_mm_f16", "gemm_mm_f16_h", "gemm_mm_f16_h_bias", "gemm_mm_f16_h_gate", "gemv_f16", "gemv_m_f16"];
+pub const NAMES: &[&str] = &["gemm_mm_f16", "gemm_mm_f16_h", "gemm_mm_f16_h_bias", "gemm_mm_f16_bias", "gemm_mm_f16_h_gate", "gemv_f16", "gemv_m_f16"];
