@@ -257,7 +257,7 @@ pub fn tts_llm(dir: &str, text: Option<&str>, opts: &RunOpts) -> Result<()> {
     };
     let snac_dir: PathBuf = opts.snac.clone().map(PathBuf::from).unwrap_or_else(|| dir.parent().unwrap_or(dir).join("snac_24khz"));
     let (chunk0, chunk, left, right) = {
-        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,4,8,4").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("1,4,8,2").split(',').filter_map(|x| x.trim().parse().ok()).collect();
         ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };

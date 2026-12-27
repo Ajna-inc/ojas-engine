@@ -484,11 +484,16 @@ impl TtsLlm {
 
     /// One pass of all layers over `nb` (1 or 8) tokens held in `h`, `t` of them real.
     fn layers_pass(&self, nb: usize, t: usize) -> Result<()> {
+        self.layers_pass_to(nb, t, self.layers.len())
+    }
+
+    /// The first `upto` layers only.
+    fn layers_pass_to(&self, nb: usize, t: usize, upto: usize) -> Result<()> {
         let (d, inter) = (self.cfg.hidden, self.cfg.inter);
         let (nh, kv, hd) = (self.cfg.heads, self.cfg.kv_heads, self.cfg.head_dim);
         let qkv_n = (nh + 2 * kv) * hd;
         let per = (nh + 2 * kv) * hd / 2;
-        for (l, ly) in self.layers.iter().enumerate() {
+        for (l, ly) in self.layers.iter().enumerate().take(upto) {
             self.gemv(nb, "", &ly.qkv, None, &self.h, Some(&ly.in_norm), &self.qkv, &self.dummy, d, qkv_n, true)?;
             if nb == 1 {
                 self.launch(
@@ -584,6 +589,39 @@ impl TtsLlm {
         let mut b = [0u8; 4];
         self.gpu.read_bytes(&self.state, 4, &mut b)?;
         Ok(i32::from_le_bytes(b))
+    }
+
+    /// How often the best token after only the first `exits[i]` layers (through the final norm and
+    /// the head) is the best token of the whole model, over `steps` greedy steps from the prompt
+    /// `ids`: what a draft made from the model's own early layers could hope to have accepted.
+    pub fn exit_agreement(&mut self, ids: &[usize], steps: usize, exits: &[usize]) -> Result<Vec<f64>> {
+        let sp = Sampling { temp: 0.0, top_p: 1.0, rep: 1.0, seed: 1 };
+        self.prefill(ids, &sp)?;
+        let d = self.cfg.hidden;
+        let mut hits = vec![0usize; exits.len()];
+        let argmax = |v: &[f32]| v.iter().enumerate().fold((0, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b }).0;
+        for _ in 0..steps {
+            let mut guesses = vec![];
+            for &e in exits {
+                let ids = &self.dummy;
+                self.launch("llm_embed", &[(&self.embed, 0), (ids, 0), (&self.state, 0), (&self.h, 0)], &[d as u32, 1, self.range.lo as u32], [blocks(d, 256), 1, 1], 256, 0)?;
+                self.layers_pass_to(1, 1, e)?;
+                self.gemv(1, "", &self.head, None, &self.h, Some(&self.final_norm), &self.logits, &self.dummy, d, self.range.rows, true)?;
+                guesses.push(argmax(&self.logits()?));
+            }
+            self.decode_body(&sp)?;
+            let full = argmax(&self.logits()?);
+            for (h, g) in hits.iter_mut().zip(&guesses) {
+                *h += usize::from(*g == full);
+            }
+            let mut b = [0u8; 4];
+            self.gpu.read_bytes(&self.state, 4, &mut b)?;
+            let tok = i32::from_le_bytes(b);
+            if tok == 128258 || tok == 128262 {
+                break;
+            }
+        }
+        Ok(hits.iter().map(|&h| h as f64 / steps as f64).collect())
     }
 
     /// The same step without a graph (for timing the difference).
