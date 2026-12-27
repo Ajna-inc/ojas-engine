@@ -399,21 +399,24 @@ extern "C" __global__ void __launch_bounds__(128) tts_conv_mma(const unsigned sh
             }
 }
 
-// `tts_conv_mma` with a 128 x 64 tile, the weights ready as f16 rows of `kp` (a multiple of 32,
+// `tts_conv_mma` with a 128 x 64 tile, a per-block table of the input offsets, the weights ready as f16 rows of `kp` (a multiple of 32,
 // zero padded), and the next slab's global loads in flight while the current one is multiplied.
 extern "C" __global__ void __launch_bounds__(256) tts_conv_mma2(const unsigned short* __restrict__ x, const unsigned short* __restrict__ w, float* out,
                                     const float* __restrict__ bias, const float* __restrict__ R,
                                     int cin, int cout, int kw, int stride,
                                     int pad, int dil, int tin, int tout, int ldc, int rld, int rdiv,
                                     int flags, float oscale, int kp) {
+    extern __shared__ int tab[];
     __shared__ __align__(16) unsigned short As[128][40];
-    __shared__ __align__(16) unsigned short Bs[64][40];
+    __shared__ __align__(16) unsigned short Bs[64][36];
     int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     int wm = (warp & 3) * 32, wn = (warp >> 2) * 32;
     int g = lane >> 2, tq = lane & 3;
     int bm = blockIdx.y * 128, bn = blockIdx.x * 64;
     int K = cin * kw;
-    unsigned long long magic = (0x100000000ull + kw - 1) / kw;
+    int* rowb = tab; int* tapo = tab + K;
+    for (int q = threadIdx.x; q < K; q += blockDim.x) { int ci = q / kw; rowb[q] = ci * tin; tapo[q] = (q - ci * kw) * dil - pad; }
+    __syncthreads();
     float acc[2][4][4];
     #pragma unroll
     for (int i = 0; i < 2; i++)
@@ -433,9 +436,8 @@ extern "C" __global__ void __launch_bounds__(256) tts_conv_mma2(const unsigned s
             int gn = bn + an, gkb = (k0) + akb + 4 * r; \
             unsigned short v = 0; \
             if (gn < tout && gkb < K) { \
-                int ci = (int)(((unsigned long long)gkb * magic) >> 32), tap = gkb - ci * kw; \
-                int ti = gn * stride + tap * dil - pad; \
-                if (ti >= 0 && ti < tin) v = x[(long long)ci * tin + ti]; } \
+                int ti = gn * stride + tapo[gkb]; \
+                if (ti >= 0 && ti < tin) v = x[rowb[gkb] + ti]; } \
             rb[r] = v; } }
     TTS_LOAD(0)
     for (int k0 = 0; k0 < K; k0 += 32) {

@@ -302,7 +302,7 @@ impl CudaKokoro {
                 c.cin as u32, c.cout as u32, c.kw as u32, c.stride as u32, c.pad as u32, c.dil as u32, c.tin as u32, c.tout as u32,
                 c.tout as u32, rld as u32, rdiv as u32, flags, bits(c.oscale),
             ];
-            if let Some(w16) = self.w16.get(&(c.w as *const CuBuf as usize)) {
+            if let Some(w16) = self.w16.get(&(c.w as *const CuBuf as usize)).filter(|_| c.cin * c.kw <= 4096 && c.cin * c.tin < (1 << 31)) {
                 let mut consts = consts.to_vec();
                 consts.push((c.cin * c.kw).div_ceil(32) as u32 * 32);
                 return self.launch(
@@ -311,7 +311,7 @@ impl CudaKokoro {
                     &consts,
                     [blocks(c.tout, 64), blocks(c.cout, 128), 1],
                     256,
-                    0,
+                    (c.cin * c.kw * 8) as u32,
                 );
             }
             return self.launch(
