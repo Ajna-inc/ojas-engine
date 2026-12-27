@@ -96,3 +96,23 @@ reference's rate, and int8 fits the 4 GB aim. Peak memory is the whole card's us
 
 Whether int4 is good enough is decided by the speech-quality gate (word and character error of an Ojas speech
 recogniser on the corpus), which was not finished; its int4 logits error (0.2) is large, so int8 is the default.
+
+## Speech-quality gate (`tools/speech_quality.sh --model rumik`)
+
+Whisper-turbo on the card as the judge, 93 clips per setting (every other sentence of the English, Hindi and Hinglish
+sets, three seeds), against the PyTorch pipeline's clips (same prompts, its own random stream, so the comparison is
+statistical). Run on a shared card (another job on it). Error is the word error (English) or character error (Hindi,
+Hinglish) of the recogniser in percent.
+
+| group | PyTorch reference | bf16 | int8 | int4 |
+|---|---|---|---|---|
+| English (45 clips) | 7.4 | 7.0 | 7.0 | 8.5 |
+| Hindi (33) | 8.4 | 8.6 | 9.3 | 9.4 |
+| Hinglish (15) | 60.5 | 60.5 | 67.1 | 54.6 |
+
+Hinglish is high for every setting, the reference included: the recogniser writes Devanagari or Latin for the same
+words, so that column is a noisy comparison only. The gate verdicts: bf16 passes everywhere. int8 fails English on
+two outlier measures, both from one clip with 1.6 s of silence before the end (tail 1.56 s against a limit of 0.4,
+repeat +0.033 against 0.020). int4 keeps the error rate but fails the spectral band-energy check by 0.1 to 0.2 dB on
+English (+1.09, limit 1.0) and Hinglish (+1.34, limit 1.16). The mel distance column of the gate is not meaningful
+for sampled speech (values above 1e5 appear for the reference too). Default shipped: int8.
