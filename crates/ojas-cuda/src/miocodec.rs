@@ -250,7 +250,8 @@ impl CudaMio {
                 a: g.alloc_uninit(t2 * 768)?,
                 b: g.alloc_uninit(t2 * 768)?,
                 qkv: g.alloc_uninit(t2 * 3 * 768)?,
-                att: g.alloc_uninit(t2 * 768)?,
+                // also holds the feed-forward's activations (`t2 * hid`, hid = 2048), not only the attention output
+                att: g.alloc_uninit(t2 * 2048)?,
                 ff: g.alloc_uninit(t2 * 2 * 2048)?,
                 cols: g.alloc_uninit(t2 * 3 * 512)?,
                 h1: g.alloc_uninit(t2 * 512)?,
