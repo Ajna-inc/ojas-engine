@@ -343,7 +343,7 @@ struct Block {
 }
 
 /// Intermediate activations, for stage-by-stage parity against
-/// `reference_probe` / `mtmd_get_output_embd`, so a projector, permute-order or
+/// the reference run's `mtmd_get_output_embd`, so a projector, permute-order or
 /// M-RoPE bug localizes instead of surfacing as subtly wrong text.
 pub struct VitTrace {
     /// Patch grid actually used, `(patches_x, patches_y)`.
@@ -569,7 +569,7 @@ impl CpuVit {
 
     /// [`CpuVit::forward_trace`] with a tap fired at every point the reference
     /// `clip_graph::cb()` fires, so a per-layer dump pairs with a
-    /// `reference_probe` vision trace file-for-file.
+    /// reference vision trace file-for-file.
     ///
     /// `tap(name, layer, values)` uses the reference engine's own tensor names
     /// (`models/qwen3vl.cpp`, `clip.cpp build_norm/build_attn/build_ffn`):

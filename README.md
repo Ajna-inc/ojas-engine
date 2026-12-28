@@ -255,9 +255,8 @@ failure instead of a skip. Missing baselines fail; recording one requires an exp
 `OJAS_REGOLD=1`, which must stay out of verification jobs. The default tests do not cover every
 GPU kernel.
 
-[scripts/release/README.md](scripts/release/README.md) documents the independent comparison
-tools, which record full-vocabulary logits and tokenizer agreement against a separately
-installed reference engine.
+[scripts/release/README.md](scripts/release/README.md) lists the release and comparison tools, which
+record full-vocabulary logits and tokenizer agreement against recorded references.
 
 ## Layout
 

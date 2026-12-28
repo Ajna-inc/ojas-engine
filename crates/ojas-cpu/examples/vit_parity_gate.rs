@@ -5,7 +5,7 @@
 //! transcription that is internally consistent and externally wrong. This gate
 //! runs the same image through `VitPreproc` + `CpuVit::forward_tapped`, dumping
 //! at exactly the points `clip_graph::cb()` fires, and compares against a
-//! `reference_probe` `OJAS_REFERENCE_VISION_TRACE` directory.
+//! reference `OJAS_REFERENCE_VISION_TRACE` directory.
 //!
 //! Run the reference with GPU offload. `ggml_flash_attn_ext` (Metal)
 //! accumulates-then-divides and shares this file's softmax convention;
@@ -15,7 +15,7 @@
 //!
 //! Files are written as `0-<tensor>.f32` / `.i32`, headerless little-endian, in
 //! the reference's own layout (`[n_pos][row]`, ggml `ne = [row, n_pos]`), so
-//! `scripts/release/parity.py` and `compare_logits.py` compare the two
+//! `scripts/release/compare_logits.py` compares the two
 //! directories untouched. The verdict below uses the same thresholds.
 //!
 //! Four reference checkpoints are never emitted: `ffn_up-<il>` /
