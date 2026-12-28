@@ -1,4 +1,4 @@
-//! Text to speech over HTTP: `ojas serve <model dir>` for a Kokoro, Veena or Svara-TTS directory.
+//! Text to speech over HTTP: `ojas serve <model dir>` for a Kokoro, Veena, Svara-TTS, Rumik or Indic-Mio directory.
 //!
 //! `POST /v1/audio/speech` takes `{"input": text, "voice": name, "language": "Hindi",
 //! "response_format": "wav" | "pcm", "stream": true | false, "speed": 1.0, "seed": 1}`.
@@ -28,7 +28,7 @@ pub(crate) fn is_speech_synth_dir(path: &str) -> bool {
         let t = std::fs::read_to_string(d.join("tokenizer.json")).unwrap_or_default();
         t.contains("<spk_") || t.contains("<|audio|>") || (t.contains("<text>") && t.contains("</audio>") && d.join("codec").join("model.safetensors").exists())
     };
-    kokoro || audio_tokens
+    kokoro || audio_tokens || crate::tts_mio::is_mio(d)
 }
 
 pub(crate) struct Wanted {
@@ -115,6 +115,10 @@ pub(crate) trait Speaker {
     /// Where the matrices run: `cpu` or `cuda`.
     fn backend(&self) -> &'static str;
     fn voices(&self) -> Vec<String>;
+    /// Why a request cannot be served, before anything is sent (a voice this model does not have).
+    fn check(&self, _w: &Wanted) -> Result<(), String> {
+        Ok(())
+    }
     fn speak(&mut self, w: &Wanted, cancel: &std::sync::atomic::AtomicBool, sink: &mut dyn FnMut(&[f32]) -> bool) -> Result<()>;
     /// Run a short request so the first real one finds its graphs recorded and kernels built.
     fn warm_up(&mut self) -> Result<()> {
@@ -197,6 +201,13 @@ impl Speaker for MioSpeaker {
     }
     fn voices(&self) -> Vec<String> {
         ojas_cpu::miocodec::builtin_voice_names()
+    }
+    fn check(&self, w: &Wanted) -> Result<(), String> {
+        // a request names one of the built-in voices; reading a voice from a file is for the command line
+        match w.voice.as_deref() {
+            Some(v) if ojas_cpu::miocodec::builtin_voice(v).is_none() => Err(format!("voice {v:?}: one of {}", self.voices().join(", "))),
+            _ => Ok(()),
+        }
     }
     fn warm_up(&mut self) -> Result<()> {
         let never = std::sync::atomic::AtomicBool::new(false);
@@ -371,6 +382,10 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading) 
                             continue;
                         }
                     };
+                    if let Err(msg) = model.check(&w) {
+                        send_err(&mut stream, "400 Bad Request", &msg);
+                        continue;
+                    }
                     let t0 = std::time::Instant::now();
                     // A watcher raises the flag the moment the client goes away.
                     let cancel = Arc::new(AtomicBool::new(false));
