@@ -148,7 +148,7 @@ impl<'a> DecoderGpu<'a> {
             let is_recr = self.arch.layers[l].is_ssm;
             if !matches!(phase, MoePhase::Experts) {
                 // Diagnostic ablation only. Normal inference includes PLE,
-                // matching llama.cpp's n-gram hash and selected-row gather.
+                // matching the reference engine's n-gram hash and selected-row gather.
                 if q.ple_layers.contains(&(l as u32)) && !self.cfg.no_ple {
                     self.qwen4exp_ple(enc, l, token, pos, d, 0);
                     self.bar(enc);
@@ -181,7 +181,7 @@ impl<'a> DecoderGpu<'a> {
 
         if do_head {
             if let Some(mc) = self.sp.mtp {
-                // llama.cpp hands the MTP block the "hidden state before final output
+                // The reference engine hands the MTP block the "hidden state before final output
                 // norm". Which tensor that is depends on the width of nextn.hnorm: a
                 // per-stream gamma wants the residual streams themselves, a d-wide one
                 // wants the collapse the mixer produces.

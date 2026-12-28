@@ -8,7 +8,7 @@
 //! transcribes as fluent nonsense or as almost the right text.
 //!
 //! The reference is `ojas_cpu::cpu_vit::CpuVit`, a literal transcription of
-//! `tools/mtmd/models/qwen3vl.cpp` with a unit test for each of the five things that are not
+//! its Qwen3-VL vision code with a unit test for each of the five things that are not
 //! what you would write from the config. Both sides are handed the same preprocessed pixels,
 //! produced once by `ojas_cpu::VitPreproc`; the resampler is out of scope and has its own gate.
 //!

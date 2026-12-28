@@ -164,7 +164,7 @@ kernel void vit_patchify(device const float* img [[buffer(0)]], device float* ou
 // Sectioned vision M-RoPE, non-storing, in place on M rows of v[M, R].
 //
 // Transcribed from `ggml_mrope_cache_init` + `rotate_pairs` (ggml-cpu/ops.cpp) for
-// `mode == GGML_ROPE_TYPE_VISION`, which llama.cpp reaches with `n_dims = hd/2`,
+// `mode == GGML_ROPE_TYPE_VISION`, which the reference engine reaches with `n_dims = hd/2`,
 // `sections = {hd/4} x 4`, `freq_base 10000`, `freq_scale 1`, no YaRN and no
 // freq_factors (`qwen3vl.cpp:104`). Oracle: `ojas_cpu::cpu_vit::vision_rope`.
 //

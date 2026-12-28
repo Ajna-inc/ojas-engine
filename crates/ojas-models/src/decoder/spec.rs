@@ -248,7 +248,7 @@ impl<'a> DecoderGpu<'a> {
             // Same catch-up prefill runs, over the two positions the target just
             // committed. Without it an accepted draft advances two positions while
             // the block ran at one, and the hole it leaves is attended over by every
-            // later draft. llama.cpp keeps the equivalent invariant by truncating the
+            // later draft. The reference engine keeps the equivalent invariant by truncating the
             // draft context at the batch start and re-decoding it.
             self.qwen4exp_mtp_catchup(&[t0, t1], base_pos);
         } else {

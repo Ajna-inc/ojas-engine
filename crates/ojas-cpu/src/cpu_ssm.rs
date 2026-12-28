@@ -112,7 +112,7 @@ impl RopeAt {
 }
 
 /// Text rows at sequence positions `p0 .. p0+n`: `(p, p, p, 0)` each
-/// (llama.cpp `llm_graph_input_pos::set_input`).
+/// (the reference engine `llm_graph_input_pos::set_input`).
 pub fn text_pos3(p0: u32, n: usize) -> Vec<[u32; 4]> {
     (0..n as u32).map(|i| [p0 + i, p0 + i, p0 + i, 0]).collect()
 }

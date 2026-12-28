@@ -243,7 +243,7 @@ fn sectioned_rope_with_equal_streams_is_bit_identical_to_scalar() {
             assert!(a != c, "VISION must not degenerate to plain rope");
         }
     }
-    // helpers follow the llama.cpp conventions
+    // helpers follow the the reference engine conventions
     assert_eq!(text_pos3(5, 2), vec![[5, 5, 5, 0], [6, 6, 6, 0]]);
     assert_eq!(image_pos3(10, 3, 2), vec![[10, 10, 10, 0], [10, 10, 11, 0], [10, 10, 12, 0],
                                           [10, 11, 10, 0], [10, 11, 11, 0], [10, 11, 12, 0]]);

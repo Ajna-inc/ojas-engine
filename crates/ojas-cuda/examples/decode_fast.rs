@@ -4,7 +4,7 @@
 //!
 //! `decode_dense` is the bring-up path: it dequantises every weight to f32 and repacks it into
 //! the engine's row-Q8 layout, which works for any quantization. It measured 25 % slower than
-//! llama.cpp on Qwen2.5-0.5B-Instruct Q8_0, from four causes. This file addresses those four, so
+//! the reference engine on Qwen2.5-0.5B-Instruct Q8_0, from four causes. This file addresses those four, so
 //! the two can be compared on one card:
 //!
 //! | cause | `decode_dense` | here |

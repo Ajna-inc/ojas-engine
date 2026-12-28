@@ -1,8 +1,8 @@
 //! Document-image preprocessing for a Qwen3-VL-style vision encoder — the
 //! front half of the OCR path.
 //!
-//! A bit-compatible port of llama.cpp's mtmd preprocessor
-//! (`tools/mtmd/mtmd-image.cpp` at revision `434ddbbc0`); each ported routine
+//! A bit-compatible port of the reference engine's mtmd preprocessor
+//! (its image preprocessor at revision `434ddbbc0`); each ported routine
 //! cites its file:line. Every downstream number — patch embeddings, ViT
 //! activations, decoder logits — depends on the exact bytes this file
 //! produces, so an approximate resize puts logit parity out of reach.
@@ -33,7 +33,7 @@
 //! routes every algo through `resize_pillow`, which is what this file ports
 //! and what agrees with Pillow — and therefore with the `transformers`
 //! `Qwen2VLImageProcessor` the checkpoint was trained through. At `bb4caa754`
-//! (llama.cpp 0.2.0) the same arm sets `RESIZE_ALGO_BILINEAR`, which
+//! (the reference engine 0.2.0) the same arm sets `RESIZE_ALGO_BILINEAR`, which
 //! dispatches to `resize_bilinear`: a naive ALIGN_CORNERS lerp with a
 //! truncating `uint8_t` cast, not Pillow's triangle filter, and not
 //! expressible as a [`ResizeAlgo`] here. On a 150 dpi page
@@ -49,7 +49,7 @@
 //! (clip.cpp:1656); `image_mean = image_std = [0.5, 0.5, 0.5]`.
 //!
 //! Output layout is planar CHW f32 — `idx = c*(W*H) + y*W + x` — matching what
-//! llama.cpp builds into `inp_raw` (clip.cpp:4530-4565) and what the patch
+//! the reference engine builds into `inp_raw` (clip.cpp:4530-4565) and what the patch
 //! embed wants: `v.patch_embd.weight` is `[16,16,3,768]` in ggml `ne` order
 //! (dims[0] fastest), so one output channel's 768 weights run x-fastest, then
 //! y, then c. Patchifying planar CHW into `[T, 768]` rows is a pure gather
@@ -75,7 +75,7 @@ pub enum ResizeAlgo {
 pub enum PadStyle {
     /// No padding; direct (aspect-breaking) resize to the target dimensions.
     None,
-    /// Aspect-preserving pad, `ceil` rounding. The llama.cpp default and what
+    /// Aspect-preserving pad, `ceil` rounding. The the reference engine default and what
     /// Qwen3-VL uses.
     Ceil,
     /// Aspect-preserving pad, nearest-integer rounding (Pillow byte-parity).
@@ -666,8 +666,8 @@ pub fn decode_rgb8_path(path: impl AsRef<std::path::Path>) -> Result<(usize, usi
 mod tests {
     use super::*;
 
-    /// Goldens in this module came from compiling `tools/mtmd/mtmd-image.cpp`'s
-    /// routines standalone (llama.cpp `434ddbbc0`), not from this
+    /// Goldens in this module came from compiling its image preprocessor's
+    /// routines standalone (the reference engine `434ddbbc0`), not from this
     /// implementation; regenerate them by re-running the reference.
     const SURYA: CalcSizeOpt = CalcSizeOpt {
         align_size: 32,

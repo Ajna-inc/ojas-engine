@@ -182,7 +182,7 @@ fn main() -> Result<()> {
     //
     //   N  pos3 = None         the baseline B above, re-run so the fingerprints come from a
     //                          cache the negative control C has not touched.
-    //   D  t == h == w, e = 0  what llama.cpp writes for a text token under M-RoPE
+    //   D  t == h == w, e = 0  what the reference engine writes for a text token under M-RoPE
     //                          (`llama-graph.cpp`, `llm_graph_input_pos::set_input`: "the 3
     //                          first dims are the same, and 4th dim is all 0"). Every section
     //                          then reads the same number, so the sectioned kernel has to

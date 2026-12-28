@@ -754,7 +754,7 @@ impl<'a> DecoderGpu<'a> {
     }
 
     /// Run the NextN draft block over a batch of already-processed tokens purely to
-    /// fill its KV cache. llama.cpp's driver calls this a catch-up decode and runs
+    /// fill its KV cache. The reference engine's driver calls this a catch-up decode and runs
     /// it after every target batch; without it the block attends over an empty
     /// cache and falls back to echoing its own input.
     ///

@@ -264,7 +264,7 @@ pub struct MappedGguf {
     _files: Vec<File>,                     // kept open so fds stay valid for pread()
     fds: Vec<i32>,                         // raw fd per shard (positioned pread, no fault serialization)
     /// One Metal buffer over each whole shard mmap, created lazily and cached.
-    /// llama.cpp's layout: every tensor is a `(shard_buffer, offset)` view rather than
+    /// The reference engine's layout: every tensor is a `(shard_buffer, offset)` view rather than
     /// its own `newBufferWithBytesNoCopy`, so a resident model wires ~2 large buffers
     /// instead of ~150 small ones — the many-small-buffer set OOMs at the same bytes.
     shard_bufs: std::sync::Mutex<Vec<Option<metal::Buffer>>>,
@@ -354,7 +354,7 @@ impl MappedGguf {
     /// capping parallel memcpy ~800MB/s) → parallel positioned reads saturate the SSD.
     pub fn fd(&self, part: usize) -> i32 { self.fds[part] }
 
-    /// One Metal buffer over the whole shard (llama.cpp layout), created once and
+    /// One Metal buffer over the whole shard (the reference engine layout), created once and
     /// cached. A shard is up to `max_buffer_length` here (Flash's largest is
     /// 49.8 GB < 54 GB), so one buffer per shard suffices; a shard exceeding the
     /// cap would need chunking, which no supported model triggers.

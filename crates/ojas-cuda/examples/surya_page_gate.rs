@@ -34,7 +34,7 @@
 //! * CER: character edit distance over the flattened text, and over the reference length.
 //!
 //! The oracle is capped, so CUDA-vs-CPU compares the CUDA output truncated to the oracle's
-//! token count. Pages whose reference loops (llama.cpp has no loop guard) are compared on the
+//! token count. Pages whose reference loops (the reference engine has no loop guard) are compared on the
 //! reference prefix as long as ours.
 
 use anyhow::{bail, Context, Result};
@@ -414,12 +414,12 @@ fn main() -> Result<()> {
             }
             None => (None, "skipped".into()),
         };
-        if let Some(r) = &vs_ref { eprintln!("  vs llama.cpp: {}", r.cell()); }
+        if let Some(r) = &vs_ref { eprintln!("  vs the reference engine: {}", r.cell()); }
         if let Some(c) = &vs_cpu { eprintln!("  vs cpu oracle: {} | {cpu_note}", c.cell()); }
         rows.push((name.clone(), g_run.prompt_len, g_run.ids.len(), g_run.stop, tps, g_run.vit_s, g_run.prefill_s, vs_cpu, cpu_note, vs_ref));
     }
 
-    let mut md = format!("# surya-2 CUDA page gate\n\n{cfg}\n\n| page | prompt | out tok | stop | tok/s | ViT s | prefill s | vs CPU oracle (prefix) | vs llama.cpp |\n|---|---:|---:|---|---:|---:|---:|---|---|\n");
+    let mut md = format!("# surya-2 CUDA page gate\n\n{cfg}\n\n| page | prompt | out tok | stop | tok/s | ViT s | prefill s | vs CPU oracle (prefix) | vs the reference engine |\n|---|---:|---:|---|---:|---:|---:|---|---|\n");
     for (name, pl, n, stop, tps, vs, ps, vc, cn, vr) in &rows {
         md += &format!("| {name} | {pl} | {n} | {stop} | {tps:.1} | {vs:.2} | {ps:.2} | {} | {} |\n",
                        vc.as_ref().map_or("-".to_string(), |c| format!("{} ; {cn}", c.cell())),

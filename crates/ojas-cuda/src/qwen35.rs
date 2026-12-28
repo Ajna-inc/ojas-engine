@@ -27,7 +27,7 @@
 //! in f32 in every mode. Prefill differs:
 //!
 //! * `fast`  — `gemm_mm_f16` once: activations rounded to f16 on their way into the tensor
-//!   core tile, as Metal and llama.cpp's cuBLAS path do.
+//!   core tile, as Metal and the reference engine's cuBLAS path do.
 //! * `split` (default) — `gemm_mm_f16(x) + gemm_mm_f16(x - f16(x))`: two tensor-core passes
 //!   carrying ~22 bits of every activation — the oracle's f32 activations to within f32
 //!   rounding — at twice the (small) GEMM cost.
@@ -86,7 +86,7 @@ impl GemmMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VitAttn {
     /// `attention_m_mma_bidir_64`: Q/K/V/P rounded to f16 on the tensor cores (Metal's and
-    /// llama.cpp's choice). Fastest; drifts from the f32 oracle at page scale.
+    /// the reference engine's choice). Fastest; drifts from the f32 oracle at page scale.
     F16,
     /// `q35_vattn_x3_64`: split-f16 tensor cores (hi + lo per operand, three MMAs per product).
     /// Oracle-grade at ~2x the f16 kernel's time. The default.
