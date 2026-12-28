@@ -28,8 +28,22 @@ cargo build --locked --release --features cuda   # adds the CUDA decoders and vi
 
 The Metal decoders are macOS-only and are gated at the manifest level, so the `ojas` binary
 builds on Linux and Windows with the CPU path. An Apple Silicon Mac with Apple's developer tools
-gets Metal automatically. `--features cuda` needs an NVIDIA driver at run time; kernels are
-compiled through NVRTC, so no CUDA toolkit is required to build.
+gets Metal automatically. No CUDA toolkit is needed to build or to run.
+
+### What the machine needs
+
+| build and device | needs on the machine |
+|---|---|
+| default build, CPU | nothing: the program is a plain executable (`ldd` lists the C library, the maths library and the compiler runtime) |
+| `--features cuda`, `OJAS_CUDA_DRIVER=own` | the NVIDIA kernel module (`nvidia.ko`) and its device files; no `libcuda`, no CUDA toolkit, no NVRTC |
+| `--features cuda`, default driver | the NVIDIA kernel module and `libcuda.so.1` |
+
+With the own driver Ojas opens the card's device files itself, so no NVIDIA user-space library is loaded; this is
+checked for the speech models. The CUDA video decoder is the exception: it opens `libnvcuvid`.
+Kernels come from a prebuilt kernel pack (`scripts/release/kernel_pack.sh <dir>`, named by `OJAS_KERNEL_PACK`);
+a kernel that is in no pack is compiled with NVRTC, which is opened only then, and `OJAS_NVRTC=0` forbids it.
+The speech models (text to speech, speech to text) also run on the CPU alone; see `docs/SPEECH_CPU.md` and
+`docs/SPEECH_NO_CUDA.md`.
 
 ## Usage
 
