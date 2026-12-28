@@ -7,15 +7,15 @@
 //! the conformance tests cover that. Read this as which model paths are reachable on CUDA, not
 //! as a quality score.
 //!
-//! `--formats` compares the other axis, GGUF quantization coverage against llama.cpp. That
-//! column is transcribed (see `LLAMA_CUDA_MMVQ`) rather than read from their tree, so it carries
+//! `--formats` compares the other axis, GGUF quantization coverage against a reference engine. That
+//! column is transcribed (see `REFERENCE_CUDA_MMVQ`) rather than read from their tree, so it carries
 //! a commit and has to be refreshed by hand.
 //!
 //! ```text
 //! cargo run --release -p ojas-cuda --example parity              # summary + gap by family
 //! cargo run --release -p ojas-cuda --example parity -- --all     # every missing entry
 //! cargo run --release -p ojas-cuda --example parity -- --cuda-only
-//! cargo run --release -p ojas-cuda --example parity -- --formats # vs llama.cpp, per quant type
+//! cargo run --release -p ojas-cuda --example parity -- --formats # vs a reference engine, per quant type
 //! ```
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,16 +75,16 @@ const REFERENCE_CUDA_MMVQ: &[(&str, &str)] = &[
     ("NVFP4", ""), ("Q1_0", ""), ("Q2_0", ""),
 ];
 
-/// llama.cpp's KV cache types (`common/arg.cpp::kv_cache_types`, same commit). This engine
+/// The same engine's KV cache types (`common/arg.cpp::kv_cache_types`, same commit). This engine
 /// supports F16 only.
 const REFERENCE_KV_TYPES: &[&str] =
     &["F32", "F16", "BF16", "Q8_0", "Q4_0", "Q4_1", "IQ4_NL", "Q5_0", "Q5_1"];
 
 fn formats_report(metal: &BTreeSet<String>, cuda: &BTreeSet<String>) {
-    println!("quantization formats, against llama.cpp CUDA (mmvq @ 66fba63)");
-    println!("  {:<10} {:>8} {:>8} {:>8}", "format", "llama", "metal", "cuda");
-    let (mut only_llama, mut metal_only) = (vec![], vec![]);
-    for (llama_name, tag) in LLAMA_CUDA_MMVQ {
+    println!("quantization formats, against the reference engine's CUDA (mmvq @ 66fba63)");
+    println!("  {:<10} {:>9} {:>8} {:>8}", "format", "reference", "metal", "cuda");
+    let (mut only_reference, mut metal_only) = (vec![], vec![]);
+    for (ref_name, tag) in REFERENCE_CUDA_MMVQ {
         let (m, c) = if tag.is_empty() {
             (false, false)
         } else {
@@ -99,12 +99,12 @@ fn formats_report(metal: &BTreeSet<String>, cuda: &BTreeSet<String>) {
             metal_only.push(*ref_name);
         }
     }
-    println!("\n  in llama.cpp, in neither of ours: {}",
-             if only_llama.is_empty() { "none".into() } else { only_llama.join(", ") });
-    println!("  on Metal but not CUDA:            {}",
+    println!("\n  in the reference, in neither of ours: {}",
+             if only_reference.is_empty() { "none".into() } else { only_reference.join(", ") });
+    println!("  on Metal but not CUDA:                {}",
              if metal_only.is_empty() { "none".into() } else { metal_only.join(", ") });
     println!("\nKV cache types");
-    println!("  llama.cpp  {}", LLAMA_KV_TYPES.join(", "));
+    println!("  reference  {}", REFERENCE_KV_TYPES.join(", "));
     println!("  ojas       F16 only, both backends");
     println!("  At long context the KV cache is the memory, so this one is on OUR axis.");
 }
@@ -186,6 +186,6 @@ fn main() {
 
     if !show_all {
         println!("\n--all lists every missing entry; --cuda-only lists what CUDA has and Metal does not;");
-        println!("--formats compares quantization coverage against llama.cpp.");
+        println!("--formats compares quantization coverage against a reference engine.");
     }
 }
