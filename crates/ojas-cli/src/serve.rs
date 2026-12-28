@@ -415,7 +415,7 @@ fn stop_strings(body: &Value) -> Result<Vec<String>> {
     }
 }
 
-/// OpenAI sends `messages`; llama.cpp sends `prompt`. Turn either into ids.
+/// OpenAI chat clients send `messages`; completion clients send `prompt`. Turn either into ids.
 fn prompt_ids(body: &Value, bpe: &Bpe, info: &ModelInfo, opts: &RunOpts) -> Result<Vec<u32>> {
     // A raw `prompt` may be a string or an array of token ids.
     if let Some(p) = body.get("prompt") {
@@ -1264,7 +1264,7 @@ mod tests {
         assert!(stop_strings(&json!({"stop": 3})).is_err());
     }
 
-    /// llama.cpp clients send `prompt` as an array of token ids; that has to
+    /// Some completion clients send `prompt` as an array of token ids; that has to
     /// survive as ids rather than being stringified.
     #[test]
     fn a_token_id_array_prompt_is_used_verbatim() {

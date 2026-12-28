@@ -129,7 +129,7 @@ pub struct EngineConfig {
     /// `--q4-ffn-down-last N` / OJAS_Q4_FFN_DOWN_LAST=N — convert only the last
     /// N dense layers. Ignored when all FFN-down projections are selected.
     pub q4_ffn_down_last: usize,
-    /// OJAS_FLASH_IQ3S_TABLE — use llama.cpp-style threadgroup byte lookup for
+    /// OJAS_FLASH_IQ3S_TABLE — use reference-engine-style threadgroup byte lookup for
     /// resident scalar IQ3_S expert gate/up projections.
     pub flash_iq3s_table: bool,
     /// `-ub`/`--ubatch-size` / OJAS_UBATCH — tokens per physical pass on a

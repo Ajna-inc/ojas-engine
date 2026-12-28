@@ -30,7 +30,7 @@
 //!    defaults to [`DEFAULT_CTX`]. A prompt that still does not fit errors,
 //!    naming both levers.
 //! 5. Image rows are not at sequential positions, and the text around them is not
-//!    where its cache row says. llama.cpp gives merged token `i` the M-RoPE
+//!    where its cache row says. The reference engine gives merged token `i` the M-RoPE
 //!    coordinate `(t, t + i/nx, t + i%nx, 0)` and advances the sequence counter
 //!    by `max(nx, ny)`, not `nx*ny`; the cache row must stay contiguous, so the
 //!    counters diverge by `nx*ny - max(nx,ny)` (552 on a 24x24 page). The decode
@@ -207,7 +207,7 @@ impl VisionEncoder for CpuVitEncoder {
 ///
 /// `OJAS_OCR_ENCODER=cpu|model` forces one. Running the same page through both is
 /// the only end-to-end check available at page scale, where activation cosine
-/// against llama.cpp is not usable. An env var rather than a CLI flag because
+/// against the reference engine is not usable. An env var rather than a CLI flag because
 /// `flags.rs` is shared surface and this knob serves one command.
 fn open_encoder<'m>(m: &'m dyn Model, mmproj: &Path) -> Result<Box<dyn VisionEncoder + 'm>> {
     let mut g = Gguf::open(mmproj.to_string_lossy().as_ref())
@@ -494,7 +494,7 @@ pub(crate) enum PosLayout {
     /// too far away.
     Grid,
     /// [`PosLayout::Grid`] shifted so the text after the image lands where
-    /// llama.cpp puts it. Requires the ChatML head to be injected too.
+    /// the reference engine puts it. Requires the ChatML head to be injected too.
     Anchored,
 }
 
@@ -519,7 +519,7 @@ pub(crate) struct SpanPositions {
 /// (`ojas-infer/src/lib.rs`, `pos = prompt_ids.len() - 1` then `pos += 1`), and
 /// `rope_qk_store` has no coordinate argument.
 ///
-/// On a 24x24 post-merge grid llama.cpp puts the instruction at `pos_0 + 24` where
+/// On a 24x24 post-merge grid the reference engine puts the instruction at `pos_0 + 24` where
 /// the cache row puts it at `pos_0 + 576`: every image-to-text rope distance is off
 /// by 552 in all three sections. With `rope.freq_base` 1e7 and `n_rot` 64 the fast
 /// channels (theta = 1) wrap ~88 full turns over that gap, so those pairs become
@@ -530,7 +530,7 @@ pub(crate) struct SpanPositions {
 /// attention mass, which is where the 552 lands. Nor is routing the tail through
 /// `prefill_embeds` with correct `pos3` and host-side `token_embd` rows (as
 /// `ojas-models/examples/embed_inject_gate.rs` demonstrates) — the tail would sit at
-/// llama.cpp's positions while the generated tokens after it still run at cache rows,
+/// the reference engine's positions while the generated tokens after it still run at cache rows,
 /// inserting the whole 552 as a discontinuity at the generation boundary and breaking
 /// local text-to-text distances where they are strongest. Making that coherent needs
 /// a coordinate argument on `forward_id`, i.e. a kernel change.
@@ -548,8 +548,8 @@ pub(crate) struct SpanPositions {
 ///
 /// The image's largest coordinate is `t0 + max(nx,ny) - 1 == pos_0 + nx*ny - 1`, the
 /// span's last cache row, so the next text position is `t0 + max(nx,ny)` —
-/// llama.cpp's rule (`mtmd_image_tokens_get_n_pos`) without the decode path knowing
-/// anything. The result is llama.cpp's layout plus a uniform `+delta`, which rope
+/// the reference engine's rule (`mtmd_image_tokens_get_n_pos`) without the decode path knowing
+/// anything. The result is the reference engine's layout plus a uniform `+delta`, which rope
 /// cannot see; nothing is approximated.
 ///
 /// The price is a shifted head, which `prefill` cannot express, so the head's seven
@@ -566,7 +566,7 @@ pub(crate) fn span_positions(pos_0: usize, nx: usize, ny: usize, layout: PosLayo
     let t0 = pos_0 as u32 + shift;
     let (nxu, mut img) = (nx as u32, Vec::with_capacity(n));
     for i in 0..n as u32 {
-        // Fourth stream is zero: it carries the image index in llama.cpp's XD-RoPE
+        // Fourth stream is zero: it carries the image index in the reference engine's XD-RoPE
         // (`pos.z = image_idx`), and one page is one image.
         img.push([t0, t0 + i / nxu, t0 + i % nxu, 0]);
     }
@@ -686,7 +686,7 @@ pub(crate) fn layout_caveat(l: PosLayout, mrope_ok: bool, head_rows_failed: bool
         PosLayout::Grid => format!(
             "DEVIATION: the image is a 2-D grid but anchored at its own first cache row, so \
              the instruction and every generated token sit `nx*ny - max(nx,ny)` rope \
-             positions further from the image than llama.cpp puts them — see the per-page \
+             positions further from the image than the reference engine puts them — see the per-page \
              `delta` below for the size on this page. Cause: {}.",
             if head_rows_failed {
                 "no host-side token_embd rows, so the ChatML head cannot be shifted"
@@ -710,7 +710,7 @@ fn describe_positions(
     sp: &SpanPositions, prompt: &VisionPrompt, nx: usize, ny: usize, layout: PosLayout,
 ) -> String {
     // The gap between where the text after the image actually ropes (its cache row)
-    // and where llama.cpp would put it (image_t + max(nx,ny)). Printed either way,
+    // and where the reference engine would put it (image_t + max(nx,ny)). Printed either way,
     // including the zero the anchored layout produces.
     // Saturating because a degenerate grid (a dimension under patch*merge, so nx or
     // ny is 0) makes `max(nx,ny)` exceed `nx*ny`; an underflow would panic in debug
@@ -731,7 +731,7 @@ fn describe_positions(
     // printed so the log shows a grid rather than merely a non-empty pos3.
     format!(
         "positions: {} | delta {} | head {}..{} -> {}..{} | image {} {} {} | after image {} \
-         (llama.cpp: this image consumes {} positions, not {}; image-to-text error {off})",
+         (the reference engine: this image consumes {} positions, not {}; image-to-text error {off})",
         layout_name(layout),
         sp.shift,
         0, prompt.image_at,
@@ -745,7 +745,7 @@ fn describe_positions(
 /// Sequential `(p,p,p,0)` coordinates for `n` text rows starting at sequence
 /// position `from`.
 ///
-/// The fourth stream is zero, not `p`: llama.cpp's text convention
+/// The fourth stream is zero, not `p`: the reference engine's text convention
 /// (`llm_graph_input_pos::set_input`, "the 3 first dims are the same, and 4th dim
 /// is all 0"). With `t == h == w` every section reads the same number, so a
 /// sectioned kernel reproduces plain rope bit-for-bit.
@@ -839,7 +839,7 @@ impl Model for VisionPrefill<'_> {
         }
         if !tail.is_empty() {
             // The id path with a scalar position, deliberately. Under
-            // `PosLayout::Anchored` the cache row is the sequence position llama.cpp
+            // `PosLayout::Anchored` the cache row is the sequence position the reference engine
             // assigns here, and it must be: the decode loop continuing from this
             // point has no coordinate argument, so anything else would put a
             // discontinuity at the generation boundary. See [`span_positions`].
@@ -1533,7 +1533,7 @@ fn run_batched(
 
 pub fn ocr(model: &str, target: &str, opts: &RunOpts, context: usize) -> Result<()> {
     // Transcription is greedy unless the caller says otherwise. `RunOpts::default`
-    // carries llama.cpp's chat defaults (temp 0.8, top_p 0.95, top_k 40,
+    // carries the reference engine's chat defaults (temp 0.8, top_p 0.95, top_k 40,
     // repeat_penalty 1.1), and all four are wrong here: sampling invents text that was
     // never on the page, and the repeat penalty fights the `<div data-bbox=` that every
     // block legitimately starts with. `sample_set` is true only if a sampling flag was
@@ -1946,7 +1946,7 @@ mod tests {
     /// The anchored layout's central invariant. The decode loop and the tail prefill
     /// both put a text row at its cache row, so the span's largest coordinate must be
     /// `pos_0 + nx*ny - 1`, one less than the next cache row; otherwise the text after
-    /// the image is not at `image_t + max(nx,ny)` and llama.cpp's rule is broken.
+    /// the image is not at `image_t + max(nx,ny)` and the reference engine's rule is broken.
     /// Checked over ragged grids, including the `nx != ny` ones where `max` matters.
     #[test]
     fn anchoring_makes_the_next_cache_row_the_next_sequence_position() {

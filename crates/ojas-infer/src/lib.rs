@@ -298,7 +298,7 @@ pub struct EngineCore<M: Model> {
     /// `tokenizer.ggml.eos_token_id` — so watching `eos` alone lets generation emit
     /// its own terminator and run on into degeneration. Empty = fall back to `eos`.
     pub eog: Vec<u32>,
-    /// Ids that may never be selected, the contract llama.cpp's `ignore_eos`
+    /// Ids that may never be selected, the contract the reference engine's `ignore_eos`
     /// implements. Distinct from declining to stop, which still emits the
     /// terminator and everything after it. Non-empty forces the logits path,
     /// because an on-device argmax cannot exclude an id.

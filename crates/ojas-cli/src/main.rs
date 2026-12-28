@@ -6,7 +6,7 @@
 //! compiled out where there is no Metal.
 //!
 //! Engine flags may appear anywhere and are removed before the subcommand's
-//! positionals are read. They use llama.cpp's names where one exists.
+//! positionals are read. They use the reference engine's names where one exists.
 
 mod access;
 mod backend;
@@ -70,7 +70,7 @@ const SWARM_USAGE: &str =
     "  ojas diloco-hub <port> <n_workers> <rounds>   delta aggregation (no GPU)\n";
 
 const FLAGS: &str = "\
-engine flags (llama.cpp names where one exists):
+engine flags (the reference engine names where one exists):
   -c,    --ctx-size N     context length
   -cram, --cache-ram N    expert cache budget, MiB
   -b,    --batch-size N   prefill chunk, tokens

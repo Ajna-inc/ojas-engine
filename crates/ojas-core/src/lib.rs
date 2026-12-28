@@ -139,8 +139,8 @@ pub trait Model {
     /// `pos3` is the per-row M-RoPE coordinate `(t, h, w, e)`: one position per rope
     /// section, in the order `{arch}.rope.dimension_sections` declares the section
     /// sizes. It is four wide because that is the kernel descriptor's width and
-    /// because llama.cpp's HunyuanVL XD-RoPE carries the image index in the fourth
-    /// stream (`tools/mtmd/mtmd.cpp`, `pos.z = image_idx`). Following llama.cpp:
+    /// because the reference engine's HunyuanVL XD-RoPE carries the image index in the fourth
+    /// stream (its multimodal code, `pos.z = image_idx`). Following the reference engine:
     ///
     /// * text row at sequence position `p` — `(p, p, p, 0)` (as in
     ///   `llm_graph_input_pos::set_input`). Every section reads the same number, so a
