@@ -326,8 +326,14 @@ impl SafeIndex {
         let shard = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("not a file path"))?.to_string();
         let (base, hdr) = read_header(path)?;
         let mut tensors = HashMap::new();
+        let mut metadata = HashMap::new();
         for (k, v) in hdr.as_object().ok_or_else(|| anyhow!("{shard}: header not an object"))? {
             if k == "__metadata__" {
+                for (mk, mv) in v.as_object().into_iter().flatten() {
+                    if let Some(t) = mv.as_str() {
+                        metadata.insert(mk.clone(), t.to_string());
+                    }
+                }
                 continue;
             }
             let offs = v["data_offsets"].as_array().filter(|o| o.len() == 2).ok_or_else(|| anyhow!("{shard}:{k}: no data_offsets"))?;
@@ -340,7 +346,7 @@ impl SafeIndex {
             tensors.insert(k.clone(), STensor { dtype, shape, shard: shard.clone(), begin: begin as usize, end: end as usize });
         }
         let shard_base = HashMap::from([(shard, base)]);
-        Ok(SafeIndex { dir, tensors, metadata: HashMap::new(), shard_base })
+        Ok(SafeIndex { dir, tensors, metadata, shard_base })
     }
 
     /// The same index with `prefix` taken off the front of every name that has it (a whole checkpoint's
