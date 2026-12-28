@@ -39,8 +39,8 @@ gets Metal automatically. No CUDA toolkit is needed to build or to run.
 | `--features cuda`, default driver | the NVIDIA kernel module and `libcuda.so.1` |
 
 With the own driver Ojas opens the card's device files itself, so no NVIDIA user-space library is loaded; the
-speech models, the picture and video models and the language models are checked this way (`docs/OWN_DRIVER_LTX.md`,
-`docs/COMFYUI_MODELS.md`: output identical to the `libcuda` path). The CUDA video decoder is the exception: it opens `libnvcuvid`.
+speech models, the picture and video models and the language models are checked this way, with output identical to the
+`libcuda` path. The CUDA video decoder is the exception: it opens `libnvcuvid`.
 Kernels come from a prebuilt kernel pack (`scripts/release/kernel_pack.sh <dir>`, named by `OJAS_KERNEL_PACK`);
 a kernel that is in no pack is compiled with NVRTC, which is opened only then, and `OJAS_NVRTC=0` forbids it.
 The speech models (text to speech, speech to text) also run on the CPU alone; see `docs/SPEECH_CPU.md` and
