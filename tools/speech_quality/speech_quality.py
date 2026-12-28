@@ -20,33 +20,42 @@ import tts_eval as T  # noqa: E402
 
 BASELINE = lib.ROOT / "docs" / "speech_quality_baseline.json"
 # the shipped setting of each model: what the gate checks by default
-SHIPPED = {"kokoro": {"name": "default", "env": {}}, "veena": {"name": "int4", "quant": "int4"}, "svara": {"name": "int4e", "quant": "int4e"},
+SHIPPED = {"kokoro": {"name": "default", "env": {}},
+           "veena": {"name": "int4-calibrated", "quant": "int4", "weights": str(lib.CAL_DIR / "veena.int4cal.ojpk")},
+           "svara": {"name": "int4-calibrated", "quant": "int4", "weights": str(lib.CAL_DIR / "svara-tts-v1.int4cal.ojpk")},
            "rumik": {"name": "int8", "quant": "int8"}, "indic-mio": {"name": "bf16", "quant": "bf16"}}
 # every setting that exists, for --qualify
 QUALIFY = {
     "kokoro": [{"name": "default"}, {"name": "sums-f32", "env": {"OJAS_TTS_SUMS": "f32"}}, {"name": "sums-f16", "env": {"OJAS_TTS_SUMS": "f16"}},
                {"name": "hsum-off", "env": {"OJAS_TTS_HSUM": "off"}}],
-    "veena": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
-    "svara": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
+    "veena": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")] + [SHIPPED["veena"]],
+    "svara": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")] + [SHIPPED["svara"]],
     "rumik": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")],
     "indic-mio": [{"name": q, "quant": q} for q in ("bf16", "int8", "int4", "int4e")]
     + [{"name": "bf16-k50", "quant": "bf16", "extra": ["--tts-top-k", "50"]}, {"name": "bf16-live", "quant": "bf16", "extra": ["--tts-stream"]},
        {"name": "int4e-k50", "quant": "int4e", "extra": ["--tts-top-k", "50"]}],
 }
-QUICK_CAP = 10
+QUICK_CAP = 21
 REF_VIA_OJAS = {"svara", "rumik"}
 
 
 def subset(model, rows, quick):
+    """All sentences of the model; in quick mode twenty-one of them, taken round-robin over the languages so each language the model
+    speaks is covered, one sentence of a new category at a time."""
     rows = [r for r in rows if model in r["models"]]
     if not quick:
         return rows
-    seen, out = set(), []
+    by_lang = {}
     for r in rows:
-        k = (r["lang"], r["cat"])
-        if k not in seen and len(out) < QUICK_CAP:
-            seen.add(k)
-            out.append(r)
+        by_lang.setdefault(r["lang"], []).append(r)
+    seen, out = set(), []
+    for _ in range(max(len(v) for v in by_lang.values())):
+        for lang, rs in by_lang.items():
+            for r in rs:
+                if (lang, r["cat"]) not in seen and len(out) < QUICK_CAP:
+                    seen.add((lang, r["cat"]))
+                    out.append(r)
+                    break
     return out
 
 
@@ -204,6 +213,7 @@ def main():
     models = ["kokoro", "veena", "svara", "whisper"] if a.model == "all" else a.model.split(",")
     models = [x for m in models for x in (["whisper", "whisper-tara"] if m == "whisper" else [m])]
     baseline = json.load(open(BASELINE)) if BASELINE.exists() else {}
+    mode = "quick" if a.quick else "full"
     xid0 = lib.xid_count()
     result = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": "quick" if a.quick else "full", "driver": a.driver, "card_at_start": lib.card_note(), "models": {}}
     lines, failed = [], False
@@ -211,14 +221,14 @@ def main():
     for m in models:
         if m == "whisper-tara":
             import stt_eval
-            res = stt_eval.run_tara(a.quick, baseline.get("whisper-tara"), a.driver)
+            res = stt_eval.run_tara(a.quick, (baseline.get("whisper-tara") or {}).get(mode), a.driver)
             result["models"]["whisper-tara"] = res
             lines.append(stt_eval.table_tara(res))
             failed |= any(r["fails"] for r in res["settings"])
             continue
         if m == "whisper":
             import stt_eval
-            res = stt_eval.run(a.quick, baseline.get("whisper"), a.driver, qualify=a.qualify, refresh=a.refresh_ref)
+            res = stt_eval.run(a.quick, (baseline.get("whisper") or {}).get(mode), a.driver, qualify=a.qualify, refresh=a.refresh_ref)
             result["models"]["whisper"] = res
             lines.append(stt_eval.table(res))
             failed |= any(r["fails"] for r in res["settings"])
@@ -262,7 +272,7 @@ def write_baseline(result, a):
     base = json.load(open(BASELINE)) if BASELINE.exists() else {}
     for m, v in result["models"].items():
         if m in ("whisper", "whisper-tara"):
-            base[m] = v
+            base.setdefault(m, {})["quick" if a.quick else "full"] = v
             continue
         name = SHIPPED[m]["name"] if not a.setting else list(v)[0]
         base.setdefault(m, {})["quick" if a.quick else "full"] = {"setting": name, "groups": {g: {"test": d["test"], "ref": d["ref"], "sigma": d["sigma"]} for g, d in v[name]["groups"].items()}}

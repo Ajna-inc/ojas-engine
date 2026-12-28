@@ -106,3 +106,30 @@ With the toolkit hidden and `OJAS_NVRTC=0`, `OJAS_KERNEL_CACHE=0`:
 
 Libraries loaded (`LD_DEBUG=libs`): vendor driver, `libcuda.so` only; own driver, none beyond the C, maths and
 runtime libraries.
+
+## Merged layouts, packs and the kernel pack (28 Dec 2026)
+
+The packs of the audio-token models were remade for the tile16 four-bit layout (Veena and Svara: int4, int4e, int8, 2.55, 2.75 and
+3.96 GB; Veena and Svara calibrated int4 with 20 units in 8 bits, 2.7 GB), together with Kokoro (0.33 GB), SNAC (0.08 GB), Whisper
+turbo (1.18 GB) and the Hindi recogniser (3.39 GB). A pack in the old layout is refused with a warning and the checkpoint is read.
+Mimi and MioCodec have no pack (their weights are read from the checkpoint). The kernel pack holds 67 sources for `sm_86` and
+`sm_89` (48.5 MB), including the Mimi and MioCodec decoders, the Qwen3 head norms, the 32-bit rotation variant and the exact token choice.
+
+`scripts/speech/hidden_matrix.sh <case> <out-dir>` runs a model with the original files and kernels compiled at run time, with packs
+and the kernel pack with the toolkit hidden, and on the own driver with the toolkit and `libcuda` hidden, and prints the digest of the
+audio or of the tokens. Results (a Hindi sentence, 110 s limit per run, the card exclusive for the own driver; Xid count 464 before
+and after):
+
+| case | compiled | vendor driver, hidden | own driver, no `libcuda` |
+|---|---|---|---|
+| Kokoro | 29f52ea2 | identical | identical |
+| Whisper turbo (61 tokens) | 46b53141 | identical | identical |
+| Hindi recogniser (62 tokens) | 9265fc5b | identical | identical |
+| Veena int4 | 1e24fef8 | identical | identical |
+| Svara int4e | 02831468 | identical | identical |
+| Svara calibrated pack (compiled: the safetensors file) | b9d3737e | identical | identical |
+| Rumik int8 | c786afd8 | identical | identical |
+| Indic-Mio bf16 | cab959de | identical | differs: the model writes 300 tokens and no audio, with or without the kernel pack, also at temperature 0 |
+
+Start-up time (page cache emptied, toolkit hidden, packs and models on the USB disk): Kokoro 2.4 s original, 4.0 s pack (disk), 0.81 s
+warm; Whisper turbo 23.5 s f32 file, 9.4 s pack (warm 5.5 s, 1.8 s); Veena int4 43.9 s checkpoint, 12.8 s pack (warm 7.4 s, 1.3 s).

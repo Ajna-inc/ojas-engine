@@ -22,6 +22,8 @@ HDD_LOCK = "/tmp/ojas-hdd.lock"
 
 MODEL_DIRS = {"rumik": TTS_DIR / "indic-candidates" / "rumik-oss-1", "indic-mio": TTS_DIR / "indic-candidates" / "indic-mio", "veena": TTS_DIR / "veena", "svara": TTS_DIR / "svara-tts-v1", "kokoro": KOKORO_DIR}
 SNAC = TTS_DIR / "snac_24khz"
+# calibrated four-bit packs of the shipped settings (see docs/TTS_CALIBRATED_INT4.md)
+CAL_DIR = Path(os.environ.get("OJAS_CAL_MODELS", TTS_DIR.parent / "calibrated"))
 SVARA_VOICE = {"en": "English (Indian) (Female)", "hi": "Hindi (Female)", "hinglish": "Hindi (Female)", "mr": "Marathi (Female)",
                "bn": "Bengali (Female)", "ta": "Tamil (Female)", "te": "Telugu (Female)"}
 REF_SEEDS = [1, 2, 3, 4]
