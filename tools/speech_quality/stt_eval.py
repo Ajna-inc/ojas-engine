@@ -1,6 +1,7 @@
 """The Whisper part of the gate: the engine's large-v3-turbo against PyTorch's (fp16, greedy) on synthesised clean and
 phone-quality clips (English, Hindi, Hinglish), on recorded segments, on silence, noise and music, and on five minutes."""
 import json
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -132,7 +133,7 @@ def run(quick, baseline, driver, qualify=False, refresh=False):
     clips = build_clips(refresh)
     ref = reference(clips, refresh)
     if quick:
-        keep = [c for c in clips if c["kind"] in ("clean", "phone") and hash(c["id"]) % 3 == 0 or c["id"] in ("stress_silence", "stress_music", "cat_30s")]
+        keep = [c for c in clips if c["kind"] in ("clean", "phone") and zlib.crc32(c["id"].encode()) % 3 == 0 or c["id"] in ("stress_silence", "stress_music", "cat_30s")]
         keep += [c for c in clips if c["kind"] == "real"][:4]
         clips = keep
     settings = SETTINGS if qualify else SETTINGS[:1]
@@ -178,4 +179,65 @@ def table(res):
             lines.append(f"whisper  {s['name']:<12} {k:<12} {v['n']:<3} {100 * v['wer_vs_ref']:<16.2f} {et:<13} {v['identical']}/{v['n']:<7} {v['new_loops']:<6} {v['ts_problems']:<7}")
         lines.append(f"         {s['name']:<12} stress words {s['stress_words']} (reference {s['ref_stress_words']}), language accuracy {s['scores']['lang_acc']}, {s['decode_s']:.1f} s of decode  {'PASS' if not s['fails'] else 'FAIL'}")
         lines += [f"  FAIL whisper {s['name']}: {f}" for f in s["fails"]]
+    return "\n".join(lines)
+
+
+TARA_DIR = lib.STT_DIR / "hindi" / "tara"
+TARA_SET = lib.CACHE / "stt-tara"
+
+
+def run_tara(quick, baseline, driver):
+    """The Hindi speech recogniser (a turbo-shaped Hindi fine-tune, run from its checkpoint folder) against PyTorch (fp16,
+    greedy) on the Hindi and Hinglish clips of tools/whisper_direct, clean and as a telephone call, in the default mode and in
+    the code-mixed mode. The limit of a set is the character error of PyTorch plus one point (or the baseline's plus one point)."""
+    import os
+    import subprocess
+    import sys
+    wd = lib.ROOT / "tools" / "whisper_direct"
+    TARA_SET.mkdir(parents=True, exist_ok=True)
+    if not (TARA_SET / "jobs.jsonl").exists():
+        subprocess.run([lib.PY, "-I", str(wd / "build_hindi_set.py"), str(TARA_SET)], check=True, stdout=subprocess.DEVNULL)
+    jobs = [json.loads(l) for l in open(TARA_SET / "jobs.jsonl")]
+    if quick:
+        keep = [j for j in jobs if j["id"].endswith("_s1_clean") or (j["id"].endswith("_s1_phone") and zlib.crc32(j["id"].encode()) % 2 == 0)]
+        sub = TARA_SET / "quick"
+        sub.mkdir(exist_ok=True)
+        lib.write_jobs(sub / "jobs.jsonl", keep)
+        work = sub
+    else:
+        work = TARA_SET
+    gate = os.environ.get("OJAS_WHISPER_GATE") or str(lib.target_dir() / "examples" / "whisper_gate")
+    env = {"OJAS_WHISPER_GATE": gate, "HF_HUB_OFFLINE": "1"}
+    if driver == "own":
+        env["OJAS_CUDA_DRIVER"] = "own"
+    b = {st["name"]: st["scores"] for st in (baseline or {}).get("settings", [])}
+    out = {"settings": [], "clips": len(jobs) if not quick else len(keep)}
+    for mode in (["default"] if quick else ["default", "mixedcode"]):
+        name = "tara" if mode == "default" else "tara-mixed"
+        cmd = [lib.PY, "-I", str(wd / "compare.py"), str(TARA_DIR), name, str(work)] + (["--mode", mode] if mode != "default" else [])
+        # the PyTorch reference of a mode is made once and kept
+        if (work / f"{name}.ref.jsonl").exists():
+            cmd.append("--skip-ref")
+        p = subprocess.run(cmd, env={**os.environ, **env}, capture_output=True, text=True)
+        if p.returncode:
+            sys.exit(f"tara comparison failed:\n{p.stderr[-2000:]}")
+        sc = json.load(open(work / f"{name}.score.json"))["score"]
+        fails = []
+        for k, v in sc.items():
+            if k.endswith("/all") or k.startswith("hinglish-roman"):
+                continue
+            lim = (b.get(name, {}).get(k) or {}).get("cer", v["ref_cer"] or 0.0) + 0.01
+            if v["cer"] > lim:
+                fails.append(f"{k}: character error {100 * v['cer']:.2f}% over limit {100 * lim:.2f}% (PyTorch {100 * (v['ref_cer'] or 0):.2f}%)")
+        out["settings"].append({"name": name, "scores": sc, "fails": fails})
+    return out
+
+
+def table_tara(res):
+    lines = ["whisper-tara  mode/set                 n    CER%   WER%  PyTorch CER%  same tokens  same words  RTF    status"]
+    for s in res["settings"]:
+        for k, v in sorted(s["scores"].items()):
+            lines.append(f"whisper-tara  {s['name']:<11} {k:<20} {v['clips']:<4} {100 * v['cer']:<6.2f} {100 * v['wer']:<6.2f} {100 * (v['ref_cer'] or 0):<13.2f} {v['same_tokens']}/{v['compared']:<9} {v['same_words']}/{v['compared']:<8} {v['rtf']:.3f}")
+        lines.append(f"              {s['name']:<11} {'PASS' if not s['fails'] else 'FAIL'}")
+        lines += [f"  FAIL whisper-tara {s['name']}: {f}" for f in s["fails"]]
     return "\n".join(lines)

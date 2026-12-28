@@ -202,12 +202,20 @@ def main():
     ap.add_argument("--write-baseline", action="store_true", help="write the results as docs/speech_quality_baseline.json")
     a = ap.parse_args()
     models = ["kokoro", "veena", "svara", "whisper"] if a.model == "all" else a.model.split(",")
+    models = [x for m in models for x in (["whisper", "whisper-tara"] if m == "whisper" else [m])]
     baseline = json.load(open(BASELINE)) if BASELINE.exists() else {}
     xid0 = lib.xid_count()
     result = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "mode": "quick" if a.quick else "full", "driver": a.driver, "card_at_start": lib.card_note(), "models": {}}
     lines, failed = [], False
     t_start = time.time()
     for m in models:
+        if m == "whisper-tara":
+            import stt_eval
+            res = stt_eval.run_tara(a.quick, baseline.get("whisper-tara"), a.driver)
+            result["models"]["whisper-tara"] = res
+            lines.append(stt_eval.table_tara(res))
+            failed |= any(r["fails"] for r in res["settings"])
+            continue
         if m == "whisper":
             import stt_eval
             res = stt_eval.run(a.quick, baseline.get("whisper"), a.driver, qualify=a.qualify, refresh=a.refresh_ref)
@@ -253,8 +261,8 @@ def main():
 def write_baseline(result, a):
     base = json.load(open(BASELINE)) if BASELINE.exists() else {}
     for m, v in result["models"].items():
-        if m == "whisper":
-            base["whisper"] = v
+        if m in ("whisper", "whisper-tara"):
+            base[m] = v
             continue
         name = SHIPPED[m]["name"] if not a.setting else list(v)[0]
         base.setdefault(m, {})["quick" if a.quick else "full"] = {"setting": name, "groups": {g: {"test": d["test"], "ref": d["ref"], "sigma": d["sigma"]} for g, d in v[name]["groups"].items()}}

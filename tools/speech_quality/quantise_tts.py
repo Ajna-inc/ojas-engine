@@ -4,7 +4,7 @@
     quantise_tts.py seqs  <model dir> <out.pt> --engine [--slice N]    the same sequences sampled by `ojas tts-llm` (8-bit weights), N sentences at a time
     quantise_tts.py gptq  <model dir> <seqs.pt> <out.safetensors> [--group 64]   GPTQ over all layer matrices, layer by layer
     quantise_tts.py sense <model dir> <seqs.pt> <int4.safetensors> <out.safetensors> --keep N   keep the N most sensitive units in int8
-    quantise_tts.py eval  <model dir> <seqs.pt> [<int4.safetensors>|rtn]  logit error against bf16 on the held-out sequences
+    quantise_tts.py eval  <model dir> <seqs.pt> [<int4.safetensors>|rtn|int8]  logit error against bf16 on the held-out sequences
 
 The output holds, for each quantised matrix `<name>` (the checkpoint's tensor name without `.weight`), `<name>.q` (int8 codes
 -8..7, rows x inputs) and `<name>.s` (bfloat16 scale of every 64 inputs). `ojas tts-llm --tts-quant int4 --tts-weights FILE` reads
@@ -283,50 +283,75 @@ def eval_model(m, seqs, base_logits=None):
 
 
 def sense(model_dir, seqs_path, int4, out, keep):
+    """Sensitivity of every unit (the q/k/v, o, gate+up or down matrices of a layer): how much of the held-out KL divergence to the
+    bf16 model goes away when that unit alone is put back to bf16, per stored byte. The `keep` units with the most gain per byte
+    are left out of the output, which makes the loader read them as int8. The gains are kept in `<int4>.gains.json`, so a different
+    `keep` is a file operation."""
     from safetensors import safe_open
     from safetensors.torch import save_file
-    tok, m = load(model_dir)
-    dev = [s for s in torch.load(seqs_path) if s["dev"]]
-    base, _ = eval_model(m, dev)
-    orig = {n: p.data.clone() for n, p in m.named_parameters() if "layers" in n and "proj" in n}
-    apply_file(m, int4)
-    _, all4 = eval_model(m, dev, base)
-    print("all int4:", all4, flush=True)
-    gains = {}
-    for l in range(len(m.model.layers)):
-        for u, ns in UNITS.items():
-            saved = {}
-            for n in ns:
-                mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
-                saved[n] = mod.weight.data
-                mod.weight.data = orig[f"model.layers.{l}.{n}.weight"]
-            _, r = eval_model(m, dev, base)
-            gains[f"model.layers.{l}.{u}"] = all4["kl"] - r["kl"]
-            for n in ns:
-                mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
-                mod.weight.data = saved[n]
-        print(f"layer {l}", {u: round(gains[f'model.layers.{l}.{u}'], 4) for u in UNITS}, flush=True)
-    size = {"qkv": 5120 * 3072, "o": 3072 * 3072, "gateup": 16384 * 3072, "down": 3072 * 8192}
-    ranked = sorted(gains, key=lambda k: -gains[k] / size[k.rsplit(".", 1)[1]])
+    gains_path = Path(str(int4) + ".gains.json")
+    if gains_path.exists():
+        gains = json.load(open(gains_path))
+    else:
+        tok, m = load(model_dir)
+        dev = [s for s in torch.load(seqs_path) if s["dev"]]
+        base, _ = eval_model(m, dev)
+        orig = {n: p.data.clone() for n, p in m.named_parameters() if "layers" in n and "proj" in n}
+        apply_file(m, int4)
+        _, all4 = eval_model(m, dev, base)
+        print("all int4:", all4, flush=True)
+        gains = {"all4": all4}
+        for l in range(len(m.model.layers)):
+            for u, ns in UNITS.items():
+                saved = {}
+                for n in ns:
+                    mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
+                    saved[n] = mod.weight.data
+                    mod.weight.data = orig[f"model.layers.{l}.{n}.weight"]
+                _, r = eval_model(m, dev, base)
+                gains[f"model.layers.{l}.{u}"] = all4["kl"] - r["kl"]
+                for n in ns:
+                    mod = getattr(m.model.layers[l].self_attn if "self_attn" in n else m.model.layers[l].mlp, n.split(".")[1])
+                    mod.weight.data = saved[n]
+            print(f"layer {l}", {u: round(gains[f'model.layers.{l}.{u}'], 4) for u in UNITS}, flush=True)
+        json.dump(gains, open(gains_path, "w"), indent=1)
+    units = {k: v for k, v in gains.items() if k != "all4"}
+    from transformers import AutoConfig
+    cfg = AutoConfig.from_pretrained(model_dir)
+    d, inter = cfg.hidden_size, cfg.intermediate_size
+    kv = cfg.num_key_value_heads * (d // cfg.num_attention_heads)
+    size = {"qkv": (d + 2 * kv) * d, "o": d * d, "gateup": 2 * inter * d, "down": d * inter}
+    ranked = sorted(units, key=lambda k: -units[k] / size[k.rsplit(".", 1)[1]])
     drop = set(ranked[:keep])
-    json.dump({"gains": gains, "int8_units": sorted(drop)}, open(str(out) + ".sense.json", "w"), indent=1)
+    json.dump({"int8_units": sorted(drop), "keep": keep}, open(str(out) + ".sense.json", "w"), indent=1)
     t = {}
     with safe_open(int4, "pt") as f:
         for k in f.keys():
             base_k = k.rsplit(".", 1)[0]
-            unit = next(f"{base_k.rsplit('.', 2)[0]}.{u}" for u, ns in UNITS.items() if base_k.endswith(ns[0]) or any(base_k.endswith(n) for n in ns))
+            unit = next(f"{base_k.rsplit('.', 2)[0]}.{u}" for u, ns in UNITS.items() if any(base_k.endswith(n) for n in ns))
             if unit not in drop:
                 t[k] = f.get_tensor(k)
-        meta = f.metadata()
+        meta = dict(f.metadata() or {})
+    meta["int8_units"] = str(keep)
+    meta["method"] = meta.get("method", "gptq") + f"+sense{keep}"
     save_file(t, out, metadata=meta)
-    print("kept in int8:", len(drop), "units")
+    print("kept in int8:", len(drop), "of", len(units), "units;", sum(size[k.rsplit('.', 1)[1]] for k in drop) / 1e6, "M weights")
 
 
 def evaluate(model_dir, seqs_path, which):
     tok, m = load(model_dir)
     dev = [s for s in torch.load(seqs_path) if s["dev"]]
     base, _ = eval_model(m, dev)
-    if which == "rtn":
+    if which == "int8":
+        # the engine's own 8-bit rounding: a scale per 128 inputs, round to nearest
+        for layer in m.model.layers:
+            for n in sum(UNITS.values(), []):
+                mod = getattr(layer.self_attn if "self_attn" in n else layer.mlp, n.split(".")[1])
+                w = mod.weight.data.float()
+                g = w.reshape(w.shape[0], -1, 128)
+                sc = (g.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-9)
+                mod.weight.data = ((g / sc).round().clamp(-127, 127) * sc).reshape(w.shape).to(torch.bfloat16)
+    elif which == "rtn":
         for l, layer in enumerate(m.model.layers):
             for n in sum(UNITS.values(), []):
                 mod = getattr(layer.self_attn if "self_attn" in n else layer.mlp, n.split(".")[1])
