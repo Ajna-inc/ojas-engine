@@ -4,7 +4,7 @@
 
 use crate::flags::RunOpts;
 use anyhow::{bail, Result};
-use ojas_cpu::miocodec::Norm;
+use ojas_cpu::miocodec::{GnMode, Norm};
 use ojas_cpu::tts_lm::{AudioLm, Quant};
 use std::path::Path;
 
@@ -65,8 +65,10 @@ pub(crate) trait MimiStream {
 
 /// The MioCodec decoder with a voice vector.
 pub(crate) trait MioDev {
-    fn set_voice(&self, voice: &[f32]) -> Result<()>;
-    fn decode(&self, codes: &[u32], norm: Norm) -> Result<Vec<f32>>;
+    fn set_voice(&mut self, voice: &[f32]) -> Result<()>;
+    /// Forget the running statistics: the next piece decoded with `GnMode::Running` starts a new utterance.
+    fn reset_running(&mut self) -> Result<()>;
+    fn decode_with(&self, codes: &[u32], mode: GnMode) -> Result<Vec<f32>>;
 }
 
 impl SnacDev for ojas_cpu::snac::Snac {
@@ -99,11 +101,16 @@ pub(crate) struct HostMio {
 }
 
 impl MioDev for HostMio {
-    fn set_voice(&self, voice: &[f32]) -> Result<()> {
+    fn set_voice(&mut self, voice: &[f32]) -> Result<()> {
         *self.voice.borrow_mut() = voice.to_vec();
         Ok(())
     }
-    fn decode(&self, codes: &[u32], norm: Norm) -> Result<Vec<f32>> {
+    fn reset_running(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// The host has no running statistics: a piece of a stream takes the fixed ones, a whole utterance its own.
+    fn decode_with(&self, codes: &[u32], mode: GnMode) -> Result<Vec<f32>> {
+        let norm = if mode == GnMode::Own { Norm::Own } else { Norm::Fixed };
         Ok(self.codec.decode_stages(codes, &self.voice.borrow(), norm)?.0)
     }
 }
@@ -137,11 +144,14 @@ impl MimiStream for CudaMimiStream<'_> {
 
 #[cfg(feature = "cuda")]
 impl MioDev for ojas_cuda::miocodec::CudaMio {
-    fn set_voice(&self, voice: &[f32]) -> Result<()> {
+    fn set_voice(&mut self, voice: &[f32]) -> Result<()> {
         ojas_cuda::miocodec::CudaMio::set_voice(self, voice)
     }
-    fn decode(&self, codes: &[u32], norm: Norm) -> Result<Vec<f32>> {
-        ojas_cuda::miocodec::CudaMio::decode(self, codes, norm)
+    fn reset_running(&mut self) -> Result<()> {
+        ojas_cuda::miocodec::CudaMio::reset_running(self)
+    }
+    fn decode_with(&self, codes: &[u32], mode: GnMode) -> Result<Vec<f32>> {
+        ojas_cuda::miocodec::CudaMio::decode_with(self, codes, mode)
     }
 }
 

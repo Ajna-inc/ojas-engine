@@ -401,6 +401,19 @@ pub struct Stages {
     pub head: Vec<f32>,
 }
 
+/// Where the residual blocks' group norms take their statistics from, for a decoder that can keep running sums (the card's).
+/// The host decoder has `Own` and `Fixed` only: it streams with `Fixed`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GnMode {
+    /// The rows being decoded (the reference decoder's behaviour for a whole utterance).
+    Own,
+    /// The fixed statistics shipped with the engine.
+    Fixed,
+    /// Statistics of the piece so far: the fixed ones as a prior worth `prior` codes, plus the codes `[lo, hi)` of this window
+    /// added to those of the earlier windows of the utterance.
+    Running { lo: usize, hi: usize, prior: f32 },
+}
+
 /// How the residual blocks' group norms get their statistics.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Norm {

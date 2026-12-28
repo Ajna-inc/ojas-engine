@@ -196,6 +196,8 @@ pub trait AudioLm {
     fn set_mask(&mut self, from: usize, to: usize);
     /// Keep only the `k` best candidates when sampling (0: all).
     fn set_top_k(&mut self, k: usize);
+    /// Choose over every id of the head instead of a per-slice shortlist, where a runner has one (the host's choice is always exact).
+    fn set_exact_pick(&mut self, _on: bool) {}
     /// The stop predictor's output of the last step, for the models that have one.
     fn stop_logit(&self) -> Result<Option<f32>> {
         Ok(None)

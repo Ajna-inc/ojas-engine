@@ -138,6 +138,9 @@ pub struct TtsLlm {
     /// the checkpoint, or none when the weights come from a pack
     index: Option<SafeIndex>,
     pack: Option<Flat>,
+    /// Four-bit codes and scales chosen offline (`<matrix>.q` signed bytes, `<matrix>.s` bfloat16 scales per 64 inputs);
+    /// a matrix without them is read as int8.
+    calibrated: Option<SafeIndex>,
     embed_name: String,
     pub rounding: bool,
 }
@@ -177,55 +180,65 @@ fn bf16_rows_to_i8(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
     (q, sc)
 }
 
-/// The bfloat16 scale of group `g` of a row, in the layout [step][lane / 8][word] of 16 groups.
-fn put_scale(sc_row: &mut [u8], g: usize, scale_bf16: u16) {
-    let (it, within) = (g / 16, g % 16);
-    let (w, qd) = (within / 4, within % 4);
-    let at = (it * 16 + qd * 4 + w) * 2;
-    sc_row[at..at + 2].copy_from_slice(&scale_bf16.to_le_bytes());
+/// Four-bit rows from codes already chosen offline: `codes` is `rows x k` signed values in -8..=7 (one
+/// byte each), `scales` the bfloat16 scale of every 64 inputs, `rows x k / 64`; the layout is the one
+/// `bf16_rows_to_q4` makes.
+fn codes_to_q4(codes: &[u8], scales: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
+    let nit = k / 64;
+    let (tile_q, tile_s) = (nit * 512, nit * 32);
+    let mut q = vec![0u8; rows / 16 * tile_q];
+    let mut sc = vec![0u8; rows / 16 * tile_s];
+    let mut nib = vec![0u8; 16 * k];
+    let mut sc16 = vec![0u16; 16 * nit];
+    for tl in 0..rows / 16 {
+        for r in 0..16 {
+            let row = tl * 16 + r;
+            for (n, c) in nib[r * k..(r + 1) * k].iter_mut().zip(&codes[row * k..(row + 1) * k]) {
+                *n = ((*c as i8 + 8) as u8) & 15;
+            }
+            for g in 0..nit {
+                let at = (row * nit + g) * 2;
+                sc16[r * nit + g] = u16::from_le_bytes([scales[at], scales[at + 1]]);
+            }
+        }
+        pack_tile(&nib, &sc16, k, &mut q[tl * tile_q..(tl + 1) * tile_q], &mut sc[tl * tile_s..(tl + 1) * tile_s]);
+    }
+    (q, sc)
 }
 
-/// One row of `k` nibbles (0 to 15, two's complement) in the order the kernel reads them:
-/// element e of a 1024-step is word (e / 8) of the step, lane e / 8 % 32 of word e / 256.
-fn pack_nibbles(nib: &[u8], rq: &mut [u8], k: usize) {
-    for it in 0..k / 1024 {
-        for wd in 0..4 {
-            for l in 0..32 {
-                let src = it * 1024 + (wd * 32 + l) * 8;
+/// One 16-row tile: `nib` holds the 16 rows' offset-binary nibbles (row-major, `k` per row) and `scales` their
+/// bfloat16 scales (`k / 64` per row); `qc` and `sc_c` get the tile's weight and scale bytes.
+fn pack_tile(nib: &[u8], scales: &[u16], k: usize, qc: &mut [u8], sc_c: &mut [u8]) {
+    let nit = k / 64;
+    for it in 0..nit {
+        // scales: [group][row % 8] words, row g low half, row g + 8 high half
+        for g in 0..8 {
+            let word = u32::from(scales[g * nit + it]) | (u32::from(scales[(g + 8) * nit + it]) << 16);
+            let at = (it * 8 + g) * 4;
+            sc_c[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        // weights: [group][lane] 16 bytes, four k-steps of one word each
+        for lane in 0..32 {
+            let (g, tq) = (lane / 4, lane % 4);
+            for st in 0..4 {
+                let kk = it * 64 + st * 16;
+                // register i: (row, k) of its low and high value
+                let pairs = [(g, 2 * tq), (g + 8, 2 * tq), (g, 2 * tq + 8), (g + 8, 2 * tq + 8)];
                 let mut word = 0u32;
-                for j in 0..8 {
-                    word |= u32::from(nib[src + j]) << (4 * j);
+                for (i, (rw, kc)) in pairs.iter().enumerate() {
+                    word |= u32::from(nib[rw * k + kk + kc]) << (4 * i);
+                    word |= u32::from(nib[rw * k + kk + kc + 1]) << (16 + 4 * i);
                 }
-                let at = ((it * 32 + l) * 4 + wd) * 4;
-                rq[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                let at = (it * 32 + lane) * 16 + st * 4;
+                qc[at..at + 4].copy_from_slice(&word.to_le_bytes());
             }
         }
     }
 }
 
-/// Four-bit rows from codes already chosen offline: `codes` is `rows x k` signed values in -8..=7 (one
-/// byte each), `scales` the bfloat16 scale of every 64 inputs, `rows x k / 64`.
-fn codes_to_q4(codes: &[u8], scales: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
-    let (per_row_q, per_row_s) = (k / 2, (k / 64) * 2);
-    let mut q = vec![0u8; rows * per_row_q];
-    let mut sc = vec![0u8; rows * per_row_s];
-    let mut nib = vec![0u8; k];
-    for r in 0..rows {
-        for (n, c) in nib.iter_mut().zip(&codes[r * k..(r + 1) * k]) {
-            *n = *c & 15;
-        }
-        pack_nibbles(&nib, &mut q[r * per_row_q..(r + 1) * per_row_q], k);
-        for g in 0..k / 64 {
-            let at = (r * (k / 64) + g) * 2;
-            put_scale(&mut sc[r * per_row_s..(r + 1) * per_row_s], g, u16::from_le_bytes([scales[at], scales[at + 1]]));
-        }
-    }
-    (q, sc)
-}
-
-/// Four-bit rows: two's-complement nibbles in the order the kernel reads them (see `W4` in the
-/// kernels) and a bfloat16 scale per 64 inputs, chosen from a few clipping levels for the least
-/// squared error.
+/// Four-bit rows in the order the tensor-core kernel reads them (see `gemvm_t` in the kernels): a
+/// bfloat16 scale per 64 inputs, chosen from a few clipping levels for the least squared error, and
+/// offset-binary nibbles (the value plus 8) packed per 16-row tile, 64-input group and lane.
 fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
     let nit = k / 64;
     let tiles = rows / 16;
@@ -264,13 +277,8 @@ fn bf16_rows_to_q4(raw: &[u8], rows: usize, k: usize) -> (Vec<u8>, Vec<u8>) {
                                 nib[r * k + g * 64 + j] = (((v / best.1).round().clamp(-8.0, 7.0) as i8 + 8) as u8) & 15;
                             }
                         }
-                        let scale = best.1;
-                        put_scale(&mut sc_c[r * per_row_s..(r + 1) * per_row_s], g, (scale.to_bits() >> 16) as u16);
-                        for (j, v) in blk.iter().enumerate() {
-                            nib[g * 64 + j] = ((v / scale).round().clamp(-8.0, 7.0) as i8 as u8) & 15;
-                        }
                     }
-                    pack_nibbles(&nib, &mut qc[r * per_row_q..(r + 1) * per_row_q], k);
+                    pack_tile(&nib, &scales, k, &mut qc[tl * tile_q..(tl + 1) * tile_q], &mut sc_c[tl * tile_s..(tl + 1) * tile_s]);
                 }
             });
         }
@@ -296,11 +304,15 @@ fn quantise(kind: Kind, raw: &[u8], rows: usize, k: usize) -> Result<(Vec<u8>, V
             (q, f32_bytes(&s).to_vec())
         }
         Kind::Q4 => {
-            ensure!(k % 1024 == 0, "4-bit weights need inputs in multiples of 1024");
+            ensure!(k % 64 == 0 && rows % 16 == 0, "4-bit weights need inputs in multiples of 64 and rows in multiples of 16");
             bf16_rows_to_q4(raw, rows, k)
         }
     })
 }
+
+/// How a pack lays out 4-bit weights: nibbles offset-binary, packed per 16-row tile in the order of the
+/// tensor-core fragments. A pack made in any other layout is not used.
+const Q4_LAYOUT: &str = "tile16";
 
 /// The tag a quantisation has in a pack's name; none for the one that needs no pack.
 fn quant_tag(quant: Quant) -> Option<&'static str> {
@@ -428,7 +440,21 @@ impl TtsLlm {
         let gpu = CudaGpu::new(0)?;
         let cfg = LlmConfig::from_json(&std::fs::read_to_string(dir.join("config.json")).context("config.json")?)?;
         ensure!(lo + rows <= cfg.vocab, "head range outside the vocabulary");
-        let pack = Self::find_pack(dir, quant, lo, rows, &cfg);
+        // a pack holds rounded weights: calibrated ones are read from their own file
+        let cal_pack = calibrated.filter(|p| p.extension().is_some_and(|e| e == "ojpk"));
+        let calibrated = calibrated.filter(|p| cal_pack != Some(*p));
+        if cal_pack.is_some() {
+            ensure!(quant == Quant::Int4, "a calibrated pack holds four-bit weights: use the int4 format");
+            ensure!(cfg.rumik.is_none() && !cfg.qk_norm, "calibrated packs are made for the Llama-layout audio-token models");
+        }
+        let pack = match cal_pack {
+            Some(p) => Some(Self::check_pack(p, "int4", lo, rows, &cfg, true).with_context(|| format!("{} is not a calibrated pack for this model", p.display()))?),
+            None if calibrated.is_some() || cfg.rumik.is_some() || cfg.qk_norm => None,
+            None => Self::find_pack(dir, quant, lo, rows, &cfg),
+        };
+        if let Some(rk) = &cfg.rumik {
+            ensure!(maxlen <= rk.window, "a context of {maxlen} tokens is past the sliding window of {}: the cache is not trimmed", rk.window);
+        }
         let index = if pack.is_some() { None } else { Some(SafeIndex::open(dir)?) };
         let mut pipes = HashMap::new();
         let src = if cfg.rumik.is_some() { format!("#define ROPE_F32 1\n{SRC}") } else { SRC.to_string() };
@@ -479,6 +505,7 @@ impl TtsLlm {
             embed_name: "model.embed_tokens.weight".into(),
             index,
             pack,
+            calibrated: calibrated.map(SafeIndex::open_file).transpose().context("calibrated weights")?,
             cfg,
             rounding: true,
         };
@@ -539,6 +566,10 @@ impl TtsLlm {
         let flat = Flat::open(path).map_err(|e| tracing::warn!("{}: {e:#}", path.display())).ok()?;
         let want = [("kind", "tts_llm".to_string()), ("quant", tag.to_string()), ("lo", lo.to_string()), ("rows", rows.to_string()),
             ("hidden", cfg.hidden.to_string()), ("layers", cfg.layers.to_string()), ("vocab", cfg.vocab.to_string())];
+        if tag.starts_with("int4") && flat.meta("q4layout") != Some(Q4_LAYOUT) {
+            tracing::warn!("{} holds 4-bit weights in another layout: reading the checkpoint", path.display());
+            return None;
+        }
         if let Some((k, v)) = want.iter().find(|(k, v)| flat.meta(k) != Some(v.as_str())) {
             tracing::warn!("{} was made for another model or quantisation ({k} is not {v}): reading the checkpoint", path.display());
             return None;
@@ -1082,6 +1113,94 @@ fn f32_to_bf16(b: &[u8]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+mod q4_tests {
+    use super::*;
+    use ojas_core::Device;
+
+    /// The four-bit kernels against a host product: the exact dequantised values (to rounding of
+    /// the sums) and the original weights (to the quantisation error), for one token and for a
+    /// chunk of eight.
+    #[test]
+    fn q4_kernel_matches_host_products() {
+        if std::env::var("OJAS_Q4_TEST").is_err() {
+            return;
+        }
+        let gpu = CudaGpu::new(0).unwrap();
+        let (rows, k) = (64usize, 3072usize);
+        let mut seed = 12345u32;
+        let mut rnd = move || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 16777216.0 - 0.5
+        };
+        let wf: Vec<f32> = (0..rows * k).map(|_| rnd() * 0.2).collect();
+        let raw: Vec<u8> = wf.iter().flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes()).collect();
+        let wbf: Vec<f32> = raw.chunks_exact(2).map(|c| f32::from_bits(u32::from(u16::from_le_bytes([c[0], c[1]])) << 16)).collect();
+        let (q, s) = bf16_rows_to_q4(&raw, rows, k);
+        // dequantise through the documented layout
+        let nit = k / 64;
+        let mut dq = vec![0f32; rows * k];
+        for tl in 0..rows / 16 {
+            for it in 0..nit {
+                for lane in 0..32 {
+                    let (g, tq) = (lane / 4, lane % 4);
+                    for st in 0..4 {
+                        let at = tl * nit * 512 + (it * 32 + lane) * 16 + st * 4;
+                        let word = u32::from_le_bytes([q[at], q[at + 1], q[at + 2], q[at + 3]]);
+                        let kk = it * 64 + st * 16;
+                        let pairs = [(g, 2 * tq), (g + 8, 2 * tq), (g, 2 * tq + 8), (g + 8, 2 * tq + 8)];
+                        for (i, (rw, kc)) in pairs.iter().enumerate() {
+                            for (e, sh) in [(0, 4 * i), (1, 16 + 4 * i)] {
+                                let sat = tl * nit * 32 + (it * 8 + (rw % 8)) * 4 + (rw / 8) * 2;
+                                let sc = f32::from_bits(u32::from(u16::from_le_bytes([s[sat], s[sat + 1]])) << 16);
+                                dq[(tl * 16 + rw) * k + kk + kc + e] = (((word >> sh) & 15) as f32 - 8.0) * sc;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let xs: Vec<f32> = (0..8 * k).map(|_| f32::from_bits(((rnd() * 4.0).to_bits()) & 0xffff_0000)).collect();
+        let src = crate::tts_llm_kernels::SRC;
+        let wbuf = gpu.upload_bytes(&q).unwrap();
+        let sbuf = gpu.upload_bytes(&s).unwrap();
+        let xbuf = gpu.upload_bytes(f32_bytes(&xs)).unwrap();
+        let dummy = gpu.alloc_bytes(64).unwrap();
+        for (name, nb) in [("llm_gemv1_q4_0", 1usize), ("llm_gemv_q4_8", 8)] {
+            let ybuf = gpu.alloc_bytes(nb * rows * 4).unwrap();
+            let pipe = gpu.pipeline(src, name).unwrap();
+            gpu.dispatch_pipeline(
+                &pipe,
+                &[(&wbuf, 0), (&sbuf, 0), (&dummy, 0), (&dummy, 0), (&xbuf, 0), (&dummy, 0), (&ybuf, 0), (&dummy, 0)],
+                &[k as u32, rows as u32, 0, 0, 0],
+                [(rows / 16) as u32, 1, 1],
+                [256, 1, 1],
+                (k * 2) as u32,
+            )
+            .unwrap();
+            let mut out = vec![0u8; nb * rows * 4];
+            gpu.read_bytes(&ybuf, 0, &mut out).unwrap();
+            let got: Vec<f32> = out.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+            let (mut e_dq, mut e_w, mut den) = (0f64, 0f64, 0f64);
+            for t in 0..nb {
+                for r in 0..rows {
+                    let (mut a, mut b) = (0f64, 0f64);
+                    for j in 0..k {
+                        a += f64::from(dq[r * k + j]) * f64::from(xs[t * k + j]);
+                        b += f64::from(wbf[r * k + j]) * f64::from(xs[t * k + j]);
+                    }
+                    let g = f64::from(got[t * rows + r]);
+                    e_dq += (g - a).powi(2);
+                    e_w += (g - b).powi(2);
+                    den += b * b;
+                }
+            }
+            eprintln!("{name}: relative error against the dequantised weights {:.2e}, against the original {:.2e}", (e_dq / den).sqrt(), (e_w / den).sqrt());
+            assert!((e_dq / den).sqrt() < 1e-4, "{name} does not match the dequantised weights");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1089,7 +1208,7 @@ mod tests {
     /// full scale) come out of `bf16_rows_to_q4` as the file layout `codes_to_q4` makes from the codes and scales themselves.
     #[test]
     fn calibrated_codes_pack_like_rounded_weights() {
-        let (rows, k) = (3usize, 2048usize);
+        let (rows, k) = (16usize, 2048usize);
         let mut codes = vec![0u8; rows * k];
         let mut scales = vec![0u8; rows * (k / 64) * 2];
         let mut raw = vec![0u8; rows * k * 2];
@@ -1129,6 +1248,9 @@ impl AudioLm for TtsLlm {
     }
     fn step(&mut self, sp: &Sampling) -> Result<i32> {
         TtsLlm::step(self, sp)
+    }
+    fn set_exact_pick(&mut self, on: bool) {
+        TtsLlm::set_exact_pick(self, on)
     }
     fn set_mask(&mut self, from: usize, to: usize) {
         TtsLlm::set_mask(self, from, to)

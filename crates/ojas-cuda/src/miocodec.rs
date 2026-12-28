@@ -36,17 +36,7 @@ struct Work {
     out: CuBuf,
 }
 
-/// Where the residual blocks' group norms take their statistics from.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum GnMode {
-    /// The rows being decoded (the reference decoder's behaviour for a whole utterance).
-    Own,
-    /// The fixed statistics shipped with the engine.
-    Fixed,
-    /// Statistics of the piece so far: the fixed ones as a prior worth `prior` codes, plus the codes `[lo, hi)` of this window
-    /// added to those of the earlier windows of the utterance (see `reset_running`).
-    Running { lo: usize, hi: usize, prior: f32 },
-}
+pub use ojas_cpu::miocodec::GnMode;
 
 pub struct CudaMio {
     gpu: CudaGpu,

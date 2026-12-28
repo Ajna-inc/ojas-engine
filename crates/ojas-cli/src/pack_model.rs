@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! ojas pack-model whisper <model.gguf> <out.gguf>
-//! ojas pack-model tts-llm <model dir> <out.ojpk> --tts-quant int4|int4e|int8 [--tts-device cpu]
+//! ojas pack-model tts-llm <model dir> <out.ojpk> --tts-quant int4|int4e|int8 [--tts-weights calibrated.safetensors] [--tts-device cpu]
 //! ojas pack-model kokoro  <model dir> <out.ojpk>
 //! ojas pack-model snac    <codec dir> <out.ojpk>
 //! ```
@@ -40,12 +40,16 @@ pub fn pack_model(kind: &str, src: &str, out: &str, opts: &RunOpts) -> Result<()
                 use crate::tts_llm::{AUDIO_BASE, BOOK, SOS};
                 (SOS, AUDIO_BASE + 7 * BOOK - SOS)
             };
+            let weights = opts.tts_weights.as_deref().map(Path::new);
             // the host's packs are made with `--tts-device cpu` (or by a build without the card path)
             if crate::speech_dev::Dev::of(opts)? == crate::speech_dev::Dev::Cpu {
+                if weights.is_some() {
+                    bail!("--tts-weights holds weights for the card's four-bit layout; make that pack without --tts-device cpu");
+                }
                 ojas_cpu::tts_lm::pack_checkpoint(src, quant, lo, rows, out)?;
             } else {
                 #[cfg(feature = "cuda")]
-                ojas_cuda::tts_llm::pack_checkpoint(src, quant, lo, rows, out)?;
+                ojas_cuda::tts_llm::pack_checkpoint_with(src, quant, lo, rows, out, weights)?;
             }
         }
         #[cfg(not(feature = "cuda"))]

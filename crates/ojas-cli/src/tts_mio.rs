@@ -9,8 +9,8 @@ use crate::flags::RunOpts;
 use crate::speech_dev::{load_lm, quant_named, Dev, MioDev};
 use crate::tts_llm::StreamStats;
 use anyhow::{bail, ensure, Context, Result};
-use ojas_cpu::miocodec::{builtin_voice, builtin_voice_names, parse_voice, Joiner, Piece, Plan, VOICE_DIM};
-use ojas_cuda::miocodec::GnMode;
+use ojas_cpu::miocodec::{builtin_voice, builtin_voice_names, parse_voice, GnMode, Joiner, Piece, Plan, VOICE_DIM};
+use ojas_cpu::tts_lm::{AudioLm, Quant, Sampling};
 use ojas_tokenize::Bpe;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -201,7 +201,7 @@ impl Mio {
             ensure!(v.len() == 4 || v.len() == 5, "--tts-frames first,chunk,left,right[,first_right] (codes)");
             plan = Plan { first: v[0].max(1), chunk: v[1].max(1), left: v[2], right: v[3], first_right: v.get(4).copied().unwrap_or(plan.first_right) };
         }
-        Ok(Mio { pr, llm, codec, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024), live: opts.tts_stream, prior: opts.tts_gn_prior.unwrap_or(DEFAULT_PRIOR), last_codes: vec![] })
+        Ok(Mio { pr, llm, codec, dev, plan, voice: None, max_new: opts.tts_max_tokens.unwrap_or(1024), live: opts.tts_stream, prior: opts.tts_gn_prior.unwrap_or(DEFAULT_PRIOR), last_codes: vec![] })
     }
 
     pub fn set_voice(&mut self, name: Option<&str>) -> Result<()> {
@@ -225,6 +225,7 @@ impl Mio {
         self.codec.reset_running()?;
         let prior = self.prior;
         let running = |pc: &Piece| GnMode::Running { lo: pc.from - pc.a, hi: pc.to - pc.a, prior };
+        let (mut t_lm, mut t_codec) = (0f64, 0f64);
         loop {
             if cancel.load(Ordering::Relaxed) {
                 stopped = true;
@@ -240,7 +241,9 @@ impl Mio {
             }
             while self.live {
                 let Some(pc) = joiner.next(codes.len(), false) else { break };
+                let tc = Instant::now();
                 let pcm = self.codec.decode_with(&codes[pc.a..pc.b], running(&pc))?;
+                t_codec += tc.elapsed().as_secs_f64();
                 let keep = sink(&joiner.push(pc, &pcm));
                 first.get_or_insert(t1.elapsed().as_secs_f64());
                 if !keep {
@@ -263,6 +266,7 @@ impl Mio {
             sink(&pcm);
             first = Some(t1.elapsed().as_secs_f64());
         }
+        self.last_codes = codes;
         if std::env::var_os("OJAS_TTS_PROFILE").is_some() {
             eprintln!("profile: language model {:.0} ms for {n_tok} tokens ({:.1} ms each), codec {:.0} ms", t_lm * 1e3, t_lm * 1e3 / n_tok.max(1) as f64, t_codec * 1e3);
         }
