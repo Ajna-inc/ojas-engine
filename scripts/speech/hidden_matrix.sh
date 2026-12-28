@@ -7,7 +7,8 @@
 #   scripts/speech/hidden_matrix.sh <case> <out-dir> [vendor|own|compiled ...]
 #
 # Cases: kokoro whisper-turbo tara veena svara svara-cal rumik indic-mio. Environment: OJAS (the binary), GATE (whisper_gate),
-# KPACK (kernel pack dir), PACKS (pack dir), MODELS (the models root), KOKORO_DIR, CLIP (a 16 kHz f32 clip), SVARA_CAL (a calibrated pack).
+# KPACK (kernel pack dir), PACKS (pack dir), MODELS (the models root), KOKORO_DIR, CLIP (a 16 kHz f32 clip), SVARA_CAL (a calibrated
+# pack) and SVARA_CAL_SRC (the calibrated safetensors file it was made from, used by the compiled way).
 # The card lock is taken here: shared for the first two ways, exclusive for the own driver (which should run on a quiet card).
 set -uo pipefail
 case_=${1:?case}; out=${2:?out dir}; shift 2
@@ -24,7 +25,7 @@ case $case_ in
   tara)        stt=1; model="$MODELS/stt/hindi/tara-f32.gguf"; packed="$PACKS/tara-int8.gguf" ;;
   veena)       cmd=("$OJAS" tts-llm "$MODELS/tts/veena" "$hindi" --tts-quant int4 --tts-max-tokens 400) ;;
   svara)       cmd=("$OJAS" tts-llm "$MODELS/tts/svara-tts-v1" "$hindi" --voice "Hindi (Female)" --tts-quant int4e --tts-max-tokens 400) ;;
-  svara-cal)   cmd=("$OJAS" tts-llm "$MODELS/tts/svara-tts-v1" "$hindi" --voice "Hindi (Female)" --tts-quant int4 --tts-weights "${SVARA_CAL:?}" --tts-max-tokens 400) ;;
+  svara-cal)   cmd=("$OJAS" tts-llm "$MODELS/tts/svara-tts-v1" "$hindi" --voice "Hindi (Female)" --tts-quant int4 --tts-weights @CAL@ --tts-max-tokens 400) ;;
   rumik)       cmd=("$OJAS" tts-llm "$MODELS/tts/indic-candidates/rumik-oss-1" "$hindi" --voice ira --tts-max-tokens 300) ;;
   indic-mio)   cmd=("$OJAS" tts-llm "$MODELS/tts/indic-candidates/indic-mio" "$hindi" --tts-max-tokens 300) ;;
   *) echo "unknown case $case_" >&2; exit 2 ;;
@@ -46,7 +47,8 @@ for way in "${ways[@]}"; do
     m=$model; [ $way = compiled ] || m=$packed
     run=("${wrap[@]}" "$GATE" "$m" "$CLIP" --lang hi --runs 1)
   else
-    run=("${wrap[@]}" "${cmd[@]}" --out "$f.wav")
+    cal=${SVARA_CAL:-}; [ $way = compiled ] && cal=${SVARA_CAL_SRC:-$cal}   # compiled: the safetensors file, otherwise its pack
+    run=("${wrap[@]}" "${cmd[@]/@CAL@/$cal}" --out "$f.wav")
   fi
   s=$(date +%s.%N)
   "${lock[@]}" env "${env[@]}" timeout 110 "${run[@]}" > "$f.out" 2> "$f.err"; rc=$?

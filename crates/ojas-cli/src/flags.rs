@@ -113,7 +113,7 @@ pub struct RunOpts {
     pub tts_gn_prior: Option<f32>,
     /// `tts` and `tts-llm`: a file of jobs (one JSON object per line: id, text, and for `tts-llm` seed, voice, lang) run
     /// with one load of the models, the audio written as `<id>.wav` under the `--out` directory; and a file of calibrated
-    /// four-bit weights for `tts-llm` (see `ojas tts-quantise`).
+    /// four-bit weights for `tts-llm`: a safetensors file or a calibrated pack (see docs/TTS_CALIBRATED_INT4.md).
     pub batch: Option<String>,
     pub tts_weights: Option<String>,
     pub size: Option<String>,
