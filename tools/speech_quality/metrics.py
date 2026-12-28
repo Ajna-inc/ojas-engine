@@ -269,8 +269,11 @@ def dtw_mel(x, y):
         if i >= 2:
             best[1:] = np.minimum(best[1:], D[i - 2][:-1])
         D[i] = best + c[i]
-    # no path of the allowed steps joins two clips whose lengths differ by more than a factor of two: no distance
-    return float(D[-1, -1] / (n + m)) if D[-1, -1] < inf / 2 else float("nan")
+    if D[-1, -1] >= inf / 2:
+        # the steps allow a length ratio of at most two: for clips further apart there is no alignment, and the duration
+        # and bad-clip metrics already count them
+        return float("nan")
+    return float(D[-1, -1] / (n + m))
 
 
 def aligned_mel_distance(a, b):

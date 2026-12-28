@@ -350,7 +350,7 @@ pub(crate) fn load(path: &str, opts: &RunOpts) -> Result<Box<dyn Speaker>> {
     let llm = load_lm(dev, dir, quant, SOS, AUDIO_BASE + 7 * BOOK - SOS, 4096, None)?;
     let snac = load_snac(dev, &snac_dir)?;
     let frames = {
-        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("2,4,8,4").split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        let v: Vec<usize> = opts.tts_frames.as_deref().unwrap_or("1,4,8,2").split(',').filter_map(|x| x.trim().parse().ok()).collect();
         anyhow::ensure!(v.len() == 4, "--tts-frames first,chunk,left,right (frames)");
         (v[0].max(1), v[1].max(1), v[2], v[3])
     };
