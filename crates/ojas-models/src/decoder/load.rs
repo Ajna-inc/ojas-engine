@@ -2139,7 +2139,7 @@ impl<'a> DecoderGpu<'a> {
                     Some(buf(gpu, n_layers * moe.map(|m| m.n_expert as usize).unwrap_or(1)))
                 } else { None },
                 // Routing ids, laid out per layer as [n_tokens][n_used] — the shape
-                // ggml's mul_mat_id takes ([n_expert_used, n_tokens]). The stride is
+                // the grouped expert matmul takes ([n_expert_used, n_tokens]). The stride is
                 // MAXM, the most rows a batched forward can present (not 2, which only
                 // covers MTP verify).
                 moe_idx: buf(gpu, moe.map(|m| m.n_used as usize * MAXM * (n_layers + 1)).unwrap_or(1)),

@@ -4,6 +4,6 @@
 # Exits 1 when a metric is worse than its limit; prints a table; writes a JSON result (--json FILE).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-py="${OJAS_SPEECH_PY:-$HOME/ajna-cs/tts-venv/bin/python}"
-export HF_HOME="${HF_HOME:-/media/vinay/Seagate Bac/ojas-models/tts/.hf-cache}"
+py="${OJAS_SPEECH_PY:-$HOME/.ojas/tts-venv/bin/python}"
+export HF_HOME="${HF_HOME:-models/tts/.hf-cache}"
 exec "$py" -I -X utf8 "$here/speech_quality/speech_quality.py" "$@"

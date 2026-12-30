@@ -1,7 +1,7 @@
 """Reference MioCodec decode (host PyTorch) used for goldens and as the fidelity reference."""
 import sys, numpy as np, torch
-SRC = "/media/vinay/Seagate Bac/ojas-models/tts/scratch-mio/MioCodec/src"
-CODEC = "/media/vinay/Seagate Bac/ojas-models/tts/codecs/miocodec-25hz-24khz"
+SRC = "models/tts/scratch-mio/MioCodec/src"
+CODEC = "models/tts/codecs/miocodec-25hz-24khz"
 
 def load(device="cpu"):
     sys.path.insert(0, SRC)

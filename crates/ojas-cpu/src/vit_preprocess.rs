@@ -1,56 +1,55 @@
 //! Document-image preprocessing for a Qwen3-VL-style vision encoder — the
 //! front half of the OCR path.
 //!
-//! A bit-compatible port of llama.cpp's mtmd preprocessor
-//! (`tools/mtmd/mtmd-image.cpp` at revision `434ddbbc0`); each ported routine
-//! cites its file:line. Every downstream number — patch embeddings, ViT
+//! A bit-compatible port of a reference engine's image preprocessor, pinned to one
+//! revision of it. Every downstream number — patch embeddings, ViT
 //! activations, decoder logits — depends on the exact bytes this file
 //! produces, so an approximate resize puts logit parity out of reach.
 //!
 //! Three details are load-bearing:
 //!
 //! 1. The size policy is not "scale to fit". `calc_size_preserved_ratio`
-//!    (mtmd-image.cpp:122) rounds each edge to a multiple of
+//!    rounds each edge to a multiple of
 //!    `patch_size * n_merge` first, and only then pulls the area into the
 //!    `[min_pixels, max_pixels]` budget — flooring by the factor when over
 //!    budget, ceiling when under. Round/floor/ceil are not interchangeable.
 //!    "smart_resize" in the transformers code is the same function.
 //! 2. The resampler works in the u8 domain with fixed-point weights.
-//!    `resize_pillow` (mtmd-image.cpp:195) is Pillow's separable resampler
+//!    `resize_pillow` is Pillow's separable resampler
 //!    with 22 fractional bits and a `clip8` per output pixel; the per-pass
 //!    rounding and the [0,255] clamp are part of the algorithm, so resampling
 //!    in f32 and quantizing afterwards gives different bytes. Bicubic here is
-//!    Pillow's a = -0.5, not the a = -0.75 that GGML/PyTorch/OpenCV use.
+//!    Pillow's a = -0.5, not the a = -0.75 that PyTorch and OpenCV use.
 //! 3. Qwen3-VL resizes with `PAD_CEIL`, not a stretch. `image_resize_pad`
 //!    defaults to `PAD_CEIL` (clip-model.h:67) and the qwen3vl branch
-//!    (clip.cpp:1651-1668) never overrides it: the image is scaled by
+//!    never overrides it: the image is scaled by
 //!    `min(tw/sw, th/sh)`, ceil'd, and composited centred into a black canvas
 //!    of the target size. One axis is exact, the other carries up to
 //!    `align_size - 1` rows/columns of padding.
 //!
-//! The revision pin matters. At `434ddbbc0` the Qwen3-VL arm of `clip.cpp`
-//! sets `image_resize_algo = RESIZE_ALGO_BICUBIC` and `img_tool::resize`
+//! The revision pin matters. At the pinned revision the Qwen3-VL arm
+//! sets `image_resize_algo = RESIZE_ALGO_BICUBIC` and `resize`
 //! routes every algo through `resize_pillow`, which is what this file ports
 //! and what agrees with Pillow — and therefore with the `transformers`
-//! `Qwen2VLImageProcessor` the checkpoint was trained through. At `bb4caa754`
-//! (release 0.2.0) the same arm sets `RESIZE_ALGO_BILINEAR`, which
+//! `Qwen2VLImageProcessor` the checkpoint was trained through. At an earlier
+//! release the same arm sets `RESIZE_ALGO_BILINEAR`, which
 //! dispatches to `resize_bilinear`: a naive ALIGN_CORNERS lerp with a
 //! truncating `uint8_t` cast, not Pillow's triangle filter, and not
 //! expressible as a [`ResizeAlgo`] here. On a 150 dpi page
 //! (900x1450 -> 896x1440) the two differ on 1.14% of bytes by up to 8/255, so
-//! a 0.2.0 `inp_raw` dump is not a valid oracle for this file; validate the
+//! a dump from that release is not a valid oracle for this file; validate the
 //! encoder with `OJAS_VIT_INP_RAW` (examples/vit_parity_gate.rs) until the
 //! oracle is rebuilt from the pinned revision.
 //!
 //! Parameters for surya-2, read off the GGUF: `patch_size = 16`,
 //! `spatial_merge_size = 2` → `align_size = 32`;
-//! `set_limit_image_tokens(8, 4096)` (clip.cpp:1660) with
+//! `set_limit_image_tokens(8, 4096)` with
 //! `patch_area = 16*16*2*2 = 1024` → 8 192 … 4 194 304 pixels; BICUBIC
-//! (clip.cpp:1656); `image_mean = image_std = [0.5, 0.5, 0.5]`.
+//! `image_mean = image_std = [0.5, 0.5, 0.5]`.
 //!
 //! Output layout is planar CHW f32 — `idx = c*(W*H) + y*W + x` — matching what
-//! the reference builds into `inp_raw` (clip.cpp:4530-4565) and what the patch
-//! embed wants: `v.patch_embd.weight` is `[16,16,3,768]` in ggml `ne` order
+//! the reference builds into `inp_raw` and what the patch
+//! embed wants: `v.patch_embd.weight` is `[16,16,3,768]` in `ne` order
 //! (dims[0] fastest), so one output channel's 768 weights run x-fastest, then
 //! y, then c. Patchifying planar CHW into `[T, 768]` rows is a pure gather
 //! with no transpose.
@@ -83,11 +82,11 @@ pub enum PadStyle {
 }
 
 // ---------------------------------------------------------------------------
-// size policy — port of img_tool::calc_size_preserved_ratio, mtmd-image.cpp:122
+// size policy — port of `calc_size_preserved_ratio`
 // ---------------------------------------------------------------------------
 
 /// Options for [`calc_size_preserved_ratio`]. Field-for-field
-/// `img_tool::calc_size_opt` (mtmd-image.cpp:107). `0` disables a limit.
+/// `calc_size_opt`. `0` disables a limit.
 #[derive(Clone, Copy, Debug)]
 pub struct CalcSizeOpt {
     pub align_size: i32,
@@ -104,7 +103,7 @@ impl Default for CalcSizeOpt {
     }
 }
 
-// Rounding helpers; lambdas in the reference (mtmd-image.cpp:128-130). The
+// Rounding helpers; lambdas in the reference. The
 // divide and round happen in f32, not f64, and not on the product — keep the
 // types.
 #[inline]
@@ -124,7 +123,7 @@ fn floor_by_factor(x: f32, f: i32) -> i32 {
 /// `align_size`, area pulled into `[min_pixels, max_pixels]`. Takes and
 /// returns `(width, height)`. ("smart_resize" in the transformers code.)
 ///
-/// Port of `img_tool::calc_size_preserved_ratio`, mtmd-image.cpp:122-157, with
+/// Port of `calc_size_preserved_ratio`, with
 /// one intentional deviation: area comparisons are done in `i64` where the
 /// reference multiplies two `int`s and overflows above ~2^31 pixels (a
 /// 46 341² image). Every in-range input agrees exactly.
@@ -165,15 +164,15 @@ pub fn calc_size_preserved_ratio(size: (i32, i32), o: &CalcSizeOpt) -> (i32, i32
 }
 
 // ---------------------------------------------------------------------------
-// resampler — port of img_tool::resize_pillow, mtmd-image.cpp:195-470
+// resampler — port of `resize_pillow`
 // ---------------------------------------------------------------------------
 
-/// 22 = 32 (i32) − 8 (u8 pixels) − 2 (accumulation headroom). mtmd-image.cpp:203.
+/// 22 = 32 (i32) − 8 (u8 pixels) − 2 (accumulation headroom).
 const PRECISION_BITS: i32 = 32 - 8 - 2;
 
-/// Filter weight at distance `x` from a pixel centre. mtmd-image.cpp:226-255.
+/// Filter weight at distance `x` from a pixel centre.
 ///
-/// Bicubic uses Pillow's a = -0.5; GGML/PyTorch use a = -0.75 and produce
+/// Bicubic uses Pillow's a = -0.5; PyTorch and OpenCV use a = -0.75 and produce
 /// visibly different bytes. All arithmetic is `f64`, as in the reference.
 #[inline]
 fn resample_filter(x: f64, algo: ResizeAlgo) -> f64 {
@@ -207,7 +206,7 @@ fn resample_filter(x: f64, algo: ResizeAlgo) -> f64 {
     0.0 // zero outside [-2, 2]
 }
 
-/// Clamp a de-scaled fixed-point accumulator to `u8`. mtmd-image.cpp:258-262.
+/// Clamp a de-scaled fixed-point accumulator to `u8`.
 #[inline]
 fn clip8(val: i32) -> u8 {
     val.clamp(0, 255) as u8
@@ -218,7 +217,7 @@ fn clip8(val: i32) -> u8 {
 /// `bounds[xx*2+1] = count`, and `weights[xx*ksize + i]` is the fixed-point
 /// weight of input pixel `xmin + i`.
 ///
-/// Port of the `precompute_weights` lambda, mtmd-image.cpp:278-358. `f64`
+/// Port of the `precompute_weights` routine. `f64`
 /// throughout, matching the reference's `double`.
 fn precompute_weights(
     in_size: i32,
@@ -284,7 +283,7 @@ fn precompute_weights(
     }
 
     // float -> fixed point. Pillow adds +/- 0.5 then truncates toward zero;
-    // `round()` would round twice. mtmd-image.cpp:348-356.
+    // `round()` would round twice.
     let fxp_scale = (2.0f64).powi(PRECISION_BITS);
     let weights: Vec<i32> = pre_weights
         .iter()
@@ -295,7 +294,6 @@ fn precompute_weights(
 }
 
 /// Horizontal pass: width `in_nx` -> `out_nx`, height untouched.
-/// mtmd-image.cpp:360-400.
 fn resample_horizontal(
     src: &[u8],
     in_nx: usize,
@@ -332,7 +330,6 @@ fn resample_horizontal(
 }
 
 /// Vertical pass: height -> `out_ny`, width untouched. Accumulates whole rows.
-/// mtmd-image.cpp:402-438.
 fn resample_vertical(
     src: &[u8],
     in_nx: usize,
@@ -367,7 +364,7 @@ fn resample_vertical(
 /// Pillow-compatible separable resample of an interleaved RGB u8 image.
 /// Horizontal pass then vertical pass, each in the u8 domain.
 ///
-/// Port of `img_tool::resize_pillow`, mtmd-image.cpp:195-470.
+/// Port of `resize_pillow`.
 pub fn resize_pillow(
     src: &[u8],
     src_w: usize,
@@ -403,7 +400,7 @@ pub fn resize_pillow(
 /// Resize to exactly `(dst_w, dst_h)`, optionally aspect-preserving with a
 /// centred pad. Returns an interleaved RGB u8 buffer of `dst_w*dst_h*3`.
 ///
-/// Port of `img_tool::resize`, mtmd-image.cpp:39-90.
+/// Port of `resize`.
 pub fn resize(
     src: &[u8],
     src_w: usize,
@@ -445,7 +442,7 @@ pub fn resize(
 
     let resized = resize_pillow(src, src_w, src_h, new_w, new_h, algo);
 
-    // fill with pad_color, then composite (mtmd-image.cpp:159-193)
+    // fill with pad_color, then composite
     let mut dst = vec![0u8; dst_w * dst_h * 3];
     for px in dst.chunks_exact_mut(3) {
         px.copy_from_slice(&pad_color);
@@ -490,7 +487,6 @@ pub fn resize(
 /// (clip-impl.h:707) followed by `::normalize` (clip-impl.h:726). Keep both
 /// steps: for `mean = std = 0.5` they collapse algebraically to `x/127.5 - 1`,
 /// but the collapsed form is not bit-identical in f32. The CHW transpose is
-/// clip.cpp:4530-4565.
 pub fn normalize_planar(
     rgb: &[u8],
     w: usize,
@@ -541,7 +537,7 @@ impl Default for VitPreproc {
 
 impl VitPreproc {
     /// surya-2 / Qwen3-VL as shipped: patch 16, merge 2, BICUBIC, PAD_CEIL,
-    /// mean = std = 0.5, `set_limit_image_tokens(8, 4096)` (clip.cpp:1656-1660).
+    /// mean = std = 0.5, `set_limit_image_tokens(8, 4096)`.
     pub const fn qwen3vl() -> Self {
         VitPreproc {
             patch_size: 16,
@@ -666,8 +662,8 @@ pub fn decode_rgb8_path(path: impl AsRef<std::path::Path>) -> Result<(usize, usi
 mod tests {
     use super::*;
 
-    /// Goldens in this module came from compiling `tools/mtmd/mtmd-image.cpp`'s
-    /// routines standalone (llama.cpp `434ddbbc0`), not from this
+    /// Goldens in this module came from compiling the reference's routines
+    /// standalone at the pinned revision, not from this
     /// implementation; regenerate them by re-running the reference.
     const SURYA: CalcSizeOpt = CalcSizeOpt {
         align_size: 32,
@@ -783,7 +779,6 @@ mod tests {
     }
 
     /// Non-positive edges return (0,0) rather than panicking or clamping up
-    /// (mtmd-image.cpp:126).
     #[test]
     fn size_policy_rejects_degenerate_input() {
         assert_eq!(calc_size_preserved_ratio((0, 10), &SURYA), (0, 0));
@@ -848,8 +843,8 @@ mod tests {
     // ---- resampler --------------------------------------------------------
 
     /// Target == source is a copy, not a resample. The reference short-circuits
-    /// in both `resize` (mtmd-image.cpp:52) and `resize_pillow`
-    /// (mtmd-image.cpp:466); without that, a filter not exactly interpolating
+    /// in both `resize` and `resize_pillow`;
+    /// without that, a filter not exactly interpolating
     /// at integer offsets would perturb every pixel.
     #[test]
     fn identity_resize_is_a_copy() {
@@ -905,7 +900,7 @@ mod tests {
     }
 
     /// Single-axis resizes take the one-pass branches, separate code in the
-    /// reference (mtmd-image.cpp:472-480) and easy to get wrong by running the
+    /// reference and easy to get wrong by running the
     /// two-pass path with a no-op dimension.
     #[test]
     fn single_axis_passes_match_reference() {

@@ -10,7 +10,7 @@ tools/speech_quality.sh [--quick] [--model kokoro|veena|svara|whisper|all] [--dr
                         [--qualify] [--setting MODEL:NAME] [--weights FILE] [--json FILE] [--refresh-ref] [--write-baseline]
 ```
 
-It prints a table, writes a JSON result (`--json`, default `~/ajna-cs/speech-quality-cache/last_result.json`) and exits 1
+It prints a table, writes a JSON result (`--json`, default `~/.ojas/speech-quality-cache/last_result.json`) and exits 1
 when a metric is worse than its limit, or when the kernel Xid count rose during the run. `docs/speech_quality_baseline.json`
 holds the numbers of the shipped settings the limits are measured from. The binaries are found through `CARGO_TARGET_DIR`
 (`ojas` and `examples/stt_batch`); the reference clips live in the cache (`OJAS_SPEECH_CACHE`) and are built once with

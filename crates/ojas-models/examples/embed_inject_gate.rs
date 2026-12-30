@@ -192,7 +192,7 @@ fn main() -> Result<()> {
     //                          nothing about the values, so D runs the sectioned kernel, and E,
     //                          which differs from D only in the numbers, proves the mode was on.
     //   E  a real patch grid   (pos_0, pos_0 + row, pos_0 + col, 0) per
-    //                          `mtmd_image_tokens_get_decoder_pos` (MTMD_POS_TYPE_MROPE). Must
+    //                          the reference's M-RoPE image positions. Must
     //                          move the logits, or the coordinates are being ignored and §3.2
     //                          is not wired at all.
     //

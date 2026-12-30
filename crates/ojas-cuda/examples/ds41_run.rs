@@ -275,11 +275,11 @@ fn main() -> Result<()> {
             let cpu = cpu_reference(&path, &toks, nl)?;
             eprintln!("cpu reference {:.1}s", t1.elapsed().as_secs_f64());
             let bytes: Vec<u8> = cpu.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect();
-            std::fs::write(std::env::var("CPUREF").unwrap_or_else(|_| "/tmp/wp61/cpuref.bin".into()), bytes)?;
+            std::fs::write(std::env::var("CPUREF").unwrap_or_else(|_| "/tmp/cpuref.bin".into()), bytes)?;
         }
         "verify" => {
             let nl: usize = std::env::var("OJAS_DS41_LAYERS")?.parse()?;
-            let raw = std::fs::read(std::env::var("CPUREF").unwrap_or_else(|_| "/tmp/wp61/cpuref.bin".into()))?;
+            let raw = std::fs::read(std::env::var("CPUREF").unwrap_or_else(|_| "/tmp/cpuref.bin".into()))?;
             let cpu: Vec<f32> = raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
             let mut m = CudaDs41::load(&path, Ds41Opts { with_head: false, ..Default::default() })?;
             m.keep_hidden = true;

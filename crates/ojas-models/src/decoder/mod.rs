@@ -891,7 +891,7 @@ pub(crate) struct VisionConfig {
     pub(crate) mm_hidden: u32,
     /// `clip.vision.attention.layer_norm_epsilon` (1e-6) — not the decoder's eps.
     pub(crate) eps: f32,
-    /// `GGML_ROPE_TYPE_VISION` freq base (10000), `qwen3vl.cpp:106`.
+    /// Vision rope frequency base (10000).
     pub(crate) rope_base: f32,
     /// Patches the vision scratch arena is sized for. Larger images still encode:
     /// `encode_image` falls back to on-demand temporaries, the same `mk`/`big`

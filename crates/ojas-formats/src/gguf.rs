@@ -721,7 +721,7 @@ impl Gguf {
 /// reader does not know. Every type with a native kernel must be listed: a missing
 /// one cannot be mapped zero-copy and falls back to requantization, and a wrong
 /// size mis-offsets every later tensor in the file.
-/// The type number this reader gives an `F8_E4M3` weight of a safetensors file (no GGML type has the number).
+/// The type number this reader gives an `F8_E4M3` weight of a safetensors file (no tensor type has the number).
 pub const FP8_SCALED: u32 = 100;
 
 fn stored_bytes(ty: u32, elems: u64) -> Option<u64> {

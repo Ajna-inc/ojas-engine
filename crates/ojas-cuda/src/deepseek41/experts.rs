@@ -420,7 +420,7 @@ fn tag(ty: u32) -> Result<&'static str> {
         16 => "iq2xxs",
         17 => "iq2xs",
         29 => "iq1m",
-        t => bail!("no routed-expert kernel for ggml type {t}"),
+        t => bail!("no routed-expert kernel for tensor type {t}"),
     })
 }
 

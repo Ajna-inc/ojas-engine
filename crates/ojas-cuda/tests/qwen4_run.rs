@@ -1,8 +1,7 @@
 //! The Qwen4 runner (`ojas_cuda::qwen4_run`) on the real file: the n-gram layer against the plain arithmetic in f64 (and its
 //! hash against a plain port of the reference's), a few layers with the same bits resident and streamed, as a prompt and
 //! token by token, then the whole model streamed from the file against a reference's next token.
-//! GPU-only and `--ignored`; `OJAS_Q4_GGUF` is the file's first part. Each test that loads 8 GB or more runs as its own unit, see
-//! `docs/plans/WP38-qwen4-runner.md`.
+//! GPU-only and `--ignored`; `OJAS_Q4_GGUF` is the file's first part. Each test that loads 8 GB or more runs as its own unit.
 //!   `OJAS_Q4_LAYERS` ("0,1,2,3") the layers of `layers_agree`; `OJAS_Q4_NRES` (layers) of `first_layers_speed`;
 //!   `OJAS_Q4_PROMPT` ("1,2,3") the prompt of `whole_model_streamed`, `OJAS_Q4_EXPECT` the reference's next token(s), `OJAS_Q4_GEN` how many to make.
 use ojas_cuda::qwen4_run::{iq4_nl, PleCfg, Qwen4Cfg, Qwen4Opts, Qwen4Run, Residency, PLE_TABLE};

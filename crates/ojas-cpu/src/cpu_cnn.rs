@@ -43,7 +43,7 @@ pub fn sigmoid(x: f32) -> f32 {
 }
 
 /// erf(x), Abramowitz–Stegun 7.1.26 (|err| < 1.5e-7 — below f32 epsilon).
-/// ONNX `Erf` / erf-GELU use this, not the ggml tanh-GELU (trap T1).
+/// ONNX `Erf` / erf-GELU use this, not the tanh-GELU (trap T1).
 pub fn erf(x: f32) -> f32 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let x = x.abs();

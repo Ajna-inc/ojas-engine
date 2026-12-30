@@ -1,6 +1,6 @@
 //! `Segmenter` on a random-weight YOLO11n-seg (`scripts/seg_reference.py` writes the export, the
-//! onnxruntime outputs for two pictures and Ultralytics' own instance masks):
-//!   * the raw head and prototype outputs agree with onnxruntime (relative L2),
+//! reference-runtime outputs for two pictures and Ultralytics' own instance masks):
+//!   * the raw head and prototype outputs agree with the reference runtime (relative L2),
 //!   * the masks of 14 fixed anchors equal Ultralytics' `process_mask` (IoU).
 //! `OJAS_SEG_TINY=<dir>` (skips without it); `OJAS_SEG_GPU=1` also runs the CUDA backend (hold the card lock).
 

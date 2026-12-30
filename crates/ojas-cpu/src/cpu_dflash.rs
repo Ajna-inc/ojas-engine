@@ -1,5 +1,5 @@
 //! The DFlash 2 draft model in plain f32: the reference the CUDA drafter is checked against.
-//! `docs/plans/WP24-dflash2-drafter.md` has the algorithm; this follows it step by step.
+//! This follows the drafter's algorithm step by step.
 //!
 //! The drafter has no token table and no LM head of its own: the caller embeds the block with the
 //! target's table and gives the target's head as a function.

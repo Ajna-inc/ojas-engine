@@ -548,7 +548,7 @@ pub(crate) struct SpanPositions {
 ///
 /// The image's largest coordinate is `t0 + max(nx,ny) - 1 == pos_0 + nx*ny - 1`, the
 /// span's last cache row, so the next text position is `t0 + max(nx,ny)` —
-/// the M-RoPE rule (`mtmd_image_tokens_get_n_pos`) without the decode path knowing
+/// the M-RoPE rule without the decode path knowing
 /// anything. The result is the M-RoPE layout plus a uniform `+delta`, which rope
 /// cannot see; nothing is approximated.
 ///

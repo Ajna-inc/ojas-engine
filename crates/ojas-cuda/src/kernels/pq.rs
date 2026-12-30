@@ -10,7 +10,7 @@
 //! * two planes (`pq_quant2*`): `x = s * (256 * hi + lo)`, 16 bits against the block's largest
 //!   value (error at most `max / 65024`). One pass over the weights multiplies both planes, so
 //!   decode costs no extra weight reads for it.
-//! * one plane (`pq_quant1`): `x = s * q`, 8 bits (error at most `max / 254`), as ggml's
+//! * one plane (`pq_quant1`): `x = s * q`, 8 bits (error at most `max / 254`), as the usual
 //!   `q8_1`. The prefill GEMM's single-pass mode.
 //!
 //! Products and the sum of each 32-block are exact integers; scales are applied in f32.

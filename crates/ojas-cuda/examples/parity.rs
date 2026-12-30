@@ -62,8 +62,8 @@ fn group(name: &str) -> &'static str {
     "misc / glue"
 }
 
-/// Quantization types with a CUDA `mul_mat_vec_q` kernel in llama.cpp, transcribed from
-/// `ggml/src/ggml-cuda/mmvq.cu` at `66fba63` (23 Sep 2026). Paired with our own tag for the same
+/// Quantization types with a CUDA `mul_mat_vec_q` kernel in the reference engine, transcribed from
+/// its source at a pinned revision (23 Sep 2026). Paired with our own tag for the same
 /// format, or `""` for a format neither backend implements.
 const REFERENCE_CUDA_MMVQ: &[(&str, &str)] = &[
     ("Q4_0", "q40"), ("Q4_1", "q41"), ("Q5_0", "q50"), ("Q5_1", "q51"), ("Q8_0", "q80"),

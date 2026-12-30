@@ -24,7 +24,7 @@
 //! 4. The learned 48×48 position embedding is bilinearly resized with
 //!    ALIGN_CORNERS to the patch grid, and early-returns unmodified at an
 //!    exactly 48×48 grid ([`resize_position_embeddings`]).
-//! 5. Vision M-RoPE (`GGML_ROPE_TYPE_VISION`): four sections of `d_head/4`, base
+//! 5. Vision M-RoPE (vision rope mode): four sections of `d_head/4`, base
 //!    10 000, NEOX pairing `(j, j+d_head/2)`, each section restarting the
 //!    frequency ramp (`indep_sects`) ([`vision_rope`]). Its position order must
 //!    match the spatial permute exactly ([`mrope_positions`]); out of step it
@@ -43,7 +43,7 @@ use half::slice::HalfFloatSliceExt;
 use ojas_formats::gguf::Gguf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// `GGML_ROPE_TYPE_VISION` freq base for the qwen3vl tower (clip.cpp `build()`).
+/// Vision rope frequency base for the qwen3vl tower.
 const ROPE_BASE: f32 = 10000.0;
 
 // ---------------------------------------------------------------------------
@@ -66,11 +66,11 @@ pub fn fold_patch_weights(w0: &[f32], w1: &[f32]) -> Result<Vec<f32>> {
 
 /// im2col for non-overlapping patches: a gather, no duplication.
 ///
-/// `img` is planar CHW (`img[c*h*w + y*w + x]`) — the layout clip.cpp builds for
-/// `inp_raw` (clip.cpp:4553, "the channel dim is unrolled"). Output is one row
+/// `img` is planar CHW (`img[c*h*w + y*w + x]`) — the layout the reference builds for
+/// its raw input (the channel dim is unrolled). Output is one row
 /// per patch, `channels * patch * patch` wide, ordered `(ic, ky, kx)` with `kx`
-/// fastest: ggml's im2col row order
-/// (`dst_data[iic*(KH*KW) + ikh*KW + ikw]`, ggml-cpu/ops.cpp), which is also the
+/// fastest: the usual im2col row order
+/// (`dst_data[iic*(KH*KW) + ikh*KW + ikw]`), which is also the
 /// layout of one output channel of `v.patch_embd.weight` `[kw, kh, ic, oc]`.
 /// Patch (token) order is row-major `y*pw + x`.
 pub fn patchify(img: &[f32], width: usize, height: usize, channels: usize, patch: usize) -> Vec<f32> {
@@ -122,7 +122,7 @@ pub fn merge_permutation(pw: usize, ph: usize) -> Vec<usize> {
 
 /// The four M-RoPE position channels per token, in permuted token order.
 ///
-/// Transcribed verbatim from clip.cpp:4787 (`PROJECTOR_TYPE_QWEN3VL` arm). The
+/// Transcribed verbatim from the reference's Qwen3-VL projector arm. The
 /// loop nest is the same one as in [`merge_permutation`]; if the two disagree
 /// the encoder still runs and the output is subtly wrong, so they are tested
 /// against each other.
@@ -154,20 +154,20 @@ pub fn mrope_positions(pw: usize, ph: usize) -> Vec<[i32; 4]> {
 /// Returns `[height*width][n_embd]` in the same convention.
 ///
 /// The early return is part of the contract:
-/// `clip_graph::resize_position_embeddings` (clip.cpp:312) returns the tensor
+/// the reference's position-embedding resize returns the tensor
 /// unmodified when the grid is already `side × side`, so a 48×48 page must be
 /// bit-identical to the raw weight, not merely close as a resize with sf == 1
 /// would be.
 ///
-/// The interpolation is `ggml_compute_forward_upscale_f32`'s
-/// `GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS` branch: pixel
+/// The interpolation is the reference's bilinear align-corners
+/// upscale: pixel
 /// offset 0, `sf = (dst-1)/(src-1)` (falling back to `dst/src` when either side
 /// is 1), corner indices clamped before the fractional part is taken.
 pub fn resize_position_embeddings(
     src: &[f32], n_embd: usize, side: usize, width: usize, height: usize,
 ) -> Vec<f32> {
     if width == side && height == side {
-        return src.to_vec(); // early return — bit-identical, per clip.cpp:322
+        return src.to_vec(); // early return — bit-identical, as in the reference
     }
     let sf0 = if width > 1 && side > 1 { (width - 1) as f32 / (side - 1) as f32 } else { width as f32 / side as f32 };
     let sf1 = if height > 1 && side > 1 { (height - 1) as f32 / (side - 1) as f32 } else { height as f32 / side as f32 };
@@ -204,8 +204,8 @@ pub fn resize_position_embeddings(
 
 /// Vision M-RoPE, in place on one head vector of `head_dim` values.
 ///
-/// Transcribed from `ggml_mrope_cache_init` + `rotate_pairs` (ggml-cpu/ops.cpp)
-/// for `mode == GGML_ROPE_TYPE_VISION`, which llama.cpp reaches with
+/// Transcribed from the reference's M-RoPE cache and pair rotation
+/// for its vision rope mode, which the reference reaches with
 /// `n_dims = head_dim/2`, `sections = {head_dim/4} × 4`, `freq_scale = 1`,
 /// `ext_factor = 0`, `attn_factor = 1` — no YaRN, no freq_factors.
 ///
@@ -217,7 +217,7 @@ pub fn resize_position_embeddings(
 ///     `j` uses `theta_scale^(j - section_start)`, not `theta_scale^j`.
 ///   * `theta_scale = base^(-2/n_dims)` with `n_dims = head_dim/2`, and the
 ///     angle is built by repeated multiplication, not `powf` — the GPU kernel
-///     must do the same for bit-parity with ggml.
+///     must do the same for bit-parity with the reference.
 pub fn vision_rope(v: &mut [f32], head_dim: usize, pos: [i32; 4], base: f32) {
     let ne0 = head_dim;
     let n_dims = head_dim / 2;
@@ -288,11 +288,10 @@ pub fn vision_rope(v: &mut [f32], head_dim: usize, pos: [i32; 4], base: f32) {
 /// (`kernels/attn_core.rs:262`) and `attention_m_mma` are online-softmax kernels
 /// that finish with `o/gl`. `cpu_whisper.rs`'s encoder attention matches too.
 ///
-/// The reference is not internally consistent here. `ggml_flash_attn_ext` — what
-/// clip.cpp actually runs, since `build_attn` enables it whenever the backend
-/// supports it — is accumulate-then-divide and agrees with this file.
-/// `ggml_compute_forward_soft_max_f32` (the CPU fallback) scales the probability
-/// vector by `1/sum` before the KQV matmul, so a `-ngl 0` reference dump differs
+/// The reference is not internally consistent here. Its fused attention path —
+/// the one it runs whenever the backend supports it — is accumulate-then-divide
+/// and agrees with this file. Its CPU fallback scales the probability
+/// vector by `1/sum` before the KQV matmul, so a CPU-only reference dump differs
 /// from this oracle in the last bits of every attention output.
 fn softmax_in_place(s: &mut [f32]) -> f32 {
     let mx = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -343,7 +342,7 @@ struct Block {
 }
 
 /// Intermediate activations, for stage-by-stage parity against
-/// `reference_probe` / `mtmd_get_output_embd`, so a projector, permute-order or
+/// the reference's own probe, so a projector, permute-order or
 /// M-RoPE bug localizes instead of surfacing as subtly wrong text.
 pub struct VitTrace {
     /// Patch grid actually used, `(patches_x, patches_y)`.
@@ -571,8 +570,7 @@ impl CpuVit {
     /// `clip_graph::cb()` fires, so a per-layer dump pairs with a
     /// `reference_probe` vision trace file-for-file.
     ///
-    /// `tap(name, layer, values)` uses the reference's own tensor names
-    /// (`models/qwen3vl.cpp`, `clip.cpp build_norm/build_attn/build_ffn`):
+    /// `tap(name, layer, values)` uses the reference's own tensor names:
     /// `patch_bias`, `inp_pos_emb`, then per layer `ln1`, `Qcur`, `Kcur`,
     /// `Vcur`, `Qcur_rope`, `Kcur_rope`, `kqv_out`, `attn_out`, `ffn_inp`,
     /// `ffn_inp_normed`, `ffn_up_b`, `ffn_gelu`, `ffn_out`, `layer_out`, then
@@ -580,12 +578,12 @@ impl CpuVit {
     /// projector's `ffn_up_b` / `ffn_gelu` with `layer = None`.
     ///
     /// Two reference checkpoints are not tapped: `ffn_up` and `ffn_down` are
-    /// cb'd before their bias add (clip.cpp `build_ffn`), and
+    /// cb'd before their bias add in the reference, and
     /// `cpu_math::matmul` folds the bias into the same expression as the dot, so
     /// the pre-bias value is not a tensor this implementation ever holds.
     /// `ffn_up_b` / `ffn_out` are the post-bias twins of the same matmul.
     ///
-    /// Every value handed to the tap is `[n_pos][row]` row-major, what ggml's
+    /// Every value handed to the tap is `[n_pos][row]` row-major, what the reference's
     /// `ne = [row, n_pos]` dumps to, so the buffers are directly comparable with
     /// no reshape.
     pub fn forward_tapped(
@@ -829,7 +827,7 @@ mod tests {
         }
     }
 
-    /// The gather must reproduce ggml's im2col row order `(ic, ky, kx)`, kx
+    /// The gather must reproduce the usual im2col row order `(ic, ky, kx)`, kx
     /// fastest, with patches in row-major `y*pw + x` order.
     #[test]
     fn patchify_row_order_matches_im2col() {
@@ -907,7 +905,7 @@ mod tests {
 
     // 3. position-embedding resize ------------------------------------------
 
-    /// clip.cpp:322 early-returns the tensor unmodified at the native grid. It
+    /// The reference early-returns the tensor unmodified at the native grid. It
     /// must be bit-identical, not merely close: a resize with sf == 1 would
     /// round, and the 48x48 page is the one case checkable against the raw GGUF
     /// weight.
@@ -986,7 +984,7 @@ mod tests {
     /// so each group of 32 channels is exactly `cpu_math::rope(_, 32, pos, base)`
     /// (whose pairing is (i, i+16) over its own 32 values). It is not the same as
     /// a plain rope over all 64 dims. Tolerance rather than bit-equality because
-    /// ggml builds the angle by repeated multiplication while `cpu_math::rope`
+    /// the reference builds the angle by repeated multiplication while `cpu_math::rope`
     /// uses `powf`; the repeated-multiply form is normative.
     #[test]
     fn vision_mrope_reduces_to_plain_rope_when_t_equals_h() {

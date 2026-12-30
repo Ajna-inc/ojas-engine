@@ -1,6 +1,6 @@
 //! Gate A: one `Model` API over every decoder.
 //! - classify / embed on a tiny model built in memory, whose outputs are
-//!   computed by hand here (no onnxruntime, no Python);
+//!   computed by hand here (no external runtime, no Python);
 //! - the same tiny models on CUDA and Vulkan agree with the CPU;
 //! - detect / OCR through `Model` are bit-identical to `Detector` / `PlateOcr` on
 //!   the parity images (needs the model files).
@@ -190,7 +190,7 @@ fn detect_and_ocr_through_model_are_unchanged() {
     };
     let rt = cpu();
     let det = models.join("plate-v9t-384.onnx");
-    let (ocr, dict) = (models.join("awiros_rec.onnx"), models.join("awiros_dict.txt"));
+    let (ocr, dict) = (models.join("ocr_rec.onnx"), models.join("ocr_dict.txt"));
     let dcfg = || DetectorCfg { conf: 0.15, max_det: 20, class_agnostic_nms: true, ..Default::default() };
     let ocfg = || OcrCfg { norm: OcrNorm::Signed, bgr: true, ..Default::default() };
     let mut d1 = rt.detector(det.to_str().unwrap(), dcfg()).unwrap();
@@ -225,7 +225,7 @@ fn production_graphs_need_no_lowering() {
         eprintln!("skipped: no models");
         return;
     };
-    for (file, width) in [("yolo11n.onnx", None), ("plate-v9t-384.onnx", None), ("awiros_rec.onnx", Some(320))] {
+    for (file, width) in [("yolo11n.onnx", None), ("plate-v9t-384.onnx", None), ("ocr_rec.onnx", Some(320))] {
         // `models/` is committed but the weights in it are not, so a clean
         // checkout has the directory and none of the graphs.
         let path = models.join(file);

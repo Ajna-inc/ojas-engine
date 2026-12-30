@@ -4,7 +4,7 @@
 # pre-labels for the next round.
 #
 # Caveat for its scores: the Field test labels were built from this model's own detections (plus
-# IISc-X's, plus the review), so its test mAP is favoured.
+# the baseline's, plus the review), so its test mAP is favoured.
 #
 # Data on the pod's container disk (/root/field), as in field_ft.yml. 24 epochs, mosaic/mixup
 # to 12, full augmentation to 19, none for the last 5; lr halved from Step 2 and scaled to batch 16.

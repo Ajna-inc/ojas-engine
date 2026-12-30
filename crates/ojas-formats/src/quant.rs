@@ -3,7 +3,7 @@
 //! Two distinct Q4 formats exist on purpose; they feed different kernels:
 //! - `q4_pair_*`: interleaved pairs (elem 2j low nibble, 2j+1 high), scale = amax/8.
 //!   Metal `gemv_q4` family layout.
-//! - `q4_ggml_*`: split halves (elem j low, j+16 high), scale d = mx/-8 (block_q4_0).
+//! - `q4_split_*`: split halves (elem j low, j+16 high), scale d = mx/-8 (block_q4_0).
 //!   CUDA dp4a/mma layout.
 
 use half::f16;
@@ -67,7 +67,7 @@ pub fn q4_pair_from_f16(f16_bytes: &[u8], n: usize, k: usize) -> (Vec<u8>, Vec<u
 }
 
 /// block_q4_0 from f32 (CUDA layout). Returns (nibbles[n*k/2], f16 scales[n*k/32]).
-pub fn q4_ggml_from_f32(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f16>) {
+pub fn q4_split_from_f32(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f16>) {
     assert!(k % 32 == 0);
     let nblk = k / 32;
     let rowbytes = k / 2;
@@ -104,7 +104,7 @@ pub fn q4_ggml_from_f32(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f16>) {
     (w4, scale)
 }
 
-pub fn dequant_q4_ggml(w4: &[u8], scale: &[f16], n: usize, k: usize) -> Vec<f32> {
+pub fn dequant_q4_split(w4: &[u8], scale: &[f16], n: usize, k: usize) -> Vec<f32> {
     let nblk = k / 32;
     let mut out = vec![0f32; n * k];
     for row in 0..n {
@@ -148,12 +148,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn q4_ggml_roundtrip_close() {
+    fn q4_split_roundtrip_close() {
         let n = 4;
         let k = 64;
         let w: Vec<f32> = (0..n * k).map(|i| ((i * 37 % 97) as f32 - 48.0) / 10.0).collect();
-        let (w4, sc) = q4_ggml_from_f32(&w, n, k);
-        let deq = dequant_q4_ggml(&w4, &sc, n, k);
+        let (w4, sc) = q4_split_from_f32(&w, n, k);
+        let deq = dequant_q4_split(&w4, &sc, n, k);
         let s8 = unpack_q4_to_s8(&w4, n, k);
         for i in 0..n * k {
             assert!((w[i] - deq[i]).abs() < 0.5, "i={i} {} vs {}", w[i], deq[i]);

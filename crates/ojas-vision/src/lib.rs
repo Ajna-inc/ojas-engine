@@ -1,7 +1,7 @@
 //! ojas-vision — ONNX CNN runtime for detection and plate OCR.
 //!
 //! CPU-first: the executor runs on `ojas-cpu`'s operators (the oracle), gated
-//! against onnxruntime per-node dumps (`examples/cnn_gate.rs`). Device
+//! against a reference runtime's per-node dumps (`examples/cnn_gate.rs`). Device
 //! backends (Metal/CUDA) plug in behind the same IR + plan later.
 //!
 //! ```no_run

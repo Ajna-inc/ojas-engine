@@ -8,7 +8,7 @@ import sys
 import numpy as np
 import whisper
 
-m = whisper.load_model("large-v3-turbo", device="cuda", download_root="/media/vinay/Seagate Bac/ojas-models/stt/openai-whisper")
+m = whisper.load_model("large-v3-turbo", device="cuda", download_root="models/stt/openai-whisper")
 for line in open(sys.argv[1]):
     if not line.strip():
         continue

@@ -14,7 +14,7 @@ pub enum UnaryOp {
     Relu,
     Tanh,
     Sqrt,
-    /// Exact erf(x) — ONNX `Erf`, not the ggml tanh-GELU.
+    /// Exact erf(x) — ONNX `Erf`, not the tanh-GELU.
     Erf,
     /// 0.5·x·(1+erf(x/√2)) — ONNX `Gelu` default.
     GeluErf,

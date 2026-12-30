@@ -3,7 +3,7 @@
 //!
 //! `graph_run model.onnx input.f32 <prefix> [dim=value ...]` — input: raw little-endian f32 of
 //! the model's (single) input. Writes `<prefix>.ojas.<i>.f32` per output and,
-//! when `<prefix>.ref.<i>.f32` exists (onnxruntime / PyTorch), prints the
+//! when `<prefix>.ref.<i>.f32` exists (a reference runtime / PyTorch), prints the
 //! largest difference. `OJAS_DEVICE=cuda:0` runs the CUDA executor (needs
 //! `--features cuda`); default: the CPU executor.
 use std::collections::HashMap;

@@ -744,7 +744,7 @@ pub fn rmsnorm_inplace(x: &mut [f32], w: &[f32], eps: f32) {
 /// this is the CPU oracle the GPU kernels are validated against:
 ///   * the variance is the population variance (divide by n, not n-1), and
 ///   * `eps` lives inside the sqrt, not added to the reciprocal afterwards.
-/// Both match `ggml_compute_forward_norm_f32` (ggml-cpu/ops.cpp) exactly.
+/// Both match the reference's layer norm exactly.
 ///
 /// `eps` is a parameter because the callers disagree: whisper uses 1e-5, the
 /// qwen3vl/surya-2 vision tower uses 1e-6 (`clip.vision.attention.layer_norm_epsilon`).
@@ -758,8 +758,8 @@ pub fn layernorm(x: &[f32], w: &[f32], b: &[f32], eps: f32) -> Vec<f32> {
 
 pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 
-/// GELU, tanh approximation — transcribed from `ggml_gelu_f32`
-/// (ggml-cpu/vec.h): `0.5x(1 + tanh(sqrt(2/pi)·x·(1 + 0.044715x²)))`.
+/// GELU, tanh approximation — transcribed from the reference's
+/// GELU: `0.5x(1 + tanh(sqrt(2/pi)·x·(1 + 0.044715x²)))`.
 ///
 /// Not the erf form. The two differ by ~1e-3 around |x| ≈ 2, and
 /// `kernels/gemm_fat.rs:626` records that a more accurate variant moved a

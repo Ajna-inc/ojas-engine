@@ -1,6 +1,6 @@
 //! The DFlash 2 draft model on the qwen35 decoder: a block of masked rows drafted in one pass over
-//! what five of the target's layers left behind. `docs/plans/WP24-dflash2-drafter.md` has the
-//! algorithm, `ojas_cpu::cpu_dflash` the plain form of it.
+//! what five of the target's layers left behind. `ojas_cpu::cpu_dflash` has the
+//! algorithm in its plain form.
 //!
 //! What a step does: the rows committed by the last verify become keys and values of the draft
 //! layers (`context`), the block runs (`block`), the selector's path and its confidences come back

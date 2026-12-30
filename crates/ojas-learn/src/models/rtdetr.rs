@@ -30,7 +30,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// rtdetrv2_r18vd with IISc's UVH-26 head (15 score classes).
+    /// rtdetrv2_r18vd with the UVH-26 head (15 score classes).
     pub fn r18vd(num_classes: usize) -> Self {
         Config { depth: 18, num_classes, hidden: 256, heads: 8, num_queries: 300, dec_layers: 3, points: [4, 4, 4], csp_blocks: 3, csp_expansion: 0.5, size: [640, 640] }
     }

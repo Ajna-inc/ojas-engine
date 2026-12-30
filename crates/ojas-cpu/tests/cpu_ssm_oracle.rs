@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 enum Kv { U32(u32), F32(f32), Str(String), I32Arr(Vec<i32>), StrArr(Vec<String>) }
 
-/// (name, dims [ne0 = cols, ne1 = rows], ggml type 0/1, raw bytes)
+/// (name, dims [ne0 = cols, ne1 = rows], tensor type 0/1, raw bytes)
 type T = (String, Vec<u64>, u32, Vec<u8>);
 
 fn wstr(b: &mut Vec<u8>, s: &str) {

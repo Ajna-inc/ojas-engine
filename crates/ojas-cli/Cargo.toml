@@ -93,3 +93,7 @@ required-features = ["cuda"]
 [[example]]
 name = "dense_spec_gate"
 required-features = ["cuda"]
+
+[[example]]
+name = "precision_gate"
+required-features = ["cuda"]

@@ -78,7 +78,7 @@ pub(crate) enum Keys<'b> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rope {
     pub(crate) base: f32,
-    /// `hd` for a text rope; `hd/2` for ggml's vision rope.
+    /// `hd` for a text rope; `hd/2` for a vision rope.
     pub(crate) freq_dims: u32,
 }
 

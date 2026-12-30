@@ -1,4 +1,4 @@
-//! DETR training loop pieces: AdamW parameter groups (the IISc / RT-DETRv2 recipe, or DEIM's),
+//! DETR training loop pieces: AdamW parameter groups (the RT-DETRv2 recipe, or DEIM's),
 //! linear warmup or DEIM's flat-cosine schedule, global-norm gradient clipping, the model EMA
 //! and safetensors checkpoints. [`Trainer`] trains RT-DETRv2; [`DfineTrainer`] trains D-FINE
 //! with the DEIM loss.
@@ -74,7 +74,7 @@ impl FlatCosine {
 }
 
 impl TrainCfg {
-    /// IISc's UVH-26 RT-DETRv2-S settings.
+    /// The UVH-26 RT-DETRv2-S settings.
     pub fn rtdetrv2_uvh26() -> Self {
         TrainCfg { lr: 1e-4, lr_backbone: 1e-5, weight_decay: 1e-4, betas: (0.9, 0.999), warmup_steps: 2000, clip: 0.1, ema_decay: 0.9999, ema_warmup: 2000.0, num_denoising: 100, label_noise: 0.5, box_noise: 1.0, schedule: None, groups: Groups::RtDetrV2 }
     }

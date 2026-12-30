@@ -32,7 +32,7 @@ pub const FAMILY_GEMM: &str = "gemm_f16";
 /// Scratch the indexer may use for scores of a tile of queries.
 pub const SCORE_BUDGET: usize = 192 << 20;
 
-/// The public name of a layer runner (the contract wp61's runner builds on).
+/// The public name of a layer runner (the contract the layer runner builds on).
 pub type Ds41Attn = Ds41AttnLayer;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -46,12 +46,12 @@ pub struct Ds41Opts {
 enum Wt {
     F32(CuBuf),
     F16(CuBuf),
-    /// A GGML-quantised matrix in its file layout (`ty` 8 = Q8_0, 13 = Q5_K, 14 = Q6_K), row-major
+    /// A block-quantised matrix in its file layout (`ty` 8 = Q8_0, 13 = Q5_K, 14 = Q6_K), row-major
     /// `[n][k]`, read in place by the quantised GEMV / GEMM kernels.
     Q { buf: CuBuf, ty: u32, k: usize, n: usize },
 }
 
-/// A matrix as the file stores it: raw bytes of a GGML type (8, 13, 14 or BF16 = 30).
+/// A matrix as the file stores it: raw bytes of a tensor type (8, 13, 14 or BF16 = 30).
 pub struct RawMat {
     pub ty: u32,
     /// Row length (the input width) and row count.

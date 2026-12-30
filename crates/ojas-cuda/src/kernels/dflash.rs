@@ -1,5 +1,5 @@
 //! Kernels of the DFlash 2 draft model (`crate::qwen35`, `qwen35_dflash.rs`); the algorithm is in
-//! `docs/plans/WP24-dflash2-drafter.md`. Its matmuls are the planar ones of `pq_few`, its attention
+//! `crate::qwen35_dflash`. Its matmuls are the planar ones of `pq_few`, its attention
 //! `q35_attn_128_h`.
 //!
 //! | entry           | buffers                                   | scalars                                       | launch |

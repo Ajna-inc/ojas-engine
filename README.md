@@ -83,7 +83,7 @@ ojas plate plate-v9t-384.onnx rec.onnx dict.txt frames/
 ```
 
 Engine flags may appear anywhere on the command line and are removed before a subcommand reads
-its positionals. They use llama.cpp's names where one exists.
+its positionals. They follow the usual names where one exists.
 
 ### Loading
 
@@ -199,10 +199,6 @@ failure instead of a skip. Missing baselines fail; recording one requires an exp
 `OJAS_REGOLD=1`, which must stay out of verification jobs. The default tests do not cover every
 GPU kernel.
 
-[scripts/release/README.md](scripts/release/README.md) documents the independent comparison
-tools, which record full-vocabulary logits and tokenizer agreement against a separately
-installed llama.cpp.
-
 ## Layout
 
 | Crate | Purpose |
@@ -223,6 +219,6 @@ installed llama.cpp.
 ## Licence
 
 The engine is [MIT](LICENSE). Model files have their own terms and are not included here — see
-[models/MANIFEST.md](models/MANIFEST.md). Material derived from other projects is recorded in
-[third_party/](third_party/README.md), which retains the ggml and PyTorch notices.
+the model cards of each model. Material derived from other projects is recorded in
+[third_party/](third_party/README.md), which retains the notices of the projects it derives from.
 [CONTRIBUTING.md](CONTRIBUTING.md) describes what evidence a kernel or model change needs.

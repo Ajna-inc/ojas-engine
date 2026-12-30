@@ -16,7 +16,5 @@ held in a block buffer when redirected to a file.
 
 ## Export to the engine
 
-`export_onnx.py --config CFG.yml --weights ck.pth --out DIR/name` turns a checkpoint into the ONNX
-files the engine imports (`name-dyn.onnx` with a symbolic batch for `models/`, `name.onnx` static
-batch 1 for the probes, `name.classes.json`), with an onnxruntime self-check against PyTorch on gold
-frames. The engine-side gate is `crates/ojas-vision/examples/detr_parity.rs`; recipe, numbers and pitfalls are recorded with the export.
+A checkpoint is exported to the ONNX files the engine imports (`name-dyn.onnx` with a symbolic
+batch, `name.onnx` static batch 1 for the probes, `name.classes.json`). The engine-side gate is `crates/ojas-vision/examples/detr_parity.rs`; recipe, numbers and pitfalls are recorded with the export.

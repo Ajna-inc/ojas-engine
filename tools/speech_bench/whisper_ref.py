@@ -4,7 +4,7 @@ T0=time.time()
 clips=sys.argv[1:]; which="openai"
 if True:
     import whisper
-    m=whisper.load_model("large-v3-turbo",device="cuda",download_root=os.environ.get("WHISPER_ROOT","/media/vinay/Seagate Bac/ojas-models/stt/openai-whisper"))
+    m=whisper.load_model("large-v3-turbo",device="cuda",download_root=os.environ.get("WHISPER_ROOT","models/stt/openai-whisper"))
     def run(a): return m.transcribe(a,fp16=True,condition_on_previous_text=False,verbose=None)["text"]
 print(f"{which}: load {time.time()-T0:.1f} s",flush=True)
 for i,f in enumerate(clips):

@@ -50,8 +50,8 @@
 //! # Constraints these kernels encode
 //!
 //! LayerNorm uses the population variance (divide by n) with `eps` inside the sqrt,
-//! `y = (x - mean)/sqrt(var + eps)`, in two passes — both as in ggml's `ggml_norm`
-//! (`ggml-cpu/ops.cpp:3694`) and the oracle `ojas_cpu::cpu_math::layernorm`
+//! `y = (x - mean)/sqrt(var + eps)`, in two passes — both as in the reference's norm
+//! and the oracle `ojas_cpu::cpu_math::layernorm`
 //! (`cpu_math.rs:468`), and both pinned by `tests/vision_kernels.rs`: `eps` outside the
 //! sqrt is invisible on ordinary rows and wrong by 3.3× on a near-constant one, which
 //! is what a ViT's `post_ln` sees, and the one-pass Σx²-mean² identity cancels on those
@@ -77,7 +77,7 @@
 //! Simplifying it to one rope passes a t == h test and fails on every real image.
 //!
 //! `vit_merge_permute`'s index arithmetic must be the same loop nest as the M-RoPE
-//! position table (reference `clip.cpp:4780`, oracle
+//! position table (the reference's, oracle
 //! `ojas_cpu::cpu_vit::merge_permutation`). Out of step, the encoder still runs and
 //! the page transcribes as almost the right text.
 
@@ -91,7 +91,7 @@ pub const BODY: &str = r#"
 //   y[i] = (x[i] - mean) * rsqrt(var + eps) * w[i] + b[i]
 //   mean = Σx/d,  var = Σ(x-mean)²/d       <- population variance, eps inside
 //
-// Two passes, as in ggml's `ggml_norm` (ggml-cpu/ops.cpp:3694) and
+// Two passes, as in the reference's norm and
 // ojas_cpu::cpu_math::layernorm:468. The Σx²-mean² identity is not used: it cancels
 // when a row is near-constant (|x| large, spread small) and can land on a negative
 // variance, the regime a ViT's post_ln lives in.
@@ -137,11 +137,11 @@ kernel void vit_gelu(device const float* x [[buffer(0)]], device float* out [[bu
 
 // im2col for NON-OVERLAPPING patches: a gather, one thread per output element.
 //
-// in : planar CHW f32, img[c*H*W + y*W + x]      (clip.cpp:4485 `inp_raw`)
+// in : planar CHW f32, img[c*H*W + y*W + x]      (the reference's raw input)
 // out: [T, C*P*P] f32, T = (W/P)*(H/P) patches in row-major (py*pw + px) order,
-//      each row ordered (ic, ky, kx) with kx fastest — ggml im2col row order
+//      each row ordered (ic, ky, kx) with kx fastest — the usual im2col row order
 //      `dst_data[iic*(KH*KW) + ikh*KW + ikw]`, i.e. the layout of one output
-//      channel of v.patch_embd.weight [kw, kh, ic, oc] (ggml-cpu/ops.cpp:6417).
+//      channel of v.patch_embd.weight [kw, kh, ic, oc].
 //      Feeds gemm_mm_f16 as its f32 activation with K = C*P*P.
 // A partial trailing patch is dropped (pw = W/P), matching ojas_cpu::cpu_vit.
 //
@@ -163,10 +163,10 @@ kernel void vit_patchify(device const float* img [[buffer(0)]], device float* ou
 
 // Sectioned vision M-RoPE, non-storing, in place on M rows of v[M, R].
 //
-// Transcribed from `ggml_mrope_cache_init` + `rotate_pairs` (ggml-cpu/ops.cpp) for
-// `mode == GGML_ROPE_TYPE_VISION`, which llama.cpp reaches with `n_dims = hd/2`,
+// Transcribed from the reference's M-RoPE cache and pair rotation for
+// its vision rope mode, which the reference reaches with `n_dims = hd/2`,
 // `sections = {hd/4} x 4`, `freq_base 10000`, `freq_scale 1`, no YaRN and no
-// freq_factors (`qwen3vl.cpp:104`). Oracle: `ojas_cpu::cpu_vit::vision_rope`.
+// freq_factors. Oracle: `ojas_cpu::cpu_vit::vision_rope`.
 //
 //   pair j in [0, hd/2) rotates (v[j], v[j + hd/2])      <- NEOX, whole head
 //   sector      = j % (s0+s1+s2+s3)
@@ -175,7 +175,7 @@ kernel void vit_patchify(device const float* img [[buffer(0)]], device float* ou
 //   theta       = pos * theta_scale^exponent,  theta_scale = base^(-2/n_dims)
 //
 // `theta` is built by repeated multiplication rather than `pow(theta_scale, e)`:
-// that is what ggml does, and bit-parity with a reference dump requires it. The
+// that is what the reference does, and bit-parity with a reference dump requires it. The
 // trip count is `sector - start` < hd/4 (16 here), so the loop is cheap.
 //
 // `mpos` has the same layout `rope_qk_store_m` takes at buffer(14) and that
@@ -185,8 +185,8 @@ kernel void vit_patchify(device const float* img [[buffer(0)]], device float* ou
 // degenerates to a plain NEOX rope driven by stream 0, which makes the buffer safe
 // to reuse for a non-sectioned caller.
 //
-// `freq_dims` is ggml's `n_dims`, the width the frequency ramp is spread over:
-// theta_scale = base^(-2/freq_dims). Vision rope passes hd/2 (ggml's vision mode
+// `freq_dims` is the reference's `n_dims`, the width the frequency ramp is spread over:
+// theta_scale = base^(-2/freq_dims). Vision rope passes hd/2 (the reference's vision mode
 // rotates the whole head but ramps over half of it); a plain NEOX text rope passes
 // hd, giving the usual theta_j = pos * base^(-2j/hd).
 //

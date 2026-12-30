@@ -12,11 +12,11 @@ import soundfile as sf
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 CORPUS = ROOT / "tools" / "speech_corpus" / "corpus.jsonl"
-CACHE = Path(os.environ.get("OJAS_SPEECH_CACHE", Path.home() / "ajna-cs" / "speech-quality-cache"))
-TTS_DIR = Path(os.environ.get("OJAS_TTS_MODELS", "/media/vinay/Seagate Bac/ojas-models/tts"))
-STT_DIR = Path(os.environ.get("OJAS_STT_MODELS", "/media/vinay/Seagate Bac/ojas-models/stt"))
-KOKORO_DIR = Path(os.environ.get("OJAS_KOKORO_DIR", Path.home() / "ajna-cs" / "tts-dl" / "model"))
-PY = os.environ.get("OJAS_SPEECH_PY", str(Path.home() / "ajna-cs" / "tts-venv" / "bin" / "python"))
+CACHE = Path(os.environ.get("OJAS_SPEECH_CACHE", Path.home() / ".ojas" / "speech-quality-cache"))
+TTS_DIR = Path(os.environ.get("OJAS_TTS_MODELS", "models/tts"))
+STT_DIR = Path(os.environ.get("OJAS_STT_MODELS", "models/stt"))
+KOKORO_DIR = Path(os.environ.get("OJAS_KOKORO_DIR", Path.home() / ".ojas" / "tts-dl" / "model"))
+PY = os.environ.get("OJAS_SPEECH_PY", str(Path.home() / ".ojas" / "tts-venv" / "bin" / "python"))
 GPU_LOCK = "/tmp/ojas-gpu.lock"
 HDD_LOCK = "/tmp/ojas-hdd.lock"
 
@@ -33,7 +33,7 @@ TEST_SEEDS = [int(x) for x in os.environ.get("OJAS_TEST_SEEDS", "1,2,3").split("
 
 def target_dir():
     t = os.environ.get("CARGO_TARGET_DIR")
-    for c in ([Path(t) / "release"] if t else []) + [ROOT / "target" / "release", Path.home() / "ajna-cs" / "speech-quality-target" / "release"]:
+    for c in ([Path(t) / "release"] if t else []) + [ROOT / "target" / "release", Path.home() / ".ojas" / "speech-quality-target" / "release"]:
         if (c / "ojas").exists():
             return c
     sys.exit("no ojas binary: build with `cargo build --release -p ojas-cli --features cuda -p ojas-cuda --example stt_batch`")

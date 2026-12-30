@@ -119,7 +119,7 @@ pub fn text_pos3(p0: u32, n: usize) -> Vec<[u32; 4]> {
 
 /// Merged image rows of an `nx` x `ny` grid whose span starts at sequence
 /// position `pos0`: row `i` → `(pos0, pos0 + i/nx, pos0 + i%nx, 0)`
-/// (`mtmd_image_tokens_get_decoder_pos`). The span consumes `max(nx, ny)`
+/// The span consumes `max(nx, ny)`
 /// sequence positions; the text after it starts at `pos0 + max(nx, ny)`.
 pub fn image_pos3(pos0: u32, nx: usize, ny: usize) -> Vec<[u32; 4]> {
     (0..nx * ny)

@@ -1,7 +1,7 @@
 //! Detection data: COCO-format annotations, image decoding, the RT-DETR train
 //! augmentations and a threaded batch loader.
 //!
-//! Augmentations follow the RT-DETRv2 / IISc UVH-26 recipe (torchvision v2):
+//! Augmentations follow the RT-DETRv2 / UVH-26 recipe (torchvision v2):
 //! RandomPhotometricDistort (p 0.5), RandomZoomOut (fill 0, side 1..4, p 0.5),
 //! RandomIoUCrop (p 0.8), SanitizeBoundingBoxes (min 1 px), RandomHorizontalFlip,
 //! Resize 640×640. The geometric ops compose into one source window, so the

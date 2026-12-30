@@ -171,7 +171,7 @@ pub struct SlotRecord {
     /// scratch layer yields stale addresses from whichever direct layer last wrote
     /// them, interpreted with this layer's stride, and reports false mismatches.
     pub direct: bool,
-    /// GGML type of this weight tensor. Q8_0 down weights disqualify a layer from
+    /// tensor type of this weight tensor. Q8_0 down weights disqualify a layer from
     /// direct addressing, so the type explains the path.
     pub ggml_type: u32,
 }

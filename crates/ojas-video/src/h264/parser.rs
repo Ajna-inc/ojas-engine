@@ -951,7 +951,6 @@ impl Sps {
     }
 }
 
-// TODO: Replace with builder
 impl Default for Sps {
     fn default() -> Self {
         Self {

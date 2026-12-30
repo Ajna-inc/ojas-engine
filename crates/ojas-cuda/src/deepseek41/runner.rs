@@ -1,6 +1,6 @@
 //! `CudaDs41`: the `deepseek41` model on CUDA, everything but the attention kernels.
 //!
-//! Per layer (see docs/plans/WP01): Engram injection on the layers that have it, four-stream
+//! Per layer: Engram injection on the layers that have it, four-stream
 //! hyper-connection mix (single-pass: the collapse weights lag one sublayer), attention, router,
 //! shared expert plus routed experts streamed through `experts::ExpertPools`, post-mix. The
 //! attention layer is behind `Ds41AttnLayer::run_chunk` (the interface this runner needs from the

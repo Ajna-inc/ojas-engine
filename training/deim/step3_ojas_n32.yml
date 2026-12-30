@@ -1,5 +1,5 @@
 # Step 3 — the production-size model. Same data, same recipe, same evaluation as Step 2; only the
-# size changes, so the accuracy-per-compute comparison against yolo11n and IISc's YOLO11-S is clean.
+# size changes, so the accuracy-per-compute comparison against yolo11n and a published YOLO11-S is clean.
 # Sized to the production budget: **3.20 M parameters** at our 15 classes, against yolo11n's 2.6 M —
 # and Apache-2.0, which yolo11n (AGPL-3.0) is not. Published D-FINE-N is 3.74 M here, so the encoder
 # and decoder are narrowed from 128 to 96 and the decoder given a fourth layer: measured on the

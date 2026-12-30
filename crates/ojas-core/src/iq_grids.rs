@@ -1,7 +1,7 @@
 //! IQ codebooks as GPU source, rendered per dialect from the one copy of the data.
 //!
 //! The tables live in [`crate::iq_tables`] as plain Rust arrays, generated from a
-//! supplied `ggml-common.h` by `scripts/gen_iq_tables.py`. Rendering the GPU
+//! reference table source. Rendering the GPU
 //! declarations from those arrays keeps one copy of the data and serves every
 //! backend from it.
 //!

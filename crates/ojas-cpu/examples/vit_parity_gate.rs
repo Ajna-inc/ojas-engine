@@ -5,16 +5,16 @@
 //! transcription that is internally consistent and externally wrong. This gate
 //! runs the same image through `VitPreproc` + `CpuVit::forward_tapped`, dumping
 //! at exactly the points `clip_graph::cb()` fires, and compares against a
-//! `reference_probe` `OJAS_REFERENCE_VISION_TRACE` directory.
+//! the reference probe's `OJAS_REFERENCE_VISION_TRACE` directory.
 //!
-//! Run the reference with GPU offload. `ggml_flash_attn_ext` (Metal)
+//! Run the reference with GPU offload. Its fused attention (Metal)
 //! accumulates-then-divides and shares this file's softmax convention;
-//! `ggml_compute_forward_soft_max_f32` (the `-ngl 0` CPU fallback) normalizes
+//! its CPU-only fallback normalizes
 //! before the KQV matmul and differs in the last bits of every attention
 //! output. That convention difference still moves the cosines.
 //!
 //! Files are written as `0-<tensor>.f32` / `.i32`, headerless little-endian, in
-//! the reference's own layout (`[n_pos][row]`, ggml `ne = [row, n_pos]`), so
+//! the reference's own layout (`[n_pos][row]`, `ne = [row, n_pos]`), so
 //! `scripts/release/parity.py` and `compare_logits.py` compare the two
 //! directories untouched. The verdict below uses the same thresholds.
 //!
@@ -27,7 +27,7 @@
 //! parity.py lists them under `missing`; pass `--allow-missing`.
 //!
 //! The reference's final projector output is not in the trace directory: it is
-//! `<prefix>.mmproj.f32` from `mtmd_get_output_embd`. This gate writes its twin
+//! `<prefix>.mmproj.f32`, written by the reference's projector output call. This gate writes its twin
 //! as `<out-dir>.mmproj.f32` and compares against it when given.
 //!
 //! Check the oracle's revision before reading any number here.
@@ -164,7 +164,7 @@ fn main() -> Result<()> {
     let pre = VitPreproc::default();
     let (tw, th, mut planar) = pre.preprocess(&rgb, w, h)?;
 
-    // `mtmd_debug_encode_image` takes pre-processed planes, so the ViT can be
+    // The reference's encode call takes pre-processed planes, so the ViT can be
     // checked independently of resize/normalize. Substituting the reference's
     // own `inp_raw` dump gives the same separation here: geometry still comes
     // from VitPreproc, pixels do not. Use it when the oracle's
@@ -197,7 +197,7 @@ fn main() -> Result<()> {
     let mut dumps: Vec<Dump> = Vec::new();
 
     // `inp_raw` is a graph input: the planar-CHW pixel plane, and the only
-    // observable output of preprocessing, since mtmd_debug_preprocess_image logs
+    // observable output of preprocessing, since the reference's preprocess call logs
     // geometry and dumps nothing. Rows are the three colour planes.
     dumps.push(Dump {
         key: "inp_raw".into(),
@@ -207,7 +207,7 @@ fn main() -> Result<()> {
     });
 
     // `positions` is section-major in the reference — [t..][h..][w..][e..],
-    // clip.cpp's PROJECTOR_TYPE_QWEN3VL arm — while `mrope_positions` returns
+    // the reference's Qwen3-VL projector arm — while `mrope_positions` returns
     // one [t,h,w,e] per token, so this writes the transpose.
     {
         let mpos = mrope_positions(pw, ph);
@@ -255,7 +255,7 @@ fn main() -> Result<()> {
     }
     dumps.extend(tapped);
 
-    // The reference's projector output comes from mtmd_get_output_embd, not the
+    // The reference's projector output comes from the reference's projector output call, not the
     // trace callback, so its twin goes beside the directory under the same name.
     let final_path = PathBuf::from(format!("{}.mmproj.f32", outdir.display()));
     {

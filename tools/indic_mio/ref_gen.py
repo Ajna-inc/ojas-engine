@@ -1,7 +1,7 @@
 """Reference token generation with transformers (bf16, sampling per the model card)."""
 import sys, json, torch
 from transformers import AutoTokenizer, AutoModelForCausalLM
-M = "/media/vinay/Seagate Bac/ojas-models/tts/indic-candidates/indic-mio"
+M = "models/tts/indic-candidates/indic-mio"
 OFF = 151669
 
 def load(device="cuda", dtype=torch.bfloat16):

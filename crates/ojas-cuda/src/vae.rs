@@ -249,7 +249,7 @@ pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
 impl<'a> CudaVae<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         gpu.ensure_families(&["cnn", "vae"])?;
-        // not yet measured on the wide tile with every family's released weights
+        // the narrow tile is the default; `OJAS_VAE_SUMS` selects another
         Self::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Narrow)?)
     }
 

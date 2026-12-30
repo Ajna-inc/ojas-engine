@@ -16,11 +16,11 @@
 //! | `gemm_mm_q4`       | Q4 "pair" (`ojas_formats::quant::q4_pair_*`): `w4[N][K/2]`, byte j of a 32-block = elems 2j (low nibble), 2j+1 (high); f16 `scale[N][K/32]`; `v = (q - 8)·s` |
 //! | `gemm_mm_q4l`      | Q4L (Q4_K relaid by `relayout_q4k_q4l`): same nibble packing, f16 `qa[N][K/32]`, `qb[N][K/32]`; `v = qa·q + qb` |
 //! | `gemm_mm_q4l_hb`   | Q4L with f16 activations `x` (`copy_f32_half` first)                |
-//! | `gemm_mm_q6k`      | GGML Q6_K super-blocks, 210 B / 256 weights, row-major              |
+//! | `gemm_mm_q6k`      | Q6_K super-blocks, 210 B / 256 weights, row-major              |
 //! | `gemm_mm_q8`       | per-row symmetric int8 `w8[N][K]`, f32 `scale[N]`. The int8 values are exact in f16, so the scale is applied in f32 to the accumulator (Metal rounds it to half first) |
-//! | `gemm_mm_q8_0`     | GGML Q8_0 blocks, 34 B / 32 weights (half scale, 32 int8), row-major: a GGUF's own Q8_0 tensors, read in place |
-//! | `gemm_mm_q4k`      | GGML Q4_K super-blocks, 144 B / 256 weights, read in place          |
-//! | `gemm_mm_q5_0`     | GGML Q5_0 blocks, 22 B / 32 weights, read in place                  |
+//! | `gemm_mm_q8_0`     | Q8_0 blocks, 34 B / 32 weights (half scale, 32 int8), row-major: a GGUF's own Q8_0 tensors, read in place |
+//! | `gemm_mm_q4k`      | Q4_K super-blocks, 144 B / 256 weights, read in place          |
+//! | `gemm_mm_q5_0`     | Q5_0 blocks, 22 B / 32 weights, read in place                  |
 //! | `gemm_mm_f16w`     | f16 rows `w[N][K]`                                                  |
 //! | `gemm_moe_<fmt>`   | one of the formats above per expert, `ebytes` apart; rows grouped by expert (`offs`) |
 //!
@@ -189,7 +189,7 @@ struct GqQ8 {
     __device__ __forceinline__ float cs(int n) const { return s[n]; }
 };
 
-// GGML Q8_0: { half d; i8 qs[32]; } per 32, 34 B: v = d * q. The 32 qs start 2 bytes into
+// Q8_0: { half d; i8 qs[32]; } per 32, 34 B: v = d * q. The 32 qs start 2 bytes into
 // a 2-byte-aligned block, so they are read as the nine 4-byte words that cover them and
 // funnel-shifted into place (no divergence: the shift is 0 or 16 per thread). An int8 q
 // flipped to q + 128 is the half 1152 + q when or-ed into 0x6400; one subtraction and one
@@ -243,7 +243,7 @@ struct GqF16 {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q6_K: { u8 ql[128]; u8 qh[64]; i8 scales[16]; half d; } per 256. A 32-aligned run of
+// Q6_K: { u8 ql[128]; u8 qh[64]; i8 scales[16]; half d; } per 256. A 32-aligned run of
 // 32 spans two scales; its ql / qh are 32 consecutive bytes each (2-byte aligned: blocks
 // are 210 B, read as u16).
 struct GqQ6K {
@@ -307,7 +307,7 @@ __device__ __forceinline__ void gq_pack_f(const float* v, unsigned* o) {
     for (int i = 0; i < 16; i++) { __half2 h = __floats2half2_rn(v[2 * i], v[2 * i + 1]); o[i] = *(unsigned*)&h; }
 }
 
-// GGML Q5_K: { half d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]; } per 256, 176 B (16-byte
+// Q5_K: { half d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]; } per 256, 176 B (16-byte
 // aligned blocks). A 32-run is sub-block `sub`: its nibbles are qs[32*(sub/2) ..] (low nibble
 // for even `sub`, high for odd), its 5th bit is bit `sub` of qh[0..32]; v = d*sc*q - dmin*m.
 struct GqQ5K {
@@ -344,7 +344,7 @@ struct GqQ5K {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML IQ4_XS: { half d; u16 scales_h; u8 scales_l[4]; u8 qs[128]; } per 256, 136 B. A 32-run is
+// IQ4_XS: { half d; u16 scales_h; u8 scales_l[4]; u8 qs[128]; } per 256, 136 B. A 32-run is
 // sub-block ib: 16 bytes whose low nibbles are values 0..15 and high nibbles 16..31, each an
 // index into the codebook; v = d * (scale6 - 32) * kv[idx].
 struct GqIQ4XS {
@@ -376,7 +376,7 @@ struct GqIQ4XS {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
+// Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
 // of 32 is one sub-block: one 6-bit scale and min, and one nibble of each of 32 consecutive
 // bytes (low nibbles for even sub-blocks, high for odd). v = (d * sc) * q - dmin * m.
 struct GqQ4K {
@@ -412,7 +412,7 @@ struct GqQ4K {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML IQ4_NL: { half d; u8 qs[16]; } per 32, 18 B: nibble layout as IQ4_XS, v = d * kv[idx].
+// IQ4_NL: { half d; u8 qs[16]; } per 32, 18 B: nibble layout as IQ4_XS, v = d * kv[idx].
 struct GqIQ4NL {
     const unsigned char* w; int K;
     unsigned qw[4]; float dl;
@@ -438,7 +438,7 @@ struct GqIQ4NL {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
+// Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
 // Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of qs[j - 16]; bit j of
 // qh is its fifth bit. v = d * (q - 16).
 struct GqQ50 {
@@ -1044,7 +1044,7 @@ extern "C" __global__ void __launch_bounds__(256) gemv_q4l4(const __half* x, con
 }
 
 // ---------------------------------------------------------------------------------------
-// GGML Q6_K relaid in planes for the one-row matvecs: ql[N][K/2] (weight l of a 32-run in byte l/2, low nibble for even
+// Q6_K relaid in planes for the one-row matvecs: ql[N][K/2] (weight l of a 32-run in byte l/2, low nibble for even
 // l), qh[N][K/4] (two bits, weight l in byte l/4 at 2 (l & 3)), sc[N][K/16] (the run's two int8 scales), d[N][K/256]
 // (f16), one buffer with the planes one after the other. A 32-run is then 16 + 8 + 2 bytes at aligned addresses
 // where the file's blocks (210 bytes, two-byte aligned) take 32 loads of two bytes. The weights are the same.

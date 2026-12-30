@@ -140,17 +140,16 @@ pub trait Model {
     /// section, in the order `{arch}.rope.dimension_sections` declares the section
     /// sizes. It is four wide because that is the kernel descriptor's width and
     /// because HunyuanVL's XD-RoPE carries the image index in the fourth
-    /// stream (`tools/mtmd/mtmd.cpp`, `pos.z = image_idx`). The coordinates:
+    /// stream. The coordinates:
     ///
     /// * text row at sequence position `p` — `(p, p, p, 0)` (as in
-    ///   `llm_graph_input_pos::set_input`). Every section reads the same number, so a
+    ///   the reference's text positions). Every section reads the same number, so a
     ///   sectioned kernel reproduces plain rope bit-for-bit and text-only models are
     ///   unaffected.
     /// * image row `i` of an `nx` x `ny` patch grid starting at `pos_0` —
     ///   `(pos_0, pos_0 + i/nx, pos_0 + i%nx, 0)`: one shared temporal position plus
-    ///   the patch's row and column (`mtmd_image_tokens_get_decoder_pos`,
-    ///   `MTMD_POS_TYPE_MROPE`). The span consumes `max(nx, ny)` sequence positions,
-    ///   not `nx*ny` (`mtmd_image_tokens_get_n_pos`), so following text starts at
+    ///   the patch's row and column. The span consumes `max(nx, ny)` sequence positions,
+    ///   not `nx*ny`, so following text starts at
     ///   `pos_0 + max(nx, ny)` and the caller advances that counter.
     ///
     /// `base_pos + i` is the KV cache row and is always contiguous, so an image span

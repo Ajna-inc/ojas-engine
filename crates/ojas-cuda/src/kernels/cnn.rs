@@ -1061,7 +1061,7 @@ __device__ __forceinline__ void cnn_igemm_body(const __half* x, const __half* w,
 // The other activations, one copy: unrolled over a thread's 8 values the whole switch of cnn_act_f was
 // inlined eight times in the generic kernel, which is more code than its loop should have to fetch.
 __device__ __noinline__ float cnn_act_slow(float v, int act) { return cnn_act_f(v, act); }
-// The conv as TensorRT's own kernels shape it (sm80_xmma ... tilesize256x128x32_stage3_warpsize4x2x1):
+// The conv as a vendor library's own kernels shape it (an sm80 xmma kernel, tile 256x128x32, 3 stages, 2x4 warps):
 // a 256 x 128 x 32 block, 3 stages of cp.async, 8 warps of 64 x 64, shared rows of 64 bytes with the
 // 16-byte chunks swizzled (chunk ^ ((row >> 1) & 3)): no padding and no bank conflicts, on the copies
 // and on ldmatrix. The fragments of the next k16 step are loaded before the mmas of this one; the copies

@@ -1,4 +1,4 @@
-//! CPU executor parity gate against onnxruntime golden dumps.
+//! CPU executor parity gate against a reference runtime's golden dumps.
 //!
 //! 1. `scripts/release/onnx_reference.py dump model.onnx --out golden/dir`
 //! 2. `cargo run -p ojas-vision --release --example cnn_gate -- model.onnx golden/dir`

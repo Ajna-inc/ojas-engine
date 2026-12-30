@@ -112,7 +112,7 @@ fn main() -> Result<()> {
             let frames: Vec<Frame> = crops.iter().map(|(cw, ch, c)| Frame::Rgb8 { w: *cw, h: *ch, data: c }).collect();
             let texts: Vec<String> = s.ocr.run(&frames)?.into_iter().map(|r| format!("{} {:.2}", r.text, r.mean_conf)).collect();
             if let (Ok(dir), true) = (std::env::var("DUMP_DIR"), res.is_empty()) {
-                // the CPU reader's exact input tensors, for an onnxruntime cross-check
+                // the CPU reader's exact input tensors, for a cross-check against a reference runtime
                 for (k, (cw, ch, c)) in crops.iter().enumerate() {
                     let mut t = vec![0f32; 3 * 48 * 320];
                     ojas_vision::pre::ocr_resize_into(c, *cw, *ch, 48, 320, OcrNorm::Signed, true, &mut t);

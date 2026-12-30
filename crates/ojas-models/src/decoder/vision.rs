@@ -28,7 +28,7 @@
 //! past the arena's capacity and the 32-row padding cooperative `simdgroup_store`
 //! forces.
 //!
-//! Four details are transcribed from `tools/mtmd/models/qwen3vl.cpp` and the CPU
+//! Four details are transcribed from the reference's Qwen3-VL graph and the CPU
 //! oracle rather than derived from the config, each with a test on the oracle side:
 //!
 //! 1. The patch embed is a gather plus a matmul, not a convolution — 16x16
@@ -88,7 +88,7 @@ pub struct VitGpuTrace {
 /// Destination-slot -> source-patch index for the 2x2 spatial merge.
 ///
 /// Kept as a loop nest rather than a closed form so it stays a literal
-/// transcription (`qwen3vl.cpp:18-31` unrolled; oracle
+/// transcription (the reference's loop unrolled; oracle
 /// `ojas_cpu::cpu_vit::merge_permutation`). `vit_merge_permute` derives the same
 /// mapping in closed form on the GPU, and `encode_image` debug_asserts the two
 /// agree: if they drift, the encoder still runs and the page transcribes as almost
@@ -107,7 +107,7 @@ fn merge_permutation(pw: usize, ph: usize) -> Vec<usize> {
 
 /// The four M-RoPE position channels per token, in permuted token order.
 ///
-/// Verbatim from `clip.cpp:4780`'s `PROJECTOR_TYPE_QWEN3VL` arm. The nest must stay
+/// Verbatim from the reference's Qwen3-VL projector arm. The nest must stay
 /// byte-for-byte [`merge_permutation`]'s: out of step with the permute, every block
 /// ropes the wrong patch.
 ///
@@ -135,11 +135,11 @@ fn mrope_positions(pw: usize, ph: usize) -> Vec<[u32; 4]> {
 /// `[height*width][d]` in the same convention.
 ///
 /// The early return is part of the contract:
-/// `clip_graph::resize_position_embeddings` (`clip.cpp:312`) returns the tensor
+/// the reference's position-embedding resize returns the tensor
 /// unmodified when the grid is already `side x side`, so a 768x768 page must be
 /// bit-identical to the raw weight, not merely close as a resize with `sf == 1`
-/// would be. The interpolation is `ggml_compute_forward_upscale_f32`'s
-/// `BILINEAR | ALIGN_CORNERS` branch: pixel offset 0, `sf = (dst-1)/(src-1)`
+/// would be. The interpolation is the reference's
+/// bilinear align-corners upscale: pixel offset 0, `sf = (dst-1)/(src-1)`
 /// falling back to `dst/src` when either side is 1, and corner indices clamped
 /// before the fractional part is taken.
 ///
@@ -148,7 +148,7 @@ fn mrope_positions(pw: usize, ph: usize) -> Vec<[u32; 4]> {
 /// runtime dependency of the thing it audits. `examples/vision_gate.rs` compares
 /// the two end to end, which keeps them in step.
 fn resize_position_embeddings(src: &[f32], d: usize, side: usize, width: usize, height: usize) -> Vec<f32> {
-    if width == side && height == side { return src.to_vec(); }   // clip.cpp:322
+    if width == side && height == side { return src.to_vec(); }   // as in the reference
     let sf0 = if width > 1 && side > 1 { (width - 1) as f32 / (side - 1) as f32 } else { width as f32 / side as f32 };
     let sf1 = if height > 1 && side > 1 { (height - 1) as f32 / (side - 1) as f32 } else { height as f32 / side as f32 };
     let mut out = vec![0f32; width * height * d];
@@ -344,10 +344,10 @@ impl<'a> DecoderGpu<'a> {
         }
         unsafe { std::ptr::copy_nonoverlapping(pe_perm.as_ptr(), peb.contents() as *mut f32, pe_perm.len()); }
 
-        // Sections are `{hd/4} x 4` (qwen3vl.cpp:14), counted in cos/sin pairs, and
+        // Sections are `{hd/4} x 4` (as in the reference), counted in cos/sin pairs, and
         // sum to hd (64) rather than to the hd/2 (32) rotated pairs that exist,
         // which is why sections 2 and 3 are unreachable. Passed as declared:
-        // `vit_rope` reproduces ggml's arithmetic without pre-simplifying it.
+        // `vit_rope` reproduces the reference's arithmetic without pre-simplifying it.
         let sects = [v.hd / 4; 4];
         let desc = ojas_metal::kernels::ops::mrope_desc(sects, &mrope_positions(pw, ph));
         debug_assert_eq!(desc.len(), 4 + 4 * n_pos);
@@ -410,7 +410,7 @@ impl<'a> DecoderGpu<'a> {
                 down: p("ffn_down.weight"), down_bias: Some(p("ffn_down.bias")),
                 mlp: encoder::Mlp::Plain,
                 act: encoder::Act::GeluTanh,
-                // ggml's vision rope spreads the frequency ramp over half the head.
+                // the reference's vision rope spreads the frequency ramp over half the head.
                 rope: Some(encoder::Rope { base: v.rope_base, freq_dims: v.hd / 2 }),
             };
             self.encode_block(&enc, &block, &geom, &scratch, encoder::Keys::All { mma: use_mma }, n_pos);
