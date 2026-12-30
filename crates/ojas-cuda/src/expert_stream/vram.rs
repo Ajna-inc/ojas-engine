@@ -373,7 +373,8 @@ mod tests {
         assert!(!ix.invalidate(3), "pinned blobs cannot be invalidated");
         let pinned_at = ix.resident(3).unwrap();
         assert_eq!((ix.free_bytes(), ix.largest_hole()), (256, 64), "four separate holes");
-        let l = ix.acquire(&[100], &|_| 256, &mut mem, &mut loader()).unwrap();
+        // the request itself holds blobs 1, 5 and 7, so nothing is left to evict: only packing makes the room
+        let l = ix.acquire(&[1, 5, 7, 100], &|k| if k == 100 { 256 } else { 64 }, &mut mem, &mut loader()).unwrap();
         assert_eq!(ix.stats.evictions, 0, "packing, not eviction, must make the room");
         assert_eq!(ix.stats.compactions, 1);
         assert!(ix.stats.bytes_moved > 0);

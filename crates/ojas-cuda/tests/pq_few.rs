@@ -89,7 +89,7 @@ fn block_factors_are_read_through_pq_factors() {
             // where `pq_factors` groups begin, so the layout is kept
             let code = ["meta+r*(nz/32)", "meta+r0*(qdim/32u)", "x.meta+values/32"].iter().fold(code, |c, p| c.replace(p, ""));
             // handing the factors of a row's place on (`meta + r * n`) steps no factor itself: the callee reads them
-            let code = code.replace("meta+r*", "").replace("meta+r0*", "");
+            let code = code.replace("(longlong)", "").replace("meta+r*", "").replace("meta+r0*", "");
             let direct = ["meta+", "meta[", "*meta", "*)meta"].iter().any(|p| code.contains(p));
             assert!(!direct, "{}:{}: reads the block factors without pq_factors: {line}", path.display(), i + 1);
         }
