@@ -24,8 +24,8 @@ import torch
 import torch.nn.functional as F
 from scipy.optimize import linear_sum_assignment
 
-DEIM = "/data/dev-cache/train/DEIM"
-TRAIN = "/data/dev-cache/train"
+DEIM = "data/train/DEIM"
+TRAIN = "data/train"
 sys.path.insert(0, DEIM)
 
 

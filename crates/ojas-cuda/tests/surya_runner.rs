@@ -11,7 +11,7 @@
 //!
 //! The model tests find surya-2 as `ojas-cpu/tests/cpu_ssm_oracle.rs` does
 //! (`OJAS_SURYA_GGUF` / `OJAS_SURYA_MMPROJ`, else an HF cache snapshot) and print `skip:`
-//! without it. The page test reads `OJAS_OCR_PAGES` (default `/data/dev-cache/ocr-pages`).
+//! without it. The page test reads `OJAS_OCR_PAGES` (default `data/ocr-pages`).
 //!
 //! Compared:
 //! * kernels (no model): the SSM family (`ssm_ab`, `conv1d_prefill`, `deltanet_fused`,
@@ -42,7 +42,7 @@ fn find_surya(file: &str, env: &str) -> Option<PathBuf> {
     if let Ok(h) = std::env::var("HF_HUB_CACHE") { roots.push(h.into()); }
     if let Ok(h) = std::env::var("HF_HOME") { roots.push(Path::new(&h).join("hub")); }
     if let Ok(h) = std::env::var("HOME") { roots.push(Path::new(&h).join(".cache/huggingface/hub")); }
-    roots.push("/data/dev-cache/hf/hub".into());
+    roots.push("data/hf/hub".into());
     for r in roots {
         let snaps = r.join("models--datalab-to--surya-ocr-2-gguf/snapshots");
         for e in std::fs::read_dir(&snaps).into_iter().flatten().flatten() {
@@ -491,7 +491,7 @@ impl PagePrompt {
 
 fn pages_dir() -> PathBuf {
     std::env::var("OJAS_OCR_PAGES").map(PathBuf::from)
-        .unwrap_or_else(|_| "/data/dev-cache/ocr-pages".into())
+        .unwrap_or_else(|_| "data/ocr-pages".into())
 }
 
 /// Preprocessed page (planar CHW) at a merged-token budget.

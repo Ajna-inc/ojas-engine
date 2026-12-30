@@ -1,4 +1,4 @@
-# DEIM training (official trainer, `…/dev-cache/train/DEIM`)
+# DEIM training (official trainer, checked out under `data/train/DEIM`)
 
 Two local patches were needed on this box (torch 2.8 / torchvision 0.23):
 

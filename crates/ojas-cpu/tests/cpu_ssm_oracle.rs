@@ -422,7 +422,7 @@ fn find_surya(file: &str, env: &str) -> Option<PathBuf> {
     if let Ok(h) = std::env::var("HF_HUB_CACHE") { roots.push(h.into()); }
     if let Ok(h) = std::env::var("HF_HOME") { roots.push(Path::new(&h).join("hub")); }
     if let Ok(h) = std::env::var("HOME") { roots.push(Path::new(&h).join(".cache/huggingface/hub")); }
-    roots.push("/data/dev-cache/hf/hub".into());
+    roots.push("data/hf/hub".into());
     for r in roots {
         let snaps = r.join("models--datalab-to--surya-ocr-2-gguf/snapshots");
         for e in std::fs::read_dir(&snaps).into_iter().flatten().flatten() {
