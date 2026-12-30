@@ -97,6 +97,10 @@ pub struct CudaDense {
     vcache: Vec<CuBuf>,
     ctl: RefCell<CuBuf>,
     graph: RefCell<Option<Recorded>>,
+    /// The step without the final norm and the head: what an embedding reads.
+    trunk: RefCell<Option<Recorded>>,
+    /// `output_norm.weight` on the host, for the embedding's final norm.
+    out_norm_host: Vec<f32>,
     /// The last error from a `Model` method (the trait cannot return one); see [`CudaDense::take_error`].
     last_error: RefCell<Option<String>>,
 }
@@ -158,7 +162,8 @@ impl CudaDense {
                     "blk.{l}: ffn shapes disagree with feed_forward_length {ffn}");
             layers.push(lay);
         }
-        let out_norm = gpu.upload(&f32_tensor(g, "output_norm.weight")?);
+        let out_norm_host = f32_tensor(g, "output_norm.weight")?;
+        let out_norm = gpu.upload(&out_norm_host);
         let head = if a.tied_head() { None } else { Some(q80(&gpu, g, &a.lm_head)?) };
         let hrows = head.as_ref().unwrap_or(&embd);
         ensure!(hrows.k == d && hrows.rows == vocab, "lm_head shape");
@@ -177,11 +182,11 @@ impl CudaDense {
             x: gpu.alloc(d), q: gpu.alloc(qdim), kvec: gpu.alloc(kvdim), vvec: gpu.alloc(kvdim),
             att: gpu.alloc(qdim), hb: gpu.alloc(ffn), logits: gpu.alloc(vocab),
             xq: gpu.alloc_bytes(qmax)?, d8: gpu.alloc(qmax / 32), d8sum: gpu.alloc(qmax / 32),
-            ctl: RefCell::new(ctl), graph: RefCell::new(None), last_error: RefCell::new(None), gpu,
+            ctl: RefCell::new(ctl), graph: RefCell::new(None), trunk: RefCell::new(None), out_norm_host, last_error: RefCell::new(None), gpu,
         })
     }
 
-    fn step(&self, enc: &<CudaGpu as Device>::Enc, ctl: &CuBuf) -> Result<()> {
+    fn step(&self, enc: &<CudaGpu as Device>::Enc, ctl: &CuBuf, head_too: bool) -> Result<()> {
         let gpu = &self.gpu;
         let (d, ffn, hd, eps) = (self.d, self.ffn, self.hd, self.eps);
         let (nh, nkv) = (self.n_head, self.n_kv);
@@ -235,6 +240,7 @@ impl CudaDense {
                          &[(&l.wd.w, 0), (&self.xq, 0), (&self.d8, 0), (&self.x, 0)],
                          &[ffn as u32, d as u32], rows_grid(d), [256, 1, 1])?;
         }
+        if !head_too { return Ok(()); }
         gpu.dispatch(enc, "rmsnorm_q8",
                      &[(&self.x, 0), (&self.out_norm, 0), (&self.xq, 0), (&self.d8, 0), (&self.d8sum, 0)],
                      &[d as u32, eps.to_bits()], [1, 1, 1], [256, 1, 1])?;
@@ -247,7 +253,9 @@ impl CudaDense {
     }
 
     /// Run the recorded step for `token` at `pos`; leaves the argmax in `ctl[0]`.
-    fn run(&self, token: u32, pos: usize) -> Result<()> {
+    fn run(&self, token: u32, pos: usize) -> Result<()> { self.run_graph(token, pos, true) }
+
+    fn run_graph(&self, token: u32, pos: usize, head_too: bool) -> Result<()> {
         ensure!(pos < self.context, "position {pos} is past the CUDA context of {}", self.context);
         ensure!((token as usize) < self.vocab, "token {token} is outside the vocabulary");
         {
@@ -255,12 +263,12 @@ impl CudaDense {
             let b: Vec<u8> = [token as i32, pos as i32].iter().flat_map(|v| v.to_le_bytes()).collect();
             self.gpu.write_bytes(&mut ctl, 0, &b)?;
         }
-        let mut graph = self.graph.borrow_mut();
+        let mut graph = if head_too { self.graph.borrow_mut() } else { self.trunk.borrow_mut() };
         if graph.is_none() {
             let ctl = self.ctl.borrow();
             let rec = self.gpu.capture(&mut |_| {
                 let enc = self.gpu.begin();
-                self.step(&enc, &ctl)
+                self.step(&enc, &ctl, head_too)
             })?;
             *graph = Some(rec.ok_or_else(|| anyhow!("stream capture produced no graph"))?);
         }
@@ -281,6 +289,34 @@ impl CudaDense {
             self.run(t, base_pos + i)?;
         }
         self.gpu.sync()
+    }
+
+    /// The last token's hidden state after the final norm, f32, for a sequence read
+    /// from position 0: what a last-token-pooled embedding model returns. The stack
+    /// runs on the file's Q8_0 weights; the residual is read back in f32 and the final
+    /// RMSNorm is applied on the host.
+    pub fn last_hidden(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "an embedding needs at least one token");
+        for (i, &t) in tokens.iter().enumerate() {
+            self.run_graph(t, i, false)?;
+        }
+        self.gpu.sync()?;
+        let mut x = vec![0f32; self.d];
+        self.gpu.read(&self.x, &mut x);
+        let ms = x.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / self.d as f64;
+        let inv = 1.0 / (ms + self.eps as f64).sqrt();
+        Ok(x.iter().zip(&self.out_norm_host).map(|(v, w)| (*v as f64 * inv) as f32 * w).collect())
+    }
+
+    /// The logits after the last of `tokens`, read from position 0: what a decoder used
+    /// as a reranker scores. Every earlier token runs without the head.
+    pub fn last_logits(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        ensure!(!tokens.is_empty(), "a score needs at least one token");
+        let (last, head) = tokens.split_last().expect("checked above");
+        for (i, &t) in head.iter().enumerate() {
+            self.run_graph(t, i, false)?;
+        }
+        self.try_forward_logits(*last, head.len())
     }
 
     /// One step; the argmax token.

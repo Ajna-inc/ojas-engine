@@ -41,6 +41,7 @@ fn op_kind(op: &Op) -> &'static str {
         Op::View => "view",
         Op::Reduce { .. } => "reduce",
         Op::GridSample => "grid_sample",
+        Op::DeformConv { .. } => "deform_conv",
         Op::TopK { .. } => "topk",
         Op::TopKGather { .. } => "topk_gather",
         Op::Pad { .. } => "pad",
@@ -356,6 +357,18 @@ impl CpuExecutor {
                 let out_id = node.outputs[0];
                 let mut out = self.take_buf(g.tensors[out_id].numel());
                 crate::detr_ops::grid_sample(data!(x), &xs, data!(grid), &gs, &mut out);
+                bufs[g.storage_root(out_id)] = Some(out);
+            }
+            Op::DeformConv { strides, pads, dilations, offset_group, .. } => {
+                let (x, w, off, bias) = (node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3]);
+                let (xs, ws) = (g.shape(x).to_vec(), g.shape(w).to_vec());
+                let out_id = node.outputs[0];
+                let mut out = self.take_buf(g.tensors[out_id].numel());
+                let mask = match node.inputs.get(4) {
+                    Some(&m) => Some(data!(m)),
+                    None => None,
+                };
+                crate::detr_ops::deform_conv(data!(x), &xs, data!(w), &ws, data!(off), mask, data!(bias), *strides, *pads, *dilations, *offset_group, &mut out);
                 bufs[g.storage_root(out_id)] = Some(out);
             }
             Op::TopK { k } => {

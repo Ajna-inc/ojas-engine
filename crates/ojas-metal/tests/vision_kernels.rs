@@ -19,7 +19,7 @@
 //!    one-pass identity cancels catastrophically and can produce a negative variance.
 //!    Covered by that row at a large offset (`NEAR_CONSTANT_BIG`).
 //! 3. A transposed patch row in `vit_patchify`. `(ic, ky, kx)` with `kx` fastest is
-//!    ggml's im2col order; `(ky, kx, ic)` is the natural order for interleaved RGB.
+//!    the usual im2col order; `(ky, kx, ic)` is the natural order for interleaved RGB.
 //!    Both produce a correctly-shaped `[T, C*P*P]` matrix and a tower that is merely
 //!    bad. The image here encodes `(c, y, x)` in the value itself (`c*1e6 + y*1e3 + x`,
 //!    exact in f32), so a wrong nesting is caught positionally — element by element,
@@ -370,7 +370,7 @@ fn gelu_input(i: usize, n: usize) -> f32 {
 }
 
 /// Every activation code against its CPU oracle: 1 is the ViT's tanh GELU, 3 the exact
-/// erf GELU (ModernBERT, PyTorch `nn.GELU()`), 4 ReLU. The erf oracle is f64
+/// erf GELU (ModernBERT, the reference framework `nn.GELU()`), 4 ReLU. The erf oracle is f64
 /// (`cpu_math::erf`), independent of the kernel's Abramowitz-Stegun approximation.
 #[test]
 fn act_m_matches_cpu_oracle() {
@@ -525,7 +525,7 @@ fn vit_patchify_matches_cpu_oracle() {
 
 /// The oracle and the kernel could in principle share a wrong convention. This
 /// asserts the row order directly against the reference's index expression —
-/// `dst_data[iic*(KH*KW) + ikh*KW + ikw]` (`ggml-cpu/ops.cpp:6417`) — with no
+/// `dst_data[iic*(KH*KW) + ikh*KW + ikw]` — with no
 /// CPU implementation in the loop.
 #[test]
 fn vit_patchify_row_order_is_channel_major_kx_fastest() {
@@ -564,7 +564,7 @@ fn vit_patchify_row_order_is_channel_major_kx_fastest() {
         }
     }
     println!("vit_patchify: ({pw}x{ph}) patches, row order (ic, ky, kx) with kx fastest, \
-              K={row} — verified positionally against ggml-cpu/ops.cpp:6417");
+              K={row} — verified positionally against the reference's index expression");
 }
 
 /// `vit_gelu` exists for the CUDA twin's name; it must stay `act_m` with act 1 exactly,

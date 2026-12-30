@@ -249,7 +249,7 @@ pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
 impl<'a> CudaVae<'a> {
     pub fn new(gpu: &'a mut CudaGpu) -> Result<Self> {
         gpu.ensure_families(&["cnn", "vae"])?;
-        // not yet measured on the wide tile with every family's released weights
+        // the narrow tile is the default; `OJAS_VAE_SUMS` selects another
         Self::shared(gpu, Tile::asked("OJAS_VAE_SUMS", Tile::Narrow)?)
     }
 
@@ -258,6 +258,14 @@ impl<'a> CudaVae<'a> {
         // chunks of a clip allocate the same sizes again and again
         gpu.keep_pool_memory()?;
         Ok(CudaVae { gpu, wide: Default::default(), tile, profile: crate::KernelProfile::from_env() })
+    }
+
+    /// Sums of 128 inputs in f16 on the tensor cores' full rate, unless `OJAS_VAE_SUMS` chose a tile. Released Wan clips
+    /// differ from the f32-sum tile by 61 dB (PSNR) and decode in half the time (49 frames of 640 x 640: 7.3 s to 3.9 s).
+    pub fn prefer_half_sums(&mut self) {
+        if std::env::var_os("OJAS_VAE_SUMS").is_none() {
+            self.tile = Tile::Half;
+        }
     }
 
     pub fn gpu(&self) -> &CudaGpu {
@@ -326,6 +334,9 @@ impl<'a> CudaVae<'a> {
         let consts = [g.m, g.n, g.k, kpad, g.opix, g.iimg, g.oimg, g.cin, g.taps, 0, usize::from(has_bias)].map(|c| c as u32);
         let bias = g.bias.unwrap_or(g.w);
         let bufs = [g.x, (g.w, 0), (g.y, 0), (g.xoff, 0), (g.yoff, 0), (g.toff, 0), (bias, 0)];
+        if let Some((bm, bn, stages, splits)) = self.cv_plan(g) {
+            return self.cv_launch(g, &bufs, &consts, (bm, bn, stages, splits));
+        }
         if self.tile != Tile::Narrow && g.m >= WIDE_PIXELS && g.n >= 128 && g.n % 8 == 0 && g.k >= 128 {
             let key = [g.n, g.k, g.taps, g.cin, usize::from(has_bias), usize::from(self.tile == Tile::Half)];
             let entry = cnn::igemm_entry(256, 128, 32, 3, 4);
@@ -358,6 +369,56 @@ impl<'a> CudaVae<'a> {
         let shared = 2 * (128 + u32::from(bn)) * 40 * 2;
         let name = cnn::igemm_entry(128, bn, 32, 2, 2);
         self.gpu.dispatch_dyn_shared(&name, &bufs, &consts, cnn::igemm_grid(g.m, g.n, 128, bn), [256, 1, 1], shared).with_context(|| format!("launching {name}"))
+    }
+
+    /// The `cnn_cv` tile and the parts of K for this product, if one is to run: `OJAS_CV=off` or
+    /// `bm,bn,stages,splits` decide, else the rule of `cv_rule`.
+    fn cv_plan(&self, g: &Gemm) -> Option<(u16, u16, u16, u16)> {
+        if self.tile == Tile::Narrow {
+            return None;
+        }
+        if let Some(forced) = CV_FORCE.with(|c| c.get()) {
+            // the parts are added by a kernel that takes 8 channels at a time
+            return forced.map(|(bm, bn, st, sp)| (bm, bn, st, if g.n % 8 == 0 { sp } else { 1 }));
+        }
+        match std::env::var("OJAS_CV").as_deref() {
+            Ok("off") => return None,
+            Ok(v) => {
+                let p: Vec<u16> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+                if let [bm, bn, st, sp] = p[..] {
+                    return Some((bm, bn, st, if g.n % 8 == 0 { sp } else { 1 }));
+                }
+            }
+            Err(_) => {}
+        }
+        cv_rule(g.m, g.n, g.k, self.cv_half(g))
+    }
+
+    /// Sums in f16 only where the older tiles had them: the products with the rows, columns and inputs
+    /// for the wide tile. The rest sum in f32, as they did.
+    fn cv_half(&self, g: &Gemm) -> bool {
+        self.tile == Tile::Half && g.m >= WIDE_PIXELS && g.n >= 128 && g.n % 8 == 0 && g.k >= 128
+    }
+
+    fn cv_launch(&self, g: &Gemm, bufs: &[(&CuBuf, u64); 7], consts: &[u32; 11], (bm, bn, stages, splits): (u16, u16, u16, u16)) -> Result<()> {
+        let half = self.cv_half(g);
+        let split = splits > 1;
+        let name = cnn::cv_entry(bm, bn, stages, half, split);
+        let shared = u32::from(stages) * u32::from(bm + bn) * 64;
+        let mut grid = cnn::igemm_grid(g.m, g.n, bm, bn);
+        grid[2] = u32::from(splits.max(1));
+        let mut all = consts.to_vec();
+        all.push(u32::from(splits.max(1)));
+        if !split {
+            return self.gpu.dispatch_dyn_shared(&name, bufs, &all, grid, [u32::from(bm / 32 * bn / 64 * 32), 1, 1], shared).with_context(|| format!("launching {name}"));
+        }
+        let part = self.gpu.alloc_uninit(usize::from(splits) * g.m * g.n)?;
+        let mut parts = *bufs;
+        parts[2] = (&part, 0);
+        self.gpu.dispatch_dyn_shared(&name, &parts, &all, grid, [u32::from(bm / 32 * bn / 64 * 32), 1, 1], shared).with_context(|| format!("launching {name}"))?;
+        let rows = (g.m * (g.n / 8)).div_ceil(256) as u32;
+        let fin = [consts[0], consts[1], u32::from(splits), consts[4], consts[6], consts[9], consts[10]];
+        self.k("cnn_cv_fin_f16", &[(&part, 0), (bufs[6].0, 0), (bufs[2].0, 0), (bufs[4].0, 0)], &fin, rows)
     }
 
     /// `y[m][n] = x[m][k] . w[n][k]`, all f16, `x` starting at a byte offset.

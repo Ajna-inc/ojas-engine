@@ -1,8 +1,8 @@
-//! The vision tower of Qwen2.5-VL on the host, as the reference implementation runs it for the pictures of Qwen-Image-Edit: patches of 14
+//! The vision tower of Qwen2.5-VL on the host, as the reference pipeline runs it for the pictures of Qwen-Image-Edit: patches of 14
 //! pixels two frames deep, pre-norm blocks (RMSNorm, a fused QKV with biases, a SwiGLU feed-forward with biases)
 //! with two-axis rotary positions, attention inside windows of 4x4 merged patches except in every eighth block,
 //! where it spans the picture, and a 2x2 patch merger that ends in the language model's width. The patches
-//! themselves are made by the reference implementation's `process_qwen2vl_images` (the node passes them in).
+//! themselves are made by the reference implementation (the node passes them in).
 
 use anyhow::{ensure, Context, Result};
 
@@ -96,7 +96,7 @@ pub fn windows(grid: [usize; 3]) -> (Vec<usize>, Vec<(usize, usize)>) {
     let mut base = 0;
     let (mut start, unit) = (0, MERGE * MERGE);
     for _ in 0..t {
-        // The reference implementation pads each side up to the next multiple, a whole window when it already is one
+        // The reference pipeline pads each side up to the next multiple, a whole window when it already is one
         let (nh, nw) = ((lh + WINDOW - lh % WINDOW) / WINDOW, (lw + WINDOW - lw % WINDOW) / WINDOW);
         for wy in 0..nh {
             for wx in 0..nw {

@@ -1,8 +1,8 @@
-//! The vision tower of Qwen3-VL on the host, as the reference implementation runs it for pictures and video blocks: patches
+//! The vision tower of Qwen3-VL on the host, as the reference pipeline runs it for pictures and video blocks: patches
 //! of 16 pixels (two frames deep), a learned position table interpolated to the grid, rotary
 //! positions on rows and columns, pre-norm blocks of full attention within a frame, the 2x2 patch
 //! merger, and the DeepStack features taken from three blocks. [`preprocess`] makes the patches of a
-//! picture the way the reference implementation does. Written from the published modules; the converted released file
+//! picture the way the reference pipeline does. Written from the published modules; the converted released file
 //! is checked against it.
 
 use anyhow::{ensure, Result};
@@ -12,7 +12,7 @@ pub const PATCH: usize = 16;
 pub const TEMPORAL: usize = 2;
 pub const MERGE: usize = 2;
 const EPS: f32 = 1e-6;
-/// What a picture is resized within (pixels), as the reference implementation passes to the processor.
+/// What a picture is resized within (pixels), as the reference pipeline passes to the processor.
 pub const MIN_PIXELS: usize = 3136;
 pub const MAX_PIXELS: usize = 12_845_056;
 
@@ -139,7 +139,7 @@ pub struct Features {
     pub width: usize,
 }
 
-/// torch's `linspace(0, end, steps)` in f32.
+/// the reference framework's `linspace(0, end, steps)` in f32.
 fn linspace(end: f32, steps: usize) -> Vec<f32> {
     if steps == 1 {
         return vec![0.0];
@@ -340,7 +340,7 @@ pub fn smart_resize(height: usize, width: usize, factor: usize, min_pixels: usiz
     (h, w)
 }
 
-/// torch's bilinear `interpolate` (align_corners False, no antialias) of a `[c][h][w]` picture.
+/// the reference framework's bilinear `interpolate` (align_corners False, no antialias) of a `[c][h][w]` picture.
 fn resize(src: &[f32], c: usize, h: usize, w: usize, oh: usize, ow: usize) -> Vec<f32> {
     let axis = |n: usize, o: usize| -> Vec<(usize, usize, f32)> {
         let scale = n as f32 / o as f32;
@@ -407,7 +407,7 @@ mod tests {
     use super::*;
     use crate::rel_l2;
 
-    /// `python tools/minimax/vision_reference.py <the reference implementation> <dir>`, then `OJAS_MINIMAX_VISION_REF=<dir>`.
+    /// `python tools/minimax/vision_reference.py <pipeline> <dir>`, then `OJAS_MINIMAX_VISION_REF=<dir>`.
     fn reference() -> Option<(Vision, SafeIndex, serde_json::Value)> {
         let dir = std::env::var("OJAS_MINIMAX_VISION_REF").ok()?;
         let cases = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap()).unwrap();
@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tower_and_the_patches_match_reference() {
+    fn the_tower_and_the_patches_match_comfyui() {
         let Some((vision, io, cases)) = reference() else { return };
         let mut n = 0;
         for (case, v) in cases.as_object().unwrap() {

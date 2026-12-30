@@ -22,7 +22,7 @@ import sys
 
 import torch
 
-DEIM = "/data/dev-cache/train/DEIM"
+DEIM = "data/train/DEIM"
 CFG = f"{DEIM}/configs/uvh/step3b_ojas_n32_p3.yml"
 
 RENAME = [("encoder.input_proj.1.", "encoder.input_proj.2."),

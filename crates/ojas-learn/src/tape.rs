@@ -231,7 +231,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     }
 
     /// a [.., M, K] · b [.., K, N] (or b [K, N] shared by every batch); with
-    /// `trans_b`, b is stored [.., N, K] (PyTorch Linear weights).
+    /// `trans_b`, b is stored [.., N, K] (the reference framework Linear weights).
     pub fn matmul_opts(&mut self, a: Var, b: Var, trans_b: bool) -> Result<Var> {
         let (sa, sb) = (self.nodes[a.0].shape.clone(), self.nodes[b.0].shape.clone());
         ensure!(sa.len() >= 2 && sb.len() >= 2, "matmul needs rank ≥ 2: {sa:?} · {sb:?}");
@@ -255,7 +255,7 @@ impl<'b, B: Backend> Tape<'b, B> {
         self.matmul_opts(a, b, false)
     }
 
-    /// PyTorch Linear: x [.., in] · wᵀ (w [out, in]) + b [out].
+    /// The reference framework Linear: x [.., in] · wᵀ (w [out, in]) + b [out].
     pub fn linear(&mut self, x: Var, w: Var, b: Option<Var>) -> Result<Var> {
         let sx = self.nodes[x.0].shape.clone();
         let rows: usize = sx[..sx.len() - 1].iter().product();
@@ -397,7 +397,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     }
 
     /// GNN aggregation: x [E, C] → [N, C], row n the sum of the rows e with idx[e] = n
-    /// (`torch.zeros(N, C).index_add_(0, idx, x)`). Empty nodes are zero. The backward is a
+    /// (`the reference framework's zeros(N, C).index_add_(0, idx, x)`). Empty nodes are zero. The backward is a
     /// gather of the output gradient by `idx`.
     pub fn scatter_add_rows(&mut self, x: Var, idx: &[usize], n_nodes: usize) -> Result<Var> {
         let s = self.nodes[x.0].shape.clone();
@@ -469,7 +469,7 @@ impl<'b, B: Backend> Tape<'b, B> {
         self.leaf(val, &shape, false)
     }
 
-    /// PyTorch Conv2d on NCHW: x [N,C,H,W], w [Cout, C/groups, kh, kw], b [Cout];
+    /// The reference framework Conv2d on NCHW: x [N,C,H,W], w [Cout, C/groups, kh, kw], b [Cout];
     /// pads [top, left, bottom, right].
     pub fn conv2d(&mut self, x: Var, w: Var, b: Option<Var>, stride: [usize; 2], pads: [usize; 4], groups: usize) -> Result<Var> {
         let (xs, ws) = (self.nodes[x.0].shape.clone(), self.nodes[w.0].shape.clone());
@@ -610,7 +610,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     }
 
     /// Per-row gather along the last axis: x [.., K], `idx` holds `k` column indices for each of
-    /// the M = Π(leading dims) rows, row-major → [.., k]. `torch.gather(x, -1, idx)`; the
+    /// the M = Π(leading dims) rows, row-major → [.., k]. `the reference framework's gather(x, -1, idx)`; the
     /// gradient scatters back (repeated indices accumulate).
     pub fn gather_last(&mut self, x: Var, idx: &[usize], k: usize) -> Result<Var> {
         let s = self.nodes[x.0].shape.clone();
@@ -626,7 +626,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     }
 
     /// The `k` largest values of each row along the last axis, in descending order, with their
-    /// indices (`torch.topk(x, k, dim=-1)`). Selection happens on the host; the values stay on
+    /// indices (`the reference framework's topk(x, k, dim=-1)`). Selection happens on the host; the values stay on
     /// the tape, so the gradient reaches exactly the selected elements.
     pub fn topk_last(&mut self, x: Var, k: usize) -> Result<(Var, Vec<usize>)> {
         let s = self.nodes[x.0].shape.clone();
@@ -914,7 +914,7 @@ impl<'b, B: Backend> Tape<'b, B> {
     }
 }
 
-/// AdamW over `Param`s (PyTorch `torch.optim.AdamW` semantics).
+/// AdamW over `Param`s (the reference framework `the reference framework's optim.AdamW` semantics).
 pub struct AdamW {
     pub lr: f32,
     pub b1: f32,

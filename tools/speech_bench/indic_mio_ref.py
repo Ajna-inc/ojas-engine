@@ -7,7 +7,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 here = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(here.parent / "indic_mio"))
 import ref_codec
-M = "/media/vinay/Seagate Bac/ojas-models/tts/indic-candidates/indic-mio"
+M = "models/tts/indic-candidates/indic-mio"
 tok = AutoTokenizer.from_pretrained(M)
 model = AutoModelForCausalLM.from_pretrained(M, dtype=torch.bfloat16).eval().cuda()
 codec, _ = ref_codec.load("cuda")

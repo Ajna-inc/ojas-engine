@@ -42,7 +42,7 @@ pub fn crc32c(data: &[u8]) -> u32 {
     !c
 }
 
-/// Per-layer shape of a blob: the ggml type and per-expert byte count of gate, up and down.
+/// Per-layer shape of a blob: the tensor type and per-expert byte count of gate, up and down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerSpec {
     pub src_layer: u32,

@@ -6,7 +6,7 @@
 //! Where the CPU oracle (`ojas_cpu::cpu_ssm`, exact mode) and the Metal kernels differ, the
 //! numerics follow the oracle, which is what this port is accepted against:
 //!
-//! * the KV cache is f32 (Metal and the reference engine store f16), so attention sees the same K/V
+//! * the KV cache is f32 (Metal stores f16), so attention sees the same K/V
 //!   values the oracle does;
 //! * QK-RMSNorm multiplies by `inv * w` in that association (`seg[i] *= inv * q_norm[i]`);
 //! * the rope angle is `pos * (1 / powf(base, 2j/rd))`, with the sectioned stream selection a

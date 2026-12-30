@@ -227,7 +227,7 @@ mod tests {
     /// `OJAS_MINIMAX_VIDEO_ENC_REF` is the folder `tools/minimax/video_encoder_reference.py` wrote.
     #[test]
     #[ignore]
-    fn minimax_video_encoder_matches_reference() {
+    fn minimax_video_encoder_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_VIDEO_ENC_REF") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();

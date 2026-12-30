@@ -64,8 +64,36 @@ name = "spec_gate"
 required-features = ["cuda"]
 
 [[example]]
+name = "qwen4_gate"
+required-features = ["cuda"]
+
+[[example]]
 name = "prompt_gate"
 required-features = ["cuda"]
 
 [dev-dependencies]
 half = "2"
+
+[[example]]
+name = "qwen4_route"
+required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_truth"
+required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_parts"
+required-features = ["cuda"]
+
+[[example]]
+name = "qwen4_bits"
+required-features = ["cuda"]
+
+[[example]]
+name = "dense_spec_gate"
+required-features = ["cuda"]
+
+[[example]]
+name = "precision_gate"
+required-features = ["cuda"]

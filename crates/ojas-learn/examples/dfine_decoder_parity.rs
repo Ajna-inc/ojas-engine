@@ -1,4 +1,4 @@
-//! Forward parity of the Rust D-FINE decoder against PyTorch (DEIM `dfine_decoder.py`) with the
+//! Forward parity of the Rust D-FINE decoder against the reference framework (DEIM `dfine_decoder.py`) with the
 //! production config, training mode (every layer's logits, boxes, FDR corners and references, the
 //! pre-refinement head and the encoder proposals). Reference written by
 //! `training/rust_parity/dec_ref.py`. `dfine_decoder_parity <ref.safetensors>`
@@ -35,7 +35,7 @@ fn main() -> anyhow::Result<()> {
     let mut worst = 0.0f32;
     for (name, v) in checks {
         let (rs, rd) = get(&format!("ref.{name}"))?;
-        anyhow::ensure!(t.shape(v) == rs.as_slice(), "{name}: shape {:?} vs PyTorch {:?}", t.shape(v), rs);
+        anyhow::ensure!(t.shape(v) == rs.as_slice(), "{name}: shape {:?} vs the reference framework {:?}", t.shape(v), rs);
         let got = t.value(v);
         let (mut max_abs, mut max_ref) = (0.0f32, 0.0f32);
         for (a, b) in got.iter().zip(&rd) {
@@ -47,6 +47,6 @@ fn main() -> anyhow::Result<()> {
         println!("{name:<18} {:?}: max |Δ| {max_abs:.3e}, relative {rel:.3e}", rs);
     }
     anyhow::ensure!(worst < 1e-4, "decoder parity failed: worst relative error {worst:.3e}");
-    println!("D-FINE decoder matches PyTorch (worst relative error {worst:.3e})");
+    println!("D-FINE decoder matches the reference framework (worst relative error {worst:.3e})");
     Ok(())
 }

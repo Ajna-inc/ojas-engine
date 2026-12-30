@@ -1,5 +1,5 @@
 //! The MOSS-Image transformer and the CPU reference of one denoising step. The device pass is
-//! `ojas_cuda::moss`; the reference implementation's `moss_image/model.py` is the reference for both.
+//! `ojas_cuda::moss`; the reference implementation is the reference for both.
 //!
 //! One stream of blocks over the picture's tokens (a token is one latent pixel of 128 channels:
 //! FLUX.2's autoencoder, already packed), then the caption's, then the reference pictures'.

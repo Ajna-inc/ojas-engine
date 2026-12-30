@@ -1,7 +1,7 @@
-//! One step of a tiny LTX-2.3-shaped transformer against the reference implementation's module (`tools/ltx/tiny23.py`): the released
+//! One step of a tiny LTX-2.3-shaped transformer against the reference pipeline's module (`tools/ltx/tiny23.py`): the released
 //! 2.3 file has feed-forward biases (no `ff_bias` key), 2.5's does not (`ff_bias: false`). Weights are f32.
 //! A model with the biases cut out must differ, so the test also shows that the biases are read and matter.
-//! `python -I tools/ltx/tiny23.py <the reference implementation> <dir>/ltx23_tiny_ffbias1.safetensors 1` and the same with `0` make the files:
+//! `python -I tools/ltx/tiny23.py <pipeline> <dir>/ltx23_tiny_ffbias1.safetensors 1` and the same with `0` make the files:
 //! `OJAS_LTX23_GOLDEN=<dir> cargo test -p ojas-diffusion --release --test ltx23_golden -- --nocapture`
 //! Without the variable the tests pass without running.
 
@@ -110,7 +110,7 @@ fn what_the_blocks_read_matches() {
 }
 
 /// The released files are bfloat16 (`ltx-2.3-22b-dev`) or fp8 with a scale for each matrix (`-fp8`): the same step with
-/// the weights stored so (`tools/ltx/tiny23.py <the reference implementation> <dir>/ltx23_tiny_ffbias1_bf16.safetensors 1 bf16`, and `fp8`).
+/// the weights stored so (`tools/ltx/tiny23.py <pipeline> <dir>/ltx23_tiny_ffbias1_bf16.safetensors 1 bf16`, and `fp8`).
 #[test]
 fn bf16_and_fp8_files_are_read() {
     if !golden() {

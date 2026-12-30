@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 use anyhow::{anyhow, ensure, Context, Result};
-use ojas_cuda::dit::{Beside, Cancelled, ControlIn, Dit, Info, Kind, StepIn, Watch};
+use ojas_cuda::dit::{Beside, Cancelled, ControlIn, Dit, Info, Kind, StepIn, WanIn, Watch};
 use ojas_cuda::read_ahead::{self, Started};
 use ojas_cuda::CudaGpu;
 use ojas_diffusion::control::{ControlInfo, Family};
@@ -170,6 +170,16 @@ struct Inputs {
     /// FLUX.1: the pooled caption vector and the guidance scale, from `ojas_dit_set_extra`.
     pooled: Vec<f32>,
     guidance: Option<f32>,
+    /// Wan: what `ojas_dit_set_wan` gave.
+    wan: WanState,
+}
+
+/// A Wan file's extra inputs as set for the steps that follow; the arrays are shared by every step.
+#[derive(Clone, Default)]
+struct WanState {
+    reference: Option<Arc<Vec<f32>>>,
+    addend: Option<Arc<Vec<f32>>>,
+    vace: Vec<(Arc<Vec<f32>>, f32)>,
 }
 
 /// A control file and the latent it is given, as set for the steps that follow.
@@ -178,6 +188,7 @@ struct Control {
     info: Arc<ControlInfo>,
     latent: Arc<Vec<f32>>,
     strength: f32,
+    mode: i32,
 }
 
 impl Inputs {
@@ -188,8 +199,10 @@ impl Inputs {
             .map(|(latent, [height, width], at, words_before)| Beside { picture: Reference { latent, height: *height, width: *width, at: *at }, words_before: *words_before })
             .collect();
         let [frames, height, width] = self.size;
-        let controls: Vec<ControlIn> = self.controls.iter().map(|c| ControlIn { info: &c.info, latent: &c.latent, strength: c.strength }).collect();
-        f(&StepIn { latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, pooled: &self.pooled, guidance: self.guidance, references: &references, controls: &controls, clean: self.clean })
+        let controls: Vec<ControlIn> = self.controls.iter().map(|c| ControlIn { info: &c.info, latent: &c.latent, strength: c.strength, mode: c.mode }).collect();
+        let vace: Vec<(&[f32], f32)> = self.wan.vace.iter().map(|(v, s)| (v.as_slice(), *s)).collect();
+        let wan = WanIn { reference: self.wan.reference.as_deref().map(Vec::as_slice), addend: self.wan.addend.as_deref().map(Vec::as_slice), vace: &vace };
+        f(&StepIn { wan, latent: &self.latent, frames, height, width, sigmas: &self.sigmas, caption: &self.caption, id: self.id, pooled: &self.pooled, guidance: self.guidance, references: &references, controls: &controls, clean: self.clean })
     }
 }
 
@@ -200,6 +213,8 @@ pub struct OjasDit {
     captions: Mutex<Captions>,
     /// The pooled vector and guidance scale of the next steps (FLUX.1).
     extra: Mutex<(Vec<f32>, Option<f32>)>,
+    /// The reference, camera tokens and second videos of the next steps (Wan).
+    wan: Mutex<WanState>,
     /// What the next step runs with; those of a loaded model are the same.
     adapters: Mutex<Vec<Adapter>>,
     /// What the next steps run with.
@@ -231,6 +246,7 @@ impl OjasDit {
             watch: Arc::default(),
             captions: Mutex::default(),
             extra: Mutex::default(),
+            wan: Mutex::default(),
             adapters: Mutex::default(),
             controls: Mutex::default(),
             worker: Mutex::default(),
@@ -303,6 +319,9 @@ pub struct OjasDitInfo {
     pub weight_bytes: u64,
     pub pooled_width: usize,
     pub guided: c_int,
+    pub wan_reference_channels: usize,
+    pub wan_camera: c_int,
+    pub wan_vace_channels: usize,
 }
 
 #[repr(C)]
@@ -389,6 +408,9 @@ pub unsafe extern "C" fn ojas_dit_info(p: *const OjasDit, out: *mut OjasDitInfo)
             weight_bytes: i.bytes,
             pooled_width: i.pooled,
             guided: c_int::from(i.guided),
+            wan_reference_channels: i.wan_inputs[0],
+            wan_camera: c_int::from(i.wan_inputs[1] > 0),
+            wan_vace_channels: i.wan_inputs[2],
         });
         Ok(0)
     })
@@ -448,6 +470,46 @@ pub unsafe extern "C" fn ojas_dit_set_extra(p: *const OjasDit, pooled: *const f3
     })
 }
 
+/// A second video of VACE and how much of what its blocks make goes into the main ones; see `ojas.h`.
+#[repr(C)]
+pub struct OjasWanVace {
+    pub video: *const f32,
+    pub len: usize,
+    pub strength: f32,
+}
+
+/// # Safety
+/// `p` is an open handle; `reference` holds `reference_len` values, `addend` `addend_len`, and `vace` `vace_count` of them with
+/// arrays as long as they say (or the lengths are 0).
+#[no_mangle]
+pub unsafe extern "C" fn ojas_dit_set_wan(p: *const OjasDit, reference: *const f32, reference_len: usize, addend: *const f32, addend_len: usize, vace: *const OjasWanVace, vace_count: usize) -> c_int {
+    guard(-1, || {
+        let h = handle(p)?;
+        ensure!(h.info.kind == Kind::Wan, "{} takes no Wan inputs", h.info.kind.name());
+        ensure!((reference_len == 0 || !reference.is_null()) && (addend_len == 0 || !addend.is_null()) && (vace_count == 0 || !vace.is_null()), "a null array");
+        let [ref_in, camera, vace_in, _] = h.info.wan_inputs;
+        ensure!(reference_len == 0 || ref_in > 0, "this Wan file has no reference convolution");
+        ensure!(addend_len == 0 || camera > 0, "this Wan file has no camera adapter");
+        ensure!(vace_count == 0 || vace_in > 0, "this Wan file has no VACE blocks");
+        let mut state = WanState::default();
+        if reference_len > 0 {
+            state.reference = Some(Arc::new(copy(reference, reference_len)?));
+        }
+        if addend_len > 0 {
+            state.addend = Some(Arc::new(copy(addend, addend_len)?));
+        }
+        for i in 0..vace_count {
+            let v = &*vace.add(i);
+            ensure!(v.len == 0 || !v.video.is_null(), "a null array");
+            ensure!(v.strength.is_finite(), "VACE video {i} has a strength of {}", v.strength);
+            state.vace.push((Arc::new(copy(v.video, v.len)?), v.strength));
+        }
+        // lengths are checked against the latent's size by the step, which knows it
+        *lock(&h.wan) = state;
+        Ok(0)
+    })
+}
+
 /// # Safety
 /// `p` is an open handle and `step`'s arrays hold as much as it says.
 #[no_mangle]
@@ -476,7 +538,8 @@ pub unsafe extern "C" fn ojas_dit_step_beside(p: *const OjasDit, step: *const Oj
         }
         let (pooled, guidance) = lock(&h.extra).clone();
         let controls = lock(&h.controls).clone();
-        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0, controls, pooled, guidance };
+        let wan = lock(&h.wan).clone();
+        let inputs = Inputs { latent, size: [frames, height, width], sigmas, caption, id: id as u64, pictures, clean: clean != 0, controls, pooled, guidance, wan };
         inputs.with(|x| h.info.check(x))?;
         // `check` has multiplied these out against the latent's length
         let want = h.info.out_channels * frames * height * width;
@@ -567,6 +630,8 @@ pub struct OjasDitControl {
     pub latent: *const f32,
     pub latent_len: usize,
     pub strength: f32,
+    /// FLUX.1 union ControlNets: the control type of the file's mode list (`-1`: none).
+    pub mode: c_int,
 }
 
 /// # Safety
@@ -579,7 +644,11 @@ pub unsafe extern "C" fn ojas_dit_control_open(p: *const OjasDit, path: *const c
         let family = match h.info.kind {
             Kind::ZImage => Family::ZImage,
             Kind::QwenImage21 => Family::QwenImage21,
-            k => anyhow::bail!("{} models take no control files (Z-Image and Qwen-Image 2.1 do)", k.name()),
+            Kind::Flux1 => Family::Flux1,
+            Kind::QwenImage => Family::QwenImage,
+            Kind::Sd3 => Family::Sd3,
+            Kind::HunyuanDit => Family::HunyuanDit,
+            k => anyhow::bail!("{} models take no control files (Z-Image, Qwen-Image, Qwen-Image 2.1, FLUX.1, SD3 and Hunyuan-DiT do)", k.name()),
         };
         // not beside the reading of a model from the same disk
         read_ahead::finish(h.info.path.as_ref())?;
@@ -639,7 +708,7 @@ pub unsafe extern "C" fn ojas_dit_set_controls(p: *const OjasDit, items: *const 
             let it = &*items.add(i);
             let control = it.control.as_ref().ok_or_else(|| anyhow!("control {i}: no control"))?;
             ensure!(it.strength.is_finite(), "control {i}: a strength of {}", it.strength);
-            wanted.push(Control { info: control.info.clone(), latent: Arc::new(copy(it.latent, it.latent_len)?), strength: it.strength });
+            wanted.push(Control { info: control.info.clone(), latent: Arc::new(copy(it.latent, it.latent_len)?), strength: it.strength, mode: it.mode });
         }
         *lock(&h.controls) = wanted;
         Ok(0)

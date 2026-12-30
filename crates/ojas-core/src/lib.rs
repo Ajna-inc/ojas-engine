@@ -139,18 +139,17 @@ pub trait Model {
     /// `pos3` is the per-row M-RoPE coordinate `(t, h, w, e)`: one position per rope
     /// section, in the order `{arch}.rope.dimension_sections` declares the section
     /// sizes. It is four wide because that is the kernel descriptor's width and
-    /// because the reference engine's HunyuanVL XD-RoPE carries the image index in the fourth
-    /// stream (its multimodal code, `pos.z = image_idx`). Following the reference engine:
+    /// because HunyuanVL's XD-RoPE carries the image index in the fourth
+    /// stream. The coordinates:
     ///
     /// * text row at sequence position `p` — `(p, p, p, 0)` (as in
-    ///   `llm_graph_input_pos::set_input`). Every section reads the same number, so a
+    ///   the reference's text positions). Every section reads the same number, so a
     ///   sectioned kernel reproduces plain rope bit-for-bit and text-only models are
     ///   unaffected.
     /// * image row `i` of an `nx` x `ny` patch grid starting at `pos_0` —
     ///   `(pos_0, pos_0 + i/nx, pos_0 + i%nx, 0)`: one shared temporal position plus
-    ///   the patch's row and column (`mtmd_image_tokens_get_decoder_pos`,
-    ///   `MTMD_POS_TYPE_MROPE`). The span consumes `max(nx, ny)` sequence positions,
-    ///   not `nx*ny` (`mtmd_image_tokens_get_n_pos`), so following text starts at
+    ///   the patch's row and column. The span consumes `max(nx, ny)` sequence positions,
+    ///   not `nx*ny`, so following text starts at
     ///   `pos_0 + max(nx, ny)` and the caller advances that counter.
     ///
     /// `base_pos + i` is the KV cache row and is always contiguous, so an image span
@@ -316,6 +315,14 @@ pub trait Model {
     /// self-heal the way positional KV does: a slot reused without a reset answers
     /// the next request from the middle of the previous one.
     fn reset_slot(&self, _s: usize) {}
+    /// Keep memory for a sequence of up to `rows` rows that is to begin in slot `s`, or say `false`
+    /// if there is none beside what the other sequences may still need: the request has to wait.
+    fn hold_slot(&self, _s: usize, _rows: usize) -> bool { true }
+    /// Memory for the first `rows` rows of slot `s`, which are fed next. `false` when something else
+    /// has taken what was kept: the sequence cannot go on.
+    fn grow_slot(&self, _s: usize, _rows: usize) -> bool { true }
+    /// The sequence in slot `s` has ended, and what [`Model::hold_slot`] kept for it is free.
+    fn release_slot(&self, _s: usize) {}
     /// Prefill into a specific slot. [`Model::prefill`] and
     /// [`Model::prefill_embeds`] target slot 0, so `prefill_slot(0, ..)` and
     /// `prefill` are the same operation; the slot argument is what makes the other
@@ -352,6 +359,15 @@ pub trait Model {
     /// From here on a prefill may return before its chunk is done, leaving the rest to
     /// [`Model::resume_prefill`]; [`Model::decode_slots`] may run in between.
     fn pause_prefill(&self, _on: bool) {}
+    /// Parts of chunks read while pauses are on take no longer than this as far as the model can tell
+    /// from those before; zero leaves their length to the model. `some`: they get on in any case, if by a layer.
+    /// False when it cannot tell.
+    fn prefill_within(&self, _time: std::time::Duration, _some: bool) -> bool { false }
+    /// Rows of a prompt that may be read, in a slot of its own, while another's chunk waits; 0 = none.
+    fn prefill_aside_rows(&self) -> usize { 0 }
+    /// While on, prefills, their pauses and what waits are those of the pass beside the waiting one. Off
+    /// before any other call. False when there is no room for it.
+    fn prefill_aside(&self, _on: bool) -> bool { false }
     /// Whether prompt chunks of these many rows, a slot's each, may be read in one pass and leave
     /// what each leaves when it is read alone.
     fn prefill_shares(&self, _chunks: &[usize]) -> bool { false }
@@ -459,6 +475,9 @@ impl<T: Model + ?Sized> Model for Box<T> {
         (**self).decode_slots(steps)
     }
     fn reset_slot(&self, s: usize) { (**self).reset_slot(s) }
+    fn hold_slot(&self, s: usize, rows: usize) -> bool { (**self).hold_slot(s, rows) }
+    fn grow_slot(&self, s: usize, rows: usize) -> bool { (**self).grow_slot(s, rows) }
+    fn release_slot(&self, s: usize) { (**self).release_slot(s) }
     fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool { (**self).with_slot(s, f) }
     fn slot_logits(&self, i: usize) -> Option<Vec<f32>> { (**self).slot_logits(i) }
     fn decode_slots_most(&self) -> usize { (**self).decode_slots_most() }
@@ -472,6 +491,9 @@ impl<T: Model + ?Sized> Model for Box<T> {
     fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> { (**self).draft_slots(seqs, most) }
     fn prefill_between(&self) -> usize { (**self).prefill_between() }
     fn pause_prefill(&self, on: bool) { (**self).pause_prefill(on) }
+    fn prefill_within(&self, time: std::time::Duration, some: bool) -> bool { (**self).prefill_within(time, some) }
+    fn prefill_aside_rows(&self) -> usize { (**self).prefill_aside_rows() }
+    fn prefill_aside(&self, on: bool) -> bool { (**self).prefill_aside(on) }
     fn prefill_shares(&self, chunks: &[usize]) -> bool { (**self).prefill_shares(chunks) }
     fn prefill_slots(&self, jobs: &[(usize, &[u32], usize)]) -> bool { (**self).prefill_slots(jobs) }
     fn prefill_paused(&self) -> bool { (**self).prefill_paused() }
@@ -542,6 +564,9 @@ impl<T: Model + ?Sized> Model for &T {
         (**self).decode_slots(steps)
     }
     fn reset_slot(&self, s: usize) { (**self).reset_slot(s) }
+    fn hold_slot(&self, s: usize, rows: usize) -> bool { (**self).hold_slot(s, rows) }
+    fn grow_slot(&self, s: usize, rows: usize) -> bool { (**self).grow_slot(s, rows) }
+    fn release_slot(&self, s: usize) { (**self).release_slot(s) }
     fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool { (**self).with_slot(s, f) }
     fn slot_logits(&self, i: usize) -> Option<Vec<f32>> { (**self).slot_logits(i) }
     fn decode_slots_most(&self) -> usize { (**self).decode_slots_most() }
@@ -555,6 +580,9 @@ impl<T: Model + ?Sized> Model for &T {
     fn draft_slots(&self, seqs: &[(usize, u32, usize)], most: usize) -> Option<Vec<Vec<(u32, f32)>>> { (**self).draft_slots(seqs, most) }
     fn prefill_between(&self) -> usize { (**self).prefill_between() }
     fn pause_prefill(&self, on: bool) { (**self).pause_prefill(on) }
+    fn prefill_within(&self, time: std::time::Duration, some: bool) -> bool { (**self).prefill_within(time, some) }
+    fn prefill_aside_rows(&self) -> usize { (**self).prefill_aside_rows() }
+    fn prefill_aside(&self, on: bool) -> bool { (**self).prefill_aside(on) }
     fn prefill_shares(&self, chunks: &[usize]) -> bool { (**self).prefill_shares(chunks) }
     fn prefill_slots(&self, jobs: &[(usize, &[u32], usize)]) -> bool { (**self).prefill_slots(jobs) }
     fn prefill_paused(&self) -> bool { (**self).prefill_paused() }

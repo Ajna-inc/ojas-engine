@@ -1,7 +1,7 @@
 //! IQ codebooks as GPU source, rendered per dialect from the one copy of the data.
 //!
 //! The tables live in [`crate::iq_tables`] as plain Rust arrays, generated from a
-//! supplied `ggml-common.h` by `scripts/gen_iq_tables.py`. Rendering the GPU
+//! reference table source. Rendering the GPU
 //! declarations from those arrays keeps one copy of the data and serves every
 //! backend from it.
 //!
@@ -20,11 +20,11 @@ pub enum Dialect {
 }
 
 impl Dialect {
-    /// `constant` on Metal, `__constant__` on CUDA — the address space these belong in on both.
+    /// `constant` on Metal; on CUDA read-only global memory: every lane indexes the table differently, which constant memory serves one address at a time (and the larger tables outgrow its cache).
     fn qualifier(self) -> &'static str {
         match self {
             Dialect::Metal => "constant",
-            Dialect::Cuda => "__constant__",
+            Dialect::Cuda => "__device__ const",
         }
     }
 
@@ -163,7 +163,7 @@ mod tests {
         let m = grids(Dialect::Metal, &["iq3s_grid"]);
         let c = grids(Dialect::Cuda, &["iq3s_grid"]);
         let strip = |s: &str| {
-            s.replace("__constant__", "").replace("constant", "")
+            s.replace("__device__ const", "").replace("constant", "")
                 .replace("unsigned int", "").replace("uint", "")
         };
         assert_eq!(strip(&m), strip(&c));

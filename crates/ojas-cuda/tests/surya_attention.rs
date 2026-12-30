@@ -10,7 +10,7 @@
 //! Tolerances (outputs are convex combinations of V ∈ [-1, 1], logits have std ~3):
 //! * `attention_m_bidir` (f32 Q, f32 softmax) vs CPU: max abs ≤ 1e-4.
 //! * `attention_m_mma_bidir_*` rounds Q and the probabilities P to f16 (as Metal's MMA kernel
-//!   and ggml's flash-attn do), a relative 2^-11 on each — max abs ≤ 1e-3 against both the CPU
+//!   and fused attention in the reference does), a relative 2^-11 on each — max abs ≤ 1e-3 against both the CPU
 //!   and `attention_m_bidir`.
 //!
 //! Large shapes check every row of the MMA kernel against `attention_m_bidir` on the GPU and a

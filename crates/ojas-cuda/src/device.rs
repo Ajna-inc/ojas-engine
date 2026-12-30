@@ -65,6 +65,8 @@ enum Mem {
     /// Nothing: the place of weights that are off the device.
     Gone,
     Cuda(CudaSlice<u8>),
+    /// Addresses with memory behind some of them (`paged`).
+    Pages(crate::paged::Reserved),
     #[cfg(target_os = "linux")]
     Own(OwnBuf),
 }
@@ -80,11 +82,17 @@ impl CuBuf {
     /// block of freed memory from being given back.
     pub(crate) fn gone() -> CuBuf { CuBuf { mem: Mem::Gone, f16: false } }
 
+    pub(crate) fn reserved(r: crate::paged::Reserved) -> CuBuf { CuBuf { mem: Mem::Pages(r), f16: false } }
+
+    /// The pages of a buffer that has them one by one.
+    pub(crate) fn reserve_of(&self) -> Option<&crate::paged::Reserved> { if let Mem::Pages(r) = &self.mem { Some(r) } else { None } }
+
     /// Length in bytes.
     pub fn len(&self) -> usize {
         match &self.mem {
             Mem::Gone => 0,
             Mem::Cuda(b) => b.len(),
+            Mem::Pages(r) => r.slice().len(),
             #[cfg(target_os = "linux")]
             Mem::Own(b) => b.len(),
         }
@@ -96,6 +104,7 @@ impl CuBuf {
         match &self.mem {
             Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Cuda(b) => Ok(b),
+            Mem::Pages(r) => Ok(r.slice()),
             #[cfg(target_os = "linux")]
             Mem::Own(_) => Err(mixed()),
         }
@@ -105,6 +114,7 @@ impl CuBuf {
         match &mut self.mem {
             Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Cuda(b) => Ok(b),
+            Mem::Pages(r) => Ok(r.slice_mut()),
             #[cfg(target_os = "linux")]
             Mem::Own(_) => Err(mixed()),
         }
@@ -115,7 +125,7 @@ impl CuBuf {
         match &self.mem {
             Mem::Gone => Err(anyhow!("a kernel was given weights that are off the device")),
             Mem::Own(b) => Ok(b),
-            Mem::Cuda(_) => Err(mixed()),
+            Mem::Cuda(_) | Mem::Pages(_) => Err(mixed()),
         }
     }
 }
@@ -736,6 +746,15 @@ impl CudaGpu {
     ///
     /// # Panics
     /// If `buf` is of the other driver, which one process cannot make.
+    /// The stream of launches, under libcuda.
+    pub(crate) fn libcuda_stream(&self) -> Option<&Arc<CudaStream>> {
+        match &self.imp {
+            Imp::Cuda(c) => Some(&c.stream),
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => None,
+        }
+    }
+
     pub fn device_ptr(&self, buf: &CuBuf) -> u64 {
         match &self.imp {
             Imp::Cuda(c) => c.device_ptr(buf.cuda().expect("a libcuda buffer")),
@@ -884,6 +903,26 @@ impl CudaGpu {
     }
     pub fn bind_thread(&self) -> Result<()> {
         self.libcuda("binding a CUDA context to the thread (NVDEC and other libcuda clients)")?.bind_thread()
+    }
+
+    /// An allocator of page-locked chunks that can be called from any thread, or `None` when this
+    /// device kind cannot hand one out without `&self`. Used by caches that grow and shrink in
+    /// the background.
+    pub fn host_pinned_maker(&self) -> Option<Box<dyn Fn(usize) -> Result<PinnedBuf> + Send + Sync>> {
+        match &self.imp {
+            Imp::Cuda(c) => {
+                let ctx = c.ctx.clone();
+                Some(Box::new(move |len: usize| {
+                    ctx.bind_to_thread().map_err(|e| anyhow!("cuda bind_to_thread: {e:?}"))?;
+                    // SAFETY: a plain page-locked allocation; CudaPinned frees it.
+                    let ptr = unsafe { cudarc::driver::result::malloc_host(len.max(1), cudarc::driver::sys::CU_MEMHOSTALLOC_DEVICEMAP) }
+                        .map_err(|e| anyhow!("cuda malloc_host({len}): {e:?}"))? as *mut u8;
+                    Ok(PinnedBuf(Pinned::Cuda(CudaPinned { ptr, len, ctx: ctx.clone() })))
+                }))
+            }
+            #[cfg(target_os = "linux")]
+            Imp::Own(_) => None,
+        }
     }
 
     /// `len` bytes of page-locked host memory that copies reach at full link speed and in
@@ -1174,6 +1213,9 @@ impl KernelProfile {
         }
     }
 
+    /// Whether launches are being timed.
+    pub fn on(&self) -> bool { self.launches.borrow().is_some() }
+
     /// Start or stop timing launches, whatever the environment said.
     pub fn enable(&self, on: bool) { *self.launches.borrow_mut() = on.then(Vec::new); }
 
@@ -1206,9 +1248,6 @@ impl KernelProfile {
     }
 
     /// Print the time per kernel since the last report, most first, to stderr.
-    /// Whether launches are being timed.
-    pub fn on(&self) -> bool { self.launches.borrow().is_some() }
-
     pub fn report(&self, gpu: &CudaGpu, what: &str) {
         if self.launches.borrow().is_none() { return; }
         self.fold(gpu);
@@ -1532,6 +1571,17 @@ impl CudaGpu {
 impl CudaGpu {
     /// Record what `f` enqueues on the stream into a graph (nothing runs while recording).
     pub fn capture(&self, f: &mut dyn FnMut(&CuEnc) -> Result<()>) -> Result<Option<Recorded>> {
+        let t0 = std::time::Instant::now();
+        let r = self.capture_inner(f);
+        // `OJAS_CAPTURE_TRACE=1`: what each recording cost (the first request after a start pays for every shape it meets)
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var("OJAS_CAPTURE_TRACE").is_ok_and(|v| v == "1")) {
+            eprintln!("[capture] {:.2} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
+        r
+    }
+
+    fn capture_inner(&self, f: &mut dyn FnMut(&CuEnc) -> Result<()>) -> Result<Option<Recorded>> {
         use cudarc::driver::sys::{CUgraphInstantiate_flags, CUstreamCaptureMode};
         match &self.imp {
             Imp::Cuda(c) => {
@@ -1550,6 +1600,18 @@ impl CudaGpu {
             }
             #[cfg(target_os = "linux")]
             Imp::Own(g) => Ok(g.capture(&mut || f(&CuEnc(None)))?.map(|r| Recorded(Graph::Own(r)))),
+        }
+    }
+
+    /// Queue a recorded graph on the stream and return: what is queued after it (kernels, copies back to the host, a sync) runs behind it.
+    /// For a chain of graphs and reads, where the wait of each in between would only add the time to launch the next.
+    pub fn replay_nowait(&self, g: &Recorded) -> Result<()> {
+        match (&self.imp, &g.0) {
+            (Imp::Cuda(_), Graph::Cuda(g)) => g.launch().map_err(|e| anyhow!("graph launch: {e:?}")),
+            #[cfg(target_os = "linux")]
+            (Imp::Own(own), Graph::Own(r)) => own.replay(r),
+            #[cfg(target_os = "linux")]
+            _ => Err(mixed()),
         }
     }
 

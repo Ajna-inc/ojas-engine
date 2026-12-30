@@ -1,0 +1,7283 @@
+{
+"BatchImagesNode": {
+"api_node": false,
+"category": "image/batch",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Batch Images",
+"essentials_category": "Image Tools",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"images": [
+"COMFY_AUTOGROW_V3",
+{
+"template": {
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+]
+}
+},
+"max": 50,
+"min": 1,
+"prefix": "image"
+}
+}
+]
+}
+},
+"input_order": {
+"required": [
+"images"
+]
+},
+"is_input_list": false,
+"name": "BatchImagesNode",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_post_processing",
+"search_aliases": [
+"batch",
+"image batch",
+"batch images",
+"combine images",
+"merge images",
+"stack images"
+]
+},
+"CFGNorm": {
+"api_node": false,
+"category": "advanced/guidance",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"pre_cfg": [
+"BOOLEAN",
+{
+"default": false,
+"tooltip": "If true, rescale the combined noise BEFORE the sampler's CFG combine, without clamping (can amplify). Matches the norm-scaled CFG used by models like Lens. Default false keeps the original post-CFG x0-space attenuate-only behavior."
+}
+]
+},
+"required": {
+"model": [
+"MODEL",
+{}
+],
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 100.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"pre_cfg"
+],
+"required": [
+"model",
+"strength"
+]
+},
+"is_input_list": false,
+"name": "CFGNorm",
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"patched_model"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_cfg",
+"search_aliases": null
+},
+"CLIPTextEncodeFlux": {
+"api_node": false,
+"category": "model/conditioning/flux",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"clip_l": [
+"STRING",
+{
+"dynamicPrompts": true,
+"multiline": true
+}
+],
+"guidance": [
+"FLOAT",
+{
+"default": 3.5,
+"max": 100.0,
+"min": 0.0,
+"step": 0.1
+}
+],
+"t5xxl": [
+"STRING",
+{
+"dynamicPrompts": true,
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"clip",
+"clip_l",
+"t5xxl",
+"guidance"
+]
+},
+"is_input_list": false,
+"name": "CLIPTextEncodeFlux",
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CONDITIONING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_flux",
+"search_aliases": null
+},
+"CLIPVisionEncode": {
+"category": "model/conditioning",
+"description": "",
+"display_name": "CLIP Vision Encode",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"clip_vision": [
+"CLIP_VISION"
+],
+"crop": [
+[
+"center",
+"none"
+]
+],
+"image": [
+"IMAGE"
+]
+}
+},
+"input_order": {
+"required": [
+"clip_vision",
+"image",
+"crop"
+]
+},
+"is_input_list": false,
+"name": "CLIPVisionEncode",
+"output": [
+"CLIP_VISION_OUTPUT"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CLIP_VISION_OUTPUT"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": []
+},
+"CLIPVisionLoader": {
+"category": "model/loaders",
+"description": "",
+"display_name": "Load CLIP Vision",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"clip_name": [
+[]
+]
+}
+},
+"input_order": {
+"required": [
+"clip_name"
+]
+},
+"is_input_list": false,
+"name": "CLIPVisionLoader",
+"output": [
+"CLIP_VISION"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CLIP_VISION"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": []
+},
+"Canny": {
+"api_node": false,
+"category": "image/filters",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Detect Edges (Canny)",
+"essentials_category": "Image Tools",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"high_threshold": [
+"FLOAT",
+{
+"default": 0.8,
+"max": 0.99,
+"min": 0.01,
+"step": 0.01
+}
+],
+"image": [
+"IMAGE",
+{}
+],
+"low_threshold": [
+"FLOAT",
+{
+"default": 0.4,
+"max": 0.99,
+"min": 0.01,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"low_threshold",
+"high_threshold"
+]
+},
+"is_input_list": false,
+"name": "Canny",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_canny",
+"search_aliases": [
+"edge detection",
+"outline",
+"contour detection",
+"line art"
+]
+},
+"ComfyMathExpression": {
+"api_node": false,
+"category": "utilities",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Math Expression",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"expression": [
+"STRING",
+{
+"default": "a + b",
+"multiline": true
+}
+],
+"values": [
+"COMFY_AUTOGROW_V3",
+{
+"template": {
+"input": {
+"optional": {
+"value": [
+"FLOAT,INT,BOOLEAN",
+{}
+]
+},
+"required": {}
+},
+"min": 1,
+"names": [
+"a",
+"b",
+"c",
+"d",
+"e",
+"f",
+"g",
+"h",
+"i",
+"j",
+"k",
+"l",
+"m",
+"n",
+"o",
+"p",
+"q",
+"r",
+"s",
+"t",
+"u",
+"v",
+"w",
+"x",
+"y",
+"z"
+]
+}
+}
+]
+}
+},
+"input_order": {
+"required": [
+"expression",
+"values"
+]
+},
+"is_input_list": false,
+"name": "ComfyMathExpression",
+"output": [
+"FLOAT",
+"INT",
+"BOOLEAN"
+],
+"output_is_list": [
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"FLOAT",
+"INT",
+"BOOL"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_math",
+"search_aliases": [
+"math",
+"expression",
+"formula",
+"calculate",
+"calculator",
+"eval"
+]
+},
+"ComfyNumberConvert": {
+"api_node": false,
+"category": "utilities",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Convert Number",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"value": [
+"INT,FLOAT,STRING,BOOLEAN",
+{
+"display_name": "value"
+}
+]
+}
+},
+"input_order": {
+"required": [
+"value"
+]
+},
+"is_input_list": false,
+"name": "ComfyNumberConvert",
+"output": [
+"FLOAT",
+"INT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"FLOAT",
+"INT"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_number_convert",
+"search_aliases": [
+"int to float",
+"float to int",
+"number convert",
+"int2float",
+"float2int",
+"cast",
+"parse number",
+"string to number",
+"bool to int"
+]
+},
+"ComfySwitchNode": {
+"api_node": false,
+"category": "utilities/logic",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "If/Else Switch",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"on_false": [
+"COMFY_MATCHTYPE_V3",
+{
+"lazy": true,
+"template": {
+"allowed_types": "*",
+"template_id": "switch"
+}
+}
+],
+"on_true": [
+"COMFY_MATCHTYPE_V3",
+{
+"lazy": true,
+"template": {
+"allowed_types": "*",
+"template_id": "switch"
+}
+}
+]
+},
+"required": {
+"switch": [
+"BOOLEAN",
+{}
+]
+}
+},
+"input_order": {
+"optional": [
+"on_false",
+"on_true"
+],
+"required": [
+"switch"
+]
+},
+"is_input_list": false,
+"name": "ComfySwitchNode",
+"output": [
+"COMFY_MATCHTYPE_V3"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": [
+"switch"
+],
+"output_name": [
+"output"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_logic",
+"search_aliases": [
+"if",
+"then",
+"switch",
+"conditional",
+"branch"
+]
+},
+"ControlNetApply": {
+"category": "model/conditioning/controlnet",
+"deprecated": true,
+"description": "",
+"display_name": "Apply ControlNet (DEPRECATED)",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"conditioning": [
+"CONDITIONING"
+],
+"control_net": [
+"CONTROL_NET"
+],
+"image": [
+"IMAGE"
+],
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 10.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"conditioning",
+"control_net",
+"image",
+"strength"
+]
+},
+"is_input_list": false,
+"name": "ControlNetApply",
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CONDITIONING"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": []
+},
+"ControlNetApplyAdvanced": {
+"category": "model/conditioning/controlnet",
+"description": "",
+"display_name": "Apply ControlNet",
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"vae": [
+"VAE"
+]
+},
+"required": {
+"control_net": [
+"CONTROL_NET"
+],
+"end_percent": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.001
+}
+],
+"image": [
+"IMAGE"
+],
+"negative": [
+"CONDITIONING"
+],
+"positive": [
+"CONDITIONING"
+],
+"start_percent": [
+"FLOAT",
+{
+"default": 0.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.001
+}
+],
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 10.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"vae"
+],
+"required": [
+"positive",
+"negative",
+"control_net",
+"image",
+"strength",
+"start_percent",
+"end_percent"
+]
+},
+"is_input_list": false,
+"name": "ControlNetApplyAdvanced",
+"output": [
+"CONDITIONING",
+"CONDITIONING"
+],
+"output_is_list": [
+false,
+false
+],
+"output_name": [
+"positive",
+"negative"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": [
+"controlnet",
+"apply controlnet",
+"use controlnet",
+"control net"
+]
+},
+"ControlNetLoader": {
+"category": "model/loaders",
+"description": "",
+"display_name": "Load ControlNet Model",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"control_net_name": [
+[]
+]
+}
+},
+"input_order": {
+"required": [
+"control_net_name"
+]
+},
+"is_input_list": false,
+"name": "ControlNetLoader",
+"output": [
+"CONTROL_NET"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CONTROL_NET"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": [
+"controlnet",
+"control net",
+"cn",
+"load controlnet",
+"controlnet loader"
+]
+},
+"CreateVideo": {
+"api_node": false,
+"category": "video",
+"deprecated": false,
+"description": "Create a video from images.",
+"dev_only": false,
+"display_name": "Create Video",
+"essentials_category": "Video Tools",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"audio": [
+"AUDIO",
+{
+"tooltip": "The audio to add to the video."
+}
+],
+"bit_depth": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+8,
+10
+],
+"tooltip": "Auto uses 8-bit for sRGB and 10-bit for HDR. Explicit 8-bit and 10-bit choices are independent of colorspace."
+}
+],
+"chroma_subsampling": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"444",
+"422",
+"420",
+"none"
+],
+"tooltip": "444 keeps full color resolution, 422 halves horizontal color resolution, and 420 halves both axes. Auto uses the codec default. Unsupported choices use the closest supported mode and print a console warning."
+}
+],
+"codec": [
+"COMBO",
+{
+"advanced": true,
+"default": "none",
+"multiselect": false,
+"options": [
+"none",
+"auto",
+"h264",
+"av1",
+"prores"
+],
+"tooltip": "Optionally encode the video immediately. None keeps the images in tensor form; Auto uses H.264."
+}
+],
+"color_space": [
+"COMBO",
+{
+"default": "sRGB",
+"multiselect": false,
+"options": [
+"sRGB",
+"HDR",
+"HDR PQ"
+],
+"tooltip": "Colorspace of the input images. HDR selects BT.2020/HLG and HDR PQ selects BT.2020/PQ."
+}
+]
+},
+"required": {
+"fps": [
+"FLOAT",
+{
+"default": 30.0,
+"max": 120.0,
+"min": 1.0,
+"step": 1.0
+}
+],
+"images": [
+"IMAGE",
+{
+"tooltip": "The images to create a video from."
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"audio",
+"bit_depth",
+"color_space",
+"chroma_subsampling",
+"codec"
+],
+"required": [
+"images",
+"fps"
+]
+},
+"is_input_list": false,
+"name": "CreateVideo",
+"output": [
+"VIDEO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"VIDEO"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_video",
+"search_aliases": [
+"images to video"
+]
+},
+"CustomCombo": {
+"api_node": false,
+"category": "utilities",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Custom Combo",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"choice": [
+"COMBO",
+{
+"multiselect": false,
+"options": []
+}
+]
+}
+},
+"input_order": {
+"required": [
+"choice"
+]
+},
+"is_input_list": false,
+"name": "CustomCombo",
+"output": [
+"STRING",
+"INT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING",
+"INDEX"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_logic",
+"search_aliases": null
+},
+"DifferentialDiffusion": {
+"api_node": false,
+"category": "experimental",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Differential Diffusion",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+},
+"required": {
+"model": [
+"MODEL",
+{}
+]
+}
+},
+"input_order": {
+"optional": [
+"strength"
+],
+"required": [
+"model"
+]
+},
+"is_input_list": false,
+"name": "DifferentialDiffusion",
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"MODEL"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_differential_diffusion",
+"search_aliases": [
+"inpaint gradient",
+"variable denoise strength"
+]
+},
+"DualCFGGuider": {
+"api_node": false,
+"category": "model/sampling/guiders",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Dual CFG Guider",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"cfg_cond2_negative": [
+"FLOAT",
+{
+"default": 8.0,
+"max": 100.0,
+"min": 0.0,
+"round": 0.01,
+"step": 0.1
+}
+],
+"cfg_conds": [
+"FLOAT",
+{
+"default": 8.0,
+"max": 100.0,
+"min": 0.0,
+"round": 0.01,
+"step": 0.1
+}
+],
+"cond1": [
+"CONDITIONING",
+{}
+],
+"cond2": [
+"CONDITIONING",
+{}
+],
+"model": [
+"MODEL",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"style": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"regular",
+"nested"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"cond1",
+"cond2",
+"negative",
+"cfg_conds",
+"cfg_cond2_negative",
+"style"
+]
+},
+"is_input_list": false,
+"name": "DualCFGGuider",
+"output": [
+"GUIDER"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"GUIDER"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_custom_sampler",
+"search_aliases": [
+"dual prompt guidance"
+]
+},
+"DualCLIPLoader": {
+"category": "model/loaders",
+"description": "Recipes:\nsdxl: clip-l, clip-g\nsd3: clip-l, clip-g / clip-l, t5 / clip-g, t5\nflux: clip-l, t5\nhidream: at least one of t5 or llama, recommended t5 and llama\nhunyuan_image: qwen2.5vl 7b and byt5 small\nnewbie: gemma-3-4b-it, jina clip v2",
+"display_name": "Load CLIP (Dual)",
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"device": [
+[
+"default",
+"cpu"
+],
+{
+"advanced": true
+}
+]
+},
+"required": {
+"clip_name1": [
+[
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+],
+"clip_name2": [
+[
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+],
+"type": [
+[
+"sdxl",
+"sd3",
+"flux",
+"hunyuan_video",
+"hidream",
+"hunyuan_image",
+"hunyuan_video_15",
+"kandinsky5",
+"kandinsky5_image",
+"ltxv",
+"newbie",
+"ace"
+]
+]
+}
+},
+"input_order": {
+"optional": [
+"device"
+],
+"required": [
+"clip_name1",
+"clip_name2",
+"type"
+]
+},
+"is_input_list": false,
+"name": "DualCLIPLoader",
+"output": [
+"CLIP"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"CLIP"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": []
+},
+"EmptyChromaRadianceLatentImage": {
+"api_node": false,
+"category": "model/latent/chroma radiance",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"batch_size": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1
+}
+],
+"height": [
+"INT",
+{
+"default": 1024,
+"max": 16384,
+"min": 16,
+"step": 16
+}
+],
+"width": [
+"INT",
+{
+"default": 1024,
+"max": 16384,
+"min": 16,
+"step": 16
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"batch_size"
+]
+},
+"is_input_list": false,
+"name": "EmptyChromaRadianceLatentImage",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_chroma_radiance",
+"search_aliases": null
+},
+"EmptyHunyuanVideo15Latent": {
+"api_node": false,
+"category": "model/latent/hunyuan video",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Empty Hunyuan Video 1.5 Latent",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"batch_size": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1
+}
+],
+"height": [
+"INT",
+{
+"default": 480,
+"max": 16384,
+"min": 16,
+"step": 16
+}
+],
+"length": [
+"INT",
+{
+"default": 25,
+"max": 16384,
+"min": 1,
+"step": 4
+}
+],
+"width": [
+"INT",
+{
+"default": 848,
+"max": 16384,
+"min": 16,
+"step": 16
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"length",
+"batch_size"
+]
+},
+"is_input_list": false,
+"name": "EmptyHunyuanVideo15Latent",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_hunyuan",
+"search_aliases": null
+},
+"EmptyImage": {
+"category": "image",
+"description": "",
+"display_name": "Empty Image",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"batch_size": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1
+}
+],
+"color": [
+"INT",
+{
+"default": 0,
+"display": "color",
+"max": 16777215,
+"min": 0,
+"step": 1
+}
+],
+"height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+],
+"width": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"batch_size",
+"color"
+]
+},
+"is_input_list": false,
+"name": "EmptyImage",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"python_module": "nodes",
+"search_aliases": []
+},
+"EmptyLTXVLatentVideo": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Empty LTXV Latent Video",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"batch_size": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1
+}
+],
+"height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 64,
+"step": 32
+}
+],
+"length": [
+"INT",
+{
+"default": 97,
+"max": 16384,
+"min": 1,
+"step": 8
+}
+],
+"width": [
+"INT",
+{
+"default": 768,
+"max": 16384,
+"min": 64,
+"step": 32
+}
+]
+}
+},
+"input_order": {
+"required": [
+"width",
+"height",
+"length",
+"batch_size"
+]
+},
+"is_input_list": false,
+"name": "EmptyLTXVLatentVideo",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"EmptyLatentAudio": {
+"api_node": false,
+"category": "model/latent",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Empty Latent Audio",
+"essentials_category": "Audio",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"batch_size": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1,
+"tooltip": "The number of latent images in the batch."
+}
+],
+"seconds": [
+"FLOAT",
+{
+"default": 47.6,
+"max": 1000.0,
+"min": 1.0,
+"step": 0.1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"seconds",
+"batch_size"
+]
+},
+"is_input_list": false,
+"name": "EmptyLatentAudio",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_audio",
+"search_aliases": null
+},
+"FluxKontextImageScale": {
+"api_node": false,
+"category": "model/conditioning/flux",
+"deprecated": false,
+"description": "This node resizes the image to one that is more optimal for flux kontext.",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"image"
+]
+},
+"is_input_list": false,
+"name": "FluxKontextImageScale",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_flux",
+"search_aliases": null
+},
+"FluxKontextMultiReferenceLatentMethod": {
+"api_node": false,
+"category": "model/conditioning/flux",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Edit Model Reference Method",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"conditioning": [
+"CONDITIONING",
+{}
+],
+"reference_latents_method": [
+"COMBO",
+{
+"advanced": true,
+"multiselect": false,
+"options": [
+"offset",
+"index",
+"uxo/uno",
+"index_timestep_zero",
+"index_timestep_zero_isolated",
+"index_timestep_zero_text_start"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"conditioning",
+"reference_latents_method"
+]
+},
+"is_input_list": false,
+"name": "FluxKontextMultiReferenceLatentMethod",
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CONDITIONING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_flux",
+"search_aliases": null
+},
+"GetVideoComponents": {
+"api_node": false,
+"category": "video",
+"deprecated": false,
+"description": "Extracts video frames, audio, frame rate, bit depth, and color space.",
+"dev_only": false,
+"display_name": "Get Video Components",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"video": [
+"VIDEO",
+{
+"tooltip": "The video to extract components from."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"video"
+]
+},
+"is_input_list": false,
+"name": "GetVideoComponents",
+"output": [
+"IMAGE",
+"AUDIO",
+"FLOAT",
+"COMBO",
+"COMBO"
+],
+"output_is_list": [
+false,
+false,
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"images",
+"audio",
+"fps",
+"bit_depth",
+"color_space"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+null,
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_video",
+"search_aliases": [
+"extract frames",
+"split video",
+"video to images",
+"demux"
+]
+},
+"ImageCompare": {
+"api_node": false,
+"category": "image",
+"deprecated": false,
+"description": "Compares two images side by side with a slider.",
+"dev_only": false,
+"display_name": "Compare Images",
+"essentials_category": "Image Tools",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"optional": {
+"image_a": [
+"IMAGE",
+{}
+],
+"image_b": [
+"IMAGE",
+{}
+]
+},
+"required": {
+"compare_view": [
+"IMAGECOMPARE",
+{
+"socketless": true
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"optional": [
+"image_a",
+"image_b"
+],
+"required": [
+"compare_view"
+]
+},
+"is_input_list": false,
+"name": "ImageCompare",
+"output": [],
+"output_is_list": [],
+"output_matchtypes": null,
+"output_name": [],
+"output_node": true,
+"output_tooltips": [],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_image_compare",
+"search_aliases": null
+},
+"ImageScaleToMaxDimension": {
+"api_node": false,
+"category": "image/upscaling",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Scale Image to Max Dimension",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+],
+"largest_size": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1
+}
+],
+"upscale_method": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"area",
+"lanczos",
+"bilinear",
+"nearest-exact",
+"bilinear",
+"bicubic"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"upscale_method",
+"largest_size"
+]
+},
+"is_input_list": false,
+"name": "ImageScaleToMaxDimension",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_images",
+"search_aliases": null
+},
+"ImageStitch": {
+"api_node": false,
+"category": "image/transform",
+"deprecated": false,
+"description": "Stitches image2 to image1 in the specified direction.\nIf image2 is not provided, returns image1 unchanged.\nOptional spacing can be added between images.",
+"dev_only": false,
+"display_name": "Stitch Images",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"image2": [
+"IMAGE",
+{}
+]
+},
+"required": {
+"direction": [
+"COMBO",
+{
+"default": "right",
+"multiselect": false,
+"options": [
+"right",
+"down",
+"left",
+"up"
+]
+}
+],
+"image1": [
+"IMAGE",
+{}
+],
+"match_image_size": [
+"BOOLEAN",
+{
+"default": true
+}
+],
+"spacing_color": [
+"COMBO",
+{
+"advanced": true,
+"default": "white",
+"multiselect": false,
+"options": [
+"white",
+"black",
+"red",
+"green",
+"blue"
+]
+}
+],
+"spacing_width": [
+"INT",
+{
+"advanced": true,
+"default": 0,
+"max": 1024,
+"min": 0,
+"step": 2
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"image2"
+],
+"required": [
+"image1",
+"direction",
+"match_image_size",
+"spacing_width",
+"spacing_color"
+]
+},
+"is_input_list": false,
+"name": "ImageStitch",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_images",
+"search_aliases": [
+"combine images",
+"join images",
+"concatenate images",
+"side by side"
+]
+},
+"InstructPixToPixConditioning": {
+"api_node": false,
+"category": "model/conditioning/instructpix2pix",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"negative": [
+"CONDITIONING",
+{}
+],
+"pixels": [
+"IMAGE",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"positive",
+"negative",
+"vae",
+"pixels"
+]
+},
+"is_input_list": false,
+"name": "InstructPixToPixConditioning",
+"output": [
+"CONDITIONING",
+"CONDITIONING",
+"LATENT"
+],
+"output_is_list": [
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"positive",
+"negative",
+"latent"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_ip2p",
+"search_aliases": null
+},
+"InvertMask": {
+"api_node": false,
+"category": "image/mask",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Invert Mask",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"mask": [
+"MASK",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"mask"
+]
+},
+"is_input_list": false,
+"name": "InvertMask",
+"output": [
+"MASK"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"MASK"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_mask",
+"search_aliases": [
+"reverse mask",
+"flip mask"
+]
+},
+"JoinImageWithAlpha": {
+"api_node": false,
+"category": "image/compositing",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Join Image with Alpha",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"alpha": [
+"MASK",
+{}
+],
+"image": [
+"IMAGE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"alpha"
+]
+},
+"is_input_list": false,
+"name": "JoinImageWithAlpha",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_compositing",
+"search_aliases": [
+"add transparency",
+"apply alpha",
+"composite alpha",
+"RGBA"
+]
+},
+"JsonExtractString": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "Extract a key's value from the first valid JSON object in the text, including Markdown code blocks.",
+"dev_only": false,
+"display_name": "Extract Text from JSON",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"json_string": [
+"STRING",
+{
+"multiline": true
+}
+],
+"key": [
+"STRING",
+{
+"multiline": false
+}
+]
+}
+},
+"input_order": {
+"required": [
+"json_string",
+"key"
+]
+},
+"is_input_list": false,
+"name": "JsonExtractString",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"json",
+"extract json",
+"parse json",
+"json value",
+"read json"
+]
+},
+"LTXAVTextEncoderLoader": {
+"api_node": false,
+"category": "model/loaders",
+"deprecated": false,
+"description": "Recipes:\nltxav: gemma 3 12B or matching gemma 4 model",
+"dev_only": false,
+"display_name": "Load LTXV Audio Text Encoder",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"ckpt_name": [
+"COMBO",
+{
+"multiselect": false,
+"options": []
+}
+],
+"device": [
+"COMBO",
+{
+"advanced": true,
+"multiselect": false,
+"options": [
+"default",
+"cpu"
+]
+}
+],
+"text_encoder": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"text_encoder",
+"ckpt_name",
+"device"
+]
+},
+"is_input_list": false,
+"name": "LTXAVTextEncoderLoader",
+"output": [
+"CLIP"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CLIP"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt_audio",
+"search_aliases": null
+},
+"LTXVAddGuide": {
+"api_node": false,
+"category": "model/conditioning/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"attention_mask": [
+"MASK",
+{
+"tooltip": "Optional pixel-space spatial mask. Controls per-region conditioning influence via self-attention, multiplied by strength."
+}
+],
+"iclora_parameters": [
+"IC_LORA_PARAMETERS",
+{
+"tooltip": "Optional IC-LoRA parameters from a Get IC-LoRA Parameters node. Used for adjusting guide processing as required by certain IC-LoRAs (eg. those with a reference_downscale_factor > 1). When chained, each LTXVAddGuide uses only the parameters connected to it."
+}
+]
+},
+"required": {
+"frame_idx": [
+"INT",
+{
+"default": 0,
+"max": 9999,
+"min": -9999,
+"tooltip": "Frame index to start the conditioning at. For single-frame images or videos with 1-8 frames, any frame_idx value is acceptable. For videos with 9+ frames, frame_idx must be divisible by 8, otherwise it will be rounded down to the nearest multiple of 8. Negative values are counted from the end of the video."
+}
+],
+"image": [
+"IMAGE",
+{
+"tooltip": "Image or video to condition the latent video on. Must be 8*n + 1 frames. If the video is not 8*n + 1 frames, it will be cropped to the nearest 8*n + 1 frames."
+}
+],
+"latent": [
+"LATENT",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+],
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 10.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"optional": [
+"attention_mask",
+"iclora_parameters"
+],
+"required": [
+"positive",
+"negative",
+"vae",
+"latent",
+"image",
+"frame_idx",
+"strength"
+]
+},
+"is_input_list": false,
+"name": "LTXVAddGuide",
+"output": [
+"CONDITIONING",
+"CONDITIONING",
+"LATENT"
+],
+"output_is_list": [
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"positive",
+"negative",
+"latent"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVAudioVAEDecode": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "LTXV Audio VAE Decode",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio_vae": [
+"VAE",
+{
+"display_name": "Audio VAE",
+"tooltip": "The Audio VAE model used for decoding the latent."
+}
+],
+"samples": [
+"LATENT",
+{
+"tooltip": "The latent to be decoded."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"samples",
+"audio_vae"
+]
+},
+"is_input_list": false,
+"name": "LTXVAudioVAEDecode",
+"output": [
+"AUDIO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"Audio"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt_audio",
+"search_aliases": null
+},
+"LTXVAudioVAELoader": {
+"api_node": false,
+"category": "model/loaders",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Load LTXV Audio VAE",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"ckpt_name": [
+"COMBO",
+{
+"multiselect": false,
+"options": [],
+"tooltip": "Audio VAE checkpoint to load."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"ckpt_name"
+]
+},
+"is_input_list": false,
+"name": "LTXVAudioVAELoader",
+"output": [
+"VAE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"Audio VAE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt_audio",
+"search_aliases": null
+},
+"LTXVConcatAVLatent": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "Merge a video latent and an audio latent into a joint AV latent (any AV model, e.g. LTXV or MiniMax H3).",
+"dev_only": false,
+"display_name": "Concat AV Latent",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio_latent": [
+"LATENT",
+{}
+],
+"video_latent": [
+"LATENT",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"video_latent",
+"audio_latent"
+]
+},
+"is_input_list": false,
+"name": "LTXVConcatAVLatent",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"latent"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVConditioning": {
+"api_node": false,
+"category": "model/conditioning/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"frame_rate": [
+"FLOAT",
+{
+"default": 25.0,
+"max": 1000.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"positive",
+"negative",
+"frame_rate"
+]
+},
+"is_input_list": false,
+"name": "LTXVConditioning",
+"output": [
+"CONDITIONING",
+"CONDITIONING"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"positive",
+"negative"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVCropGuides": {
+"api_node": false,
+"category": "model/conditioning/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"latent": [
+"LATENT",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"positive",
+"negative",
+"latent"
+]
+},
+"is_input_list": false,
+"name": "LTXVCropGuides",
+"output": [
+"CONDITIONING",
+"CONDITIONING",
+"LATENT"
+],
+"output_is_list": [
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"positive",
+"negative",
+"latent"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVDualCFGGuider": {
+"api_node": false,
+"category": "model/sampling/guiders",
+"deprecated": false,
+"description": "Separate CFG scales for the video and audio modalities of a packed LTXV-AV latent.",
+"dev_only": false,
+"display_name": "LTXV Dual CFG Guider",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio_cfg": [
+"FLOAT",
+{
+"default": 7.0,
+"max": 100.0,
+"min": 0.0,
+"round": 0.01,
+"step": 0.1
+}
+],
+"model": [
+"MODEL",
+{}
+],
+"negative": [
+"CONDITIONING",
+{}
+],
+"positive": [
+"CONDITIONING",
+{}
+],
+"video_cfg": [
+"FLOAT",
+{
+"default": 3.0,
+"max": 100.0,
+"min": 0.0,
+"round": 0.01,
+"step": 0.1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"positive",
+"negative",
+"video_cfg",
+"audio_cfg"
+]
+},
+"is_input_list": false,
+"name": "LTXVDualCFGGuider",
+"output": [
+"GUIDER"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"GUIDER"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVEmptyLatentAudio": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Empty LTXV Latent Audio",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio_vae": [
+"VAE",
+{
+"display_name": "Audio VAE",
+"tooltip": "The Audio VAE model to get configuration from."
+}
+],
+"batch_size": [
+"INT",
+{
+"default": 1,
+"display": "number",
+"max": 4096,
+"min": 1,
+"tooltip": "The number of latent audio samples in the batch."
+}
+],
+"frame_rate": [
+"FLOAT,INT",
+{
+"default": 25.0,
+"display": "number",
+"max": 1000.0,
+"min": 1.0,
+"step": 0.01,
+"tooltip": "Number of frames per second.",
+"widgetType": "FLOAT"
+}
+],
+"frames_number": [
+"INT",
+{
+"default": 97,
+"display": "number",
+"max": 1000,
+"min": 1,
+"step": 1,
+"tooltip": "Number of frames."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"frames_number",
+"frame_rate",
+"batch_size",
+"audio_vae"
+]
+},
+"is_input_list": false,
+"name": "LTXVEmptyLatentAudio",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"Latent"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt_audio",
+"search_aliases": null
+},
+"LTXVImgToVideoInplace": {
+"api_node": false,
+"category": "model/conditioning/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"bypass": [
+"BOOLEAN",
+{
+"default": false,
+"tooltip": "Bypass the conditioning."
+}
+],
+"image": [
+"IMAGE",
+{}
+],
+"latent": [
+"LATENT",
+{}
+],
+"strength": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 1.0,
+"min": 0.0
+}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"vae",
+"image",
+"latent",
+"strength",
+"bypass"
+]
+},
+"is_input_list": false,
+"name": "LTXVImgToVideoInplace",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"latent"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVLatentUpsampler": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"samples": [
+"LATENT",
+{}
+],
+"upscale_model": [
+"LATENT_UPSCALE_MODEL",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"samples",
+"upscale_model",
+"vae"
+]
+},
+"is_input_list": false,
+"name": "LTXVLatentUpsampler",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt_upsampler",
+"search_aliases": null
+},
+"LTXVPreprocess": {
+"api_node": false,
+"category": "video/preprocessors",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "LTXV Preprocess",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+],
+"img_compression": [
+"INT",
+{
+"default": 35,
+"max": 100,
+"min": 0,
+"tooltip": "Amount of compression to apply on image."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"img_compression"
+]
+},
+"is_input_list": false,
+"name": "LTXVPreprocess",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"output_image"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVScheduler": {
+"api_node": false,
+"category": "model/sampling/schedulers",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"latent": [
+"LATENT",
+{}
+]
+},
+"required": {
+"base_shift": [
+"FLOAT",
+{
+"default": 0.95,
+"max": 100.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"max_shift": [
+"FLOAT",
+{
+"default": 2.05,
+"max": 100.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"steps": [
+"INT",
+{
+"default": 20,
+"max": 10000,
+"min": 1
+}
+],
+"stretch": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true,
+"tooltip": "Stretch the sigmas to be in the range [terminal, 1]."
+}
+],
+"terminal": [
+"FLOAT",
+{
+"advanced": true,
+"default": 0.1,
+"max": 0.99,
+"min": 0.0,
+"step": 0.01,
+"tooltip": "The terminal value of the sigmas after stretching."
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"latent"
+],
+"required": [
+"steps",
+"max_shift",
+"base_shift",
+"stretch",
+"terminal"
+]
+},
+"is_input_list": false,
+"name": "LTXVScheduler",
+"output": [
+"SIGMAS"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"SIGMAS"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LTXVSeparateAVLatent": {
+"api_node": false,
+"category": "model/latent/ltxv",
+"deprecated": false,
+"description": "Split a joint AV latent into its video and audio latents (any AV model, e.g. LTXV or MiniMax H3).",
+"dev_only": false,
+"display_name": "Separate AV Latent",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"av_latent": [
+"LATENT",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"av_latent"
+]
+},
+"is_input_list": false,
+"name": "LTXVSeparateAVLatent",
+"output": [
+"LATENT",
+"LATENT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"video_latent",
+"audio_latent"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_lt",
+"search_aliases": null
+},
+"LatentUpscaleModelLoader": {
+"api_node": false,
+"category": "model/loaders",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Load Latent Upscale Model",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"model_name": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model_name"
+]
+},
+"is_input_list": false,
+"name": "LatentUpscaleModelLoader",
+"output": [
+"LATENT_UPSCALE_MODEL"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT_UPSCALE_MODEL"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_hunyuan",
+"search_aliases": null
+},
+"LoadAudio": {
+"api_node": false,
+"category": "audio",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Load Audio",
+"essentials_category": "Audio",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio": [
+"COMBO",
+{
+"audio_upload": true,
+"multiselect": false,
+"options": []
+}
+]
+}
+},
+"input_order": {
+"required": [
+"audio"
+]
+},
+"is_input_list": false,
+"name": "LoadAudio",
+"output": [
+"AUDIO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"AUDIO"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_audio",
+"search_aliases": [
+"import audio",
+"open audio",
+"audio file"
+]
+},
+"LoadVideo": {
+"api_node": false,
+"category": "video",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Load Video",
+"essentials_category": "Basics",
+"experimental": false,
+"has_intermediate_output": true,
+"input": {
+"required": {
+"file": [
+"COMBO",
+{
+"multiselect": false,
+"options": [],
+"video_upload": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"file"
+]
+},
+"is_input_list": false,
+"name": "LoadVideo",
+"output": [
+"VIDEO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"VIDEO"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_video",
+"search_aliases": [
+"import video",
+"open video",
+"video file"
+]
+},
+"MaskPreview": {
+"api_node": false,
+"category": "image/mask",
+"deprecated": false,
+"description": "Preview the masks without saving them to the ComfyUI output directory.",
+"dev_only": false,
+"display_name": "Preview Mask",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"required": {
+"mask": [
+"MASK",
+{}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"required": [
+"mask"
+]
+},
+"is_input_list": false,
+"name": "MaskPreview",
+"output": [
+"MASK"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"mask"
+],
+"output_node": true,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_mask",
+"search_aliases": [
+"preview",
+"preview mask",
+"show mask",
+"view mask",
+"inspect mask",
+"debug mask"
+]
+},
+"ModelAttentionBackend": {
+"api_node": false,
+"category": "model/patch",
+"deprecated": false,
+"description": "Selects the dense attention implementation for the model. When used with Block Sparse Attention, this backend is used whenever sparse attention is inactive or unsupported.",
+"dev_only": false,
+"display_name": "Model Attention Backend",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"attention": [
+"COMBO",
+{
+"default": "pytorch attention",
+"display_name": "backend",
+"multiselect": false,
+"options": [
+"pytorch attention",
+"comfy kitchen attention"
+],
+"tooltip": "The dense attention backend. Comfy Kitchen attention uses quantized INT8 attention and is available only on Nvidia and AMD GPUs."
+}
+],
+"model": [
+"MODEL",
+{
+"tooltip": "The model to patch."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"attention"
+]
+},
+"is_input_list": false,
+"name": "ModelAttentionBackend",
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"model"
+],
+"output_node": false,
+"output_tooltips": [
+"The model with the selected attention backend."
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_model_advanced",
+"search_aliases": [
+"comfy kitchen",
+"attention",
+"pytorch",
+"kitchen attention"
+]
+},
+"ModelPatchLoader": {
+"category": "model/loaders",
+"description": "",
+"display_name": "Load Model Patch",
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"name": [
+[]
+]
+}
+},
+"input_order": {
+"required": [
+"name"
+]
+},
+"is_input_list": false,
+"name": "ModelPatchLoader",
+"output": [
+"MODEL_PATCH"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"MODEL_PATCH"
+],
+"output_node": false,
+"python_module": "comfy_extras.nodes_model_patch",
+"search_aliases": []
+},
+"PreviewAny": {
+"category": "utilities",
+"description": "Preview any input value as text.",
+"display_name": "Preview as Text",
+"has_intermediate_output": false,
+"input": {
+"required": {
+"source": [
+"*",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"source"
+]
+},
+"is_input_list": false,
+"name": "PreviewAny",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_name": [
+"STRING"
+],
+"output_node": true,
+"python_module": "comfy_extras.nodes_preview_any",
+"search_aliases": [
+"preview",
+"preview text",
+"show output",
+"inspect",
+"debug",
+"print value",
+"show text"
+]
+},
+"QuadrupleCLIPLoader": {
+"api_node": false,
+"category": "model/loaders",
+"deprecated": false,
+"description": "Recipes:\nhidream: long clip-l, long clip-g, t5xxl, llama_8b_3.1_instruct",
+"dev_only": false,
+"display_name": "Load CLIP (Quadruple)",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"clip_name1": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+}
+],
+"clip_name2": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+}
+],
+"clip_name3": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+}
+],
+"clip_name4": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+"gemma4_e2b_it_int8_convrot.safetensors"
+]
+}
+]
+}
+},
+"input_order": {
+"required": [
+"clip_name1",
+"clip_name2",
+"clip_name3",
+"clip_name4"
+]
+},
+"is_input_list": false,
+"name": "QuadrupleCLIPLoader",
+"output": [
+"CLIP"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CLIP"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_hidream",
+"search_aliases": null
+},
+"RegexExtract": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Extract Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"case_insensitive": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"dotall": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false
+}
+],
+"group_index": [
+"INT",
+{
+"advanced": true,
+"default": 1,
+"max": 100,
+"min": 0
+}
+],
+"mode": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"First Match",
+"All Matches",
+"First Group",
+"All Groups"
+]
+}
+],
+"multiline": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false
+}
+],
+"regex_pattern": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"regex_pattern",
+"mode",
+"case_insensitive",
+"multiline",
+"dotall",
+"group_index"
+]
+},
+"is_input_list": false,
+"name": "RegexExtract",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"regex extract",
+"regex",
+"pattern extract",
+"text parser",
+"parse text"
+]
+},
+"RegexMatch": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Match Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"case_insensitive": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"dotall": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false
+}
+],
+"multiline": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false
+}
+],
+"regex_pattern": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"regex_pattern",
+"case_insensitive",
+"multiline",
+"dotall"
+]
+},
+"is_input_list": false,
+"name": "RegexMatch",
+"output": [
+"BOOLEAN"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"matches"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"regex match",
+"regex",
+"pattern match",
+"text contains",
+"string match"
+]
+},
+"RegexReplace": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "Find and replace text using regex patterns.",
+"dev_only": false,
+"display_name": "Replace Text (Regex)",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"case_insensitive": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"count": [
+"INT",
+{
+"advanced": true,
+"default": 0,
+"max": 100,
+"min": 0,
+"tooltip": "Maximum number of replacements to make. Set to 0 to replace all occurrences (default). Set to 1 to replace only the first match, 2 for the first two matches, etc."
+}
+],
+"dotall": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false,
+"tooltip": "When enabled, the dot (.) character will match any character including newline characters. When disabled, dots won't match newlines."
+}
+],
+"multiline": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": false
+}
+]
+},
+"required": {
+"regex_pattern": [
+"STRING",
+{
+"multiline": true
+}
+],
+"replace": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"case_insensitive",
+"multiline",
+"dotall",
+"count"
+],
+"required": [
+"string",
+"regex_pattern",
+"replace"
+]
+},
+"is_input_list": false,
+"name": "RegexReplace",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"regex replace",
+"regex",
+"pattern replace",
+"substitution"
+]
+},
+"RepeatImageBatch": {
+"api_node": false,
+"category": "image/batch",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Repeat Image Batch",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"amount": [
+"INT",
+{
+"default": 1,
+"max": 4096,
+"min": 1
+}
+],
+"image": [
+"IMAGE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"amount"
+]
+},
+"is_input_list": false,
+"name": "RepeatImageBatch",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_images",
+"search_aliases": [
+"duplicate image",
+"clone image"
+]
+},
+"ResizeAndPadImage": {
+"api_node": false,
+"category": "image/transform",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Resize And Pad Image",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+],
+"interpolation": [
+"COMBO",
+{
+"advanced": true,
+"multiselect": false,
+"options": [
+"area",
+"bicubic",
+"nearest-exact",
+"bilinear",
+"lanczos"
+]
+}
+],
+"padding_color": [
+"COMBO",
+{
+"advanced": true,
+"multiselect": false,
+"options": [
+"white",
+"black"
+]
+}
+],
+"target_height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+],
+"target_width": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"image",
+"target_width",
+"target_height",
+"padding_color",
+"interpolation"
+]
+},
+"is_input_list": false,
+"name": "ResizeAndPadImage",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"IMAGE"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_images",
+"search_aliases": [
+"fit to size"
+]
+},
+"ResizeImageMaskNode": {
+"api_node": false,
+"category": "image/transform",
+"deprecated": false,
+"description": "Resize an image or mask using various scaling methods.",
+"dev_only": false,
+"display_name": "Resize Image/Mask",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"input": [
+"COMFY_MATCHTYPE_V3",
+{
+"template": {
+"allowed_types": "IMAGE,MASK",
+"template_id": "input_type"
+}
+}
+],
+"resize_type": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {
+"crop": [
+"COMBO",
+{
+"default": "center",
+"multiselect": false,
+"options": [
+"disabled",
+"center"
+],
+"tooltip": "How to handle aspect ratio mismatch: 'disabled' stretches to fit, 'center' crops to maintain aspect ratio."
+}
+],
+"height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "Target height in pixels. Set to 0 to auto-calculate from width while preserving aspect ratio."
+}
+],
+"width": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "Target width in pixels. Set to 0 to auto-calculate from height while preserving aspect ratio."
+}
+]
+}
+},
+"key": "scale dimensions"
+},
+{
+"inputs": {
+"required": {
+"multiplier": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 8.0,
+"min": 0.01,
+"step": 0.01,
+"tooltip": "Scale factor (e.g., 2.0 doubles size, 0.5 halves size)."
+}
+]
+}
+},
+"key": "scale by multiplier"
+},
+{
+"inputs": {
+"required": {
+"longer_size": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "The longer edge will be resized to this value. Aspect ratio is preserved."
+}
+]
+}
+},
+"key": "scale longer dimension"
+},
+{
+"inputs": {
+"required": {
+"shorter_size": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "The shorter edge will be resized to this value. Aspect ratio is preserved."
+}
+]
+}
+},
+"key": "scale shorter dimension"
+},
+{
+"inputs": {
+"required": {
+"width": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "Target width in pixels. Height auto-adjusts to preserve aspect ratio."
+}
+]
+}
+},
+"key": "scale width"
+},
+{
+"inputs": {
+"required": {
+"height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 0,
+"step": 1,
+"tooltip": "Target height in pixels. Width auto-adjusts to preserve aspect ratio."
+}
+]
+}
+},
+"key": "scale height"
+},
+{
+"inputs": {
+"required": {
+"megapixels": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 16.0,
+"min": 0.01,
+"step": 0.01,
+"tooltip": "Target total megapixels (e.g., 1.0 \u2248 1024\u00d71024). Aspect ratio is preserved."
+}
+]
+}
+},
+"key": "scale total pixels"
+},
+{
+"inputs": {
+"required": {
+"crop": [
+"COMBO",
+{
+"default": "center",
+"multiselect": false,
+"options": [
+"disabled",
+"center"
+],
+"tooltip": "How to handle aspect ratio mismatch: 'disabled' stretches to fit, 'center' crops to maintain aspect ratio."
+}
+],
+"match": [
+"IMAGE,MASK",
+{
+"tooltip": "Resize input to match the dimensions of this reference image or mask."
+}
+]
+}
+},
+"key": "match size"
+},
+{
+"inputs": {
+"required": {
+"multiple": [
+"INT",
+{
+"default": 8,
+"max": 16384,
+"min": 1,
+"step": 1,
+"tooltip": "Resize so width and height are divisible by this number. Useful for latent alignment (e.g., 8 or 64)."
+}
+]
+}
+},
+"key": "scale to multiple"
+},
+{
+"inputs": {
+"required": {
+"multiple": [
+"INT",
+{
+"default": 8,
+"max": 16384,
+"min": 1,
+"step": 1,
+"tooltip": "Resize down to the nearest width and height divisible by this number, stretching slightly instead of cropping so the whole image is kept."
+}
+]
+}
+},
+"key": "stretch to multiple"
+}
+],
+"tooltip": "Select how to resize: by exact dimensions, scale factor, matching another image, etc."
+}
+],
+"scale_method": [
+"COMBO",
+{
+"default": "area",
+"multiselect": false,
+"options": [
+"nearest-exact",
+"bilinear",
+"area",
+"bicubic",
+"lanczos"
+],
+"tooltip": "Interpolation algorithm. 'area' is best for downscaling, 'lanczos' for upscaling, 'nearest-exact' for pixel art."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"input",
+"resize_type",
+"scale_method"
+]
+},
+"is_input_list": false,
+"name": "ResizeImageMaskNode",
+"output": [
+"COMFY_MATCHTYPE_V3"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": [
+"input_type"
+],
+"output_name": [
+"resized"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_post_processing",
+"search_aliases": [
+"resize",
+"resize image",
+"resize mask",
+"scale",
+"scale image",
+"scale mask",
+"image resize",
+"change size",
+"dimensions",
+"shrink",
+"enlarge"
+]
+},
+"ResolutionSelector": {
+"api_node": false,
+"category": "utilities",
+"deprecated": false,
+"description": "Calculate width and height from aspect ratio and megapixel target. Useful for setting up Empty Latent Image dimensions.",
+"dev_only": false,
+"display_name": "Resolution Selector",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"preview": [
+"RESOLUTION_PREVIEW",
+{
+"megapixels_widget": "megapixels",
+"multiple_widget": "multiple",
+"ratio_widget": "aspect_ratio",
+"socketless": true,
+"tooltip": "Live preview of the calculated output resolution."
+}
+]
+},
+"required": {
+"aspect_ratio": [
+"COMBO",
+{
+"default": "1:1 (Square)",
+"multiselect": false,
+"options": [
+"1:1 (Square)",
+"2:3 (Portrait Photo)",
+"3:2 (Photo)",
+"3:4 (Portrait Standard)",
+"4:3 (Standard)",
+"9:16 (Portrait Widescreen)",
+"16:9 (Widescreen)",
+"21:9 (Ultrawide)"
+],
+"tooltip": "The aspect ratio for the output dimensions."
+}
+],
+"megapixels": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 16.0,
+"min": 0.1,
+"step": 0.01,
+"tooltip": "Target total megapixels. 1.0 MP \u2248 1024x1024 for square."
+}
+],
+"multiple": [
+"INT",
+{
+"advanced": true,
+"default": 8,
+"max": 128,
+"min": 8,
+"step": 4,
+"tooltip": "Nearest multiple of the result to set the selected resolution to."
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"preview"
+],
+"required": [
+"aspect_ratio",
+"megapixels",
+"multiple"
+]
+},
+"is_input_list": false,
+"name": "ResolutionSelector",
+"output": [
+"INT",
+"INT"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"width",
+"height"
+],
+"output_node": false,
+"output_tooltips": [
+"Calculated width in pixels multiplied by the selected multiple.",
+"Calculated height in pixels multiplied by the selected multiple."
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_resolution",
+"search_aliases": null
+},
+"SDTurboScheduler": {
+"api_node": false,
+"category": "model/sampling/schedulers",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"denoise": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 1.0,
+"min": 0,
+"step": 0.01
+}
+],
+"model": [
+"MODEL",
+{}
+],
+"steps": [
+"INT",
+{
+"default": 1,
+"max": 10,
+"min": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"steps",
+"denoise"
+]
+},
+"is_input_list": false,
+"name": "SDTurboScheduler",
+"output": [
+"SIGMAS"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"SIGMAS"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_custom_sampler",
+"search_aliases": null
+},
+"SamplerEulerAncestral": {
+"api_node": false,
+"category": "model/sampling/samplers",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"eta": [
+"FLOAT",
+{
+"advanced": true,
+"default": 1.0,
+"max": 100.0,
+"min": 0.0,
+"round": false,
+"step": 0.01
+}
+],
+"s_noise": [
+"FLOAT",
+{
+"advanced": true,
+"default": 1.0,
+"max": 100.0,
+"min": 0.0,
+"round": false,
+"step": 0.01
+}
+]
+}
+},
+"input_order": {
+"required": [
+"eta",
+"s_noise"
+]
+},
+"is_input_list": false,
+"name": "SamplerEulerAncestral",
+"output": [
+"SAMPLER"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"SAMPLER"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_custom_sampler",
+"search_aliases": null
+},
+"SaveAudioAdvanced": {
+"api_node": false,
+"category": "audio",
+"deprecated": false,
+"description": "Saves the input audio to your ComfyUI output directory.",
+"dev_only": false,
+"display_name": "Save Audio (Advanced)",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"required": {
+"audio": [
+"AUDIO",
+{
+"tooltip": "The audio to save."
+}
+],
+"filename_prefix": [
+"STRING",
+{
+"default": "audio/ComfyUI",
+"multiline": false,
+"tooltip": "The prefix for the file to save. May include formatting tokens such as %date:yyyy-MM-dd%."
+}
+],
+"format": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "flac"
+},
+{
+"inputs": {
+"required": {
+"quality": [
+"COMBO",
+{
+"default": "V0",
+"multiselect": false,
+"options": [
+"V0",
+"128k",
+"320k"
+]
+}
+]
+}
+},
+"key": "mp3"
+},
+{
+"inputs": {
+"required": {
+"quality": [
+"COMBO",
+{
+"default": "128k",
+"multiselect": false,
+"options": [
+"64k",
+"96k",
+"128k",
+"192k",
+"320k"
+]
+}
+]
+}
+},
+"key": "opus"
+}
+],
+"tooltip": "The file format in which to save the audio."
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"required": [
+"audio",
+"filename_prefix",
+"format"
+]
+},
+"is_input_list": false,
+"name": "SaveAudioAdvanced",
+"output": [
+"AUDIO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"audio"
+],
+"output_node": true,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_audio",
+"search_aliases": [
+"save audio",
+"export audio",
+"output audio",
+"write audio",
+"flac",
+"mp3",
+"opus"
+]
+},
+"SaveImageAdvanced": {
+"api_node": false,
+"category": "image",
+"deprecated": false,
+"description": "Saves the input images to your ComfyUI output directory.",
+"dev_only": false,
+"display_name": "Save Image (Advanced)",
+"essentials_category": "Basics",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"required": {
+"filename_prefix": [
+"STRING",
+{
+"default": "ComfyUI",
+"multiline": false,
+"tooltip": "The prefix for the file to save. May include formatting tokens such as %date:yyyy-MM-dd% or %Empty Latent Image.width%."
+}
+],
+"format": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"optional": {
+"channels": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"grayscale (1 channel)",
+"RGB (3 channels)",
+"RGBA (4 channels)"
+],
+"tooltip": "Auto preserves the input channels. Grayscale converts RGB to brightness and discards alpha. RGB saves color without alpha. RGBA preserves alpha, or adds fully opaque alpha if absent. Applies to the saved PNG only."
+}
+]
+},
+"required": {
+"bit_depth": [
+"COMBO",
+{
+"advanced": true,
+"default": "8-bit",
+"multiselect": false,
+"options": [
+"8-bit",
+"16-bit"
+]
+}
+],
+"input_color_space": [
+"COMBO",
+{
+"advanced": true,
+"default": "sRGB",
+"multiselect": false,
+"options": [
+"sRGB"
+]
+}
+]
+}
+},
+"key": "png"
+},
+{
+"inputs": {
+"required": {
+"bit_depth": [
+"COMBO",
+{
+"advanced": true,
+"default": "16-bit float",
+"multiselect": false,
+"options": [
+"32-bit float",
+"16-bit float"
+]
+}
+],
+"input_color_space": [
+"COMBO",
+{
+"advanced": true,
+"default": "sRGB",
+"multiselect": false,
+"options": [
+"sRGB",
+"HDR",
+"linear",
+"linear ACEScg"
+],
+"tooltip": "Colorspace of the input tensor. The EXR is always written as scene-linear in the matching gamut.\nsRGB \u2014 input is sRGB-encoded Rec.709; the inverse sRGB EOTF is applied.\nHDR \u2014 input is HLG-encoded Rec.2020 (BT.2100); the inverse HLG OETF is applied to get scene-linear light.\nlinear \u2014 input is already scene-linear (Rec.709 primaries); written through unchanged. Use this for renderer/compositor output.\nlinear ACEScg \u2014 input is already scene-linear ACEScg (AP1 / D60); written through unchanged with ACEScg chromaticities."
+}
+]
+}
+},
+"key": "exr"
+},
+{
+"inputs": {
+"required": {
+"bit_depth": [
+"COMBO",
+{
+"advanced": true,
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"8-bit YUV420",
+"10-bit YUV420"
+],
+"tooltip": "Auto uses 8-bit YUV420 for sRGB and 10-bit YUV420 for HDR."
+}
+],
+"crf": [
+"INT",
+{
+"advanced": true,
+"default": 18,
+"max": 63,
+"min": 1,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+],
+"input_color_space": [
+"COMBO",
+{
+"advanced": true,
+"default": "sRGB",
+"multiselect": false,
+"options": [
+"sRGB",
+"HDR",
+"HDR PQ"
+],
+"tooltip": "Colorspace of the input images. HDR selects BT.2020/HLG and HDR PQ selects BT.2020/PQ."
+}
+],
+"save_mode": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "save mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "still images"
+},
+{
+"inputs": {
+"required": {
+"fps": [
+"FLOAT",
+{
+"default": 6.0,
+"max": 1000.0,
+"min": 0.01,
+"step": 0.01
+}
+],
+"loop_count": [
+"INT",
+{
+"advanced": true,
+"default": 0,
+"max": 1000,
+"min": 0,
+"tooltip": "Number of times to loop the animation. 0 loops forever."
+}
+]
+}
+},
+"key": "animated"
+}
+]
+}
+]
+}
+},
+"key": "avif"
+}
+],
+"tooltip": "The file format in which to save the image."
+}
+],
+"images": [
+"IMAGE",
+{
+"tooltip": "The images to save."
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"required": [
+"images",
+"filename_prefix",
+"format"
+]
+},
+"is_input_list": false,
+"name": "SaveImageAdvanced",
+"output": [
+"IMAGE"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"images"
+],
+"output_node": true,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_images",
+"search_aliases": [
+"save",
+"save image",
+"export image",
+"output image",
+"write image"
+]
+},
+"SaveText": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "Save text content to a file in the output directory.",
+"dev_only": false,
+"display_name": "Save Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"required": {
+"filename_prefix": [
+"STRING",
+{
+"default": "ComfyUI",
+"multiline": false
+}
+],
+"format": [
+"COMBO",
+{
+"default": "txt",
+"multiselect": false,
+"options": [
+"txt",
+"csv",
+"md",
+"json"
+]
+}
+],
+"text": [
+"STRING",
+{
+"forceInput": true,
+"multiline": false
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"required": [
+"text",
+"filename_prefix",
+"format"
+]
+},
+"is_input_list": false,
+"name": "SaveText",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"text"
+],
+"output_node": true,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_text",
+"search_aliases": [
+"save text",
+"write text",
+"export text"
+]
+},
+"SaveVideo": {
+"api_node": false,
+"category": "video",
+"deprecated": false,
+"description": "Saves the input videos to your ComfyUI output directory.",
+"dev_only": false,
+"display_name": "Save Video",
+"essentials_category": "Basics",
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"extra_pnginfo": [
+"EXTRA_PNGINFO"
+],
+"prompt": [
+"PROMPT"
+]
+},
+"optional": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"hidden": true,
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 18.0,
+"max": 51.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "h264"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 24.0,
+"max": 63.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "av1"
+},
+{
+"inputs": {
+"required": {}
+},
+"key": "prores"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+},
+"required": {
+"filename_prefix": [
+"STRING",
+{
+"default": "video/ComfyUI",
+"multiline": false,
+"tooltip": "The prefix for the file to save. This may include formatting information such as %date:yyyy-MM-dd% or %Empty Latent Image.width% to include values from nodes."
+}
+],
+"format": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 18.0,
+"max": 51.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "h264"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 24.0,
+"max": 63.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "av1"
+},
+{
+"inputs": {
+"required": {}
+},
+"key": "prores"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 18.0,
+"max": 51.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "h264"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 24.0,
+"max": 63.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "av1"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+}
+},
+"key": "mp4"
+},
+{
+"inputs": {
+"required": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 18.0,
+"max": 51.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible H.264 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "h264"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 24.0,
+"max": 63.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "av1"
+},
+{
+"inputs": {
+"required": {}
+},
+"key": "prores"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+}
+},
+"key": "mkv"
+},
+{
+"inputs": {
+"required": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"optional": {
+"encoding": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "encoding mode",
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "auto"
+},
+{
+"inputs": {
+"required": {
+"crf": [
+"FLOAT",
+{
+"default": 24.0,
+"max": 63.0,
+"min": 0.0,
+"step": 1.0,
+"tooltip": "Lower values produce higher quality and larger files."
+}
+]
+}
+},
+"key": "re-encode"
+}
+],
+"tooltip": "Automatic preserves compatible AV1 streams. Re-encode applies custom encoding options."
+}
+]
+},
+"required": {}
+},
+"key": "av1"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+}
+},
+"key": "webm"
+},
+{
+"inputs": {
+"required": {
+"codec": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"options": [
+{
+"inputs": {
+"required": {}
+},
+"key": "prores"
+}
+],
+"tooltip": "The output video codec. Auto preserves a compatible source stream. H.264 and AV1 re-encoding support SDR, HDR (HLG), and HDR PQ."
+}
+]
+}
+},
+"key": "mov"
+}
+],
+"tooltip": "Auto uses MOV for ProRes, WebM for AV1, and MP4 otherwise."
+}
+],
+"video": [
+"VIDEO",
+{
+"tooltip": "The video to save."
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"prompt",
+"extra_pnginfo"
+],
+"optional": [
+"codec"
+],
+"required": [
+"video",
+"filename_prefix",
+"format"
+]
+},
+"is_input_list": false,
+"name": "SaveVideo",
+"output": [
+"VIDEO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"video"
+],
+"output_node": true,
+"output_tooltips": [
+"The input video, unchanged."
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_video",
+"search_aliases": [
+"export video"
+]
+},
+"SetFirstSigma": {
+"api_node": false,
+"category": "model/sampling/sigmas",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"sigma": [
+"FLOAT",
+{
+"default": 136.0,
+"max": 20000.0,
+"min": 0.0,
+"round": false,
+"step": 0.001
+}
+],
+"sigmas": [
+"SIGMAS",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"sigmas",
+"sigma"
+]
+},
+"is_input_list": false,
+"name": "SetFirstSigma",
+"output": [
+"SIGMAS"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"SIGMAS"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_custom_sampler",
+"search_aliases": null
+},
+"SkipLayerGuidanceDiTSimple": {
+"api_node": false,
+"category": "advanced/guidance",
+"deprecated": false,
+"description": "Simple version of the SkipLayerGuidanceDiT node that only modifies the uncond pass.",
+"dev_only": false,
+"display_name": null,
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"double_layers": [
+"STRING",
+{
+"advanced": true,
+"default": "7, 8, 9",
+"multiline": false
+}
+],
+"end_percent": [
+"FLOAT",
+{
+"advanced": true,
+"default": 1.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.001
+}
+],
+"model": [
+"MODEL",
+{}
+],
+"single_layers": [
+"STRING",
+{
+"advanced": true,
+"default": "7, 8, 9",
+"multiline": false
+}
+],
+"start_percent": [
+"FLOAT",
+{
+"advanced": true,
+"default": 0.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.001
+}
+]
+}
+},
+"input_order": {
+"required": [
+"model",
+"double_layers",
+"single_layers",
+"start_percent",
+"end_percent"
+]
+},
+"is_input_list": false,
+"name": "SkipLayerGuidanceDiTSimple",
+"output": [
+"MODEL"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"MODEL"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_slg",
+"search_aliases": null
+},
+"SolidMask": {
+"api_node": false,
+"category": "image/mask",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Create Solid Mask",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"height": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+],
+"value": [
+"FLOAT",
+{
+"default": 1.0,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"width": [
+"INT",
+{
+"default": 512,
+"max": 16384,
+"min": 1,
+"step": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"value",
+"width",
+"height"
+]
+},
+"is_input_list": false,
+"name": "SolidMask",
+"output": [
+"MASK"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"MASK"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_mask",
+"search_aliases": null
+},
+"StringCompare": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Compare Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"case_sensitive": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"mode": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"Starts With",
+"Ends With",
+"Equal"
+]
+}
+],
+"string_a": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string_b": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string_a",
+"string_b",
+"mode",
+"case_sensitive"
+]
+},
+"is_input_list": false,
+"name": "StringCompare",
+"output": [
+"BOOLEAN"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"BOOLEAN"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"compare",
+"text match",
+"string equals",
+"starts with",
+"ends with"
+]
+},
+"StringConcatenate": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Concatenate Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"delimiter": [
+"STRING",
+{
+"default": "",
+"multiline": false
+}
+],
+"string_a": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string_b": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string_a",
+"string_b",
+"delimiter"
+]
+},
+"is_input_list": false,
+"name": "StringConcatenate",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"concatenate",
+"text concat",
+"join text",
+"merge text",
+"combine strings",
+"string concat",
+"append text",
+"combine text"
+]
+},
+"StringContains": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Contains Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"case_sensitive": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+],
+"substring": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"substring",
+"case_sensitive"
+]
+},
+"is_input_list": false,
+"name": "StringContains",
+"output": [
+"BOOLEAN"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"contains"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"contains",
+"text includes",
+"string includes"
+]
+},
+"StringLength": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Text Length",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string"
+]
+},
+"is_input_list": false,
+"name": "StringLength",
+"output": [
+"INT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"length"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"character count",
+"text size",
+"string length"
+]
+},
+"StringReplace": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Replace Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"find": [
+"STRING",
+{
+"multiline": true
+}
+],
+"replace": [
+"STRING",
+{
+"multiline": true
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"find",
+"replace"
+]
+},
+"is_input_list": false,
+"name": "StringReplace",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"replace",
+"find and replace",
+"substitute",
+"swap text"
+]
+},
+"StringSubstring": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Substring",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"end": [
+"INT",
+{}
+],
+"start": [
+"INT",
+{}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"start",
+"end"
+]
+},
+"is_input_list": false,
+"name": "StringSubstring",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"substring",
+"extract text",
+"text portion"
+]
+},
+"StringTrim": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Trim Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"mode": [
+"COMBO",
+{
+"multiselect": false,
+"options": [
+"Both",
+"Left",
+"Right"
+]
+}
+],
+"string": [
+"STRING",
+{
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"required": [
+"string",
+"mode"
+]
+},
+"is_input_list": false,
+"name": "StringTrim",
+"output": [
+"STRING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"STRING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_string",
+"search_aliases": [
+"trim",
+"clean whitespace",
+"remove whitespace",
+"remove spaces",
+"strip"
+]
+},
+"T5TokenizerOptions": {
+"api_node": false,
+"category": "model/conditioning",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "T5 Tokenizer Options",
+"essentials_category": null,
+"experimental": true,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"min_length": [
+"INT",
+{
+"default": 0,
+"max": 10000,
+"min": 0,
+"step": 1
+}
+],
+"min_padding": [
+"INT",
+{
+"default": 0,
+"max": 10000,
+"min": 0,
+"step": 1
+}
+]
+}
+},
+"input_order": {
+"required": [
+"clip",
+"min_padding",
+"min_length"
+]
+},
+"is_input_list": false,
+"name": "T5TokenizerOptions",
+"output": [
+"CLIP"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CLIP"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_cond",
+"search_aliases": null
+},
+"TextEncodeQwenImageEdit": {
+"api_node": false,
+"category": "model/conditioning/qwen image",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Text Encode Qwen Image Edit",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"image": [
+"IMAGE",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+},
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"prompt": [
+"STRING",
+{
+"dynamicPrompts": true,
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"vae",
+"image"
+],
+"required": [
+"clip",
+"prompt"
+]
+},
+"is_input_list": false,
+"name": "TextEncodeQwenImageEdit",
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CONDITIONING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_qwen",
+"search_aliases": null
+},
+"TextEncodeQwenImageEditPlus": {
+"api_node": false,
+"category": "model/conditioning/qwen image",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Text Encode Qwen Image Edit Plus",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"optional": {
+"image1": [
+"IMAGE",
+{}
+],
+"image2": [
+"IMAGE",
+{}
+],
+"image3": [
+"IMAGE",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+},
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"prompt": [
+"STRING",
+{
+"dynamicPrompts": true,
+"multiline": true
+}
+]
+}
+},
+"input_order": {
+"optional": [
+"vae",
+"image1",
+"image2",
+"image3"
+],
+"required": [
+"clip",
+"prompt"
+]
+},
+"is_input_list": false,
+"name": "TextEncodeQwenImageEditPlus",
+"output": [
+"CONDITIONING"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"CONDITIONING"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_qwen",
+"search_aliases": null
+},
+"TextGenerateLTX2Prompt": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Generate LTX2 Prompt",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"dynprompt": [
+"DYNPROMPT"
+],
+"unique_id": [
+"UNIQUE_ID"
+]
+},
+"optional": {
+"audio": [
+"AUDIO",
+{}
+],
+"image": [
+"IMAGE",
+{}
+],
+"mtp": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"off",
+"2",
+"3",
+"4",
+"5",
+"tree2s1",
+"tree2s2",
+"tree3s1",
+"tree4s1m8"
+],
+"tooltip": "Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed."
+}
+],
+"system_prompt": [
+"STRING",
+{
+"forceInput": true,
+"multiline": false,
+"tooltip": "Replaces the system prompt in the model's chat template. Ignored when the default template is not used."
+}
+],
+"thinking": [
+"BOOLEAN",
+{
+"default": false,
+"tooltip": "Operate in thinking mode if the model supports it."
+}
+],
+"use_default_template": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true,
+"tooltip": "Use the built in system prompt/template if the model has one."
+}
+],
+"video": [
+"IMAGE",
+{
+"tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
+}
+]
+},
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"max_length": [
+"INT",
+{
+"default": 512,
+"max": 32768,
+"min": 1
+}
+],
+"prompt": [
+"STRING",
+{
+"default": "",
+"dynamicPrompts": true,
+"multiline": true
+}
+],
+"sampling_mode": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "Sampling Mode",
+"options": [
+{
+"inputs": {
+"optional": {
+"presence_penalty": [
+"FLOAT",
+{
+"default": 0.0,
+"max": 5.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+},
+"required": {
+"min_p": [
+"FLOAT",
+{
+"default": 0.05,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"repetition_penalty": [
+"FLOAT",
+{
+"default": 1.05,
+"max": 5.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"seed": [
+"INT",
+{
+"default": 0,
+"max": 18446744073709551615,
+"min": 0
+}
+],
+"temperature": [
+"FLOAT",
+{
+"default": 0.7,
+"max": 2.0,
+"min": 0.01,
+"step": 1e-06
+}
+],
+"top_k": [
+"INT",
+{
+"default": 64,
+"max": 1000,
+"min": 0
+}
+],
+"top_p": [
+"FLOAT",
+{
+"default": 0.95,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+}
+},
+"key": "on"
+},
+{
+"inputs": {
+"required": {}
+},
+"key": "off"
+}
+]
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"unique_id",
+"dynprompt"
+],
+"optional": [
+"image",
+"video",
+"audio",
+"thinking",
+"use_default_template",
+"mtp",
+"system_prompt"
+],
+"required": [
+"clip",
+"prompt",
+"max_length",
+"sampling_mode"
+]
+},
+"is_input_list": false,
+"name": "TextGenerateLTX2Prompt",
+"output": [
+"STRING",
+"STRING"
+],
+"output_is_list": [
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"generated_text",
+"thinking"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_textgen",
+"search_aliases": [
+"prompt enhance",
+"LLM",
+"gemma"
+]
+},
+"TextGenerateV2": {
+"api_node": false,
+"category": "text",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Generate Text",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"hidden": {
+"dynprompt": [
+"DYNPROMPT"
+],
+"unique_id": [
+"UNIQUE_ID"
+]
+},
+"optional": {
+"audios": [
+"COMFY_AUTOGROW_V3",
+{
+"template": {
+"input": {
+"required": {
+"audio": [
+"AUDIO",
+{}
+]
+}
+},
+"min": 0,
+"names": [
+"audio1",
+"audio2",
+"audio3",
+"audio4",
+"audio5",
+"audio6",
+"audio7",
+"audio8",
+"audio9",
+"audio10",
+"audio11",
+"audio12",
+"audio13",
+"audio14",
+"audio15",
+"audio16",
+"audio17",
+"audio18",
+"audio19",
+"audio20",
+"audio21",
+"audio22",
+"audio23",
+"audio24",
+"audio25",
+"audio26",
+"audio27",
+"audio28",
+"audio29",
+"audio30",
+"audio31",
+"audio32",
+"audio33",
+"audio34",
+"audio35",
+"audio36",
+"audio37",
+"audio38",
+"audio39",
+"audio40",
+"audio41",
+"audio42",
+"audio43",
+"audio44",
+"audio45",
+"audio46",
+"audio47",
+"audio48",
+"audio49",
+"audio50",
+"audio51",
+"audio52",
+"audio53",
+"audio54",
+"audio55",
+"audio56",
+"audio57",
+"audio58",
+"audio59",
+"audio60",
+"audio61",
+"audio62",
+"audio63",
+"audio64",
+"audio65",
+"audio66",
+"audio67",
+"audio68",
+"audio69",
+"audio70",
+"audio71",
+"audio72",
+"audio73",
+"audio74",
+"audio75",
+"audio76",
+"audio77",
+"audio78",
+"audio79",
+"audio80",
+"audio81",
+"audio82",
+"audio83",
+"audio84",
+"audio85",
+"audio86",
+"audio87",
+"audio88",
+"audio89",
+"audio90",
+"audio91",
+"audio92",
+"audio93",
+"audio94",
+"audio95",
+"audio96",
+"audio97",
+"audio98",
+"audio99",
+"audio100"
+]
+}
+}
+],
+"images": [
+"COMFY_AUTOGROW_V3",
+{
+"template": {
+"input": {
+"required": {
+"image": [
+"IMAGE",
+{}
+]
+}
+},
+"min": 0,
+"names": [
+"image1",
+"image2",
+"image3",
+"image4",
+"image5",
+"image6",
+"image7",
+"image8",
+"image9",
+"image10",
+"image11",
+"image12",
+"image13",
+"image14",
+"image15",
+"image16",
+"image17",
+"image18",
+"image19",
+"image20",
+"image21",
+"image22",
+"image23",
+"image24",
+"image25",
+"image26",
+"image27",
+"image28",
+"image29",
+"image30",
+"image31",
+"image32",
+"image33",
+"image34",
+"image35",
+"image36",
+"image37",
+"image38",
+"image39",
+"image40",
+"image41",
+"image42",
+"image43",
+"image44",
+"image45",
+"image46",
+"image47",
+"image48",
+"image49",
+"image50"
+]
+}
+}
+],
+"model_state": [
+"MODEL_STATE",
+{
+"tooltip": "Continues the conversation held by this model state and extends it with this turn. The prompt should be a single text turn."
+}
+],
+"mtp": [
+"COMBO",
+{
+"default": "auto",
+"multiselect": false,
+"options": [
+"auto",
+"off",
+"2",
+"3",
+"4",
+"5",
+"tree2s1",
+"tree2s2",
+"tree3s1",
+"tree4s1m8"
+],
+"tooltip": "Speculative decoding with the checkpoint's multi-token-prediction head. No effect without MTP weights. auto adapts the draft depth and breadth to observed token matches and execution cost; 2-5 pins a constant draft depth; tree modes pin both breadth and depth. Sampled output stays correctly distributed but differs from non-MTP output for the same seed."
+}
+],
+"system_prompt": [
+"STRING",
+{
+"forceInput": true,
+"multiline": false,
+"tooltip": "Replaces the system prompt in the model's chat template. Ignored when the default template is not used."
+}
+],
+"thinking": [
+"BOOLEAN",
+{
+"default": false,
+"tooltip": "Operate in thinking mode if the model supports it."
+}
+],
+"use_default_template": [
+"BOOLEAN",
+{
+"advanced": true,
+"default": true,
+"tooltip": "Use the built in system prompt/template if the model has one."
+}
+],
+"videos": [
+"COMFY_AUTOGROW_V3",
+{
+"template": {
+"input": {
+"required": {
+"video": [
+"IMAGE",
+{
+"tooltip": "Video frames as image batch. Assumed to be 24 FPS; subsampled to the model's frame rate internally."
+}
+]
+}
+},
+"min": 0,
+"names": [
+"video1",
+"video2",
+"video3",
+"video4",
+"video5",
+"video6",
+"video7",
+"video8",
+"video9",
+"video10",
+"video11",
+"video12",
+"video13",
+"video14",
+"video15",
+"video16",
+"video17",
+"video18",
+"video19",
+"video20",
+"video21",
+"video22",
+"video23",
+"video24",
+"video25",
+"video26",
+"video27",
+"video28",
+"video29",
+"video30",
+"video31",
+"video32",
+"video33",
+"video34",
+"video35",
+"video36",
+"video37",
+"video38",
+"video39",
+"video40",
+"video41",
+"video42",
+"video43",
+"video44",
+"video45",
+"video46",
+"video47",
+"video48",
+"video49",
+"video50",
+"video51",
+"video52",
+"video53",
+"video54",
+"video55",
+"video56",
+"video57",
+"video58",
+"video59",
+"video60",
+"video61",
+"video62",
+"video63",
+"video64",
+"video65",
+"video66",
+"video67",
+"video68",
+"video69",
+"video70",
+"video71",
+"video72",
+"video73",
+"video74",
+"video75",
+"video76",
+"video77",
+"video78",
+"video79",
+"video80",
+"video81",
+"video82",
+"video83",
+"video84",
+"video85",
+"video86",
+"video87",
+"video88",
+"video89",
+"video90",
+"video91",
+"video92",
+"video93",
+"video94",
+"video95",
+"video96",
+"video97",
+"video98",
+"video99",
+"video100"
+]
+}
+}
+]
+},
+"required": {
+"clip": [
+"CLIP",
+{}
+],
+"max_length": [
+"INT",
+{
+"default": 512,
+"max": 32768,
+"min": 1
+}
+],
+"prompt": [
+"STRING",
+{
+"default": "",
+"dynamicPrompts": true,
+"multiline": true
+}
+],
+"sampling_mode": [
+"COMFY_DYNAMICCOMBO_V3",
+{
+"display_name": "Sampling Mode",
+"options": [
+{
+"inputs": {
+"required": {
+"min_p": [
+"FLOAT",
+{
+"default": 0.05,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"presence_penalty": [
+"FLOAT",
+{
+"default": 0.0,
+"max": 5.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"repetition_penalty": [
+"FLOAT",
+{
+"default": 1.05,
+"max": 5.0,
+"min": 0.0,
+"step": 0.01
+}
+],
+"seed": [
+"INT",
+{
+"default": 0,
+"max": 18446744073709551615,
+"min": 0
+}
+],
+"temperature": [
+"FLOAT",
+{
+"default": 0.7,
+"max": 2.0,
+"min": 0.01,
+"step": 1e-06
+}
+],
+"top_k": [
+"INT",
+{
+"default": 64,
+"max": 1000,
+"min": 0
+}
+],
+"top_p": [
+"FLOAT",
+{
+"default": 0.95,
+"max": 1.0,
+"min": 0.0,
+"step": 0.01
+}
+]
+}
+},
+"key": "on"
+},
+{
+"inputs": {
+"required": {}
+},
+"key": "off"
+}
+]
+}
+]
+}
+},
+"input_order": {
+"hidden": [
+"unique_id",
+"dynprompt"
+],
+"optional": [
+"images",
+"videos",
+"audios",
+"thinking",
+"use_default_template",
+"mtp",
+"system_prompt",
+"model_state"
+],
+"required": [
+"clip",
+"prompt",
+"max_length",
+"sampling_mode"
+]
+},
+"is_input_list": false,
+"name": "TextGenerateV2",
+"output": [
+"STRING",
+"STRING",
+"MODEL_STATE"
+],
+"output_is_list": [
+false,
+false,
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"generated_text",
+"thinking",
+"model_state"
+],
+"output_node": false,
+"output_tooltips": [
+null,
+null,
+"A copy of the input state extended by this turn; the input is left as it was."
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_textgen",
+"search_aliases": [
+"LLM",
+"gemma"
+]
+},
+"TrimAudioDuration": {
+"api_node": false,
+"category": "audio",
+"deprecated": false,
+"description": "Trim audio tensor into chosen time range.",
+"dev_only": false,
+"display_name": "Trim Audio Duration",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"audio": [
+"AUDIO",
+{}
+],
+"duration": [
+"FLOAT",
+{
+"default": 60.0,
+"min": 0.0,
+"step": 0.01,
+"tooltip": "Duration in seconds"
+}
+],
+"start_index": [
+"FLOAT",
+{
+"default": 0.0,
+"max": 18446744073709551615,
+"min": -18446744073709551615,
+"step": 0.01,
+"tooltip": "Start time in seconds, can be negative to count from the end (supports sub-seconds)."
+}
+]
+}
+},
+"input_order": {
+"required": [
+"audio",
+"start_index",
+"duration"
+]
+},
+"is_input_list": false,
+"name": "TrimAudioDuration",
+"output": [
+"AUDIO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"AUDIO"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_audio",
+"search_aliases": [
+"cut audio",
+"audio clip",
+"shorten audio"
+]
+},
+"TrimVideoLatent": {
+"api_node": false,
+"category": "model/latent",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "Trim Video Latent",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"samples": [
+"LATENT",
+{}
+],
+"trim_amount": [
+"INT",
+{
+"default": 0,
+"max": 99999,
+"min": 0
+}
+]
+}
+},
+"input_order": {
+"required": [
+"samples",
+"trim_amount"
+]
+},
+"is_input_list": false,
+"name": "TrimVideoLatent",
+"output": [
+"LATENT"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"LATENT"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_wan",
+"search_aliases": null
+},
+"VAEDecodeAudio": {
+"api_node": false,
+"category": "model/latent",
+"deprecated": false,
+"description": "",
+"dev_only": false,
+"display_name": "VAE Decode Audio",
+"essentials_category": null,
+"experimental": false,
+"has_intermediate_output": false,
+"input": {
+"required": {
+"samples": [
+"LATENT",
+{}
+],
+"vae": [
+"VAE",
+{}
+]
+}
+},
+"input_order": {
+"required": [
+"samples",
+"vae"
+]
+},
+"is_input_list": false,
+"name": "VAEDecodeAudio",
+"output": [
+"AUDIO"
+],
+"output_is_list": [
+false
+],
+"output_matchtypes": null,
+"output_name": [
+"AUDIO"
+],
+"output_node": false,
+"output_tooltips": [
+null
+],
+"price_badge": null,
+"python_module": "comfy_extras.nodes_audio",
+"search_aliases": [
+"latent to audio"
+]
+}
+}

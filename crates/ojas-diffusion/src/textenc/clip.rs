@@ -2,7 +2,7 @@
 //! their tensors, and the forward pass on the CPU that the device one (`ojas_cuda::clip`) is
 //! checked against. The architecture is that of OpenAI's CLIP and of `open_clip` (both MIT).
 //!
-//! Tensors go by their Hugging Face names: `text_model.encoder.layers.{i}.` with
+//! Tensors go by their published names: `text_model.encoder.layers.{i}.` with
 //! `self_attn.{q,k,v,out}_proj`, `mlp.fc1`, `mlp.fc2`, `layer_norm1` and `layer_norm2`.
 
 use std::collections::HashMap;
@@ -62,7 +62,7 @@ pub const SDXL: Tap = Tap { skip: 1, normed: false };
 /// SD 1.5 reads the last layer through the final norm.
 pub const SD15: Tap = Tap { skip: 0, normed: true };
 
-/// The tower's tensors in `file` under `prefix`, in Hugging Face's layout or `open_clip`'s.
+/// The tower's tensors in `file` under `prefix`, in published's layout or `open_clip`'s.
 pub fn source(file: Arc<SafeIndex>, prefix: &str) -> Result<Source> {
     let mut places = HashMap::new();
     let in_file = |n: &str| format!("{prefix}{n}");
@@ -185,8 +185,15 @@ fn norm(w: &Source, name: &str, x: &[f32]) -> Result<Vec<f32>> {
     Ok(layer_norm(x, &w.f32(&format!("{name}.weight"))?, &w.f32(&format!("{name}.bias"))?, EPS))
 }
 
-/// The reference: one window of tokens through the tower.
+/// The reference: one window of tokens through the tower; the pooled state goes through the projection if the
+/// tower has one.
 pub fn encode(w: &Source, ids: &[u32], tap: Tap) -> Result<Encoded> {
+    encode_with(w, ids, tap, true)
+}
+
+/// [`encode`] with the choice of the projection: FLUX.1 and SD3 read CLIP-L's pooled state as the final norm leaves
+/// it (`project` false), the other towers' through their projection.
+pub fn encode_with(w: &Source, ids: &[u32], tap: Tap, project: bool) -> Result<Encoded> {
     let s = shape(w)?;
     ensure!(tap.skip < s.layers, "{} layers left out of {}", tap.skip, s.layers);
     let n = ids.len();
@@ -212,7 +219,7 @@ pub fn encode(w: &Source, ids: &[u32], tap: Tap) -> Result<Encoded> {
     }
     let last = &x[end_row(ids) * s.d..][..s.d];
     let mut pooled = norm(w, "text_model.final_layer_norm", last)?;
-    if w.has("text_projection.weight") {
+    if project && w.has("text_projection.weight") {
         pooled = linear(w, "text_projection", &pooled)?;
     }
     Ok(Encoded { hidden, pooled })

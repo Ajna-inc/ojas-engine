@@ -117,6 +117,12 @@ impl RowCache {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EngramStats { pub rows_asked: u64, pub rows_from_cache: u64, pub rows_read: u64, pub disk_reads: u64, pub disk_bytes: u64 }
 
+/// Requests in flight per batch of misses (`OJAS_ENGRAM_QD`, default 32).
+fn read_depth() -> usize {
+    static QD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *QD.get_or_init(|| std::env::var("OJAS_ENGRAM_QD").ok().and_then(|v| v.parse().ok()).filter(|v| *v >= 1).unwrap_or(32))
+}
+
 /// Reads rows of `table_off + row * 144` from a file through the cache.
 pub struct EngramReader { file: DirectFile, table_off: u64, n_rows: u64, pub cache: RowCache, pub stats: EngramStats }
 
@@ -153,9 +159,17 @@ impl EngramReader {
             }
         }
         let mut found: HashMap<u64, [u8; ROW_BYTES]> = HashMap::new();
-        for (a, b, rows) in spans {
-            let end = b.min(self.file.size);
-            let buf = self.file.read_range(a, (end - a) as usize)?;
+        // several requests in flight: a spinning disk reorders them, a flash drive serves them at once
+        let size = self.file.size;
+        let file = &self.file;
+        let bufs: Vec<Result<Vec<u8>>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = spans.chunks(spans.len().div_ceil(read_depth()).max(1)).map(|part| {
+                sc.spawn(move || part.iter().map(|(a, b, _)| file.read_range(*a, (b.min(&size) - a) as usize)).collect::<Vec<_>>())
+            }).collect();
+            hs.into_iter().flat_map(|h| h.join().expect("engram read thread")).collect()
+        });
+        for ((a, b, rows), buf) in spans.into_iter().zip(bufs) {
+            let buf = buf?;
             self.stats.disk_reads += 1;
             self.stats.disk_bytes += b - a;
             for r in rows {

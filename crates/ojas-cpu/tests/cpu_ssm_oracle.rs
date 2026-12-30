@@ -5,7 +5,7 @@
 //! an image span as injected rows. Each is pinned on a small synthetic qwen35
 //! written to a real GGUF (so the production loader is exercised); the
 //! text-level checks repeat on surya-2 itself when its weights are present
-//! (`OJAS_SURYA_GGUF=<surya-2.gguf>`, optional `OJAS_SURYA_MMPROJ`, or the HF
+//! (`OJAS_SURYA_GGUF=<surya-2.gguf>`, optional `OJAS_SURYA_MMPROJ`, or the published
 //! cache snapshot of `datalab-to/surya-ocr-2-gguf`); without them they print
 //! `skip:` and pass.
 
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 enum Kv { U32(u32), F32(f32), Str(String), I32Arr(Vec<i32>), StrArr(Vec<String>) }
 
-/// (name, dims [ne0 = cols, ne1 = rows], ggml type 0/1, raw bytes)
+/// (name, dims [ne0 = cols, ne1 = rows], tensor type 0/1, raw bytes)
 type T = (String, Vec<u64>, u32, Vec<u8>);
 
 fn wstr(b: &mut Vec<u8>, s: &str) {
@@ -243,7 +243,7 @@ fn sectioned_rope_with_equal_streams_is_bit_identical_to_scalar() {
             assert!(a != c, "VISION must not degenerate to plain rope");
         }
     }
-    // helpers follow the the reference engine conventions
+    // helpers follow the M-RoPE conventions of text and image rows
     assert_eq!(text_pos3(5, 2), vec![[5, 5, 5, 0], [6, 6, 6, 0]]);
     assert_eq!(image_pos3(10, 3, 2), vec![[10, 10, 10, 0], [10, 10, 11, 0], [10, 10, 12, 0],
                                           [10, 11, 10, 0], [10, 11, 11, 0], [10, 11, 12, 0]]);
@@ -422,7 +422,7 @@ fn find_surya(file: &str, env: &str) -> Option<PathBuf> {
     if let Ok(h) = std::env::var("HF_HUB_CACHE") { roots.push(h.into()); }
     if let Ok(h) = std::env::var("HF_HOME") { roots.push(Path::new(&h).join("hub")); }
     if let Ok(h) = std::env::var("HOME") { roots.push(Path::new(&h).join(".cache/huggingface/hub")); }
-    roots.push("/data/dev-cache/hf/hub".into());
+    roots.push("data/hf/hub".into());
     for r in roots {
         let snaps = r.join("models--datalab-to--surya-ocr-2-gguf/snapshots");
         for e in std::fs::read_dir(&snaps).into_iter().flatten().flatten() {

@@ -1,11 +1,11 @@
 //! Conformance of the Vulkan kernels.
 //!
 //! 1. Every compiled kernel loads on every Vulkan device of this machine.
-//! 2. The PyTorch golden cases (the same files ojas-cuda is held to, from
+//! 2. The reference framework golden cases (the same files ojas-cuda is held to, from
 //!    `scripts/release/torch_kernel_golden.py`) on every device: copies,
 //!    adds, pooling and upsampling must be bit-exact; kernels that call
 //!    `exp` or sum products may differ by a few ULP (Vulkan leaves `exp`
-//!    precision to the driver; CUDA and torch share `expf`).
+//!    precision to the driver; CUDA and the reference framework share `expf`).
 //!
 //! Devices: all of them, or `OJAS_VK_DEVICES=llvmpipe,radv,nvidia` (index or
 //! name parts). Golden data: `OJAS_TORCH_GOLDEN` or `target/torch_golden`.
@@ -103,7 +103,7 @@ fn ulps(a: f32, b: f32, f16: bool) -> u32 {
     (key(a) - key(b)).unsigned_abs().min(u32::MAX as u64) as u32
 }
 
-/// A result torch leaves subnormal that the device flushed to zero (GPUs
+/// A result the reference framework leaves subnormal that the device flushed to zero (GPUs
 /// flush f32 denormals; no inference output lives there).
 fn flushed(got: f32, want: f32) -> bool {
     want != 0.0 && want.abs() < f32::MIN_POSITIVE && (got == 0.0 || got.abs() < f32::MIN_POSITIVE)
@@ -242,7 +242,7 @@ fn run_case(g: &VkGpu, gd: &Golden, case: &Value) -> (usize, u32, usize) {
 }
 
 /// Kernels whose result is fully determined by IEEE rounding of +, max and
-/// copies: any difference from torch is a bug.
+/// copies: any difference from the reference framework is a bug.
 fn must_be_exact(g: &VkGpu, case: &Value) -> bool {
     match case["kernel"].as_str().unwrap() {
         "cnn_add" | "cnn_concat" | "cnn_split" | "cnn_upsample_nearest" | "cnn_maxpool" => true,
@@ -271,7 +271,7 @@ fn cnn_matches_torch() {
     let cases = manifest["cases"].as_array().unwrap();
     let mut failures = vec![];
     for g in gpus() {
-        eprintln!("== {} — {} cases vs torch {}", g.name(), cases.len(), manifest["torch"]);
+        eprintln!("== {} — {} cases vs the reference {}", g.name(), cases.len(), manifest["torch"]);
         for case in cases {
             let gd = Golden { dir: dir.clone(), f16: case["dtype"] == "f16" };
             let (bad, worst, total) = run_case(&g, &gd, case);

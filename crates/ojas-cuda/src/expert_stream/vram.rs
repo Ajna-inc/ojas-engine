@@ -63,8 +63,16 @@ impl ArenaMem for Vec<u8> {
 /// between tokens), which also sidesteps overlapping device-to-device copies being undefined.
 pub struct GpuMem<'a> { pub gpu: &'a crate::CudaGpu, pub buf: &'a mut crate::CuBuf }
 
+/// Nanoseconds spent in host-to-card writes of the arena (a profile counter).
+pub static WRITE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl ArenaMem for GpuMem<'_> {
-    fn write(&mut self, off: u64, data: &[u8]) -> Result<()> { self.gpu.write_bytes(self.buf, off as usize, data) }
+    fn write(&mut self, off: u64, data: &[u8]) -> Result<()> {
+        let t = std::time::Instant::now();
+        let r = self.gpu.write_bytes(self.buf, off as usize, data);
+        WRITE_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
     fn read(&mut self, off: u64, out: &mut [u8]) -> Result<()> { self.gpu.read_bytes(self.buf, off as usize, out) }
     fn copy_within(&mut self, from: u64, to: u64, len: u64) -> Result<()> {
         let mut tmp = vec![0u8; len as usize];
@@ -141,15 +149,28 @@ impl ArenaIndex {
         &mut self, keys: &[Key], len_of: &dyn Fn(Key) -> u64, mem: &mut dyn ArenaMem,
         load: &mut dyn FnMut(Key, &mut [u8]) -> Result<()>,
     ) -> Result<Lease> {
+        self.acquire_direct(keys, len_of, mem, &mut |k, off, len, mem| {
+            let mut buf = vec![0u8; len];
+            load(k, &mut buf)?;
+            mem.write(off, &buf)
+        })
+    }
+
+    /// As [`Self::acquire`], but `fill(key, offset, len, mem)` writes the blob into the arena itself
+    /// (so a caller that holds the bytes elsewhere need not copy them first).
+    pub fn acquire_direct(
+        &mut self, keys: &[Key], len_of: &dyn Fn(Key) -> u64, mem: &mut dyn ArenaMem,
+        fill: &mut dyn FnMut(Key, u64, usize, &mut dyn ArenaMem) -> Result<()>,
+    ) -> Result<Lease> {
         let mut taken: Vec<Key> = Vec::new();
-        let r = self.acquire_inner(keys, len_of, mem, load, &mut taken);
+        let r = self.acquire_inner(keys, len_of, mem, fill, &mut taken);
         if r.is_err() { for k in taken { self.slots.get_mut(&k).unwrap().refs -= 1; } }
         r
     }
 
     fn acquire_inner(
         &mut self, keys: &[Key], len_of: &dyn Fn(Key) -> u64, mem: &mut dyn ArenaMem,
-        load: &mut dyn FnMut(Key, &mut [u8]) -> Result<()>, taken: &mut Vec<Key>,
+        fill: &mut dyn FnMut(Key, u64, usize, &mut dyn ArenaMem) -> Result<()>, taken: &mut Vec<Key>,
     ) -> Result<Lease> {
         let mut distinct: Vec<Key> = keys.to_vec();
         distinct.sort_unstable();
@@ -175,19 +196,19 @@ impl ArenaIndex {
             let off = loop {
                 if let Some(o) = self.ranges.take(alloc) { break o; }
                 let free = self.ranges.free_bytes();
-                // enough free bytes but split up: pack first (keeps blobs, costs a device copy)
-                if !packed && free >= alloc && self.packed_hole(taken) >= alloc {
-                    self.compact_with(mem, taken)?;
-                    packed = true;
-                    continue;
-                }
+                // Evict first: dropping the coldest blob is cheap and usually opens a hole of the
+                // right size. Packing moves every blob above the first hole through the host (seconds
+                // for a full arena), so it is only the last resort when nothing is left to evict.
                 match self.victim() {
-                    Some(v) => { self.evict(v); packed = false; }
+                    Some(v) => self.evict(v),
+                    None if !packed && free >= alloc && self.packed_hole(taken) >= alloc => {
+                        self.compact_with(mem, taken)?;
+                        packed = true;
+                    }
                     None => bail!("arena full: need {alloc} bytes, {free} free and every other blob is leased or pinned"),
                 }
             };
-            let mut buf = vec![0u8; len as usize];
-            if let Err(e) = load(k, &mut buf).and_then(|_| mem.write(off, &buf)) {
+            if let Err(e) = fill(k, off, len as usize, mem) {
                 self.ranges.release(off, alloc);
                 return Err(e);
             }
@@ -352,7 +373,8 @@ mod tests {
         assert!(!ix.invalidate(3), "pinned blobs cannot be invalidated");
         let pinned_at = ix.resident(3).unwrap();
         assert_eq!((ix.free_bytes(), ix.largest_hole()), (256, 64), "four separate holes");
-        let l = ix.acquire(&[100], &|_| 256, &mut mem, &mut loader()).unwrap();
+        // the request itself holds blobs 1, 5 and 7, so nothing is left to evict: only packing makes the room
+        let l = ix.acquire(&[1, 5, 7, 100], &|k| if k == 100 { 256 } else { 64 }, &mut mem, &mut loader()).unwrap();
         assert_eq!(ix.stats.evictions, 0, "packing, not eviction, must make the room");
         assert_eq!(ix.stats.compactions, 1);
         assert!(ix.stats.bytes_moved > 0);

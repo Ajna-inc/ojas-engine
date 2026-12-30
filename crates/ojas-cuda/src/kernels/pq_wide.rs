@@ -25,7 +25,7 @@ template <int F, int CG, int T, int CW = 2 / CG> struct PqWideMem {
 };
 
 // Block `blk` of the launch over the weight `w`.
-template <int F, int CG, int T, int CW>
+template <int F, int CG, int T, int CW, bool EP = false>
 __device__ __forceinline__ void pq_wide(PqWideMem<F, CG, T, CW>& sm, const int blk, const signed char* hi, const signed char* lo, const float2* meta,
     const PqW& w, float* y, int K, int N, int M, int ldy, int accum, const int parts = 1) {
     // a step: NR rows of W, NB 32-blocks of each, a thread fetches at most one. PARTS warps share a row.
@@ -132,6 +132,34 @@ __device__ __forceinline__ void pq_wide(PqWideMem<F, CG, T, CW>& sm, const int b
         compute();
         __syncthreads();
     }
+    if (EP) {
+        // every thread folds an output: all the columns of the tile are written first (the chains in rows of NR + 1, so that the reads of
+        // a warp, consecutive rows of W, meet no bank twice), the same fold of the chains as below
+        constexpr int NRP = NR + 1, MW = 8 * CG;
+        float* sp = (float*)&sm;
+        #pragma unroll
+        for (int cg = 0; cg < CG; cg++)
+            #pragma unroll
+            for (int i = 0; i < CW; i++)
+                #pragma unroll
+                for (int c = 0; c < 4; c++)
+                    sp[((part * CW + i) * MW + 8 * cg + j2 + (c & 1)) * NRP + rg + (c >> 1) * 8 + g] = acc[i][4 * cg + c];
+        __syncthreads();
+        for (int o = tid; o < NR * MW; o += T) {
+            const int r = o % NR, m = o / NR, n = n0 + r;
+            if (m >= M || n >= N) continue;
+            float v[NB];
+            #pragma unroll
+            for (int p = 0; p < NB; p++) v[p] = sp[(p * MW + m) * NRP + r];
+            #pragma unroll
+            for (int h = NB / 2; h > 0; h /= 2)
+                #pragma unroll
+                for (int p = 0; p < h; p++) v[p] += v[p + h];
+            float* o2 = y + (long long)m * ldy + n;
+            *o2 = accum ? *o2 + v[0] : v[0];
+        }
+        return;
+    }
     // the chains of a row meet in shared memory, over the tiles, eight columns at a time
     float* sp = (float*)&sm;
     #pragma unroll
@@ -200,6 +228,7 @@ PQ_WIDE(pq_wide16l_iq4xs, PQ_XS, 2, 1024)
 PQ_WIDE(pq_wide16l_iq4nl, PQ_NL, 2, 1024)
 PQ_WIDE(pq_wide16l_q80, PQ_80, 2, 1024)
 
+
 // Up to three groups of columns of one weight, each in its own format, in one launch: the blocks
 // of the first group, then the second's, then the third's. As `pq_few_groups`. `f` is PQ_*, `c` the group's first column of y, `n` its columns.
 // The formats' tiles are never live together.
@@ -233,6 +262,8 @@ PQ_WIDE_GROUPS(pq_wide16l_groups, 1024)
 // Twice the rows of weights again, 128, for the formats of eight chains: a warp has two chains of
 // its rows. The tiles need more than a kernel may have statically: pq_wide::TALL_BYTES at launch.
 #define PQ_TALL_BYTES 53248
+#define PQ_Y2_BYTES 40960
+#define PQ_Y4_BYTES 67584
 extern __shared__ __align__(16) char pq_tall_mem[];
 template <int F> struct PqTall { static constexpr int CW = PqChains<F>::N == 8 ? 2 : 1; typedef PqWideMem<F, 2, 1024, CW> Mem; };
 #define PQ_TALL_RUN(F, B, N) pq_wide<F, 2, 1024, PqTall<F>::CW>(*(PqTall<F>::Mem*)pq_tall_mem, B, hi, lo, meta, w, y, K, N, M, ldy, accum)
@@ -264,15 +295,39 @@ extern "C" __global__ void __launch_bounds__(1024, 1) pq_tall16_groups(
     #define PQ_TALL_GROUP(F) case F: PQ_TALL_RUN(F, b, n); break;
     switch (f) { PQ_TALL_GROUP(PQ_4K) PQ_TALL_GROUP(PQ_5K) PQ_TALL_GROUP(PQ_6K) PQ_TALL_GROUP(PQ_XS) PQ_TALL_GROUP(PQ_NL) PQ_TALL_GROUP(PQ_80) }
 }
+// Many rows with the arithmetic of sixteen: one block takes the rows of W of `pq_wide16l_*` for 8 * CG rows of X (CG 2: sixteen, 4: 32). The
+// blocks are numbered with the groups fastest, so the blocks that run together read the same rows of W (from the L2, after the first). A row's
+// sums do not depend on its neighbours, so the bits are those of a launch of 16 rows (or of one) for every row. The rows of y are `ldy` apart.
+// The tiles and the meeting of the chains are in dynamic shared memory of PQ_Y2_BYTES (CG 2), PQ_Y4_BYTES (CG 4).
+#define PQ_WIDE_YD(NAME, F, CG) \
+extern "C" __global__ void __launch_bounds__(1024, 1) NAME(PQ_FEW_ARGS) { \
+    typedef PqWideMem<F, CG, 1024, 1> Mem; \
+    const PqW w = {nib, ext, hdr, dd}; \
+    constexpr int MX = 8 * CG; \
+    const int groups = (M + MX - 1) / MX, gy = blockIdx.x % groups, bx = blockIdx.x / groups, r0 = gy * MX; \
+    pq_wide<F, CG, 1024, 1, true>(*(Mem*)pq_tall_mem, bx, hi + (long long)r0 * K, lo + (long long)r0 * K, meta + (long long)r0 * (K >> 5), w, y + (long long)r0 * ldy, K, N, min(MX, M - r0), ldy, accum); \
+}
+#define PQ_WIDE_YD_ALL(CG, S) \
+PQ_WIDE_YD(pq_widey##S##_q4k, PQ_4K, CG) PQ_WIDE_YD(pq_widey##S##_q5k, PQ_5K, CG) PQ_WIDE_YD(pq_widey##S##_q6k, PQ_6K, CG) \
+PQ_WIDE_YD(pq_widey##S##_iq4xs, PQ_XS, CG) PQ_WIDE_YD(pq_widey##S##_iq4nl, PQ_NL, CG) PQ_WIDE_YD(pq_widey##S##_q80, PQ_80, CG)
+PQ_WIDE_YD_ALL(2, 2)
+PQ_WIDE_YD_ALL(4, 4)
+#define PQ_Y_FITS(F, CG, BYTES) (sizeof(PqWideMem<F, CG, 1024, 1>) <= BYTES && PqChains<F>::N * 8 * CG * (PqWideMem<F, CG, 1024, 1>::NR + 1) * 4 <= BYTES)
+static_assert(PQ_Y_FITS(PQ_80, 2, PQ_Y2_BYTES) && PQ_Y_FITS(PQ_4K, 2, PQ_Y2_BYTES), "Y2_BYTES is too small");
+static_assert(PQ_Y_FITS(PQ_80, 4, PQ_Y4_BYTES) && PQ_Y_FITS(PQ_4K, 4, PQ_Y4_BYTES), "Y4_BYTES is too small");
 static_assert(sizeof(PqTall<PQ_4K>::Mem) <= PQ_TALL_BYTES && sizeof(PqTall<PQ_80>::Mem) <= PQ_TALL_BYTES, "TALL_BYTES is too small");
 "#;
 
 /// Shared memory a block of the `pq_tall16` kernels is launched with; `PQ_TALL_BYTES` in the text.
 pub const TALL_BYTES: u32 = 53248;
 
+/// Shared memory a block of `pq_widey2_*` / `pq_widey4_*` is launched with (`PQ_Y2_BYTES`, `PQ_Y4_BYTES`).
+pub const Y_BYTES: [u32; 2] = [40960, 67584];
+
 pub const NAMES: &[&str] = &[
     "pq_wide16_q4k", "pq_wide16_q5k", "pq_wide16_q6k", "pq_wide16_iq4xs", "pq_wide16_iq4nl", "pq_wide16_q80", "pq_wide16_groups",
     "pq_wide16l_q4k", "pq_wide16l_q5k", "pq_wide16l_q6k", "pq_wide16l_iq4xs", "pq_wide16l_iq4nl", "pq_wide16l_q80", "pq_wide16l_groups",
+    "pq_widey2_q4k", "pq_widey2_q5k", "pq_widey2_q6k", "pq_widey2_iq4xs", "pq_widey2_iq4nl", "pq_widey2_q80", "pq_widey4_q4k", "pq_widey4_q5k", "pq_widey4_q6k", "pq_widey4_iq4xs", "pq_widey4_iq4nl", "pq_widey4_q80",
     "pq_wide16_parts_q4k", "pq_wide16_parts_q5k", "pq_wide16_parts_q6k", "pq_wide16_parts_iq4xs", "pq_wide16_parts_iq4nl", "pq_wide16_parts_q80",
     "pq_tall16_q4k", "pq_tall16_iq4xs", "pq_tall16_iq4nl", "pq_tall16_groups",
 ];

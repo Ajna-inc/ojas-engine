@@ -196,7 +196,7 @@ mod tests {
     /// header `config`) and `<kind>.io.safetensors` (`in`, `out`) for each kind.
     #[test]
     #[ignore]
-    fn ltx23_upscalers_match_reference() {
+    fn ltx23_upscalers_match_comfyui() {
         let Ok(dir) = std::env::var("OJAS_LTX23_UPSCALERS") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();

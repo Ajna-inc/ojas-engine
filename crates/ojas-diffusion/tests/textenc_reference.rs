@@ -1,7 +1,7 @@
-//! The host side of the text encoders against the reference implementation's, on the files
+//! The host side of the text encoders against the reference pipeline's, on the files
 //! `scripts/textenc_reference.py` writes: token ids, then what each model is given.
 //!
-//! `OJAS_TE_REF` is that script's output directory and `OJAS_TE_TOKENIZER` the reference implementation's
+//! `OJAS_TE_REF` is that script's output directory and `OJAS_TE_TOKENIZER` the reference pipeline's
 //! `qwen25_tokenizer` directory. The forward passes are slow: build with `--release`.
 
 use ojas_diffusion::textenc::weights::Weights;
@@ -15,7 +15,7 @@ fn rel_l2(got: &[f32], want: &[f32]) -> f64 {
 
 #[test]
 #[ignore = "needs OJAS_TE_REF and OJAS_TE_TOKENIZER"]
-fn matches_reference() {
+fn matches_comfyui() {
     let (Ok(dir), Ok(tokenizer)) = (std::env::var("OJAS_TE_REF"), std::env::var("OJAS_TE_TOKENIZER")) else { return };
     let qwen = QwenTokenizer::open(&tokenizer).unwrap();
     let only = std::env::var("OJAS_TE_ONLY").ok();
@@ -37,14 +37,14 @@ fn matches_reference() {
             let text = case["prompt"].as_str().unwrap();
             let p = prompt(target, &tokenizer, text).unwrap();
             let want: Vec<u32> = case["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
-            // The reference implementation's UMT5 list carries the padding
+            // The reference pipeline's UMT5 list carries the padding
             let ids_match = if weights.umt5 {
                 want.len() == p.rows && want[..p.real] == p.ids[..] && want[p.real..].iter().all(|&i| i == 0)
             } else {
                 want == p.ids
             };
             if !ids_match {
-                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference implementation {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
+                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference pipeline {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
                 continue;
             }
             if weights.umt5 {
@@ -56,7 +56,7 @@ fn matches_reference() {
             let Ok(want) = outputs.f32(&format!("out{i}")) else { continue };
             let got = reference::encode(&weights, target, &p).unwrap();
             if got.len() != want.len() {
-                wrong.push(format!("{name} prompt {i}: {} values, the reference implementation {}", got.len(), want.len()));
+                wrong.push(format!("{name} prompt {i}: {} values, the reference pipeline {}", got.len(), want.len()));
                 continue;
             }
             let e = rel_l2(&got, &want);
@@ -69,13 +69,13 @@ fn matches_reference() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit, text only) against the reference implementation's classes, on the
-/// files `scripts/textenc_reference_qwen.py` writes (`OJAS_TE_REF_QWEN`); `OJAS_TE_REFERENCE_ENCODERS` is the reference implementation's
-/// `text_encoders` directory, which holds the two vocabularies.
+/// Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit, text only) against the reference pipeline's classes, on the
+/// files `scripts/textenc_reference_qwen.py` writes (`OJAS_TE_REF_QWEN`); `OJAS_TE_COMFY_ENCODERS` is the reference pipeline's
+/// the reference implementation directory, which holds the two vocabularies.
 #[test]
-#[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_REFERENCE_ENCODERS"]
-fn qwen_family_matches_reference() {
-    let (Ok(dir), Ok(encoders)) = (std::env::var("OJAS_TE_REF_QWEN"), std::env::var("OJAS_TE_REFERENCE_ENCODERS")) else { return };
+#[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
+fn qwen_family_matches_comfyui() {
+    let (Ok(dir), Ok(encoders)) = (std::env::var("OJAS_TE_REF_QWEN"), std::env::var("OJAS_TE_COMFY_ENCODERS")) else { return };
     let mut wrong = Vec::new();
     for (target, file, vocabulary) in [(Target::Moss, "moss-image", "qwen35_tokenizer"), (Target::QwenImage, "qwen-image", "qwen25_tokenizer"), (Target::QwenImageEdit, "qwen-image", "qwen25_tokenizer")] {
         let name = target.name();
@@ -89,13 +89,13 @@ fn qwen_family_matches_reference() {
             let p = prompt(target, &Tokenizer::Qwen(&tokenizer), text).unwrap();
             let want: Vec<u32> = case["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
             if want != p.ids {
-                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference implementation {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
+                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference pipeline {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
                 continue;
             }
             let want = outputs.f32(&format!("out{i}")).unwrap();
             let got = reference::encode(&weights, target, &p).unwrap();
             if got.len() != want.len() {
-                wrong.push(format!("{name} prompt {i}: {} values, the reference implementation {}", got.len(), want.len()));
+                wrong.push(format!("{name} prompt {i}: {} values, the reference pipeline {}", got.len(), want.len()));
                 continue;
             }
             let e = rel_l2(&got, &want);
@@ -108,13 +108,13 @@ fn qwen_family_matches_reference() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Qwen-Image-Edit's pictures: the Qwen2.5-VL vision tower against the reference implementation's, then the encoder with the pictures spliced
+/// Qwen-Image-Edit's pictures: the Qwen2.5-VL vision tower against the reference pipeline's, then the encoder with the pictures spliced
 /// into its prompt, in both layouts (`scripts/textenc_reference_qwen.py`: `qwen-image-vl.*`).
 #[test]
-#[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_REFERENCE_ENCODERS"]
-fn qwen_pictures_match_reference() {
+#[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
+fn qwen_pictures_match_comfyui() {
     use ojas_diffusion::textenc::{prompt_with_pictures, vision25, Picture};
-    let (Ok(dir), Ok(encoders)) = (std::env::var("OJAS_TE_REF_QWEN"), std::env::var("OJAS_TE_REFERENCE_ENCODERS")) else { return };
+    let (Ok(dir), Ok(encoders)) = (std::env::var("OJAS_TE_REF_QWEN"), std::env::var("OJAS_TE_COMFY_ENCODERS")) else { return };
     let tokenizer = QwenTokenizer::open(&format!("{encoders}/qwen25_tokenizer")).unwrap();
     let weights = Weights::open(&format!("{dir}/qwen-image-vl.safetensors")).unwrap();
     let io = SafeTensors::open(&format!("{dir}/qwen-image-vl.out.safetensors")).unwrap();
@@ -139,7 +139,7 @@ fn qwen_pictures_match_reference() {
         let d = weights.shape.d;
         let sizes: Vec<usize> = which.iter().map(|&j| towers[j].0.len() / d).collect();
         let (p, places) = prompt_with_pictures(target, &tokenizer, case["text"].as_str().unwrap(), &sizes).unwrap();
-        // the ids around the pictures are the reference implementation's
+        // the ids around the pictures are the reference pipeline's
         let want: Vec<i64> = case["ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
         let mut got = Vec::new();
         let mut at = 0;

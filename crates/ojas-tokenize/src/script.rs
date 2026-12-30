@@ -151,7 +151,7 @@ mod tests {
     fn s(code: &str) -> &'static Script { Script::named(code).unwrap() }
 
     #[test]
-    fn another_indic_script_goes_to_devanagari_and_back() {
+    fn gu_goes_to_devanagari_and_back() {
         let (gujr, deva) = (s("Gujr"), s("Deva"));
         for text in ["કેમ છો? હું ઠીક છું.", "અમદાવાદ જતી ટ્રેન ૧૦:૪૫ વાગ્યે ઉપડે છે।", "શ્રી શાહે ચોખા ખરીદ્યા, mixed with English 123."] {
             let unified = gujr.rewrite(text, deva);

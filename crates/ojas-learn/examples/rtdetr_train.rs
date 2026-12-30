@@ -1,4 +1,4 @@
-//! Train RT-DETRv2 on COCO-format data (the IISc UVH-26 recipe).
+//! Train RT-DETRv2 on COCO-format data (the UVH-26 recipe).
 //! `rtdetr_train init.pth|init.safetensors <prefix> train.json image_root out_dir [batch] [epochs] [max_steps] [limit]`
 //! Env: VAL=json:root:N (EMA eval every epoch on N images), LOG_EVERY (steps).
 use std::sync::Arc;

@@ -173,7 +173,7 @@ fn widen<G: GpuDev>(step: &mut Step<G>) {
 /// `None`: a kernel not listed, of which nothing is known.
 fn written(name: &str) -> Option<&'static [bool]> {
     Some(match name {
-        "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16" | "cnn_gpool_nhwc_f16"
+        "cnn_nchw_to_nhwc_f16" | "cnn_nhwc_to_nchw_f16" | "cnn_axis_copy_f16" | "cnn_axis_strided_f16" | "cnn_maxpool_nhwc_f16" | "cnn_avgpool_nhwc_f16" | "cnn_gpool_nhwc_f16"
         | "cnn_upsample_nhwc_f16" | "cnn_maxpool8_nhwc_f16" | "cnn_upsample8_nhwc_f16" | "cnn_act_nhwc_f16" | "cnn_act_f16" | "cnn_permute_f16" | "cnn_softmax_rows_f16" | "cnn_softmax_f16"
         | "cnn_gpool_split_f16" | "cnn_gpool_fin_f16" | "cnn_act8_f16" | "cnn_reduce_last_f16" | "cnn_reduce_long_f16" | "cnn_scale_shift_nhwc_f16" | "cnn_scale_shift_f16" | "cnn_pad4_f16" | "cnn_topk_last_f16" => &[false, true],
         "cnn_matmul_f16" | "cnn_matmul8_f16" | "cnn_add8_f16" | "cnn_binary_bcast8_f16" | "cnn_add_nhwc_f16" | "cnn_add_act_nhwc_f16" | "cnn_binary_bcast_f16" | "cnn_grid_sample_f16"
@@ -181,6 +181,7 @@ fn written(name: &str) -> Option<&'static [bool]> {
         "cnn_topk_gather2_f16" => &[false, false, true, false, true],
         "cnn_deform_attn_f16" | "cnn_layernorm_warp_f16" | "cnn_matmul_act_f16" | "cnn_conv_deep_f16" | "cnn_conv_deep8_f16" | "attention_m_mma_batch_64" | "attention_m_mma_batch_32" | "cnn_instnorm_fold_f16" | "cnn_gate_add_nhwc_f16" => &[false, false, false, true],
         "cnn_pwdw_f16" => &[false, false, false, false, true, true],
+        "cnn_deform_conv_f16" => &[false, false, false, false, false, true],
         "cnn_instnorm_sums_f16" => &[false, true],
         "cnn_instnorm_apply_f16" => &[false, false, true],
         // in place
@@ -1016,10 +1017,14 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                     // yet read misaligned), and a small kernel may not reach 16 at all. Copy it into
                     // storage widened to the next width that works, the extra channels zero and met
                     // by zero weights (the graph input's RGB -> 4 treatment).
-                    if st.c == cin && cin % 4 != 0 && cin < 16 {
-                        let ok = |c: usize| c % 4 == 0 && ConvGeom { cin: c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads }.kw_eff().is_some();
-                        let cw = (cin + 1..=cin + 12).find(|&c| ok(c)).with_context(|| format!("conv: no channel width >= {cin} reaches kw*cin % 16 == 0"))?;
-                        let d = Storage { c: cw, cs: cw, ..st };
+                    if st.c == cin && cin % 4 != 0 {
+                        // the copy below is pixel for pixel, so the new storage keeps the row pitch: its spare columns are the old ones,
+                        // and the width must reach kw*c % 16 == 0 within them (a 14x14 patch over 3 channels would need 2)
+                        let ok = |c: usize| c % 4 == 0 && ConvGeom { cin: c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads }.spare_cols() <= st.spare
+                            && ConvGeom { cin: c, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads }.kw_eff().is_some();
+                        let cw = (cin + 1..=cin + 16).find(|&c| ok(c)).with_context(|| format!("conv: no channel width >= {cin} reaches kw*cin % 16 == 0"))?;
+                        let spare = ConvGeom { cin: cw, h: xs[2], w: xs[3], cout: ws[0], kh, kw, sh, sw, pads: *pads }.spare_cols().max(st.spare);
+                        let d = Storage { c: cw, cs: cw, spare, ..st };
                         let b = self.alloc_spatial(&d, n);
                         let pixels = n * st.hp() * st.wp();
                         self.launch("cnn_axis_copy_f16", vec![(xp.buf, 0), (b, 0)], vec![pixels * cin, cin, 1, st.cs, xp.off as usize, cw, 0], pixels * cin);
@@ -1587,8 +1592,19 @@ impl<'a, G: GpuDev> Planner<'a, G> {
             Op::Slice { starts, ends, steps } => {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
                 let xs = g.shape(x).to_vec();
-                let cut: Vec<usize> = (0..xs.len()).filter(|&d| starts[d] != 0 || ends[d] != xs[d]).collect();
-                ensure!(cut.len() <= 1 && steps.iter().all(|&s| s == 1), "slice: only one axis, step 1");
+                let cut: Vec<usize> = (0..xs.len()).filter(|&d| starts[d] != 0 || ends[d] != xs[d] || steps[d] != 1).collect();
+                ensure!(cut.len() <= 1 && steps.iter().all(|&s| s >= 1), "slice: only one axis, forward steps");
+                if let Some(&ax) = cut.first().filter(|&&a| steps[a] != 1) {
+                    // a strided cut (Swin's patch merging takes every second row and column)
+                    let xb = self.flat(x)?;
+                    let yb = self.new_flat(y);
+                    let len = (ends[ax] - starts[ax]).div_ceil(steps[ax]);
+                    let outer: usize = xs[..ax].iter().product();
+                    let inner: usize = xs[ax + 1..].iter().product();
+                    let n = outer * len * inner;
+                    self.launch("cnn_axis_strided_f16", vec![xb, yb], vec![n, len, inner, xs[ax], starts[ax], steps[ax]], n);
+                    return Ok(());
+                }
                 if cut == [1] && xs.len() == 4 && self.is_spatial(x) {
                     // channel slice of a spatial tensor: a view, like split
                     let (xp, st) = self.spatial(x)?;
@@ -1682,6 +1698,19 @@ impl<'a, G: GpuDev> Planner<'a, G> {
                 let yb = self.new_flat(y);
                 let n = xs[0] * gs[1] * gs[2];
                 self.launch("cnn_grid_sample_f16", vec![xb, gb, yb], vec![n, xs[1], xs[2], xs[3], gs[1], gs[2]], n);
+            }
+            Op::DeformConv { strides, pads, dilations, offset_group, .. } => {
+                let (x, w, off, bias, y) = (node.inputs[0], node.inputs[1], node.inputs[2], node.inputs[3], node.outputs[0]);
+                let (xs, ws, ys) = (g.shape(x).to_vec(), g.shape(w).to_vec(), g.shape(y).to_vec());
+                let (xb, wb, ob, bb) = (self.flat(x)?, self.flat(w)?, self.flat(off)?, self.flat(bias)?);
+                let mb = match node.inputs.get(4) {
+                    Some(&m) => self.flat(m)?,
+                    None => ob,
+                };
+                let yb = self.new_flat(y);
+                let n = g.tensors[y].numel();
+                self.launch("cnn_deform_conv_f16", vec![xb, ob, mb, wb, bb, yb],
+                            vec![n, xs[1], xs[2], xs[3], ws[0], ws[2], ws[3], ys[2], ys[3], strides[0], strides[1], pads[0], pads[1], dilations[0], dilations[1], *offset_group, node.inputs.len().saturating_sub(4)], n);
             }
             Op::ScaleShift { scale, shift } => {
                 let (x, y) = (node.inputs[0], node.outputs[0]);
@@ -1834,7 +1863,7 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind], 
     (map, phys)
 }
 
-/// Per-conv variant choice by measurement on the real buffers (cuDNN
+/// Per-conv variant choice by measurement on the real buffers (the vendor convolution library
 /// "benchmark" style): each candidate is timed `REPS` times and the medians
 /// compared. Buffers hold zeros at plan time, which is fine for timing.
 ///

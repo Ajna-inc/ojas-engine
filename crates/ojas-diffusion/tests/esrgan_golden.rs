@@ -22,7 +22,7 @@ fn check(dir: &str, file: &str) {
 }
 
 #[test]
-fn the_host_matches_reference() {
+fn the_host_matches_pytorch() {
     let Ok(root) = std::env::var("OJAS_ESR_TINY") else { return eprintln!("OJAS_ESR_TINY not set: skipped") };
     check(&format!("{root}/f1"), "new");
     check(&format!("{root}/f1"), "old");

@@ -8,11 +8,14 @@
 //! | `bert_layernorm_m`        | x, w, out, b, d, eps(f32), has_bias                               | `[M, 1, 1]`               | 256   |
 //! | `bert_rope_m`             | v(f32 [M, R]), pos(u32 [M]), hd, base(f32), R, M                  | `[ceil(M*R/2/256), 1, 1]` | 256   |
 //! | `attention_m_bidir_span`  | q, kc(f16), vc(f16), out, span(u32 [2M]), hd, kvdim, total, group, scale(f32), n_head | `[M*n_head, 1, 1]` | 256 |
+//! | `bert_add_rows_f16`      | table(f16 [*, d]), idx(u32 [M]), x(f32 [M, d]), d, M              | `[ceil(M*d/256), 1, 1]`   | 256   |
+//! | `bert_rmsnorm_m`         | x, w, out, d, eps(f32)                                            | `[M, 1, 1]`               | 256   |
+//! | `bert_headnorm_m`        | v(f32 [M, R]), w(f32 [hd]), hd, R, eps(f32)                       | `[M*R/hd, 1, 1]`          | 128   |
 //! | `ffn_gu_rows`             | x([M, 2f]), out([M, f]), f, n(=M*f), act                           | `[ceil(n/256), 1, 1]`     | 256   |
 //! | `act_m`                   | x, out, n, act                                                    | `[ceil(n/256), 1, 1]`     | 256   |
 //! | `ple_gather`              | table([*, hd]), rows(i32 [n]), emb([n, hd]), hd, n                | `[ceil(n*hd/256), 1, 1]`  | 256   |
 //!
-//! `act`: 1 tanh-GELU, 3 erf-GELU (ModernBERT, PyTorch `nn.GELU()`), 4 ReLU, else SiLU — the
+//! `act`: 1 tanh-GELU, 3 erf-GELU (ModernBERT, the reference framework `nn.GELU()`), 4 ReLU, else SiLU — the
 //! codes of Metal's `ffn_act`.
 //!
 //! `attention_m_bidir_span` is `attention_m_bidir` (`attn_bidir.rs`) with a per-row key
@@ -149,6 +152,53 @@ extern "C" __global__ void attention_m_bidir_span(const float* q, const __half* 
     }
 }
 
+// x[m, :] += float(table[idx[m], :]): learned absolute positions (idx = the row's place in
+// its sequence), M rows of d.
+extern "C" __global__ void bert_add_rows_f16(const __half* table, const unsigned* idx, float* x,
+    unsigned d, unsigned M) {
+    unsigned long long g = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= (unsigned long long)M * d) return;
+    unsigned m = (unsigned)(g / d), i = (unsigned)(g % d);
+    x[g] += __half2float(table[(unsigned long long)idx[m] * d + i]);
+}
+
+// RMSNorm over M rows of x[M, d]: out = x * rsqrt(mean(x^2) + eps) * w. One block per row;
+// `out` may alias `x`.
+extern "C" __global__ void bert_rmsnorm_m(const float* x, const float* w, float* out,
+    unsigned d, float eps) {
+    __shared__ float part[256];
+    unsigned m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x;
+    const float* xm = x + (unsigned long long)m * d;
+    float* om = out + (unsigned long long)m * d;
+    float s = 0.0f;
+    for (unsigned i = lid; i < d; i += ts) s += xm[i] * xm[i];
+    part[lid] = s; __syncthreads();
+    for (unsigned off = ts / 2u; off > 0u; off >>= 1u) {
+        if (lid < off) part[lid] += part[lid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(part[0] / (float)d + eps);
+    for (unsigned i = lid; i < d; i += ts) om[i] = xm[i] * inv * w[i];
+}
+
+// RMSNorm of every head of v[M, R] (R = n_head * hd) with one weight vector w[hd], in
+// place: qwen3's per-head q and k norms. One block per (row, head).
+extern "C" __global__ void bert_headnorm_m(float* v, const float* w, unsigned hd, unsigned R,
+    float eps) {
+    __shared__ float part[128];
+    unsigned nh = R / hd, m = blockIdx.x / nh, head = blockIdx.x % nh, lid = threadIdx.x;
+    float* p = v + (unsigned long long)m * R + (unsigned long long)head * hd;
+    float s = 0.0f;
+    for (unsigned i = lid; i < hd; i += 128u) s += p[i] * p[i];
+    part[lid] = s; __syncthreads();
+    for (unsigned off = 64u; off > 0u; off >>= 1u) {
+        if (lid < off) part[lid] += part[lid + off];
+        __syncthreads();
+    }
+    float inv = rsqrtf(part[0] / (float)hd + eps);
+    for (unsigned i = lid; i < hd; i += 128u) p[i] = p[i] * inv * w[i];
+}
+
 // Gated MLP activation over fused [g | u] rows of width 2f: out[m, i] = act(g) * u.
 extern "C" __global__ void ffn_gu_rows(const float* x, float* out, unsigned f, unsigned n,
     unsigned act) {
@@ -176,5 +226,5 @@ extern "C" __global__ void ple_gather(const float* table, const int* rows, float
 
 pub const NAMES: &[&str] = &[
     "bert_embed_f16", "bert_layernorm_m", "bert_rope_m", "attention_m_bidir_span",
-    "ffn_gu_rows", "act_m", "ple_gather",
+    "ffn_gu_rows", "act_m", "ple_gather", "bert_add_rows_f16", "bert_rmsnorm_m", "bert_headnorm_m",
 ];

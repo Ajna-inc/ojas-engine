@@ -34,8 +34,8 @@ pub struct SsmConfig {
     /// split only takes effect once a token carries a position whose (t,h,w) disagree —
     /// an image span; text positions make every section select the same number, and
     /// `ojas-metal/tests/rope_sections.rs` asserts that reproduces the scalar kernel
-    /// bit-for-bit. qwen35 is IMROPE (interleaved [t h w t h w …], the reference engine
-    /// its model loader), not the contiguous qwen2-vl layout; the kernel takes
+    /// bit-for-bit. qwen35 is IMROPE (interleaved [t h w t h w …], the rope type
+    /// its GGUF files are written for), not the contiguous qwen2-vl layout; the kernel takes
     /// that as `ojas_metal::kernels::ops::MROPE_INTERLEAVED`.
     #[allow(dead_code)]  // read by the M-RoPE dispatch once the image path is wired
     mrope_sections: [u32; 4],
@@ -891,7 +891,7 @@ pub(crate) struct VisionConfig {
     pub(crate) mm_hidden: u32,
     /// `clip.vision.attention.layer_norm_epsilon` (1e-6) — not the decoder's eps.
     pub(crate) eps: f32,
-    /// `GGML_ROPE_TYPE_VISION` freq base (10000), `qwen3vl.cpp:106`.
+    /// Vision rope frequency base (10000).
     pub(crate) rope_base: f32,
     /// Patches the vision scratch arena is sized for. Larger images still encode:
     /// `encode_image` falls back to on-demand temporaries, the same `mk`/`big`

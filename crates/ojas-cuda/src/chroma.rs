@@ -263,11 +263,11 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against the reference implementation on the tiny model of `tools/chroma/reference.py`
+    /// The device against the reference pipeline on the tiny model of `tools/chroma/reference.py`
     /// (`OJAS_CHROMA_GOLDEN`): bf16 and E4M3 weights.
     #[test]
     #[ignore = "needs a CUDA device and OJAS_CHROMA_GOLDEN"]
-    fn chroma_matches_reference() {
+    fn chroma_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_CHROMA_GOLDEN") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::for_wan(&mut gpu).unwrap();

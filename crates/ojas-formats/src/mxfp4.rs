@@ -7,7 +7,7 @@
 //!
 //! # Layouts
 //!
-//! HF checkpoints store the two halves as separate tensors: `<name>.blocks`
+//! Published checkpoints store the two halves as separate tensors: `<name>.blocks`
 //! (`U8`, last dim `K/2` — two nibbles per byte) and `<name>.scales` (`U8`, last
 //! dim `K/32` — one e8m0 exponent per 32 weights). ojas's quant codegen wants a
 //! single contiguous block, so [`pack_from_hf`] interleaves them into ojas's
@@ -59,7 +59,7 @@ pub fn dequant_group(qs: &[u8], scale: u8) -> [f32; GROUP] {
     out
 }
 
-/// Decode `n_groups` HF-layout groups from the separate blocks + scales tensors
+/// Decode `n_groups` published-layout groups from the separate blocks + scales tensors
 /// (both row-major over the same leading dims) to a flat `n_groups*32` f32 buffer.
 pub fn dequant(blocks: &[u8], scales: &[u8], n_groups: usize) -> Vec<f32> {
     assert!(blocks.len() >= n_groups * QS_BYTES, "blocks too short");
@@ -86,11 +86,11 @@ pub fn dequant_blocks(packed: &[u8], n_weights: usize) -> Vec<f32> {
     out
 }
 
-/// Repack HF's separate `blocks` + `scales` into ojas's contiguous 17-byte
+/// Repack the published model's separate `blocks` + `scales` into ojas's contiguous 17-byte
 /// blocks, ready to upload as a native MXFP4 weight.
 ///
 /// `blocks` is `rows * (k/2)` bytes and `scales` is `rows * (k/32)` bytes, both
-/// row-major with the K dimension innermost — the HF `*_blocks` / `*_scales`
+/// row-major with the K dimension innermost — the published `*_blocks` / `*_scales`
 /// layout. Output is `rows * (k/32) * 17` bytes: for each row, each 32-weight
 /// group becomes `[scale_byte, 16 nibble bytes]`.
 pub fn pack_from_hf(blocks: &[u8], scales: &[u8], rows: usize, k: usize) -> Vec<u8> {
@@ -181,7 +181,7 @@ mod tests {
         for (i, s) in scales.iter_mut().enumerate() {
             *s = 120 + (i as u8 % 8);
         }
-        // direct HF dequant (reference)
+        // direct published dequant (reference)
         let direct = dequant(&blocks, &scales, rows * gpr);
         // pack -> ojas blocks -> block decode
         let packed = pack_from_hf(&blocks, &scales, rows, k);

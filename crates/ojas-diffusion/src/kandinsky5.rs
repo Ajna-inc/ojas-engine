@@ -2,10 +2,10 @@
 //! the picture's (frame, row, column), the text's own over its position), a self-attention, a cross-attention over the
 //! text and a GELU feed-forward in each picture block, all with biases, queries and keys normed per head, modulated
 //! from one vector of the noise level and the pooled CLIP-L text. A CPU reference of the whole pass after the reference implementation's
-//! `ldm/kandinsky5/model.py` (one frame, no concatenated conditioning picture); the device pass is
+//! the reference implementation (one frame, no concatenated conditioning picture); the device pass is
 //! `ojas_cuda::kandinsky5`.
 //!
-//! The head norms' epsilon is that of the dtype the reference implementation runs the model in (its norm gives none): float32's
+//! The head norms' epsilon is that of the dtype the reference pipeline runs the model in (its norm gives none): float32's
 //! 1.19e-7 here. A noise level is the sampler's sigma (the timestep is 1000 times it); the model predicts the flow's velocity.
 
 use anyhow::{ensure, Context, Result};
@@ -246,7 +246,7 @@ mod tests {
 
     /// `tools/kandinsky5/reference.py` writes the directory: `OJAS_KAND_REF=<dir>`.
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_KAND_REF") else { return };
         let ix = SafeIndex::open_file(format!("{dir}/kandinsky5.safetensors")).unwrap();
         let f = Named { ix: &ix, prefix: "" };

@@ -221,7 +221,7 @@ impl Header {
             (c, v) => bail!("a UNet reading text {c} wide and a vector of {v:?}: only SD 1.5 (768, none), SD 2.x (1024, none), SDXL (2048, 2816) and the SDXL refiner (1280, 2560) are supported"),
         };
         // 4 channels, or the latent beside a mask and the masked picture's (inpainting, 9) or the
-        // picture's (editing, 8): the caller joins them, as the reference implementation's model classes do
+        // picture's (editing, 8): the caller joins them, as the reference pipeline's model classes do
         ensure!(matches!(config.channels_in, 4 | 8 | 9) && config.channels_out == CHANNELS, "a UNet from {} to {} channels is not supported", config.channels_in, config.channels_out);
         // v prediction only changes what the sampler makes of the output: the network is the same
         for marker in ["edm_vpred.sigma_max", "edm_mean"] {

@@ -228,8 +228,8 @@ fn degenerate_pos(g: &Geo) -> Vec<[u32; 4]> {
 // Independent scalar CPU model of the kernel
 // ---------------------------------------------------------------------------
 
-/// (position driving the angle, exponent index). Written from the ggml contract
-/// (`ggml.h:1922-1935`, `ggml-cpu/ops.cpp:ggml_mrope_cache_init`), not from the MSL.
+/// (position driving the angle, exponent index). Written from the reference's published
+/// rope contract, not from the MSL.
 fn sel(mode: u32, s: [u32; 4], pos: [u32; 4], j: u32) -> (u32, u32) {
     let sect: u32 = s.iter().sum();
     if sect == 0 { return (pos[0], j); }
@@ -341,7 +341,7 @@ fn section_mapping_matches_hand_table() {
         assert_eq!(p, pos[want], "contiguous j={j}");
     }
     // Vision restarts theta at each boundary, the one mode that is not degenerate
-    // with plain rope (ggml.h:1934).
+    // with plain rope.
     let vs = [4u32, 4, 4, 4];
     for j in 0..16u32 {
         let (p, jx) = sel(MROPE_VISION, vs, pos, j);

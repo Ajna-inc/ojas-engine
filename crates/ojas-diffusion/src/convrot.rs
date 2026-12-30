@@ -155,6 +155,26 @@ fn turn(v: &mut [f32]) {
     }
 }
 
+/// A float matrix `[n][k]` (`k` a multiple of 256) as the int8 files hold one: every row turned
+/// in runs of 256, one scale per row. Rows are done on all cores. Returns the codes as stored bytes.
+pub fn quantise_matrix(w: &[f32], n: usize, k: usize) -> (Vec<u8>, Vec<f32>) {
+    assert!(k % RUN == 0 && w.len() == n * k);
+    let (mut codes, mut scale) = (vec![0u8; n * k], vec![0f32; n]);
+    let per = n.div_ceil(threads()).max(1);
+    std::thread::scope(|s| {
+        for ((rows, c), sc) in w.chunks(per * k).zip(codes.chunks_mut(per * k)).zip(scale.chunks_mut(per)) {
+            s.spawn(move || {
+                for ((row, c), sc) in rows.chunks_exact(k).zip(c.chunks_exact_mut(k)).zip(sc.iter_mut()) {
+                    let (q, s) = quantise(row);
+                    c.iter_mut().zip(&q).for_each(|(c, &q)| *c = q as i8 as u8);
+                    *sc = s;
+                }
+            });
+        }
+    });
+    (codes, scale)
+}
+
 /// A row turned and quantised: its codes and their scale.
 fn quantise(row: &[f32]) -> (Vec<i32>, f32) {
     let mut v = row.to_vec();

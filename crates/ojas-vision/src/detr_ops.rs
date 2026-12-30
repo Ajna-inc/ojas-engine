@@ -1,7 +1,7 @@
 //! CPU reference for the DETR-family ops: the
 //! ground truth the CUDA and Vulkan kernels are checked against.
 //!
-//! - [`grid_sample`] ports PyTorch `grid_sampler_2d` (aten/src/ATen/native/
+//! - [`grid_sample`] ports the reference framework `grid_sampler_2d` (aten/src/ATen/native/
 //!   GridSampler.cpp / cuda/GridSampler.cu), bilinear, zeros padding,
 //!   `align_corners = false`: the same unnormalise, corner weights and
 //!   bounds checks, accumulated in the same order.
@@ -11,10 +11,56 @@
 
 use crate::ir::ReduceOp;
 
-/// PyTorch `grid_sampler_compute_source_index` for align_corners = false.
+/// The reference framework `grid_sampler_compute_source_index` for align_corners = false.
 #[inline]
 fn unnormalize(coord: f32, size: usize) -> f32 {
     ((coord + 1.0) * size as f32 - 1.0) / 2.0
+}
+
+/// the reference vision library `deform_conv2d` (ONNX `DeformConv`, group 1): x (N,C,H,W), weight (Co,C,kh,kw), offset
+/// (N, G*2*kh*kw, Ho, Wo) as (dy, dx) per kernel point, mask (N, G*kh*kw, Ho, Wo) if any, bias (Co) → out (N,Co,Ho,Wo).
+/// A sample is the bilinear value at `(oy*stride - pad + i*dilation + dy, ...)`, zero for a corner outside the image
+/// and for a point beyond one pixel of its border, times its mask; `G` offset groups share the channels evenly.
+#[allow(clippy::too_many_arguments)]
+pub fn deform_conv(x: &[f32], xs: &[usize], w: &[f32], ws: &[usize], offset: &[f32], mask: Option<&[f32]>, bias: &[f32], strides: [usize; 2], pads: [usize; 2], dil: [usize; 2], groups: usize, out: &mut [f32]) {
+    let (n, c, h, wd) = (xs[0], xs[1], xs[2], xs[3]);
+    let (co, kh, kw) = (ws[0], ws[2], ws[3]);
+    let k = kh * kw;
+    let ho = (h + 2 * pads[0] - dil[0] * (kh - 1) - 1) / strides[0] + 1;
+    let wo = (wd + 2 * pads[1] - dil[1] * (kw - 1) - 1) / strides[1] + 1;
+    let cg = c / groups;
+    let mut col = vec![0.0f32; c * k];
+    for b in 0..n {
+        for oy in 0..ho {
+            for ox in 0..wo {
+                for g in 0..groups {
+                    for p in 0..k {
+                        let (i, j) = (p / kw, p % kw);
+                        let at = |ch: usize| ((b * groups * 2 * k + ch) * ho + oy) * wo + ox;
+                        let (dy, dx) = (offset[at(g * 2 * k + 2 * p)], offset[at(g * 2 * k + 2 * p + 1)]);
+                        let m = mask.map_or(1.0, |m| m[((b * groups * k + g * k + p) * ho + oy) * wo + ox]);
+                        let y = (oy * strides[0] + i * dil[0]) as f32 - pads[0] as f32 + dy;
+                        let xx = (ox * strides[1] + j * dil[1]) as f32 - pads[1] as f32 + dx;
+                        let inside = y > -1.0 && y < h as f32 && xx > -1.0 && xx < wd as f32;
+                        let (y0, x0) = (y.floor(), xx.floor());
+                        let (ly, lx) = (y - y0, xx - x0);
+                        let (hy, hx) = (1.0 - ly, 1.0 - lx);
+                        let (y0, x0) = (y0 as i64, x0 as i64);
+                        for ch in g * cg..(g + 1) * cg {
+                            let plane = &x[(b * c + ch) * h * wd..][..h * wd];
+                            let px = |yy: i64, xi: i64| if yy >= 0 && yy < h as i64 && xi >= 0 && xi < wd as i64 { plane[yy as usize * wd + xi as usize] } else { 0.0 };
+                            let v = if inside { hy * hx * px(y0, x0) + hy * lx * px(y0, x0 + 1) + ly * hx * px(y0 + 1, x0) + ly * lx * px(y0 + 1, x0 + 1) } else { 0.0 };
+                            col[ch * k + p] = v * m;
+                        }
+                    }
+                }
+                for o in 0..co {
+                    let wr = &w[o * c * k..(o + 1) * c * k];
+                    out[((b * co + o) * ho + oy) * wo + ox] = bias[o] + wr.iter().zip(&col).map(|(a, b)| a * b).sum::<f32>();
+                }
+            }
+        }
+    }
 }
 
 /// x (N,C,H,W), grid (N,Ho,Wo,2) → out (N,C,Ho,Wo).

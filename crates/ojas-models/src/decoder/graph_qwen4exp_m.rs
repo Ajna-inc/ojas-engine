@@ -754,8 +754,8 @@ impl<'a> DecoderGpu<'a> {
     }
 
     /// Run the NextN draft block over a batch of already-processed tokens purely to
-    /// fill its KV cache. The reference engine's driver calls this a catch-up decode and runs
-    /// it after every target batch; without it the block attends over an empty
+    /// fill its KV cache. This is a catch-up decode, to run
+    /// after every target batch; without it the block attends over an empty
     /// cache and falls back to echoing its own input.
     ///
     /// `mtp_h` holds the target's hidden for each row of the batch just processed.

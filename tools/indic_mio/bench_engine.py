@@ -6,8 +6,8 @@ import os, re, subprocess, sys, threading, time
 binp, quant = sys.argv[1], sys.argv[2]
 cold = "--cold" in sys.argv
 texts = [t for t in sys.argv[3:] if t != "--cold"]
-M = "/media/vinay/Seagate Bac/ojas-models/tts/indic-candidates/indic-mio"
-C = "/media/vinay/Seagate Bac/ojas-models/tts/codecs/miocodec-25hz-24khz"
+M = "models/tts/indic-candidates/indic-mio"
+C = "models/tts/codecs/miocodec-25hz-24khz"
 ev = os.path.join(os.path.dirname(__file__), "..", "speech_bench", "evict.py")
 
 def peak_mb(pid, stop, out):

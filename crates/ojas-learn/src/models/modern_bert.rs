@@ -11,7 +11,7 @@
 //!   the local layers (`|i - j| <= window`), a gated erf-GELU MLP over one fused
 //!   `ffn_up` (first half activated), and the final LayerNorm. No biases.
 //! * the head: the question type's row of `token_types` added to every row, then
-//!   The reference framework `nn.TransformerEncoderLayer` blocks (pre-norm, biased, ReLU, no RoPE), and
+//!   the reference framework `nn.TransformerEncoderLayer` blocks (pre-norm, biased, ReLU, no RoPE), and
 //!   the scorer at the option markers: LayerNorm, `cls.weight`, erf GELU, `cls.output`.
 //!
 //! [`LearnDecision`] serves the model through `ojas_decision`, so the decision

@@ -416,6 +416,7 @@ impl<'a> DecoderGpu<'a> {
                 (q_w, kv_w, te.ffn as usize, 0, 0, Some(rows))
             }
             Layout::Post => (d, d, te.ffn.max(te.d) as usize, d, d, None),
+            Layout::Nomic => unreachable!("load refuses nomic-bert on Metal"),
         };
         let rows_of = |w: usize| buf(gpu, (cap * w).max(1));
         TextBuffers {
@@ -443,6 +444,7 @@ impl<'a> DecoderGpu<'a> {
             Layout::Fused => self.run_text(te, b, seqs, tail),
             Layout::Split(sp) => self.run_split(te, sp, b, seqs, tail),
             Layout::Post => self.run_post(te, b, seqs, tail),
+            Layout::Nomic => bail!("nomic-bert runs on CUDA only"),
         }
     }
 

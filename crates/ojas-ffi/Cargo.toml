@@ -16,3 +16,6 @@ ojas-diffusion = { path = "../ojas-diffusion" }
 ojas-tokenize = { path = "../ojas-tokenize" }
 ojas-vision = { path = "../ojas-vision", features = ["cuda"] }
 ojas-formats = { path = "../ojas-formats" }
+
+[dev-dependencies]
+serde_json = { workspace = true }

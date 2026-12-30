@@ -53,6 +53,8 @@ pub struct Transformer {
     /// gives its adapters back with it and gets them again when it returns.
     adapters: Vec<(Vec<Placed>, f32)>,
     held: Attached,
+    /// Matrices are quantised to int8 as they are read (a float or fp8 file too big for the card as f16).
+    int8: bool,
 }
 
 /// The matrices of a block that adapters can be put beside, by their names in the file.
@@ -145,18 +147,31 @@ impl LtxGpu<'_> {
         let mut weights = LtxConfig::open_weights(path).with_context(|| format!("opening {path}"))?;
         let config = LtxConfig::from_gguf(&weights)?;
         let mut sizes = vec![0u64; config.layers];
+        // matrices of blocks, as f16, to decide whether the file is quantised to int8 at load
+        let as_f16: u64 = weights.tensors.iter().filter(|(n, _)| n.starts_with("transformer_blocks.")).map(|(_, t)| t.dims.iter().product::<u64>() * 2).sum();
+        let want = match std::env::var("OJAS_LTX_INT8_LOAD").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => as_f16 > (24u64 << 30),
+        };
         for name in weights.tensors.keys() {
             let block = name.strip_prefix("transformer_blocks.").and_then(|r| r.split('.').next()?.parse::<usize>().ok());
             if let Some(size) = block.and_then(|i| sizes.get_mut(i)) {
                 // an fp8 weight is held widened to f16
-                let widen = if weights.tensors.get(name).is_some_and(|t| t.ggml_type == ojas_formats::gguf::FP8_SCALED) { 2 } else { 1 };
+                let info = &weights.tensors[name];
+                if want && name.ends_with(".weight") && super::int8_target(info.ggml_type, &info.dims) {
+                    // one byte a weight and a scale a row
+                    *size += info.dims.iter().product::<u64>() + 4 * info.dims[1];
+                    continue;
+                }
+                let widen = if info.ggml_type == ojas_formats::gguf::FP8_SCALED { 2 } else { 1 };
                 *size += widen * weights.tensor_bytes(name).with_context(|| format!("{name}: unknown type"))?;
             }
         }
         ensure!(sizes.iter().all(|s| *s > 0), "{path}: not every block has tensors");
         let host = model::Host::load(&mut weights, &config)?;
         let ends = self.load_ends(&mut weights)?;
-        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), on: 0, sizes, adapters: Vec::new(), held: Attached::default() })
+        Ok(Transformer { weights, config, host, ends, blocks: Vec::new(), on: 0, sizes, adapters: Vec::new(), held: Attached::default(), int8: want })
     }
 
     /// Put every block on the device.
@@ -171,7 +186,11 @@ impl LtxGpu<'_> {
                     }
                 }
                 _ => {
-                    let block = self.load_block(&mut t.weights, i, &t.config).with_context(|| format!("loading block {i}"))?;
+                    // the setting is for this model's blocks only: other models read their weights through the same function
+                    super::set_int8_at_load(t.int8);
+                    let block = self.load_block(&mut t.weights, i, &t.config).with_context(|| format!("loading block {i}"));
+                    super::set_int8_at_load(false);
+                    let block = block?;
                     let slot = Slot { block, copy: None };
                     match t.blocks.get_mut(i) {
                         Some(old) => *old = slot,

@@ -5,7 +5,7 @@
 //!
 //! Two naming schemes exist and both are read: the old ESRGAN one (`model.0`, `model.1.sub.N.RDBk.convj.0`,
 //! `model.3` ...) and the newer one of Real-ESRGAN (`conv_first`, `body.N.rdbk.convj`, `conv_up1` ...).
-//! Pictures are `[height][width][3]`, 0..1, as the reference implementation's IMAGE is.
+//! Pictures are `[height][width][3]`, 0..1, as the reference pipeline's IMAGE is.
 
 use std::collections::BTreeSet;
 
@@ -221,7 +221,7 @@ fn rdb_host(cpu: &Cpu, x: &Tensor, convs: &[ConvDef; 5]) -> Result<Tensor> {
 }
 
 /// The input as the network reads it: reflected to a multiple of `unshuffle` on both sides,
-/// then folded (`torch.pixel_unshuffle`: channel `c * f * f + i * f + j`). Returns the tensor
+/// then folded (the reference framework's `pixel_unshuffle`: channel `c * f * f + i * f + j`). Returns the tensor
 /// and the padded size.
 pub fn prepare(img: &[f32], h: usize, w: usize, f: usize) -> Result<(Tensor, usize, usize)> {
     ensure!(img.len() == h * w * 3 && h > 0 && w > 0, "{} values for a picture of {h} x {w}", img.len());
@@ -253,7 +253,7 @@ pub fn crop(y: &[f32], width: usize, h: usize, w: usize) -> Vec<f32> {
     out
 }
 
-/// Input tile origins along one side, as the reference implementation's `tiled_scale` places them: steps of
+/// Input tile origins along one side, as the reference implementation places them: steps of
 /// `tile - overlap`, the last one pulled back to end at the edge of the picture.
 pub fn tile_starts(len: usize, tile: usize, overlap: usize) -> Vec<usize> {
     if len <= tile {
@@ -264,7 +264,7 @@ pub fn tile_starts(len: usize, tile: usize, overlap: usize) -> Vec<usize> {
 }
 
 /// A picture upscaled tile by tile: `run(tile pixels, h, w)` returns `[h * scale][w * scale][3]`.
-/// Overlaps are blended with ramps of `overlap * scale` pixels on every edge, as the reference implementation does,
+/// Overlaps are blended with ramps of `overlap * scale` pixels on every edge, as the reference pipeline does,
 /// so that the result matches the stock node's. Only one tile's pixels are in flight.
 pub fn tiled(img: &[f32], h: usize, w: usize, scale: usize, tile: usize, overlap: usize, mut run: impl FnMut(&[f32], usize, usize) -> Result<Vec<f32>>) -> Result<Vec<f32>> {
     ensure!(img.len() == h * w * 3 && h > 0 && w > 0, "{} values for a picture of {h} x {w}", img.len());

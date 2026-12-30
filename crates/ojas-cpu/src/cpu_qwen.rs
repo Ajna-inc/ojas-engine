@@ -17,7 +17,7 @@
 //!   approach as the GPU batched prefill; otherwise prefill is M×
 //!   weight-bandwidth bound).
 
-use crate::cpu_math::{argmax, matmul as mm, matvec as mv, dot_f32, rmsnorm, rmsnorm_inplace, rope, silu, W, quant_row_i8};
+use crate::cpu_math::{argmax, matmul as mm, matvec as mv, dot_f32, rmsnorm, rmsnorm_inplace, silu, gelu, W, quant_row_i8};
 use ojas_core::cancel::STREAM_CANCEL;
 use ojas_core::Model as DecoderModel;
 use ojas_formats::gguf::Gguf;
@@ -37,6 +37,28 @@ struct Kv {
     v: Vec<Vec<f32>>,
 }
 
+/// The first `rows[0]` rows of `w` (`k` wide), then the next `rows[1]`, and so on.
+fn split_rows(w: W, k: usize, rows: &[usize]) -> Result<Vec<W>> {
+    let mut at = 0usize;
+    let mut out = Vec::new();
+    for &r in rows {
+        out.push(match &w {
+            W::F32(v) => W::F32(v[at * k..(at + r) * k].to_vec()),
+            W::F16(v) => W::F16(v[at * k..(at + r) * k].to_vec()),
+            W::Q8 { q, scale } => W::Q8 { q: q[at * k..(at + r) * k].to_vec(), scale: scale[at..at + r].to_vec() },
+            W::Q20 { .. } => bail!("a stacked ternary weight cannot be split"),
+        });
+        at += r;
+    }
+    Ok(out)
+}
+
+struct GemmaCfg {
+    rope_local: ojas_arch::rope::RopeTable,
+    window: usize,
+    embed_scale: f32,
+}
+
 pub struct CpuQwen {
     d: usize,
     n_layers: usize,
@@ -45,7 +67,11 @@ pub struct CpuQwen {
     head_dim: usize,
     ffn: usize,
     vocab: usize,
-    rope_base: f32,
+    rope: ojas_arch::rope::RopeTable,
+    /// Gemma 3: the table of its local layers (five of every six), their window, the embedding
+    /// scale, the attention scale, and whether each branch is closed by its own norm.
+    gemma: Option<GemmaCfg>,
+    attn_scale: f32,
     eps: f32,
     qk_norm: bool,
     w: HashMap<String, W>,           // big weights (f32 fast path or f16)
@@ -53,14 +79,22 @@ pub struct CpuQwen {
     threads: usize,
     dotprod: bool,
     kv: RefCell<Kv>,
+    /// Set while [`CpuQwen::last_hidden`] runs: the normed last row is kept, not the logits.
+    hidden_only: std::cell::Cell<bool>,
+    hidden: RefCell<Vec<f32>>,
+    /// Granite's multipliers: embedding, branches before the residual add, logits (divisor)
+    scales: (f32, f32, f32),
+    /// Mixture-of-experts files: the routing and each layer's experts (`None` for a dense layer).
+    moe: Option<(crate::cpu_moe::CpuMoe, Vec<Option<crate::cpu_moe::MoeLayer>>)>,
 }
 
 impl CpuQwen {
     pub fn load(g: &mut Gguf) -> Result<CpuQwen> {
         let arch = g.arch();
-        if !matches!(arch.as_str(), "qwen2" | "qwen3" | "llama") {
-            bail!("CPU mode supports dense qwen2/qwen3/llama GGUFs for now (got {arch})");
+        if !matches!(arch.as_str(), "qwen2" | "qwen3" | "llama" | "gemma3" | "phi3" | "qwen3moe" | "olmoe" | "granitemoe") {
+            bail!("CPU mode supports qwen2/qwen3/qwen3moe/olmoe/llama/gemma3/phi3 GGUFs for now (got {arch})");
         }
+        let moe_spec = ojas_arch::MoeSpec::from_gguf(g, &arch, g.meta_u32(&format!("{arch}.feed_forward_length")).unwrap_or(0) as usize);
         let mu = |k: &str| g.meta_u32(&format!("{arch}.{k}")).unwrap_or(0) as usize;
         let d = mu("embedding_length");
         let n_layers = mu("block_count");
@@ -73,6 +107,23 @@ impl CpuQwen {
         let head_dim = if key_len > 0 { key_len } else { d / n_head.max(1) };
         let rope_base = g.meta_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1e6);
         let eps = g.meta_f32(&format!("{arch}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
+        // Llama's GGUF weights are permuted for interleaved pairs; the file may carry `rope_freqs.weight`
+        let rope = ojas_arch::rope::table(g, &arch, head_dim, rope_base, !matches!(arch.as_str(), "llama" | "granite" | "granitemoe"), true, 0)?;
+        let gemma = if arch == "gemma3" {
+            let local = g.meta_f32(&format!("{arch}.rope.local.freq_base")).unwrap_or(10000.0);
+            Some(GemmaCfg {
+                rope_local: ojas_arch::rope::table(g, &arch, head_dim, local, true, false, 0)?,
+                window: g.meta_u32(&format!("{arch}.attention.sliding_window")).unwrap_or(512) as usize,
+                embed_scale: (d as f32).sqrt(),
+            })
+        } else { None };
+        let attn_scale = g.meta_f32(&format!("{arch}.attention.scale")).unwrap_or_else(|| {
+            match (&gemma, g.meta_f32(&format!("{arch}.attention.query_pre_attn_scalar"))) {
+                (Some(_), Some(s)) => 1.0 / s.sqrt(),
+                (Some(_), None) if n_layers == 62 => 1.0 / ((d / n_head) as f32).sqrt(),
+                _ => 1.0 / (head_dim as f32).sqrt(),
+            }
+        });
         let vocab = g.str_arr("tokenizer.ggml.tokens").map(|t| t.len()).unwrap_or(1).max(1);
 
         // Precision ladder (OJAS_CPU_PREC=q8|f32|f16): default q8 where the CPU
@@ -96,12 +147,13 @@ impl CpuQwen {
             vec![("token_embd.weight".into(), false), ("output_norm.weight".into(), false)];
         for i in 0..n_layers {
             for (s, opt) in [
-                ("attn_norm.weight", false), ("attn_q.weight", false), ("attn_q.bias", true),
-                ("attn_k.weight", false), ("attn_k.bias", true), ("attn_v.weight", false),
+                ("attn_norm.weight", false), ("attn_q.weight", true), ("attn_qkv.weight", true), ("attn_q.bias", true),
+                ("attn_k.weight", true), ("attn_k.bias", true), ("attn_v.weight", true),
                 ("attn_v.bias", true), ("attn_output.weight", false),
                 ("attn_q_norm.weight", true), ("attn_k_norm.weight", true),
-                ("ffn_norm.weight", false), ("ffn_gate.weight", false),
-                ("ffn_up.weight", false), ("ffn_down.weight", false),
+                ("post_attention_norm.weight", true), ("post_ffw_norm.weight", true),
+                ("ffn_norm.weight", false), ("ffn_gate.weight", true),
+                ("ffn_up.weight", moe_spec.is_some()), ("ffn_down.weight", moe_spec.is_some()),
             ] {
                 want.push((format!("blk.{i}.{s}"), opt));
             }
@@ -159,6 +211,24 @@ impl CpuQwen {
                 t => bail!("unsupported GGUF type {t} for {name}"),
             }
         }
+        // Phi-3 stacks q, k and v in one tensor, and gate and up in `ffn_up`
+        for i in 0..n_layers {
+            let p = |s: &str| format!("blk.{i}.{s}");
+            if let Some(qkv) = w.remove(&p("attn_qkv.weight")) {
+                let parts = split_rows(qkv, d, &[n_head * head_dim, n_kv * head_dim, n_kv * head_dim])?;
+                for (n, part) in ["attn_q.weight", "attn_k.weight", "attn_v.weight"].iter().zip(parts) { w.insert(p(n), part); }
+            }
+            let routed = g.tensors.contains_key(&p("ffn_gate_exps.weight"));
+            if !routed && !w.contains_key(&p("ffn_gate.weight")) {
+                let up = w.remove(&p("ffn_up.weight")).ok_or_else(|| anyhow::anyhow!("missing tensor {}", p("ffn_up.weight")))?;
+                let mut parts = split_rows(up, d, &[ffn, ffn])?;
+                w.insert(p("ffn_up.weight"), parts.pop().unwrap());
+                w.insert(p("ffn_gate.weight"), parts.pop().unwrap());
+            }
+            for n in ["attn_q.weight", "attn_k.weight", "attn_v.weight"] {
+                if !w.contains_key(&p(n)) { bail!("missing tensor {}", p(n)); }
+            }
+        }
         let qk_norm = f32w.contains_key("blk.0.attn_q_norm.weight") || w.contains_key("blk.0.attn_q_norm.weight");
         // OJAS_CPU_THREADS pins the worker count. Defaults to all cores, but on
         // big.LITTLE phones the little cores gate every row-block join, so being
@@ -168,9 +238,21 @@ impl CpuQwen {
             .or_else(crate::cpu_math::perf_cores)
             .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4));
         tracing::info!(target: "cpu", "loaded {n_want} tensors ({d} dim, {n_layers} layers, {n_head}/{n_kv} heads, ffn {ffn}, vocab {vocab}, qk_norm={qk_norm}, prec={prec}, dotprod={dotprod}, {threads} threads)");
+        let moe = match moe_spec {
+            Some(spec) => {
+                let m = crate::cpu_moe::CpuMoe::new(spec, d);
+                let layers = (0..n_layers).map(|l| m.load_layer(g, l)).collect::<Result<Vec<_>>>()?;
+                Some((m, layers))
+            }
+            None => None,
+        };
+        let sc = |k: &str| g.meta_f32(&format!("{arch}.{k}")).filter(|&s| s > 0.0).unwrap_or(1.0);
+        let scales = (sc("embedding_scale"), sc("residual_scale"), sc("logit_scale"));
         Ok(CpuQwen {
-            d, n_layers, n_head, n_kv, head_dim, ffn, vocab, rope_base, eps, qk_norm, w, f32w, threads, dotprod,
+            scales, moe,
+            d, n_layers, n_head, n_kv, head_dim, ffn, vocab, rope, gemma, attn_scale, eps, qk_norm, w, f32w, threads, dotprod,
             kv: RefCell::new(Kv { k: vec![Vec::new(); n_layers], v: vec![Vec::new(); n_layers] }),
+            hidden_only: std::cell::Cell::new(false), hidden: RefCell::new(Vec::new()),
         })
     }
 
@@ -208,6 +290,11 @@ impl CpuQwen {
                 }
             } })
             .collect();
+        if let Some(gm) = &self.gemma {
+            for x in xs.iter_mut() { for v in x.iter_mut() { *v *= gm.embed_scale; } }
+        }
+        let (embed_mul, res, logit_div) = self.scales;
+        if embed_mul != 1.0 { for x in xs.iter_mut() { for v in x.iter_mut() { *v *= embed_mul; } } }
         let kv = &mut *self.kv.borrow_mut();
         // Attention reads rows 0..base_pos+t by position, so the cache must hold exactly
         // base_pos rows before this batch appends. Rows past base_pos belong to whatever
@@ -229,6 +316,10 @@ impl CpuQwen {
 
         for l in 0..self.n_layers {
             let p = |s: &str| format!("blk.{l}.{s}");
+            // Gemma 3: five local layers (window, own rotary base) to every global one
+            let local = self.gemma.is_some() && (l + 1) % 6 != 0;
+            let rope = match (&self.gemma, local) { (Some(gm), true) => &gm.rope_local, _ => &self.rope };
+            let window = match (&self.gemma, local) { (Some(gm), true) => gm.window, _ => usize::MAX };
             // ---- attention ----
             let hs: Vec<Vec<f32>> = xs.iter().map(|x| rmsnorm(x, &self.f32w[&p("attn_norm.weight")], self.eps)).collect();
             let hrefs: Vec<&[f32]> = hs.iter().map(|h| h.as_slice()).collect();
@@ -239,22 +330,26 @@ impl CpuQwen {
                 (Some(self.norm_w(&p("attn_q_norm.weight"))), Some(self.norm_w(&p("attn_k_norm.weight"))))
             } else { (None, None) };
             for (t, tok_pos) in (base_pos..base_pos + m).enumerate() {
+                // a norm weight as wide as the whole q (or k) row is one norm over the row (OLMoE), else one per head
+                if let Some(w) = qn.as_ref().filter(|w| w.len() == qdim && qdim != hd) { rmsnorm_inplace(&mut q[t], w, self.eps); }
+                if let Some(w) = kn.as_ref().filter(|w| w.len() == kvdim && qdim != hd) { rmsnorm_inplace(&mut k[t], w, self.eps); }
+                let per_head = |w: &Option<Vec<f32>>| w.as_ref().filter(|w| w.len() == hd).cloned();
                 for hh in 0..self.n_head {
                     let qv = &mut q[t][hh * hd..(hh + 1) * hd];
-                    if let Some(w) = &qn { rmsnorm_inplace(qv, w, self.eps); }
-                    rope(qv, hd, tok_pos, self.rope_base);
+                    if let Some(w) = per_head(&qn) { rmsnorm_inplace(qv, &w, self.eps); }
+                    rope.apply(qv, tok_pos);
                 }
                 for hh in 0..self.n_kv {
                     let kvv = &mut k[t][hh * hd..(hh + 1) * hd];
-                    if let Some(w) = &kn { rmsnorm_inplace(kvv, w, self.eps); }
-                    rope(kvv, hd, tok_pos, self.rope_base);
+                    if let Some(w) = per_head(&kn) { rmsnorm_inplace(kvv, &w, self.eps); }
+                    rope.apply(kvv, tok_pos);
                 }
                 kv.k[l].extend_from_slice(&k[t]);
                 kv.v[l].extend_from_slice(&v[t]);
             }
             // causal attention: token t sees positions 0..=base_pos+t
             let t_attn = std::time::Instant::now();
-            let scale = 1.0 / (hd as f32).sqrt();
+            let scale = self.attn_scale;
             let group = self.n_head / self.n_kv;
             // One job per (token, head): each writes a disjoint hd-slice of attn,
             // so this parallelizes with no coordination beyond the row counter.
@@ -277,17 +372,19 @@ impl CpuQwen {
                     let qh = &qref[t][hh * hd..(hh + 1) * hd];
                     scores.clear();
                     scores.resize(seq, 0.0f32);
-                    for (tt, s) in scores.iter_mut().enumerate() {
+                    let first = seq.saturating_sub(window);
+                    for (tt, s) in scores.iter_mut().enumerate().skip(first) {
                         let kt = &kk[tt * kvdim + kvh * hd..tt * kvdim + kvh * hd + hd];
                         *s = dot_f32(qh, kt) * scale;
                     }
+                    scores.drain(..first);
                     let mx = scores.iter().cloned().fold(f32::MIN, f32::max);
                     let mut denom = 0.0;
                     for s in scores.iter_mut() { *s = (*s - mx).exp(); denom += *s; }
                     for i in 0..hd {
                         let mut acc = 0.0;
-                        for (tt, s) in scores.iter().enumerate() {
-                            acc += s * vv[tt * kvdim + kvh * hd + i];
+                        for (j, s) in scores.iter().enumerate() {
+                            acc += s * vv[(first + j) * kvdim + kvh * hd + i];
                         }
                         // SAFETY: (t,hh) is claimed by exactly one worker, and
                         // heads write disjoint hd-wide slices of row t.
@@ -305,21 +402,62 @@ impl CpuQwen {
             }
             let arefs: Vec<&[f32]> = attn.iter().map(|a| a.as_slice()).collect();
             mm(&self.w[&p("attn_output.weight")], d, qdim, &arefs, None, &mut o, self.threads, self.dotprod);
-            for t in 0..m { for i in 0..d { xs[t][i] += o[t][i]; } }
+            if self.gemma.is_some() {
+                let pw = self.norm_w(&p("post_attention_norm.weight"));
+                for t in 0..m { o[t] = rmsnorm(&o[t], &pw, self.eps); }
+            }
+            for t in 0..m { for i in 0..d { xs[t][i] += res * o[t][i]; } }
             // ---- FFN (SwiGLU) ----
             let h2s: Vec<Vec<f32>> = xs.iter().map(|x| rmsnorm(x, &self.f32w[&p("ffn_norm.weight")], self.eps)).collect();
             let h2refs: Vec<&[f32]> = h2s.iter().map(|h| h.as_slice()).collect();
+            if let Some((cm, layers)) = &self.moe {
+                if let Some(lay) = &layers[l] {
+                    match cm.forward(lay, &h2s) {
+                        Ok(ys) => { for t in 0..m { for i in 0..d { xs[t][i] += res * ys[t][i]; } } }
+                        Err(e) => { eprintln!("CpuQwen experts: {e:#}"); return None; }
+                    }
+                    continue;
+                }
+            }
             mm(&self.w[&p("ffn_gate.weight")], self.ffn, d, &h2refs, None, &mut gate, self.threads, self.dotprod);
             mm(&self.w[&p("ffn_up.weight")], self.ffn, d, &h2refs, None, &mut up, self.threads, self.dotprod);
-            let acts: Vec<Vec<f32>> = (0..m).map(|t| (0..self.ffn).map(|i| silu(gate[t][i]) * up[t][i]).collect()).collect();
+            let act = if self.gemma.is_some() { gelu } else { silu };
+            let acts: Vec<Vec<f32>> = (0..m).map(|t| (0..self.ffn).map(|i| act(gate[t][i]) * up[t][i]).collect()).collect();
             let actrefs: Vec<&[f32]> = acts.iter().map(|a| a.as_slice()).collect();
             mm(&self.w[&p("ffn_down.weight")], d, self.ffn, &actrefs, None, &mut down, self.threads, self.dotprod);
-            for t in 0..m { for i in 0..d { xs[t][i] += down[t][i]; } }
+            if self.gemma.is_some() {
+                let pw = self.norm_w(&p("post_ffw_norm.weight"));
+                for t in 0..m { down[t] = rmsnorm(&down[t], &pw, self.eps); }
+            }
+            for t in 0..m { for i in 0..d { xs[t][i] += res * down[t][i]; } }
         }
         if !logits_last { return None; }
         let xn = rmsnorm(&xs[m - 1], &self.f32w["output_norm.weight"], self.eps);
+        if self.hidden_only.get() { *self.hidden.borrow_mut() = xn; return Some(Vec::new()); }
         let head = self.w.get("output.weight").unwrap_or(&self.w["token_embd.weight"]);
-        Some(mv(head, self.vocab, self.d, &xn, None, self.threads, self.dotprod))
+        let mut lg = mv(head, self.vocab, self.d, &xn, None, self.threads, self.dotprod);
+        if logit_div != 1.0 { for v in lg.iter_mut() { *v /= logit_div; } }
+        Some(lg)
+    }
+}
+
+impl CpuQwen {
+    /// The last token's hidden state after the final norm, for a sequence read from
+    /// position 0: what a last-token-pooled embedding model returns. With
+    /// `OJAS_CPU_PREC=f32` the weights and every activation are float32.
+    pub fn last_hidden(&self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if tokens.is_empty() { bail!("an embedding needs at least one token"); }
+        self.reset_session();
+        let (head, tail) = tokens.split_at(tokens.len() - 1);
+        let mut pos = 0;
+        for chunk in head.chunks(CHUNK) {
+            self.forward_batch(chunk, pos, false);
+            pos += chunk.len();
+        }
+        self.hidden_only.set(true);
+        self.forward_batch(tail, pos, true);
+        self.hidden_only.set(false);
+        Ok(std::mem::take(&mut *self.hidden.borrow_mut()))
     }
 }
 

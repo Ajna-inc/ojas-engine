@@ -16,11 +16,11 @@
 //! | `gemm_mm_q4`       | Q4 "pair" (`ojas_formats::quant::q4_pair_*`): `w4[N][K/2]`, byte j of a 32-block = elems 2j (low nibble), 2j+1 (high); f16 `scale[N][K/32]`; `v = (q - 8)·s` |
 //! | `gemm_mm_q4l`      | Q4L (Q4_K relaid by `relayout_q4k_q4l`): same nibble packing, f16 `qa[N][K/32]`, `qb[N][K/32]`; `v = qa·q + qb` |
 //! | `gemm_mm_q4l_hb`   | Q4L with f16 activations `x` (`copy_f32_half` first)                |
-//! | `gemm_mm_q6k`      | GGML Q6_K super-blocks, 210 B / 256 weights, row-major              |
+//! | `gemm_mm_q6k`      | Q6_K super-blocks, 210 B / 256 weights, row-major              |
 //! | `gemm_mm_q8`       | per-row symmetric int8 `w8[N][K]`, f32 `scale[N]`. The int8 values are exact in f16, so the scale is applied in f32 to the accumulator (Metal rounds it to half first) |
-//! | `gemm_mm_q8_0`     | GGML Q8_0 blocks, 34 B / 32 weights (half scale, 32 int8), row-major: a GGUF's own Q8_0 tensors, read in place |
-//! | `gemm_mm_q4k`      | GGML Q4_K super-blocks, 144 B / 256 weights, read in place          |
-//! | `gemm_mm_q5_0`     | GGML Q5_0 blocks, 22 B / 32 weights, read in place                  |
+//! | `gemm_mm_q8_0`     | Q8_0 blocks, 34 B / 32 weights (half scale, 32 int8), row-major: a GGUF's own Q8_0 tensors, read in place |
+//! | `gemm_mm_q4k`      | Q4_K super-blocks, 144 B / 256 weights, read in place          |
+//! | `gemm_mm_q5_0`     | Q5_0 blocks, 22 B / 32 weights, read in place                  |
 //! | `gemm_mm_f16w`     | f16 rows `w[N][K]`                                                  |
 //! | `gemm_moe_<fmt>`   | one of the formats above per expert, `ebytes` apart; rows grouped by expert (`offs`) |
 //!
@@ -189,7 +189,7 @@ struct GqQ8 {
     __device__ __forceinline__ float cs(int n) const { return s[n]; }
 };
 
-// GGML Q8_0: { half d; i8 qs[32]; } per 32, 34 B: v = d * q. The 32 qs start 2 bytes into
+// Q8_0: { half d; i8 qs[32]; } per 32, 34 B: v = d * q. The 32 qs start 2 bytes into
 // a 2-byte-aligned block, so they are read as the nine 4-byte words that cover them and
 // funnel-shifted into place (no divergence: the shift is 0 or 16 per thread). An int8 q
 // flipped to q + 128 is the half 1152 + q when or-ed into 0x6400; one subtraction and one
@@ -243,7 +243,7 @@ struct GqF16 {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q6_K: { u8 ql[128]; u8 qh[64]; i8 scales[16]; half d; } per 256. A 32-aligned run of
+// Q6_K: { u8 ql[128]; u8 qh[64]; i8 scales[16]; half d; } per 256. A 32-aligned run of
 // 32 spans two scales; its ql / qh are 32 consecutive bytes each (2-byte aligned: blocks
 // are 210 B, read as u16).
 struct GqQ6K {
@@ -307,7 +307,7 @@ __device__ __forceinline__ void gq_pack_f(const float* v, unsigned* o) {
     for (int i = 0; i < 16; i++) { __half2 h = __floats2half2_rn(v[2 * i], v[2 * i + 1]); o[i] = *(unsigned*)&h; }
 }
 
-// GGML Q5_K: { half d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]; } per 256, 176 B (16-byte
+// Q5_K: { half d, dmin; u8 scales[12]; u8 qh[32]; u8 qs[128]; } per 256, 176 B (16-byte
 // aligned blocks). A 32-run is sub-block `sub`: its nibbles are qs[32*(sub/2) ..] (low nibble
 // for even `sub`, high for odd), its 5th bit is bit `sub` of qh[0..32]; v = d*sc*q - dmin*m.
 struct GqQ5K {
@@ -344,7 +344,7 @@ struct GqQ5K {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML IQ4_XS: { half d; u16 scales_h; u8 scales_l[4]; u8 qs[128]; } per 256, 136 B. A 32-run is
+// IQ4_XS: { half d; u16 scales_h; u8 scales_l[4]; u8 qs[128]; } per 256, 136 B. A 32-run is
 // sub-block ib: 16 bytes whose low nibbles are values 0..15 and high nibbles 16..31, each an
 // index into the codebook; v = d * (scale6 - 32) * kv[idx].
 struct GqIQ4XS {
@@ -376,7 +376,7 @@ struct GqIQ4XS {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
+// Q4_K: { half d; half dmin; u8 scales[12]; u8 qs[128]; } per 256, 144 B. A 32-aligned run
 // of 32 is one sub-block: one 6-bit scale and min, and one nibble of each of 32 consecutive
 // bytes (low nibbles for even sub-blocks, high for odd). v = (d * sc) * q - dmin * m.
 struct GqQ4K {
@@ -412,7 +412,7 @@ struct GqQ4K {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML IQ4_NL: { half d; u8 qs[16]; } per 32, 18 B: nibble layout as IQ4_XS, v = d * kv[idx].
+// IQ4_NL: { half d; u8 qs[16]; } per 32, 18 B: nibble layout as IQ4_XS, v = d * kv[idx].
 struct GqIQ4NL {
     const unsigned char* w; int K;
     unsigned qw[4]; float dl;
@@ -438,7 +438,7 @@ struct GqIQ4NL {
     __device__ __forceinline__ float cs(int) const { return 1.f; }
 };
 
-// GGML Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
+// Q5_0: { half d; u8 qh[4]; u8 qs[16]; } per 32, 22 B (2-byte aligned, read as u16).
 // Element j < 16 is the low nibble of qs[j], j >= 16 the high nibble of qs[j - 16]; bit j of
 // qh is its fifth bit. v = d * (q - 16).
 struct GqQ50 {
@@ -856,6 +856,20 @@ extern "C" __global__ void __launch_bounds__(256) gemm_mm_q5k(const float* x,
     gq_core<GqQ5K, 64, false, false, false, 8>(x, wf, y, K, N, M, accum, 0, K);
 }
 
+// 128-row tiles with f32 partial sums: the same products in the same order as the 64-row entries (bit for bit), the weights
+// dequantised half as often. For chunks of a few hundred rows against many columns.
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_q4l_t128(const float* x,
+    const unsigned char* w4, float* y, const __half* qa, const __half* qb, int K, int N,
+    int accum, int M) {
+    GqQ4L wf; wf.w = w4; wf.qa = qa; wf.qb = qb; wf.K = K;
+    gq_core<GqQ4L, 128, false, false, false, 8>(x, wf, y, K, N, M, accum, 0, K);
+}
+extern "C" __global__ void __launch_bounds__(256) gemm_mm_q6k_t128(const float* x,
+    const unsigned char* w, float* y, int K, int N, int accum, int M) {
+    GqQ6K wf; wf.w = w; wf.K = K;
+    gq_core<GqQ6K, 128, false, false, false, 8>(x, wf, y, K, N, M, accum, 0, K);
+}
+
 // 128-row tiles with f16 partial sums, for long f32 batches (video transformers): the
 // weights are dequantised half as often; 4e-4 relative against the f32-accumulating entries.
 extern "C" __global__ void __launch_bounds__(256) gemm_mm_q4l_wide(const float* x,
@@ -971,6 +985,400 @@ extern "C" __global__ void __launch_bounds__(256) gemv_iq4nl(const __half* x, co
     gq_kv_init();
     gv_core<GqIQ4NL>(x, wf, y, K, N, accum);
 }
+// ---------------------------------------------------------------------------------------
+// `gemv_q4l` for tall K: a lane takes two consecutive 32-blocks (32 contiguous bytes of nibbles, the scales as 4-byte loads)
+// and four rows to a warp share its activation loads, so that eight loads of 16 bytes are in flight a lane. The f32 sums are
+// added in another order than `gemv_q4l`'s. K % 64 == 0; grid ceil(N / 32).
+// ---------------------------------------------------------------------------------------
+__device__ __forceinline__ void gq4_block(float& acc, const uint4& b, const uint4* xv, __half2 a2, __half2 c2) {
+    const __half2 k1024 = __floats2half2_rn(1024.f, 1024.f);
+    const unsigned wd[4] = {b.x, b.y, b.z, b.w};
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const __half2* xh = (const __half2*)&xv[i];
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            unsigned h = gq_nib2h((wd[i] >> (8 * j)) & 0xffu);
+            __half2 q = __hsub2(*(const __half2*)&h, k1024);
+            float2 f = __half22float2(__hfma2(q, a2, c2)), g = __half22float2(xh[j]);
+            acc = fmaf(f.x, g.x, acc);
+            acc = fmaf(f.y, g.y, acc);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) gemv_q4l4(const __half* x, const unsigned char* w4, float* y,
+    const __half* qa, const __half* qb, int K, int N, int accum) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * 8 + warp) * 4;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int k0 = lane * 64; k0 < K; k0 += 2048) {
+        uint4 b[4][2]; unsigned sa[4], sb[4];
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            const int n = min(n0 + r, N - 1);
+            const uint4* p = (const uint4*)(w4 + (long long)n * (K >> 1) + (k0 >> 1));
+            b[r][0] = p[0]; b[r][1] = p[1];
+            const long long bi = (long long)n * (K >> 5) + (k0 >> 5);
+            sa[r] = *(const unsigned*)(qa + bi); sb[r] = *(const unsigned*)(qb + bi);
+        }
+        const uint4* xp = (const uint4*)(x + k0);
+        uint4 xv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) xv[i] = __ldg(xp + i);
+        #pragma unroll
+        for (int r = 0; r < 4; r++) {
+            #pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const unsigned short ha = (unsigned short)(sa[r] >> (16 * h)), hb = (unsigned short)(sb[r] >> (16 * h));
+                gq4_block(acc[r], b[r][h], xv + 4 * h, __half2half2(*(const __half*)&ha), __half2half2(*(const __half*)&hb));
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; r++) {
+        float v = acc[r];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (n0 + r < N && lane == 0) y[n0 + r] = accum ? y[n0 + r] + v : v;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Q6_K relaid in planes for the one-row matvecs: ql[N][K/2] (weight l of a 32-run in byte l/2, low nibble for even
+// l), qh[N][K/4] (two bits, weight l in byte l/4 at 2 (l & 3)), sc[N][K/16] (the run's two int8 scales), d[N][K/256]
+// (f16), one buffer with the planes one after the other. A 32-run is then 16 + 8 + 2 bytes at aligned addresses
+// where the file's blocks (210 bytes, two-byte aligned) take 32 loads of two bytes. The weights are the same.
+// ---------------------------------------------------------------------------------------
+struct GqQ6P {
+    const unsigned char* w; int K; int N;
+    uint4 ql; uint2 qh; unsigned short sc; float sc0, sc1;
+    __device__ __forceinline__ void fetch(int n, int k) {
+        const int run = k >> 5;
+        const unsigned char* base_qh = w + (long long)N * (K >> 1);
+        const unsigned char* base_sc = base_qh + (long long)N * (K >> 2);
+        const unsigned char* base_d = base_sc + (long long)N * (K >> 4);
+        ql = *(const uint4*)(w + (long long)n * (K >> 1) + 16 * run);
+        qh = *(const uint2*)(base_qh + (long long)n * (K >> 2) + 8 * run);
+        const unsigned short s = *(const unsigned short*)(base_sc + (long long)n * (K >> 4) + 2 * run);
+        const float dq = __half2float(*(const __half*)(base_d + ((long long)n * (K >> 8) + (k >> 8)) * 2));
+        sc0 = dq * (float)(signed char)(s & 0xff);
+        sc1 = dq * (float)(signed char)(s >> 8);
+    }
+    __device__ __forceinline__ void put(__half* d) const {
+        unsigned o[16];
+        const unsigned wq[4] = {ql.x, ql.y, ql.z, ql.w};
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const unsigned h16 = ((i < 2 ? qh.x : qh.y) >> (16 * (i & 1))) & 0xffffu;
+            const float sc = i < 2 ? sc0 : sc1;
+            #pragma unroll
+            for (int p = 0; p < 4; p++) {
+                const unsigned lo = (wq[i] >> (8 * p)) & 15u, hi = (wq[i] >> (8 * p + 4)) & 15u;
+                const unsigned f0 = (h16 >> (4 * p)) & 3u, f1 = (h16 >> (4 * p + 2)) & 3u;
+                const float v0 = sc * (float)((int)(lo | (f0 << 4)) - 32), v1 = sc * (float)((int)(hi | (f1 << 4)) - 32);
+                __half2 hv = __floats2half2_rn(v0, v1);
+                o[4 * i + p] = *(unsigned*)&hv;
+            }
+        }
+        gq_put32(d, o);
+    }
+    __device__ __forceinline__ float cs(int) const { return 1.f; }
+};
+extern "C" __global__ void __launch_bounds__(256) gemv_q6p(const __half* x, const unsigned char* w, float* y, int K, int N, int accum) {
+    GqQ6P wf; wf.w = w; wf.K = K; wf.N = N;
+    gv_core<GqQ6P>(x, wf, y, K, N, accum);
+}
+// The file's blocks to the planes: a thread a super-block. grid ceil(N * K / 256 / 256).
+extern "C" __global__ void __launch_bounds__(256) gq_q6_planes(const unsigned char* in, unsigned char* out, int K, int N) {
+    const long long total = (long long)N * (K >> 8);
+    const long long t = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= total) return;
+    const int row = (int)(t / (K >> 8)), sb = (int)(t % (K >> 8));
+    const unsigned char* b = in + t * 210;
+    unsigned char* oql = out + (long long)row * (K >> 1);
+    unsigned char* oqh = out + (long long)N * (K >> 1) + (long long)row * (K >> 2);
+    unsigned char* osc = out + (long long)N * (K >> 1) + (long long)N * (K >> 2) + (long long)row * (K >> 4);
+    unsigned char* od = out + (long long)N * (K >> 1) + (long long)N * (K >> 2) + (long long)N * (K >> 4) + t * 2;
+    od[0] = b[208]; od[1] = b[209];
+    for (int h = 0; h < 2; h++)
+        for (int q = 0; q < 4; q++) {
+            const int run = sb * 8 + h * 4 + q;
+            osc[2 * run] = b[192 + 8 * h + 2 * q];
+            osc[2 * run + 1] = b[192 + 8 * h + 2 * q + 1];
+            for (int l = 0; l < 32; l += 2) {
+                const unsigned char n0 = (b[64 * h + (q & 1) * 32 + l] >> (4 * (q >> 1))) & 15;
+                const unsigned char n1 = (b[64 * h + (q & 1) * 32 + l + 1] >> (4 * (q >> 1))) & 15;
+                oql[16 * run + l / 2] = n0 | (n1 << 4);
+            }
+            for (int l = 0; l < 32; l += 4) {
+                unsigned char v = 0;
+                for (int e = 0; e < 4; e++) v |= (((b[128 + 32 * h + l + e] >> (2 * q)) & 3) << (2 * e));
+                oqh[8 * run + l / 4] = v;
+            }
+        }
+}
+// The same sums with the weights dequantised in half precision (scale rounded to f16, a product of it and q - 32 in f16:
+// a rounding more than `gemv_q6p`), no shared-memory round trip and two rows to a warp. grid ceil(N / 16).
+__device__ __forceinline__ void gq6_run(float& acc, const uint4& qv, const uint2& qh, __half2 s0, __half2 s1, const uint4* xv) {
+    const __half2 k1056 = __floats2half2_rn(1056.f, 1056.f);
+    const unsigned wd[4] = {qv.x, qv.y, qv.z, qv.w};
+    #pragma unroll
+    for (int w = 0; w < 4; w++) {
+        const unsigned u = wd[w];
+        const unsigned h16 = ((w < 2 ? qh.x : qh.y) >> (16 * (w & 1))) & 0xffffu;
+        const __half2 sc = w < 2 ? s0 : s1;
+        const __half2* xh = (const __half2*)&xv[w];
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+            const unsigned lo = (u >> (8 * p)) & 15u, hi = (u >> (8 * p + 4)) & 15u;
+            const unsigned f0 = (h16 >> (4 * p)) & 3u, f1 = (h16 >> (4 * p + 2)) & 3u;
+            unsigned bits = 0x64006400u | lo | (f0 << 4) | ((hi | (f1 << 4)) << 16);
+            __half2 v = __hmul2(__hsub2(*(const __half2*)&bits, k1056), sc);
+            float2 f = __half22float2(v), g = __half22float2(xh[p]);
+            acc = fmaf(f.x, g.x, acc); acc = fmaf(f.y, g.y, acc);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) gemv_q6pf(const __half* x, const unsigned char* w, float* y, int K, int N, int accum) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n0 = (blockIdx.x * 8 + warp) * 2;
+    const unsigned char* ql = w;
+    const unsigned char* qh = w + (long long)N * (K >> 1);
+    const unsigned char* sc = qh + (long long)N * (K >> 2);
+    const unsigned char* dd = sc + (long long)N * (K >> 4);
+    float acc[2] = {0.f, 0.f};
+    for (int k0 = lane * 64; k0 < K; k0 += 2048) {
+        uint4 q[2][2]; uint2 h[2][2]; unsigned s[2]; unsigned short d[2];
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const int n = min(n0 + r, N - 1);
+            const uint4* pq = (const uint4*)(ql + (long long)n * (K >> 1) + (k0 >> 1));
+            q[r][0] = pq[0]; q[r][1] = pq[1];
+            const uint2* ph = (const uint2*)(qh + (long long)n * (K >> 2) + (k0 >> 2));
+            h[r][0] = ph[0]; h[r][1] = ph[1];
+            s[r] = *(const unsigned*)(sc + (long long)n * (K >> 4) + (k0 >> 4));
+            d[r] = *(const unsigned short*)(dd + ((long long)n * (K >> 8) + (k0 >> 8)) * 2);
+        }
+        const uint4* xp = (const uint4*)(x + k0);
+        uint4 xv[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) xv[i] = __ldg(xp + i);
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            const float dq = __half2float(*(const __half*)&d[r]);
+            #pragma unroll
+            for (int t = 0; t < 2; t++) {
+                const signed char* sb = (const signed char*)&s[r] + 2 * t;
+                __half2 s0 = __half2half2(__float2half(dq * (float)sb[0])), s1 = __half2half2(__float2half(dq * (float)sb[1]));
+                gq6_run(acc[r], q[r][t], h[r][t], s0, s1, xv + 4 * t);
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; r++) {
+        float v = acc[r];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (n0 + r < N && lane == 0) y[n0 + r] = accum ? y[n0 + r] + v : v;
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The matvec of several activation rows (2 to 8: a verify of drafted tokens, sequences decoded side by side): the weights of a
+// row are read and dequantised once, every activation row gets its own f32 sum in the order of `gv_core`'s, so a row's answer is
+// the bit-for-bit answer of the one-row matvec. x holds the rows as f16, `K` apart; y the answers `N` apart.
+// ---------------------------------------------------------------------------------------
+template <class WF, int NR>
+__device__ __forceinline__ void gv_rows(const __half* x, const WF& wf0, int n, int K, __half* my, int lane, int M, float* acc) {
+    WF wa = wf0, wb = wf0;
+    #pragma unroll
+    for (int r = 0; r < NR; r++) acc[r] = 0.f;
+    auto consume = [&](const WF& f, int k) {
+        f.put(my);
+        asm volatile("" ::: "memory");
+        const uint4* wv = (const uint4*)my;
+        uint4 a[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) a[i] = wv[i];
+        asm volatile("" ::: "memory");
+        #pragma unroll
+        for (int r = 0; r < NR; r++) {
+            if (r < M) {
+                const uint4* xv = (const uint4*)(x + (size_t)r * K + k);
+                float s = acc[r];
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    uint4 b = __ldg(xv + i);
+                    const __half2* ah = (const __half2*)&a[i];
+                    const __half2* bh = (const __half2*)&b;
+                    #pragma unroll
+                    for (int j = 0; j < 4; j++) {
+                        float2 fa = __half22float2(ah[j]), fb = __half22float2(bh[j]);
+                        s = fmaf(fa.x, fb.x, s);
+                        s = fmaf(fa.y, fb.y, s);
+                    }
+                }
+                acc[r] = s;
+            }
+        }
+    };
+    int k = lane * 32;
+    if (k < K) wa.fetch(n, k);
+    for (; k < K; k += 2048) {
+        const int k2 = k + 1024, k3 = k + 2048;
+        if (k2 < K) wb.fetch(n, k2);
+        consume(wa, k);
+        if (k3 < K) wa.fetch(n, k3);
+        if (k2 < K) consume(wb, k2);
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; r++) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], o);
+    }
+}
+template <class WF, int NR>
+__device__ __forceinline__ void gvr_main(const __half* x, const WF& wf, float* y, int K, int N, int accum, int M) {
+    __shared__ __align__(16) __half slot[8][32][40];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = blockIdx.x * 8 + warp;
+    if (n < N) {
+        float acc[NR];
+        gv_rows<WF, NR>(x, wf, n, K, &slot[warp][lane][0], lane, M, acc);
+        if (lane == 0) {
+            #pragma unroll
+            for (int r = 0; r < NR; r++)
+                if (r < M) y[(size_t)r * N + n] = accum ? y[(size_t)r * N + n] + acc[r] : acc[r];
+        }
+    }
+}
+#define GVR_ENTRIES(NR) \
+extern "C" __global__ void __launch_bounds__(256) gvr##NR##_q4l(const __half* x, const unsigned char* w4, float* y, const __half* qa, const __half* qb, int K, int N, int accum, int M) { \
+    GqQ4L wf; wf.w = w4; wf.qa = qa; wf.qb = qb; wf.K = K; gvr_main<GqQ4L, NR>(x, wf, y, K, N, accum, M); } \
+extern "C" __global__ void __launch_bounds__(256) gvr##NR##_q6k(const __half* x, const unsigned char* w, float* y, int K, int N, int accum, int M) { \
+    GqQ6K wf; wf.w = w; wf.K = K; gvr_main<GqQ6K, NR>(x, wf, y, K, N, accum, M); } \
+extern "C" __global__ void __launch_bounds__(256) gvr##NR##_q6p(const __half* x, const unsigned char* w, float* y, int K, int N, int accum, int M) { \
+    GqQ6P wf; wf.w = w; wf.K = K; wf.N = N; gvr_main<GqQ6P, NR>(x, wf, y, K, N, accum, M); } \
+extern "C" __global__ void __launch_bounds__(256) gvr##NR##_q8_0(const __half* x, const unsigned char* w, float* y, int K, int N, int accum, int M) { \
+    GqQ80 wf; wf.w = w; wf.K = K; gvr_main<GqQ80, NR>(x, wf, y, K, N, accum, M); } \
+extern "C" __global__ void __launch_bounds__(256) gvr##NR##_q5k(const __half* x, const unsigned char* w, float* y, int K, int N, int accum, int M) { \
+    GqQ5K wf; wf.w = w; wf.K = K; gvr_main<GqQ5K, NR>(x, wf, y, K, N, accum, M); }
+GVR_ENTRIES(2)
+GVR_ENTRIES(4)
+GVR_ENTRIES(8)
+
+// ---------------------------------------------------------------------------------------
+// One launch for the one-row matvecs of up to three weights that share their input and may differ in
+// format (q, k and v of a file whose v is Q6_K): block ranges are handed to the parts in turn, each part's
+// rows go to `y` from its own offset. The sums are those of `gemv_*`. Formats: 0 Q4L, 1 Q6_K, 2 Q8_0, 3 Q5_K, 4 Q6_K in planes.
+// ---------------------------------------------------------------------------------------
+// one output row by one warp: the arithmetic of `gv_core`
+template <class WF>
+__device__ __forceinline__ float gv_row_g(const __half* x, const WF& wf0, int n, int K, __half* my, int lane) {
+    WF wa = wf0, wb = wf0;
+    float acc = 0.f;
+    auto consume = [&](const WF& f, int k) {
+        f.put(my);
+        asm volatile("" ::: "memory");
+        const uint4* wv = (const uint4*)my;
+        const uint4* xv = (const uint4*)(x + k);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint4 a = wv[i], b = __ldg(xv + i);
+            const __half2* ah = (const __half2*)&a;
+            const __half2* bh = (const __half2*)&b;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                float2 fa = __half22float2(ah[j]), fb = __half22float2(bh[j]);
+                acc = fmaf(fa.x, fb.x, acc);
+                acc = fmaf(fa.y, fb.y, acc);
+            }
+        }
+        asm volatile("" ::: "memory");
+    };
+    int k = lane * 32;
+    if (k < K) wa.fetch(n, k);
+    for (; k < K; k += 2048) {
+        const int k2 = k + 1024, k3 = k + 2048;
+        if (k2 < K) wb.fetch(n, k2);
+        consume(wa, k);
+        if (k3 < K) wa.fetch(n, k3);
+        if (k2 < K) consume(wb, k2);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+template <class WF>
+__device__ __forceinline__ void gv_run(const __half* x, const WF& wf0, float* y, int K, int N, int accum, int rb, __half (*slot)[32][40]) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int n = rb * 8 + warp;
+    if (n < N) {
+        const float acc = gv_row_g<WF>(x, wf0, n, K, &slot[warp][lane][0], lane);
+        if (lane == 0) y[n] = accum ? y[n] + acc : acc;
+    }
+}
+__device__ __forceinline__ void gvm_part(const __half* x, float* y, const unsigned char* w, const __half* qa, const __half* qb,
+                                         int fmt, int K, int N, int accum, int rb, __half (*slot)[32][40]) {
+    if (fmt == 0) { GqQ4L wf; wf.w = w; wf.qa = qa; wf.qb = qb; wf.K = K; gv_run<GqQ4L>(x, wf, y, K, N, accum, rb, slot); }
+    else if (fmt == 1) { GqQ6K wf; wf.w = w; wf.K = K; gv_run<GqQ6K>(x, wf, y, K, N, accum, rb, slot); }
+    else if (fmt == 2) { GqQ80 wf; wf.w = w; wf.K = K; gv_run<GqQ80>(x, wf, y, K, N, accum, rb, slot); }
+    else if (fmt == 4) { GqQ6P wf; wf.w = w; wf.K = K; wf.N = N; gv_run<GqQ6P>(x, wf, y, K, N, accum, rb, slot); }
+    else { GqQ5K wf; wf.w = w; wf.K = K; gv_run<GqQ5K>(x, wf, y, K, N, accum, rb, slot); }
+}
+extern "C" __global__ void __launch_bounds__(256) gvm(const __half* x, float* y,
+    const unsigned char* w0, const __half* a0, const __half* b0,
+    const unsigned char* w1, const __half* a1, const __half* b1,
+    const unsigned char* w2, const __half* a2, const __half* b2,
+    int K, int f0, int f1, int f2, int n0, int n1, int n2) {
+    __shared__ __align__(16) __half slot[8][32][40];
+    int rb = blockIdx.x;
+    const int r0 = (n0 + 7) >> 3, r1 = (n1 + 7) >> 3;
+    if (rb < r0) { gvm_part(x, y, w0, a0, b0, f0, K, n0, 0, rb, slot); return; }
+    rb -= r0;
+    if (rb < r1) { gvm_part(x, y + n0, w1, a1, b1, f1, K, n1, 0, rb, slot); return; }
+    rb -= r1;
+    gvm_part(x, y + n0 + n1, w2, a2, b2, f2, K, n2, 0, rb, slot);
+}
+
+// The feed-forward gate in the matvec of its stacked `[gate; up]` rows: a block takes four gate rows and the four up rows
+// that go with them (a warp a row, as `gemv_*`) and writes `act(gate) * up` as f32 and f16, silu for `act` 0, gelu (tanh form)
+// else: the sums of `gemv_*`, the arithmetic of `dk_glu_f`.
+template <class WF>
+__device__ __forceinline__ void gvu_main(const __half* x, const WF& wf, float* mid, __half* midh, int K, int ffn, int act) {
+    __shared__ __align__(16) __half slot[8][32][40];
+    __shared__ float gu[8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int idx = blockIdx.x * 4 + (warp & 3);
+    float acc = 0.f;
+    if (idx < ffn) acc = gv_row_g<WF>(x, wf, idx + (warp >> 2) * ffn, K, &slot[warp][lane][0], lane);
+    if (lane == 0) gu[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x < 4) {
+        const int i = blockIdx.x * 4 + threadIdx.x;
+        if (i < ffn) {
+            const float g = gu[threadIdx.x];
+            const float a = (act == 0) ? g / (1.0f + expf(-g))
+                                       : 0.5f * g * (1.0f + tanhf(0.7978845608028654f * g * (1.0f + 0.044715f * g * g)));
+            const float v = a * gu[4 + threadIdx.x];
+            mid[i] = v; midh[i] = __float2half(v);
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256) gvu_q4l(const __half* x, const unsigned char* w4, float* mid, __half* midh,
+    const __half* qa, const __half* qb, int K, int ffn, int act) {
+    GqQ4L wf; wf.w = w4; wf.qa = qa; wf.qb = qb; wf.K = K;
+    gvu_main<GqQ4L>(x, wf, mid, midh, K, ffn, act);
+}
+extern "C" __global__ void __launch_bounds__(256) gvu_q8_0(const __half* x, const unsigned char* w, float* mid, __half* midh, int K, int ffn, int act) {
+    GqQ80 wf; wf.w = w; wf.K = K;
+    gvu_main<GqQ80>(x, wf, mid, midh, K, ffn, act);
+}
+extern "C" __global__ void __launch_bounds__(256) gvu_q5k(const __half* x, const unsigned char* w, float* mid, __half* midh, int K, int ffn, int act) {
+    GqQ5K wf; wf.w = w; wf.K = K;
+    gvu_main<GqQ5K>(x, wf, mid, midh, K, ffn, act);
+}
+
 // GGUF Q4_K and Q5_0 read in place, and f16 weights, each with f32 or f16 (`_h`) partial sums.
 #define GQ_PLAIN(NAME, WF, HACC) \
 extern "C" __global__ void __launch_bounds__(256) NAME(const float* x, const unsigned char* w, float* y, \
@@ -1022,6 +1430,8 @@ pub const NAMES: &[&str] = &[
     "gemm_mm_q4l_sk_h",
     "gemm_mm_q8_0_sk_h",
     "gemv_q4l", "gemv_q6k", "gemv_q8_0", "gemv_q5k", "gemv_iq4xs", "gemv_iq4nl",
+    "gemm_mm_q4l_t128", "gemm_mm_q6k_t128", "gvr2_q4l", "gvr2_q6k", "gvr2_q6p", "gvr2_q8_0", "gvr2_q5k", "gvr4_q4l", "gvr4_q6k", "gvr4_q6p", "gvr4_q8_0", "gvr4_q5k", "gvr8_q4l", "gvr8_q6k", "gvr8_q6p", "gvr8_q8_0", "gvr8_q5k",
+    "gvm", "gemv_q4l4", "gemv_q6p", "gemv_q6pf", "gq_q6_planes", "gvu_q4l", "gvu_q8_0", "gvu_q5k",
     "gemm_mm_q5k",
     "gemm_mm_q5k_sk", "unpack_q4l", "unpack_q5k", "unpack_q6k", "gemm_mm_q4l_wide", "gemm_mm_q5k_wide", "gemm_mm_q6k_wide",
     "gemm_mm_iq4xs",

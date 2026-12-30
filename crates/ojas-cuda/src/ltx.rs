@@ -46,6 +46,36 @@ pub use text::{ProjectionFile, TextEncoder};
 
 pub(crate) const ACT_GELU_TANH: u32 = 1;
 
+static INT8_AT_LOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether float weights are quantised to int8 as they are read (`OJAS_LTX_INT8_LOAD=1`, or
+/// automatically for a file whose blocks would be over 24 GB as f16; `=0` never).
+pub(crate) fn int8_at_load() -> bool {
+    INT8_AT_LOAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_int8_at_load(on: bool) {
+    INT8_AT_LOAD.store(on, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Is a weight of this type and shape one that is quantised at load: a float or fp8 matrix whose
+/// rows are whole runs of 256 and that has at least 256 rows (the small gate matrices stay float).
+pub(crate) fn int8_target(ty: u32, dims: &[u64]) -> bool {
+    matches!(ty, 0 | 1 | 30 | ojas_formats::gguf::FP8_SCALED) && dims.len() == 2 && dims[0] % 256 == 0 && dims[1] >= 256
+}
+
+impl LtxGpu<'_> {
+    /// Bytes free on the card.
+    pub(crate) fn gpu_free(&self) -> Result<usize> {
+        Ok(self.gpu.mem_info()?.0)
+    }
+
+    /// Gives the pool's free memory back to the card.
+    pub fn release_pool(&self) -> Result<()> {
+        self.gpu.release_pool_memory()
+    }
+}
+
 pub(crate) struct GpuLin {
     pub(crate) w: Lin,
     pub(crate) bias: Option<CuBuf>,
@@ -203,6 +233,17 @@ impl<'a> LtxGpu<'a> {
     pub(crate) fn lin(&self, g: &mut Gguf, prefix: &str) -> Result<GpuLin> {
         let name = format!("{prefix}.weight");
         let dims = g.tensors.get(&name).map(|t| t.dims.clone()).with_context(|| format!("no tensor {name}"))?;
+        let ty = g.tensors[&name].ggml_type;
+        if int8_at_load() && int8_target(ty, &dims) {
+            // fp8 or bf16 or f16 weights are turned and quantised to int8 as they are read, so a
+            // 22B file fits the card
+            let (k, n) = (dims[0] as usize, dims[1] as usize);
+            let (codes, scale) = ojas_diffusion::convrot::quantise_matrix(&g.read_f32(&name)?, n, k);
+            let w = Lin { w: Repr::S8 { w: self.gpu.upload_bytes(&codes)?, scale: self.f32(&scale)? }, n, k };
+            let bname = format!("{prefix}.bias");
+            let bias = if g.tensors.contains_key(&bname) { Some(self.f32(&g.read_f32(&bname)?)?) } else { None };
+            return Ok(GpuLin { w, bias, lora: vec![] });
+        }
         let w = Lin::load(self.gpu, g, std::slice::from_ref(&name))?;
         ensure!(w.k as u64 == dims[0] && w.n as u64 == dims[1], "{name}: loaded {}x{}", w.n, w.k);
         let bname = format!("{prefix}.bias");

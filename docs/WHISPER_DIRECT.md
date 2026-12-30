@@ -1,6 +1,6 @@
 # Whisper from the checkpoint folder
 
-`ojas serve <dir>`, `whisper_gate <dir>`, `CudaWhisper::load` and `CpuWhisper::load` take a Hugging Face Whisper folder
+`ojas serve <dir>`, `whisper_gate <dir>`, `CudaWhisper::load` and `CpuWhisper::load` take a published Whisper folder
 (`config.json` with `model_type` `whisper`, `model.safetensors` or the shards of `model.safetensors.index.json`, and
 `tokenizer.json` or `vocab.json` + `merges.txt` + `added_tokens.json`) as it is. `Gguf::open_speech(path)` opens a folder or a
 GGUF file; the folder is read through the same interface as a converted file:
@@ -22,7 +22,7 @@ token answers 400. `whisper_gate --mixed`. The JSON of the route is unchanged.
 
 ## Tools
 
-`tools/whisper_direct/`: `build_hindi_set.py` (synthetic Hindi/Hinglish clips, clean and telephone), `ref_hf.py` (PyTorch transformers fp16
+`tools/whisper_direct/`: `build_hindi_set.py` (synthetic Hindi/Hinglish clips, clean and telephone), `ref_hf.py` (the reference library fp16
 greedy reference), `compare.py` (engine and reference, CER/WER per set), `draft_probe.py` (agreement of a small draft decoder).
 Synthetic speech is weak evidence for a recogniser; the set holds no recorded Hindi. Roman-script Hinglish sentences cannot be scored
 against Devanagari output and are listed apart.
@@ -39,7 +39,7 @@ launch, and offers an L2 warm-up of the next matrix (`OJAS_STT_PREFETCH=1`, no m
 * A tokenizer folder may hold copies of the control strings among its ordinary ids (BuzzASR: `<|startoftranscript|>` at 1 and at 51866);
   the loader takes the last match, which is the model's, in line with `added_tokens.json` and `generation_config.json`.
 * A transcript may use the whole decoder context after its prefix. The earlier half-context cap cut Hindi transcripts of long
-  sentences (a Hindi word costs several tokens); with the cap lifted the default int8 path gives the same tokens as PyTorch fp16 on
+  sentences (a Hindi word costs several tokens); with the cap lifted the default int8 path gives the same tokens as the reference framework fp16 on
   28 of 28 Hindi clips of the subset, and the f16 settings give the same tokens at 1.45x the time.
 * Draft probe (turbo decoder teacher-forced on Tara's tokens, 40 Hindi clips, 1710 tokens): 88.8% agreement; simulated tokens per
   target pass 2.6 (k=2), 3.6 (k=4), 4.5 (k=6). This is an upper bound on a speculative verifier; not built.
@@ -102,5 +102,5 @@ Hindi audio is available locally. Time is the engine's warm minimum on a shared 
 
 The Hindi fine-tune writes common English-origin words in Latin letters (20 of 42 clean clips contain some), which a pure
 Devanagari reference counts as errors; it also reads digits and currency less reliably. The Hinglish fine-tune answers Hindi
-speech in Roman script ("Aapka kul bill 2,430 rupe hai"), so it needs a Roman reference. Engine and PyTorch fp16 agree within a point
+speech in Roman script ("Aapka kul bill 2,430 rupe hai"), so it needs a Roman reference. Engine and the reference framework fp16 agree within a point
 of CER for all five. Long (over 10 s) Hindi clips: Tara CER 0.3, turbo 3.0, Hindi fine-tune 2.1.

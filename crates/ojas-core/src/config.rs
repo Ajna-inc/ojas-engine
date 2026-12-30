@@ -129,7 +129,7 @@ pub struct EngineConfig {
     /// `--q4-ffn-down-last N` / OJAS_Q4_FFN_DOWN_LAST=N — convert only the last
     /// N dense layers. Ignored when all FFN-down projections are selected.
     pub q4_ffn_down_last: usize,
-    /// OJAS_FLASH_IQ3S_TABLE — use reference-engine-style threadgroup byte lookup for
+    /// OJAS_FLASH_IQ3S_TABLE — use a threadgroup byte lookup table for
     /// resident scalar IQ3_S expert gate/up projections.
     pub flash_iq3s_table: bool,
     /// `-ub`/`--ubatch-size` / OJAS_UBATCH — tokens per physical pass on a
@@ -167,6 +167,9 @@ pub struct EngineConfig {
     /// `-np` / `--parallel` — sequence slots: how many requests the server runs at
     /// once. Unset: `OJAS_SLOTS`, else 1.
     pub parallel: Option<usize>,
+    /// `--kv f16|int8` / OJAS_KV — how the CUDA qwen35 decoder keeps the keys and values of its
+    /// full-attention layers, and a draft model its own. Eight bits take about half the memory and change results a little.
+    pub kv_int8: bool,
     /// `--prefix-cache-dir` / OJAS_PREFIX_CACHE_DIR — a directory that keeps cached
     /// prompt prefixes across runs, and serves any process that opens it later.
     pub prefix_cache_dir: Option<std::path::PathBuf>,
@@ -373,6 +376,7 @@ impl EngineConfig {
             prefill_rows: var("OJAS_UBATCH").ok().and_then(|v| v.parse().ok()),
             prefix_cache_gb: var("OJAS_PREFIX_CACHE_GB").ok().and_then(|v| v.parse().ok()),
             parallel: None,
+            kv_int8: var("OJAS_KV").is_ok_and(|v| v == "int8"),
             doc_cache_gb: var("OJAS_DOC_CACHE_GB").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0),
             doc_recompute: var("OJAS_DOC_RECOMPUTE").ok().and_then(|v| v.parse().ok()).unwrap_or(32),
             doc_tail: var("OJAS_DOC_TAIL").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3),

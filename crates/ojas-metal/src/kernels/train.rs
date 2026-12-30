@@ -200,7 +200,7 @@ kernel void flce_dw(device const float* dl [[buffer(0)]], device const float* h 
     }
 }
 
-// ======== layer training kernels (f32, HF layout; validated vs grad.rs) ========
+// ======== layer training kernels (f32, published layout; validated vs grad.rs) ========
 constant float TEPS = 1e-6f;
 inline float tsig(float x) { return 1.0f/(1.0f+exp(-x)); }
 inline float tsilu(float x) { return x*tsig(x); }
@@ -480,7 +480,7 @@ kernel void t_conv_dw(device const float* dconv [[buffer(0)]], device const floa
 }
 
 // GDN forward (training): saves per-token state history + sk/dlt.
-// HF layout: v-head h uses k/q-head h/group. Grid (S/4, HV), 128 threads.
+// Published layout: v-head h uses k/q-head h/group. Grid (S/4, HV), 128 threads.
 kernel void t_dn_fwd(device const float* conv [[buffer(0)]], device const float* gex [[buffer(1)]],
     device const float* bet [[buffer(2)]], device float* o [[buffer(3)]],
     device float* st_hist [[buffer(4)]], device float* sk_all [[buffer(5)]], device float* dlt_all [[buffer(6)]],

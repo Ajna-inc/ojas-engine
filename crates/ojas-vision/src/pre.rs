@@ -107,7 +107,7 @@ pub fn resize_bilinear_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usi
 }
 
 /// NV12 (Y plane `pitch` bytes/row, then the interleaved UV plane at
-/// `uv_off`) to interleaved RGB8 with OpenCV's `COLOR_YUV2RGB_NV12` fixed
+/// `uv_off`) to interleaved RGB8 with the common imaging library's NV12 conversion, fixed
 /// point (BT.601 limited range, 20-bit coefficients) — checked byte-exact
 /// against cv2 5.0. Decoder output (NVDEC) enters the pipeline through this.
 pub fn nv12_to_rgb8(nv12: &[u8], w: usize, h: usize, pitch: usize, uv_off: usize) -> Vec<u8> {
@@ -176,7 +176,7 @@ pub fn letterbox_rgb8_into(rgb: &[u8], w: usize, h: usize, target: usize, out: &
 /// standard PaddleOCR pipeline feeds `(x/255 − 0.5)/0.5`, but some exports
 /// fold mean/std into the stem conv/BN and want raw `x/255` — feeding the
 /// signed form to those double-normalizes and drives the net into its noise
-/// attractor. Recorded per model in models/MANIFEST.md.
+/// attractor. Recorded per model in its model card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrNorm {
     /// `(x/255 − 0.5)/0.5`, pad −1 — the standard PaddleOCR contract.

@@ -310,8 +310,8 @@ impl<'a> DecoderGpu<'a> {
         // Two conditions, both necessary: the caller has to have coordinates, and the
         // architecture has to declare the section split that says what to do with
         // them. surya-2/qwen35 declares [11,11,10,0] against n_rot 64 and is IMROPE
-        // (interleaved t h w t h w …, the reference engine LLM_ARCH_QWEN35 ->
-        // LLAMA_ROPE_TYPE_IMROPE); the contiguous layout would be silently wrong and
+        // (interleaved t h w t h w …, the rope type
+        // qwen35 GGUF files are written for); the contiguous layout would be silently wrong and
         // would still pass a t==h==w degeneracy test, so the mode is named rather
         // than assumed. With no sections declared the coordinates are ignored.
         let mrope = match pos3 {

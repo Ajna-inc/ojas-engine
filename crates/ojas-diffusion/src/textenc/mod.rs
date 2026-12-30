@@ -1,7 +1,7 @@
 //! Text encoders that condition picture and video models: Qwen3, the text path of
 //! Qwen3-VL, and UMT5. This module is everything but the forward pass: what a prompt
 //! becomes (chat template and token ids), which layers' states a model reads, and how
-//! those states are cut and laid out, as the reference implementation does each. [`reference`] is the forward
+//! those states are cut and laid out, as the reference pipeline does each. [`reference`] is the forward
 //! pass on the CPU, which the device one is checked against.
 
 pub mod cache;
@@ -9,6 +9,7 @@ pub mod clip;
 pub mod gemma;
 pub mod ltx;
 pub mod reference;
+pub mod set;
 pub mod tokens;
 pub mod vision;
 pub mod vision25;
@@ -47,8 +48,10 @@ pub enum Target {
     /// Qwen3-VL 32B cut after 50 layers: the last one.
     MiniMaxH3,
     /// T5-XXL (Flux.1): the last layer, at least 256 rows, padding included (every row is
-    /// read by attention, as the reference implementation runs it).
+    /// read by attention, as the reference pipeline runs it).
     Flux1,
+    /// T5-XXL as SD3 reads it: the last layer, at least 77 rows, padding included.
+    Sd3T5,
     /// T5-XXL (Chroma): the last layer, the prompt's own tokens only, with no padding.
     Chroma,
     /// Qwen3.5 9B (MOSS-Image): the last layer after the final norm, every row of the chat
@@ -61,7 +64,7 @@ pub enum Target {
     QwenImageEdit,
     /// Gemma-2 2B (Lumina-Image 2): the next-to-last layer, the prompt's own tokens.
     Lumina2,
-    /// Gemma 3 (4B, 12B), as the reference implementation's text-to-image encoders read it: the next-to-last layer.
+    /// Gemma 3 (4B, 12B), as the reference pipeline's text-to-image encoders read it: the next-to-last layer.
     Gemma3,
     /// Gemma 3 12B as LTX reads it: every layer's state (the last one normalized), the prompt
     /// padded on the left to 1024 rows.
@@ -80,6 +83,7 @@ impl Target {
             Target::Wan => "wan",
             Target::MiniMaxH3 => "minimax-h3",
             Target::Flux1 => "flux1",
+            Target::Sd3T5 => "sd3-t5",
             Target::Chroma => "chroma",
             Target::Moss => "moss-image",
             Target::QwenImage => "qwen-image",
@@ -91,7 +95,7 @@ impl Target {
     }
 
     pub fn from_name(name: &str) -> Option<Target> {
-        Target::ALL.into_iter().chain([Target::Chroma, Target::Lumina2, Target::Gemma3, Target::Gemma3All]).find(|t| t.name() == name)
+        Target::ALL.into_iter().chain([Target::Chroma, Target::Sd3T5, Target::Lumina2, Target::Gemma3, Target::Gemma3All]).find(|t| t.name() == name)
     }
 
     /// Whether the encoder is a Gemma stack.
@@ -114,17 +118,17 @@ impl Target {
         match self {
             Target::Moss => shape.hybrid.is_some(),
             Target::QwenImage | Target::QwenImageEdit => shape.hybrid.is_none() && shape.qkv_bias,
-            Target::Wan | Target::Flux1 => false,
+            Target::Wan | Target::Flux1 | Target::Sd3T5 => false,
             _ => shape.hybrid.is_none() && !shape.qkv_bias,
         }
     }
 
-    /// Whether the last layer's state is read after the stack's final norm (the reference implementation's `layer="last"`).
+    /// Whether the last layer's state is read after the stack's final norm (the reference implementation).
     pub fn final_norm(self) -> bool {
         matches!(self, Target::Moss | Target::QwenImage | Target::QwenImageEdit)
     }
 
-    /// The token the reference implementation pads with and ends the attended rows at.
+    /// The token the reference pipeline pads with and ends the attended rows at.
     pub fn pad_id(self) -> u32 {
         if self == Target::Moss {
             MOSS_PAD
@@ -141,7 +145,7 @@ impl Target {
             Target::Gemma3All => (0..=layers).collect(),
             Target::Klein => vec![9, 18, 27],
             Target::Krea2 => (0..12).map(|i| 2 + 3 * i).collect(),
-            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Chroma | Target::Moss | Target::QwenImage | Target::QwenImageEdit => vec![layers],
+            Target::QwenImage21 | Target::MiniMaxH3 | Target::Wan | Target::Flux1 | Target::Sd3T5 | Target::Chroma | Target::Moss | Target::QwenImage | Target::QwenImageEdit => vec![layers],
         };
         ensure!(taps.iter().all(|&t| t <= layers), "{} reads layer states {taps:?}, the encoder has {layers} layers", self.name());
         Ok(taps)
@@ -178,9 +182,10 @@ pub fn prompt(target: Target, tokenizer: &Tokenizer, text: &str) -> Result<Promp
     let p = match (target, tokenizer) {
         (Target::Wan, Tokenizer::Umt5(t)) => tokens::umt5_prompt(t, text)?,
         (Target::Flux1, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 256)?,
+        (Target::Sd3T5, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 77)?,
         (Target::Chroma, Tokenizer::Umt5(t)) => tokens::t5_prompt(t, text, 1)?,
         (t, Tokenizer::Gemma(g)) if t.is_gemma() => g.prompt(target, text)?,
-        (Target::Wan | Target::Flux1 | Target::Chroma, _) | (_, Tokenizer::Umt5(_)) | (_, Tokenizer::Gemma(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
+        (Target::Wan | Target::Flux1 | Target::Sd3T5 | Target::Chroma, _) | (_, Tokenizer::Umt5(_)) | (_, Tokenizer::Gemma(_)) => anyhow::bail!("{} does not use this tokenizer", target.name()),
         (t, Tokenizer::Qwen(_)) if t.is_gemma() => anyhow::bail!("{} does not use this tokenizer", target.name()),
         (_, Tokenizer::Qwen(t)) => qwen_prompt(target, t, text)?,
     };
@@ -211,7 +216,7 @@ pub fn templated(target: Target, text: &str) -> Result<String> {
         Target::Moss => format!("<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n", text.trim()),
         Target::QwenImage21 => format!("{COMPREHEND}{}", user_turn(&text)),
         Target::MiniMaxH3 => text,
-        Target::Wan | Target::Flux1 | Target::Chroma | Target::Lumina2 | Target::Gemma3 | Target::Gemma3All => anyhow::bail!("{} has no chat template", target.name()),
+        Target::Wan | Target::Flux1 | Target::Sd3T5 | Target::Chroma | Target::Lumina2 | Target::Gemma3 | Target::Gemma3All => anyhow::bail!("{} has no chat template", target.name()),
     })
 }
 
@@ -226,7 +231,7 @@ fn qwen_rows(target: Target, mut ids: Vec<u32>) -> Prompt {
     if ids.is_empty() {
         ids.push(target.pad_id());
     }
-    // The reference implementation masks everything after the first end-of-text token, which is also its padding
+    // The reference pipeline masks everything after the first end-of-text token, which is also its padding
     let pad = target.pad_id();
     let real = ids.iter().skip(1).position(|&i| i == pad).map_or(ids.len(), |p| p + 1);
     if target == Target::Klein && ids.len() < 512 {
@@ -313,7 +318,7 @@ pub fn arrange(p: &Prompt, taps: &[Vec<f32>], d: usize) -> Vec<f32> {
     out
 }
 
-/// The reference implementation's prompt weighting: each row moves from the empty prompt's towards its own by
+/// The reference pipeline's prompt weighting: each row moves from the empty prompt's towards its own by
 /// its token's weight. `empty` is row 0 of the empty prompt's encoding; its other rows
 /// are padding, which is zero.
 pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
@@ -331,7 +336,7 @@ pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
 /// `weigh` for `target`: `empty` is what the encoder made of `empty_ids`, `[rows][d]`. T5-XXL
 /// (Flux.1) reads a whole empty prompt, so every row moves from its own row of it.
 pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32], d: usize) {
-    if matches!(target, Target::Flux1 | Target::Chroma) || target.is_gemma() {
+    if matches!(target, Target::Flux1 | Target::Sd3T5 | Target::Chroma) || target.is_gemma() {
         for (row, (values, &w)) in out.chunks_exact_mut(d).zip(weights).enumerate() {
             if w != 1.0 {
                 for (v, &e) in values.iter_mut().zip(&empty[row * d..]) {
@@ -347,11 +352,11 @@ pub fn weigh_for(target: Target, out: &mut [f32], weights: &[f32], empty: &[f32]
 impl Target {
     /// Whether the encoder is T5-family (names `encoder.block.*`).
     pub fn is_t5(self) -> bool {
-        matches!(self, Target::Wan | Target::Flux1 | Target::Chroma)
+        matches!(self, Target::Wan | Target::Flux1 | Target::Sd3T5 | Target::Chroma)
     }
 }
 
-/// The tokens the reference implementation weighs a prompt against: an empty prompt's, as long as `p`'s.
+/// The tokens the reference pipeline weighs a prompt against: an empty prompt's, as long as `p`'s.
 /// UMT5 (Wan) is given one end token; T5-XXL (Flux.1) an end token and the padding,
 /// every row of it read.
 pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
@@ -363,7 +368,7 @@ pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
     } else if target == Target::Chroma {
         // PixArt's and Chroma's empty prompt is all padding
         (vec![0; p.ids.len()], p.ids.len())
-    } else if target == Target::Flux1 {
+    } else if matches!(target, Target::Flux1 | Target::Sd3T5) {
         let mut ids = vec![0; p.ids.len()];
         ids[0] = T5_EOS;
         (ids, p.ids.len())
@@ -405,7 +410,7 @@ impl Picture {
     }
 }
 
-/// The three-axis position of every token (time, row, column), as the reference implementation's `qwen2vl_mrope_position_ids`
+/// The three-axis position of every token (time, row, column), as the reference implementation
 /// makes them: text runs on, a picture's rows and columns count from where it starts, and the text
 /// after it resumes past the longest side of its grid.
 pub fn mrope_positions(pictures: &[Picture], seq: usize) -> [Vec<i64>; 3] {

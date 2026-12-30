@@ -350,7 +350,7 @@ fn fuse_layer_norm(g: &mut Graph) -> usize {
     hits
 }
 
-/// A Linear layer as HF exports it — MatMul(x[…, K], W[K, N] const), then Add of an [N]
+/// A Linear layer as published exports it — MatMul(x[…, K], W[K, N] const), then Add of an [N]
 /// const — becomes View → Gemm → View over the flattened rows, so it runs on the tensor-core
 /// GEMM (a 1×1 conv over the rows) instead of the plain matmul kernel. The views are free.
 fn fuse_linear(g: &mut Graph) -> usize {

@@ -156,7 +156,7 @@ extern "C" __global__ void embed_q8(const char* table, const float* scale, float
 // the top logit against f32. These read `block_q8_0` as the file stores it (34 bytes per 32
 // values: an f16 scale then 32 int8) and multiply it against activations quantised by
 // `quantize_q8_1` / `rmsnorm_q8`, so the inner loop is `__dp4a` on packed int8 rather than f32
-// fma. That is how the reference engine gets its throughput, and it removes the repack entirely.
+// fma. That is where the throughput comes from, and it removes the repack entirely.
 //
 // Four lanes per block, not one. Giving each lane a whole 32-value block and striding by 32 puts
 // adjacent lanes 34*32 = 1088 bytes apart: every lane of the warp misses into a different sector

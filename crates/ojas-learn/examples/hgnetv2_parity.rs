@@ -1,7 +1,7 @@
-//! Forward parity of the Rust HGNetv2-B0 against PyTorch (D-FINE `hgnetv2.py`), eval mode.
+//! Forward parity of the Rust HGNetv2-B0 against the reference framework (D-FINE `hgnetv2.py`), eval mode.
 //!
 //! The reference file holds the D-FINE-N COCO backbone weights (`backbone.*`), a fixed input
-//! (`ref.input`) and PyTorch's two returned feature maps (`ref.out0`, `ref.out1`), written by
+//! (`ref.input`) and the reference framework's two returned feature maps (`ref.out0`, `ref.out1`), written by
 //! `training/rust_parity/hg_ref.py`. `hgnetv2_parity <ref.safetensors>`
 use ojas_learn::cpu::Cpu;
 use ojas_learn::models::hgnetv2::{HgConfig, HgNetV2};
@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
     let mut worst = 0.0f32;
     for (i, o) in outs.iter().enumerate() {
         let (rs, rd) = get(&format!("ref.out{i}"))?;
-        anyhow::ensure!(t.shape(*o) == rs.as_slice(), "out{i}: shape {:?} vs PyTorch {:?}", t.shape(*o), rs);
+        anyhow::ensure!(t.shape(*o) == rs.as_slice(), "out{i}: shape {:?} vs the reference framework {:?}", t.shape(*o), rs);
         let got = t.value(*o);
         let (mut max_abs, mut max_ref) = (0.0f32, 0.0f32);
         for (a, b) in got.iter().zip(&rd) {
@@ -34,6 +34,6 @@ fn main() -> anyhow::Result<()> {
         println!("out{i} {:?}: max |Δ| {max_abs:.3e}, relative to max |ref| {rel:.3e}", rs);
     }
     anyhow::ensure!(worst < 1e-4, "HGNetv2 parity failed: worst relative error {worst:.3e}");
-    println!("HGNetv2-B0 matches PyTorch (worst relative error {worst:.3e})");
+    println!("HGNetv2-B0 matches the reference framework (worst relative error {worst:.3e})");
     Ok(())
 }

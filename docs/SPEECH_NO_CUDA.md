@@ -12,7 +12,7 @@ and nothing else. What it opens at run time depends on the driver chosen:
 
 `libnvrtc` is opened only for a kernel that is in no kernel pack (a changed source, `OJAS_CUDA_WATCHDOG`,
 `OJAS_NVRTC_OPTS`); `OJAS_NVRTC=0` forbids it and names the missing kernel instead. `libnvcuvid` is opened by
-the video decoder only. No speech path uses cuBLAS, cuDNN, the CUDA runtime or NVML, and no build step
+the video decoder only. No speech path uses the vendor matrix or convolution libraries, the CUDA runtime or NVML, and no build step
 needs `nvcc`.
 
 ## The kernel pack

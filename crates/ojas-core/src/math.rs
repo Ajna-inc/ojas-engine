@@ -1,6 +1,6 @@
 //! Scalar special functions shared by the CPU oracle and host-side model code.
 
-/// GELU, exact form: `0.5x(1 + erf(x/√2))`, PyTorch's `nn.GELU()` default and the
+/// GELU, exact form: `0.5x(1 + erf(x/√2))`, the reference framework's `nn.GELU()` default and the
 /// `gelu` activation of ModernBERT. Evaluated in f64 through [`erf`];
 /// `ojas_cpu::cpu_math` re-exports it as the oracle for the Metal `ffn_act(g, 3u)`.
 pub fn gelu_erf(x: f32) -> f32 {

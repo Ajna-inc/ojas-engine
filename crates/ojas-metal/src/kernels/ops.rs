@@ -422,15 +422,15 @@ kernel void rope_m(device float* v [[buffer(0)]], constant uint& hd [[buffer(1)]
 //   0 OFF     `mpos` is never dereferenced and every expression below is the scalar
 //             one, so the result is bit-identical to the pre-M-RoPE kernel.
 //   1 MROPE   contiguous sections  [t t t t | h h | w w]      (qwen2-vl, glm4v)
-//   2 IMROPE  interleaved sections [t h w t h w ...], the qwen35 mode: the reference engine maps
-//             the Qwen3.5 architecture to the IMROPE rope type, and
+//   2 IMROPE  interleaved sections [t h w t h w ...], the qwen35 mode: its GGUF
+//             files are written for the interleaved rope type, and
 //             [11,11,10,0] is the count of sectors {0,3..30} / {1,4..31} / {2,5..29}
 //             over j in [0,32).
 //   3 VISION  contiguous sections, but theta restarts at each section boundary
-//             (ggml.h:1934, `indep_sects`). ViT parameterization (4 x d_head/4,
+//             (independent sections). ViT parameterization (4 x d_head/4,
 //             freq_base 10000); not degenerate with plain rope, by construction.
 //
-// Modes 1 and 2 keep the angle exponent at the plain pair index j (ggml.h:1927), so
+// Modes 1 and 2 keep the angle exponent at the plain pair index j, so
 // t == h == w == e reproduces plain rope bit for bit: only which position scales the
 // angle changes, and they are all equal. Every model shipping today relies on that
 // equivalence, and tests/rope_sections.rs asserts it.
@@ -624,13 +624,12 @@ pub const MROPE_SHIFT: u32 = 8;
 /// Scalar rope. `mpos` is never dereferenced; output is bit-identical to the
 /// kernel as it stood before sections existed.
 pub const MROPE_OFF: u32 = 0;
-/// Contiguous sections `[t t t t | h h | w w]` — qwen2-vl, glm4v (GGML_ROPE_TYPE_MROPE).
+/// Contiguous sections `[t t t t | h h | w w]` — qwen2-vl, glm4v.
 pub const MROPE_SECTIONS: u32 = 1;
-/// Interleaved sections `[t h w t h w …]` — qwen3-vl and qwen35
-/// (GGML_ROPE_TYPE_IMROPE; the reference engine its model loader).
+/// Interleaved sections `[t h w t h w …]` — qwen3-vl and qwen35.
 pub const MROPE_INTERLEAVED: u32 = 2;
-/// Contiguous sections with theta restarting per section — the ViT parameterization
-/// (GGML_ROPE_TYPE_VISION; `ggml.h:1934`). Not degenerate with plain rope.
+/// Contiguous sections with theta restarting per section — the ViT parameterization.
+/// Not degenerate with plain rope.
 pub const MROPE_VISION: u32 = 3;
 
 /// Pack the pairing convention and the M-RoPE mode into the kernel's `neox`

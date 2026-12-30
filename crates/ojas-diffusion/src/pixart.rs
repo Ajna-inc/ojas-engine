@@ -1,10 +1,10 @@
 //! PixArt-Alpha and PixArt-Sigma: 28 blocks of 1152 wide (16 heads of 72), each a self-attention
 //! and a cross-attention over the T5 caption and a GELU feed-forward, modulated from one
 //! embedding of the noise level by a per-block table (adaLN-single). A CPU reference of the
-//! whole pass after the reference implementation's `ldm/pixart/pixartms.py` (`PixArtMS` with no key/value
-//! compression, as the reference implementation builds it); the device pass is `ojas_cuda::pixart`.
+//! whole pass after the reference implementation's the reference implementation (`PixArtMS` with no key/value
+//! compression, as the reference pipeline builds it); the device pass is `ojas_cuda::pixart`.
 //!
-//! The model predicts noise (epsilon) and, beside it, a variance that the reference implementation leaves out: a step's
+//! The model predicts noise (epsilon) and, beside it, a variance that the reference pipeline leaves out: a step's
 //! result is the first `channels` of the 2 x `channels` the final layer writes. Alpha adds the
 //! picture's size and aspect ratio to the noise level's embedding; Sigma does not.
 //!
@@ -33,7 +33,7 @@ pub struct Config {
     pub mlp: usize,
     /// Alpha: the size and aspect ratio embedded beside the noise level.
     pub micro: bool,
-    /// The positions' spacing, as the reference implementation derives it from a `pos_embed` buffer a file may hold; none:
+    /// The positions' spacing, as the reference pipeline derives it from a `pos_embed` buffer a file may hold; none:
     /// from the latent's size.
     pub interpolation: Option<usize>,
 }
@@ -77,7 +77,7 @@ pub struct Step<'a> {
     /// `[tokens][context]`.
     pub context: &'a [f32],
     /// Alpha: the picture's height and width in pixels and its aspect ratio, as the conditioning gives them; none (empty):
-    /// eight times the latent's sides and their ratio, as the reference implementation fills them in.
+    /// eight times the latent's sides and their ratio, as the reference pipeline fills them in.
     pub size: &'a [f32],
 }
 
@@ -241,7 +241,7 @@ mod tests {
 
     /// `tools/pixart/reference.py` writes the directory: `OJAS_PIXART_REF=<dir>`.
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_PIXART_REF") else { return };
         for name in ["pixart_sigma", "pixart_alpha"] {
             let ix = SafeIndex::open_file(format!("{dir}/{name}.safetensors")).unwrap();

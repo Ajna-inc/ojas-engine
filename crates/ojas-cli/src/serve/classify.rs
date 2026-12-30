@@ -108,19 +108,19 @@ trait Encoder {
 }
 
 /// An error reply: the status and the message.
-type Refusal = (&'static str, String);
+pub(super) type Refusal = (&'static str, String);
 
-fn bad(msg: impl Into<String>) -> Refusal { ("400 Bad Request", msg.into()) }
+pub(super) fn bad(msg: impl Into<String>) -> Refusal { ("400 Bad Request", msg.into()) }
 
 /// A parsed `/v1/rerank` body.
 #[derive(Debug, PartialEq)]
-struct Rerank {
-    query: String,
-    documents: Vec<String>,
+pub(super) struct Rerank {
+    pub(super) query: String,
+    pub(super) documents: Vec<String>,
     /// Results returned; every document when absent.
-    top_n: Option<usize>,
-    return_documents: bool,
-    truncate: bool,
+    pub(super) top_n: Option<usize>,
+    pub(super) return_documents: bool,
+    pub(super) truncate: bool,
 }
 
 /// A parsed `/v1/classify` body.
@@ -130,7 +130,7 @@ struct Classify {
     truncate: bool,
 }
 
-fn object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Refusal> {
+pub(super) fn object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Refusal> {
     match serde_json::from_slice(body) {
         Ok(Value::Object(o)) => Ok(o),
         Ok(_) => Err(bad("the request body must be a JSON object")),
@@ -139,7 +139,7 @@ fn object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Refusal> {
 }
 
 /// An optional boolean field.
-fn flag(body: &serde_json::Map<String, Value>, key: &str) -> Result<bool, Refusal> {
+pub(super) fn flag(body: &serde_json::Map<String, Value>, key: &str) -> Result<bool, Refusal> {
     match body.get(key) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(b)) => Ok(*b),
@@ -148,7 +148,7 @@ fn flag(body: &serde_json::Map<String, Value>, key: &str) -> Result<bool, Refusa
 }
 
 /// Read a rerank body. `model` is accepted and not checked: one model is served.
-fn parse_rerank(body: &[u8]) -> Result<Rerank, Refusal> {
+pub(super) fn parse_rerank(body: &[u8]) -> Result<Rerank, Refusal> {
     let body = object(body)?;
     let query = match body.get("query") {
         Some(Value::String(q)) if !q.is_empty() => q.clone(),
@@ -257,13 +257,13 @@ fn classify_sequences(req: &Classify, tok: &Unigram, framing: Framing, max: usiz
     }).collect::<Result<_, Refusal>>()?)
 }
 
-fn usage(tokens: usize) -> Value { json!({"prompt_tokens": tokens, "total_tokens": tokens}) }
+pub(super) fn usage(tokens: usize) -> Value { json!({"prompt_tokens": tokens, "total_tokens": tokens}) }
 
-fn non_finite() -> Refusal { ("500 Internal Server Error", "the model produced a non-finite score".to_string()) }
+pub(super) fn non_finite() -> Refusal { ("500 Internal Server Error", "the model produced a non-finite score".to_string()) }
 
 /// The rerank response: each document's index and relevance, highest first, cut to
 /// `top_n`. Equal scores keep the order the documents came in.
-fn rerank_body(model: &str, req: &Rerank, logits: &[Vec<f32>], tokens: usize) -> Result<String, Refusal> {
+pub(super) fn rerank_body(model: &str, req: &Rerank, logits: &[Vec<f32>], tokens: usize) -> Result<String, Refusal> {
     let mut scored: Vec<(usize, f64)> = logits.iter().enumerate().map(|(i, l)| (i, sigmoid(l[0]))).collect();
     if scored.iter().any(|(_, s)| !s.is_finite()) { return Err(non_finite()); }
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -320,7 +320,7 @@ impl Metrics {
 }
 
 /// Write a reply on its own thread, so a client slow to read holds up no one.
-fn reply(mut stream: Conn, result: Result<String, Refusal>) {
+pub(super) fn reply(mut stream: Conn, result: Result<String, Refusal>) {
     std::thread::spawn(move || match result {
         Ok(body) => send(&mut stream, "200 OK", "application/json", body.as_bytes()),
         Err((status, msg)) => send_err(&mut stream, status, &msg),

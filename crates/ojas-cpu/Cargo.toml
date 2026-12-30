@@ -9,7 +9,7 @@ license.workspace = true
 tracing = { workspace = true }
 anyhow = "1"
 half = "2"
-# PNG/JPEG decoding only — the resize itself is our port of the reference engine's
+# PNG/JPEG decoding only — the resize itself is our port of a reference
 # Pillow-compatible resampler (src/vit_preprocess.rs), not image's filters.
 image = { workspace = true }
 ojas-core = { path = "../ojas-core" }

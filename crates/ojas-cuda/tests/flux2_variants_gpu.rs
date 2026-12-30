@@ -9,7 +9,7 @@ use ojas_formats::safetensors::SafeTensors;
 
 #[test]
 #[ignore]
-fn other_sizes_match_reference_on_the_card() {
+fn other_sizes_match_comfyui_on_the_card() {
     let Ok(dir) = std::env::var("OJAS_FLUX2_VARIANTS") else { return };
     let mut gpu = CudaGpu::new(0).unwrap();
     let dit = LtxGpu::new(&mut gpu).unwrap();

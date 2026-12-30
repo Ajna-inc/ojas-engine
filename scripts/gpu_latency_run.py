@@ -12,8 +12,8 @@ out.mkdir(exist_ok=False)
 cuda = Path('/usr/local/lib/python3/site-packages/nvidia')
 env = dict(os.environ, LD_LIBRARY_PATH=f'{cuda}/cuda_nvrtc/lib:{cuda}/cublas/lib', OJAS_CUDA_INCLUDE=str(cuda / 'cuda_runtime/include'))
 models = [repo / 'models/yolo11n.onnx',
-          Path('/data/dev-cache/detr/rtdetr_v2_r18_slim.onnx'),
-          Path('/data/dev-cache/detr/dfine_s_slim.onnx')]
+          Path('data/detr/rtdetr_v2_r18_slim.onnx'),
+          Path('data/detr/dfine_s_slim.onnx')]
 (out / 'gpu.txt').write_text(subprocess.check_output(['nvidia-smi'], text=True))
 for model in models:
     command = [str(repo / 'target/release/examples/gpu_latency'), str(model), '100']

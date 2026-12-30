@@ -112,14 +112,14 @@ impl RopeAt {
 }
 
 /// Text rows at sequence positions `p0 .. p0+n`: `(p, p, p, 0)` each
-/// (the reference engine `llm_graph_input_pos::set_input`).
+/// (as in `llm_graph_input_pos::set_input`).
 pub fn text_pos3(p0: u32, n: usize) -> Vec<[u32; 4]> {
     (0..n as u32).map(|i| [p0 + i, p0 + i, p0 + i, 0]).collect()
 }
 
 /// Merged image rows of an `nx` x `ny` grid whose span starts at sequence
 /// position `pos0`: row `i` → `(pos0, pos0 + i/nx, pos0 + i%nx, 0)`
-/// (`mtmd_image_tokens_get_decoder_pos`). The span consumes `max(nx, ny)`
+/// The span consumes `max(nx, ny)`
 /// sequence positions; the text after it starts at `pos0 + max(nx, ny)`.
 pub fn image_pos3(pos0: u32, nx: usize, ny: usize) -> Vec<[u32; 4]> {
     (0..nx * ny)
@@ -277,6 +277,8 @@ struct Layer {
     ffn_gate: W,
     ffn_up: W,
     ffn_down: W,
+    /// `qwen35moe`: the routed experts (and shared expert) take the place of the three above
+    moe: Option<crate::cpu_moe::MoeLayer>,
 }
 
 struct State {
@@ -348,10 +350,12 @@ pub struct CpuSsm {
     mrope_mode: u32,
     exact: bool,
     /// GDN grouped-value-attention: v-head → k/q-head. GGUF layout = hh % h_k
-    /// (validated vs the reference); HF safetensors = hh / (h_v/h_k)
+    /// (validated vs the reference); published safetensors = hh / (h_v/h_k)
     /// (repeat_interleave in modeling_qwen3_5).
     kmap: Vec<usize>,
     layers: Vec<Layer>,
+    /// routing of the expert layers of a `qwen35moe` file
+    moe: Option<crate::cpu_moe::CpuMoe>,
     output_norm: Vec<f32>,
     head: W,
     embd: W,
@@ -386,32 +390,32 @@ impl CpuSsm {
 
     pub fn load_with(g: &mut Gguf, opts: CpuSsmOpts) -> Result<CpuSsm> {
         let arch = g.arch();
-        if arch != "qwen35" {
-            bail!("CpuSsm supports dense qwen35 for now (got {arch})");
+        if arch != "qwen35" && arch != "qwen35moe" {
+            bail!("CpuSsm supports qwen35 and qwen35moe for now (got {arch})");
         }
         let exact = opts.exact;
-        let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("qwen35.{k}")).unwrap_or(0) as usize;
+        let mu = |g: &Gguf, k: &str| g.meta_u32(&format!("{arch}.{k}")).unwrap_or(0) as usize;
         let d = mu(g, "embedding_length");
         let n_layers = mu(g, "block_count");
         let n_head = mu(g, "attention.head_count");
         let n_kv = mu(g, "attention.head_count_kv");
-        let hd = g.meta_u32("qwen35.attention.key_length").unwrap_or(256) as usize;
+        let hd = g.meta_u32(&format!("{arch}.attention.key_length")).unwrap_or(256) as usize;
         let ffn = mu(g, "feed_forward_length");
-        let s_st = g.meta_u32("qwen35.ssm.state_size").unwrap_or(128) as usize;
-        let h_k = g.meta_u32("qwen35.ssm.group_count").unwrap_or(16) as usize;
-        let h_v = g.meta_u32("qwen35.ssm.time_step_rank").unwrap_or(32) as usize;
-        let d_inner = g.meta_u32("qwen35.ssm.inner_size").unwrap_or(4096) as usize;
-        let conv_k = g.meta_u32("qwen35.ssm.conv_kernel").unwrap_or(4) as usize;
-        let attn_interval = g.meta_u32("qwen35.full_attention_interval").unwrap_or(4) as usize;
-        let n_rot = g.meta_u32("qwen35.rope.dimension_count").unwrap_or(64) as usize;
-        let rope_base = g.meta_f32("qwen35.rope.freq_base").unwrap_or(1e6);
-        let eps = g.meta_f32("qwen35.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
+        let s_st = g.meta_u32(&format!("{arch}.ssm.state_size")).unwrap_or(128) as usize;
+        let h_k = g.meta_u32(&format!("{arch}.ssm.group_count")).unwrap_or(16) as usize;
+        let h_v = g.meta_u32(&format!("{arch}.ssm.time_step_rank")).unwrap_or(32) as usize;
+        let d_inner = g.meta_u32(&format!("{arch}.ssm.inner_size")).unwrap_or(4096) as usize;
+        let conv_k = g.meta_u32(&format!("{arch}.ssm.conv_kernel")).unwrap_or(4) as usize;
+        let attn_interval = g.meta_u32(&format!("{arch}.full_attention_interval")).unwrap_or(4) as usize;
+        let n_rot = g.meta_u32(&format!("{arch}.rope.dimension_count")).unwrap_or(64) as usize;
+        let rope_base = g.meta_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1e6);
+        let eps = g.meta_f32(&format!("{arch}.attention.layer_norm_rms_epsilon")).unwrap_or(1e-6);
         let vocab = g.str_arr("tokenizer.ggml.tokens").map(|t| t.len()).unwrap_or(1).max(1);
         let head_v = d_inner / h_v.max(1);
         let conv_ch = 2 * h_k * s_st + d_inner;
         // Same read as the Metal loader (load.rs): absent => all zero => plain rope.
         let mut mrope_sections = [0u32; 4];
-        if let Some(a) = g.int_arr("qwen35.rope.dimension_sections") {
+        if let Some(a) = g.int_arr(&format!("{arch}.rope.dimension_sections")) {
             for (i, v) in a.iter().take(4).enumerate() { mrope_sections[i] = (*v).max(0) as u32; }
         }
 
@@ -470,6 +474,7 @@ impl CpuSsm {
         let (lo, hi) = opts.layers.unwrap_or((0, n_layers));
         if !(lo < hi && hi <= n_layers) { bail!("layer range {lo}..{hi} is not inside 0..{n_layers}"); }
         let (is_first, is_last) = (lo == 0, hi == n_layers);
+        let moe = ojas_arch::MoeSpec::from_gguf(g, &arch, 0).map(|spec| crate::cpu_moe::CpuMoe::new(spec, d));
         let mut layers = Vec::with_capacity(hi - lo);
         for i in lo..hi {
             let p = |s: &str| format!("blk.{i}.{s}");
@@ -500,9 +505,10 @@ impl CpuSsm {
                 attn_norm: readf32(g, &p("attn_norm.weight"))?,
                 mixer,
                 post_norm: readf32(g, &p("post_attention_norm.weight"))?,
-                ffn_gate: readw(g, &p("ffn_gate.weight"))?,
-                ffn_up: readw(g, &p("ffn_up.weight"))?,
-                ffn_down: readw(g, &p("ffn_down.weight"))?,
+                moe: match &moe { Some(m) => m.load_layer(g, i)?, None => None },
+                ffn_gate: if g.tensors.contains_key(&p("ffn_gate_exps.weight")) { W::F32(Vec::new()) } else { readw(g, &p("ffn_gate.weight"))? },
+                ffn_up: if g.tensors.contains_key(&p("ffn_gate_exps.weight")) { W::F32(Vec::new()) } else { readw(g, &p("ffn_up.weight"))? },
+                ffn_down: if g.tensors.contains_key(&p("ffn_gate_exps.weight")) { W::F32(Vec::new()) } else { readw(g, &p("ffn_down.weight"))? },
             });
         }
         // Only the tail shard norms and projects to logits, and only the head shard embeds. On
@@ -524,13 +530,13 @@ impl CpuSsm {
         Ok(CpuSsm {
             d, n_head, n_kv, hd, n_rot, s_st, h_k, h_v, d_inner, head_v, conv_ch, conv_k,
             ffn, vocab, rope_base, eps, mrope_sections, mrope_mode: MROPE_INTERLEAVED, exact, kmap,
-            layers, output_norm, head, embd, threads, dotprod, vit: None, span: (lo, hi),
+            layers, moe, output_norm, head, embd, threads, dotprod, vit: None, span: (lo, hi),
             st: RefCell::new(st),
             tracer: RefCell::new(env_tracer()),
         })
     }
 
-    /// Load from an HF safetensors checkpoint dir (Qwen3_5 VL layout, e.g.
+    /// Load from a published safetensors checkpoint dir (Qwen3_5 VL layout, e.g.
     /// 9B-class dense: text decoder under `model.language_model.*`, vision
     /// tower skipped). Weights stay exact f32 (bf16 widened, no re-quant) —
     /// this is the parity/training oracle path, not the fast path.
@@ -558,7 +564,7 @@ impl CpuSsm {
         let eps = tc["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let head_v = d_inner / h_v.max(1);
         let conv_ch = 2 * h_k * s_st + d_inner;
-        // HF: rope_parameters.mrope_section ([11,11,10] for 64 rot dims); the
+        // Published: rope_parameters.mrope_section ([11,11,10] for 64 rot dims); the
         // fourth (e) section is implicit zero, as in the GGUF converter.
         let mut mrope_sections = [0u32; 4];
         if let Some(a) = tc["rope_parameters"]["mrope_section"].as_array() {
@@ -637,6 +643,7 @@ impl CpuSsm {
                 }
             };
             layers.push(Layer {
+                moe: None,
                 attn_norm: take1p(&mut ts, p("input_layernorm.weight"))?,
                 mixer,
                 post_norm: take1p(&mut ts, p("post_attention_layernorm.weight"))?,
@@ -654,7 +661,7 @@ impl CpuSsm {
         Ok(CpuSsm {
             d, n_head, n_kv, hd, n_rot, s_st, h_k, h_v, d_inner, head_v, conv_ch, conv_k,
             ffn, vocab, rope_base, eps, mrope_sections, mrope_mode: MROPE_INTERLEAVED, exact: true, kmap,
-            layers, output_norm, head, embd, threads, dotprod, vit: None, span: (0, n_layers),
+            layers, moe: None, output_norm, head, embd, threads, dotprod, vit: None, span: (0, n_layers),
             st: RefCell::new(st),
             tracer: RefCell::new(env_tracer()),
         })
@@ -727,7 +734,7 @@ impl CpuSsm {
     /// Forward one token, recording the residual stream: returns
     /// (trace, logits) where trace = [embedding, after layer 0, ..., after
     /// layer L-1, post-final-norm] — i.e. trace[i] is the input to layer i
-    /// for i < L (matches HF `output_hidden_states` indexing; HF's last
+    /// for i < L (matches published `output_hidden_states` indexing; the published model's last
     /// entry corresponds to the post-final-norm one).
     pub fn forward_trace(&self, token: usize, pos: usize) -> (Vec<Vec<f32>>, Vec<f32>) {
         let (mut logits, mut hid) = self.forward_rows(vec![self.embed_row(token)], &[RopeAt::Scalar(pos)], pos, true, false, true);
@@ -1034,6 +1041,12 @@ impl CpuSsm {
             }
             // FFN (SwiGLU) with post_attention_norm as pre-norm
             let h2: Vec<Vec<f32>> = x.iter().map(|r| rmsnorm(r, &ly.post_norm, self.eps)).collect();
+            if let (Some(cm), Some(lay)) = (&self.moe, &ly.moe) {
+                let ys = cm.forward(lay, &h2).expect("expert layer");
+                for r in 0..m { for i in 0..d { x[r][i] += ys[r][i]; } }
+                if keep_hidden { for r in 0..m { hid[r].push(x[r].clone()); } }
+                continue;
+            }
             let gv = self.mm_rows(&ly.ffn_gate, self.ffn, d, &h2);
             let uv = self.mm_rows(&ly.ffn_up, self.ffn, d, &h2);
             let act: Vec<Vec<f32>> = (0..m).map(|r| (0..self.ffn).map(|i| silu(gv[r][i]) * uv[r][i]).collect()).collect();

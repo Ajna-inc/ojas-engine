@@ -11,8 +11,8 @@ use ojas_diffusion::mmdit::{grid_positions, Reference};
 use ojas_formats::gguf::Gguf;
 
 use crate::adapt::Part;
-use crate::ltx::{Dense, GpuLin, LtxGpu};
-use crate::qwen35::blocks;
+use crate::ltx::{int8_at_load, int8_target, Dense, GpuLin, LtxGpu};
+use crate::qwen35::{blocks, Lin, Repr};
 use crate::{CuBuf, Recorded};
 
 /// One stream of a double block.
@@ -48,6 +48,57 @@ pub struct Flux2 {
     final_linear: Dense,
     /// The step recorded for the sizes the last steps had; see [`StepGraph`].
     graph: RefCell<Option<StepGraph>>,
+    /// The blocks that are not on the device (`double` and `single` hold the first of each only): kept as int8 rows in host memory,
+    /// made from the file when a step first needs them, and uploaded for each step. `None` when every block is resident.
+    spill: Option<RefCell<Spill>>,
+}
+
+/// An int8 matrix in host memory, as `LtxGpu::lin` makes it for the device.
+struct HostLin {
+    codes: Vec<u8>,
+    scale: Vec<f32>,
+    bias: Option<Vec<f32>>,
+    n: usize,
+    k: usize,
+}
+
+struct HostStream {
+    qkv: HostLin,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    proj: HostLin,
+    up: HostLin,
+    down: HostLin,
+}
+
+struct HostSingle {
+    linear1: HostLin,
+    linear2: HostLin,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+}
+
+/// Where the blocks beyond the resident ones come from, and what was made of them.
+struct Spill {
+    file: Gguf,
+    double: Vec<Option<[HostStream; 2]>>,
+    single: Vec<Option<HostSingle>>,
+}
+
+/// How much of the transformer's blocks stay on the device.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Keep {
+    /// All of them.
+    All,
+    /// As many blocks, doubles first, as their int8 weights fill this many bytes; the rest are streamed from the file through host
+    /// memory for every step. The weights are quantised to int8 as they are read, so `int8_at_load` must be on.
+    Bytes(u64),
+}
+
+/// The int8 bytes of a double block and of a single block.
+pub fn block_bytes(c: &Config) -> (u64, u64) {
+    let (d, m) = (c.hidden as u64, c.mlp as u64);
+    (2 * (4 * d * d + 3 * d * m), d * (3 * d + 2 * m) + (d + m) * d)
 }
 
 /// A step's launches recorded once and replayed: what changes from step to step (the noise
@@ -162,7 +213,24 @@ impl LtxGpu<'_> {
     /// Everything the model needs, from its safetensors file opened with
     /// `model.diffusion_model.` stripped.
     pub fn load_flux2(&self, g: &mut Gguf) -> Result<Flux2> {
+        self.load_flux2_keeping(g, "", "", Keep::All)
+    }
+
+    /// [`Self::load_flux2`] with only the blocks that fit `keep` on the device; `path` and `strip` open the file again for the rest
+    /// (they are as `Gguf::open_safetensors` takes them).
+    pub fn load_flux2_keeping(&self, g: &mut Gguf, path: &str, strip: &str, keep: Keep) -> Result<Flux2> {
         let c = Config::from_weights(g)?;
+        let (double_bytes, single_bytes) = block_bytes(&c);
+        let (resident_double, resident_single) = match keep {
+            Keep::All => (c.double, c.single),
+            Keep::Bytes(budget) => {
+                ensure!(int8_at_load(), "streaming the blocks needs int8 at load (the weights are quantised as they are read)");
+                let doubles = ((budget / double_bytes) as usize).min(c.double);
+                let left = budget.saturating_sub(doubles as u64 * double_bytes);
+                (doubles, if doubles == c.double { ((left / single_bytes) as usize).min(c.single) } else { 0 })
+            }
+        };
+        let spilled = resident_double < c.double || resident_single < c.single;
         ensure!(c.head == 64 || c.head == 128, "no attention kernel for heads of {}", c.head);
         let norm = |g: &mut Gguf, n: String| -> Result<CuBuf> { self.f32(&g.read_f32(&n)?) };
         let stream = |g: &mut Gguf, i: usize, s: &str| -> Result<Stream> {
@@ -176,12 +244,12 @@ impl LtxGpu<'_> {
                 down: self.lin(g, &format!("{p}_mlp.2"))?,
             })
         };
-        let double = (0..c.double)
+        let double = (0..resident_double)
             .map(|i| Ok([stream(g, i, "img")?, stream(g, i, "txt")?]))
             .enumerate()
             .map(|(i, b): (usize, Result<_>)| b.with_context(|| format!("loading double block {i}")))
             .collect::<Result<_>>()?;
-        let single = (0..c.single)
+        let single = (0..resident_single)
             .map(|i| {
                 let p = format!("single_blocks.{i}");
                 Ok(Single {
@@ -193,7 +261,6 @@ impl LtxGpu<'_> {
             })
             .collect::<Result<_>>()?;
         let model = Flux2 {
-            config: c,
             img_in: self.mmdit_dense(g, "img_in")?,
             txt_in: self.lin(g, "txt_in")?,
             time: [self.lin(g, "time_in.in_layer")?, self.lin(g, "time_in.out_layer")?],
@@ -205,9 +272,89 @@ impl LtxGpu<'_> {
             final_mod: self.lin(g, "final_layer.adaLN_modulation.1")?,
             final_linear: self.mmdit_dense(g, "final_layer.linear")?,
             graph: RefCell::new(None),
+            spill: if spilled {
+                Some(RefCell::new(Spill {
+                    file: Gguf::open_safetensors(path, strip)?,
+                    double: (0..c.double - resident_double).map(|_| None).collect(),
+                    single: (0..c.single - resident_single).map(|_| None).collect(),
+                }))
+            } else {
+                None
+            },
+            config: c,
         };
         self.sync()?;
         Ok(model)
+    }
+
+    /// A matrix of the file quantised to int8 as `lin` does it, kept in host memory.
+    fn host_lin(g: &mut Gguf, prefix: &str) -> Result<HostLin> {
+        let name = format!("{prefix}.weight");
+        let t = g.tensors.get(&name).with_context(|| format!("no tensor {name}"))?;
+        let (ty, dims) = (t.ggml_type, t.dims.clone());
+        ensure!(int8_target(ty, &dims), "{name}: a matrix of this type or shape cannot be streamed as int8");
+        let (k, n) = (dims[0] as usize, dims[1] as usize);
+        let (codes, scale) = ojas_diffusion::convrot::quantise_matrix(&g.read_f32(&name)?, n, k);
+        let bname = format!("{prefix}.bias");
+        let bias = if g.tensors.contains_key(&bname) { Some(g.read_f32(&bname)?) } else { None };
+        Ok(HostLin { codes, scale, bias, n, k })
+    }
+
+    fn device_lin(&self, h: &HostLin) -> Result<GpuLin> {
+        let w = Lin { w: Repr::S8 { w: self.gpu.upload_bytes(&h.codes)?, scale: self.f32(&h.scale)? }, n: h.n, k: h.k };
+        Ok(GpuLin { w, bias: h.bias.as_ref().map(|b| self.f32(b)).transpose()?, lora: vec![] })
+    }
+
+    fn device_stream(&self, h: &HostStream) -> Result<Stream> {
+        Ok(Stream {
+            qkv: self.device_lin(&h.qkv)?,
+            q_norm: self.f32(&h.q_norm)?,
+            k_norm: self.f32(&h.k_norm)?,
+            proj: self.device_lin(&h.proj)?,
+            up: self.device_lin(&h.up)?,
+            down: self.device_lin(&h.down)?,
+        })
+    }
+
+    /// Double block `i` of a model whose later blocks are streamed: from host memory, made from the file the first time.
+    fn streamed_double(&self, f: &Flux2, i: usize) -> Result<[Stream; 2]> {
+        let mut spill = f.spill.as_ref().context("a block that is not on the device, and no file to read it from")?.borrow_mut();
+        let at = i - f.double.len();
+        if spill.double[at].is_none() {
+            let stream = |g: &mut Gguf, s: &str| -> Result<HostStream> {
+                let p = format!("double_blocks.{i}.{s}");
+                Ok(HostStream {
+                    qkv: Self::host_lin(g, &format!("{p}_attn.qkv"))?,
+                    q_norm: g.read_f32(&format!("{p}_attn.norm.query_norm.scale"))?,
+                    k_norm: g.read_f32(&format!("{p}_attn.norm.key_norm.scale"))?,
+                    proj: Self::host_lin(g, &format!("{p}_attn.proj"))?,
+                    up: Self::host_lin(g, &format!("{p}_mlp.0"))?,
+                    down: Self::host_lin(g, &format!("{p}_mlp.2"))?,
+                })
+            };
+            let made = [stream(&mut spill.file, "img")?, stream(&mut spill.file, "txt")?];
+            spill.double[at] = Some(made);
+        }
+        let [a, b] = spill.double[at].as_ref().expect("just made");
+        Ok([self.device_stream(a)?, self.device_stream(b)?])
+    }
+
+    fn streamed_single(&self, f: &Flux2, i: usize) -> Result<Single> {
+        let mut spill = f.spill.as_ref().context("a block that is not on the device, and no file to read it from")?.borrow_mut();
+        let at = i - f.single.len();
+        if spill.single[at].is_none() {
+            let p = format!("single_blocks.{i}");
+            let g = &mut spill.file;
+            let made = HostSingle {
+                linear1: Self::host_lin(g, &format!("{p}.linear1"))?,
+                linear2: Self::host_lin(g, &format!("{p}.linear2"))?,
+                q_norm: g.read_f32(&format!("{p}.norm.query_norm.scale"))?,
+                k_norm: g.read_f32(&format!("{p}.norm.key_norm.scale"))?,
+            };
+            spill.single[at] = Some(made);
+        }
+        let h = spill.single[at].as_ref().expect("just made");
+        Ok(Single { linear1: self.device_lin(&h.linear1)?, linear2: self.device_lin(&h.linear2)?, q_norm: self.f32(&h.q_norm)?, k_norm: self.f32(&h.k_norm)? })
     }
 
     /// The caption's rows from the text encoder's states `[tokens][context]`, to be kept for
@@ -342,7 +489,7 @@ impl LtxGpu<'_> {
             (Some(_), Some(g)) => Some(self.f32(&timestep_embedding(g * 1000.0, TIME))?),
             _ => None,
         };
-        if !graphs_on() || f.adapted() || guide.is_some() {
+        if !graphs_on() || f.adapted() || f.spill.is_some() || guide.is_some() {
             let (emb, emb0, tokens) = (self.f32(&emb)?, self.f32(&emb0)?, self.f32(&tokens)?);
             let (cos, sin) = c.rope(&positions);
             let pe = (self.f32(&cos)?, self.f32(&sin)?);
@@ -441,21 +588,28 @@ impl LtxGpu<'_> {
         let txt = self.alloc(words * d)?;
         self.mmdit_copy((text, 0, d), (&txt, 0, d), d, words)?;
 
-        let blocks = f.double.len() + f.single.len();
-        for (i, block) in f.double.iter().enumerate() {
+        let blocks = c.double + c.single;
+        for i in 0..c.double {
             if tick {
                 self.tick(i, blocks)?;
             }
-            self.flux2_double(c, block, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), pe)?;
+            match f.double.get(i) {
+                Some(block) => self.flux2_double(c, block, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), pe)?,
+                // the block is on the device for this one block only
+                None => self.flux2_double(c, &self.streamed_double(f, i)?, (&img, &img_runs), (&txt, &[(words, &txt_mod)]), pe)?,
+            }
         }
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
         self.mmdit_copy((&img, 0, d), (&x, words * d, d), d, images)?;
-        for (i, block) in f.single.iter().enumerate() {
+        for i in 0..c.single {
             if tick {
-                self.tick(f.double.len() + i, blocks)?;
+                self.tick(c.double + i, blocks)?;
             }
-            self.flux2_single(c, block, &x, &single_runs, pe)?;
+            match f.single.get(i) {
+                Some(block) => self.flux2_single(c, block, &x, &single_runs, pe)?,
+                None => self.flux2_single(c, &self.streamed_single(f, i)?, &x, &single_runs, pe)?,
+            }
         }
 
         let normed = self.flux2_norm(&x, words * d, &[(target, &last)], [0, 1], d)?;

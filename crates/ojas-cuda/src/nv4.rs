@@ -15,6 +15,8 @@ use std::sync::Arc;
 
 /// Rows up to which a matmul takes the form whose bits do not depend on the row count.
 pub const FEW_ROWS: usize = 16;
+/// Rows up to which a gated product is faster than one and [`Before::Swiglu`] after it; the ring gains nothing from it.
+const GATED_ROWS: usize = 4;
 /// The most rows that form has kernels for: [`matmul_few`] takes it up to the number it is given.
 pub const MOST_ROWS: usize = 32;
 /// Rows of W or tokens that lie together.
@@ -193,14 +195,21 @@ impl Checkpoint {
 fn sums(gpu: &CudaGpu) -> Result<Arc<CuBuf>> { Ok(Arc::new(gpu.upload_bytes(&vec![0u8; ring_sums(MAX_LINES)])?)) }
 
 /// Launch reads of about the first `bytes` of a weight, in the order one row reads it, into the L2. The order of
-/// the ring, a piece or more at the start of each block, makes 5 to 16 rows 0.35 ms a step slower.
-pub fn fetch(w: &Nv4, bytes: usize, sink: &CuBuf, launch: &Launch) -> Result<()> {
+/// the ring, a piece or more at the start of each block, makes 5 to 16 rows 0.35 ms a step slower. `gated`: for [`matmul_glu`].
+pub fn fetch(w: &Nv4, bytes: usize, gated: bool, sink: &CuBuf, launch: &Launch) -> Result<()> {
     let rows = (bytes / (w.k * 9 / 16)).next_multiple_of(LINES).min(w.n.next_multiple_of(TILE));
     let mut bufs = vec![(&w.codes, 0u64), (&w.scales, 0)];
     bufs.resize(12, (&w.codes, 0));
     bufs.push((sink, 0));
     let mut kb = [0u32; 12];
     (kb[0], kb[1]) = ((rows * w.k / 2 / 1024) as u32, (rows * w.k / 16 / 1024) as u32);
+    if gated {
+        // half as many rows of gate, and the up rows that go with them
+        let rows = (rows / 2).next_multiple_of(LINES);
+        (kb[0], kb[1]) = ((rows * w.k / 2 / 1024) as u32, (rows * w.k / 16 / 1024) as u32);
+        (kb[2], kb[3]) = (kb[0], kb[1]);
+        (bufs[2], bufs[3]) = ((&w.codes, (w.n / 2 * w.k / 2) as u64), (&w.scales, (w.n / 2 * w.k / 16) as u64));
+    }
     launch("replay_fetch", &bufs, &kb, [85, 1, 1], [256, 1, 1])
 }
 
@@ -227,6 +236,27 @@ pub enum Before<'a> {
     Gate { x: (&'a CuBuf, u64), qf: (&'a CuBuf, u64), stride: usize, head: usize },
     /// `rmsnorm(x) * w * silu(z)` for each head of 128; the rows of `z` are `stride` apart.
     GatedNorm { x: (&'a CuBuf, u64), w: &'a CuBuf, z: (&'a CuBuf, u64), stride: usize, eps: f32 },
+}
+
+/// The kernel for a few rows, the parts of K, how many parts a block of a ring takes, and the launch's blocks and threads.
+fn deal(w: &Nv4, m: usize) -> (&'static str, usize, usize, u32, u32) {
+    let s = parts(w.k);
+    let units = w.n.div_ceil(TILE) * s;
+    let per = units.div_ceil(RING_BLOCKS);
+    let ring = units.div_ceil(per) as u32;
+    match m {
+        0..=4 => ("nv4_few8", s, per, blocks(w.n, 16), 32 * s as u32),
+        5..=8 => ("nv4_ring8", s, per, ring, 288),
+        9..=16 => ("nv4_ring16", s, per, ring, 288),
+        17..=24 => ("nv4_ring24", s, per, ring, 288),
+        _ => ("nv4_ring32", s, per, ring, 288),
+    }
+}
+
+/// Whether [`matmul_glu`] takes `m` rows of these two.
+pub fn gated(w: &Nv4, down: &Nv4, m: usize) -> bool {
+    // the kernel for a few rows reads 9 MB of `down` ahead
+    w.n == 2 * down.k && down.k % 256 == 0 && (m > FEW_ROWS || m <= GATED_ROWS && down.codes.len() >= 10 << 20)
 }
 
 /// Whether the rows of a wide weight that only a rounded step reads are written in f16: for more than a few of them.
@@ -270,16 +300,7 @@ pub fn matmul_few(w: &Nv4, before: Before, room: &Room, (y, ldy): ((&CuBuf, u64)
     }
     let weight = [(&w.codes, 0), (&w.scales, 0), (&w.row_scale, 0)];
     if few {
-        let s = parts(w.k);
-        let units = w.n.div_ceil(TILE) * s;
-        let per = units.div_ceil(RING_BLOCKS);
-        let (name, grid, block) = match m {
-            0..=4 => ("nv4_few8", blocks(w.n, 16), 32 * s as u32),
-            5..=8 => ("nv4_ring8", units.div_ceil(per) as u32, 288),
-            9..=16 => ("nv4_ring16", units.div_ceil(per) as u32, 288),
-            17..=24 => ("nv4_ring24", units.div_ceil(per) as u32, 288),
-            _ => ("nv4_ring32", units.div_ceil(per) as u32, 288),
-        };
+        let (name, s, per, grid, block) = deal(w, m);
         return launch(name, &[&weight[..], &[to, y, (&w.sums, 0)]].concat(), &[k, w.n as u32, mu, ldy as u32, accum as u32, s as u32, per as u32],
             [grid, 1, 1], [block, 1, 1]);
     }
@@ -315,7 +336,15 @@ pub fn matmul_cut(w: &Nv4, norm: (&CuBuf, &CuBuf, f32), room: &Room, y: [(&CuBuf
 
 /// The activations of `down` for more than [`FEW_ROWS`] rows, codes and scales in `to`: silu(gate) * up, where `x . W`
 /// is `[gate | up]` and `x` is in `room` as codes and scales. The bits of a [`matmul`] and [`Before::Swiglu`] after it.
+/// Up to [`GATED_ROWS`] rows are f16 in both rooms, and the bits are those of a row alone.
 pub fn matmul_glu(w: &Nv4, down: &Nv4, room: &Room, to: &Room, m: usize, launch: &Launch) -> Result<()> {
+    if m <= FEW_ROWS {
+        ensure!(gated(w, down, m), "{m} gated rows of [{}, {}] for {}", w.n, w.k, down.k);
+        ensure!(m * w.k * 2 <= room.codes.len() && m * down.k * 2 <= to.codes.len(), "{m} rows of {} and {} activations do not fit their buffers", w.k, down.k);
+        let (_, s, per, grid, block) = deal(w, m);
+        return launch("nv4_few8_glu", &[(&w.codes, 0), (&w.scales, 0), (&w.row_scale, 0), (room.codes, 0), (to.codes, 0), (&down.codes, 0), (&down.scales, 0)],
+            &[w.k as u32, w.n as u32, m as u32, s as u32, per as u32], [grid, 1, 1], [block, 1, 1]);
+    }
     let rows = m.next_multiple_of(TILE);
     ensure!(m > FEW_ROWS && w.n == 2 * down.k && down.k % 256 == 0, "{m} gated rows of [{}, {}] for {}", w.n, w.k, down.k);
     ensure!(rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len() && rows * down.k / 2 <= to.codes.len() && rows * down.k / 16 <= to.scales.len(),
@@ -325,10 +354,14 @@ pub fn matmul_glu(w: &Nv4, down: &Nv4, room: &Room, to: &Room, m: usize, launch:
         &[w.k as u32, w.n as u32, m as u32, (1.0 / w.input_scale).to_bits(), down.input_scale.to_bits()], [tiles.min(RING_BLOCKS as u32), 1, 1], [384, 1, 1])
 }
 
-/// The rows of a [`Before`] alone, as `matmul` with `w` would leave them for more than [`FEW_ROWS`] rows.
+/// The rows of a [`Before`] alone, as `matmul` with `w` would leave them.
 pub fn round_norm(w: &Nv4, (x, norm, eps): (&CuBuf, &CuBuf, f32), room: &Room, m: usize, launch: &Launch) -> Result<()> {
     let rows = m.next_multiple_of(TILE);
-    ensure!(w.k % 512 == 0 && w.k <= 16384 && m > FEW_ROWS, "a norm over {k} values, {m} rows", k = w.k);
+    ensure!(w.k % 512 == 0 && w.k <= 16384, "a norm over {k} values, {m} rows", k = w.k);
+    if m <= FEW_ROWS {
+        ensure!(m * w.k * 2 <= room.codes.len(), "{m} rows of {} activations do not fit their buffer", w.k);
+        return launch("nv4_norm_half", &[(x, 0), (norm, 0), (room.codes, 0), (room.scales, 0)], &[w.k as u32, eps.to_bits(), w.input_scale.to_bits()], [m as u32, 1, 1], [w.k as u32 / 16, 1, 1]);
+    }
     ensure!(rows * w.k / 2 <= room.codes.len() && rows * w.k / 16 <= room.scales.len(), "{m} rows of {} activations do not fit their buffers", w.k);
     launch("nv4_norm_quant", &[(x, 0), (norm, 0), (room.codes, 0), (room.scales, 0)], &[w.k as u32, eps.to_bits(), w.input_scale.to_bits()], [m as u32, 1, 1], [w.k as u32 / 16, 1, 1])
 }

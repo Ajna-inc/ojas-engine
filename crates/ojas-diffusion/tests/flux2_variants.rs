@@ -1,4 +1,4 @@
-//! The FLUX.2 CPU reference against the reference implementation on tiny models in the shapes of the other released
+//! The FLUX.2 CPU reference against the reference pipeline on tiny models in the shapes of the other released
 //! sizes (heads of 128; FLUX.2 dev's guidance embedding), written by `tools/mmdit/flux2_variants.py`:
 //! `OJAS_FLUX2_VARIANTS=<dir> cargo test -p ojas-diffusion --release --test flux2_variants -- --nocapture`
 
@@ -7,7 +7,7 @@ use ojas_formats::gguf::Gguf;
 use ojas_formats::safetensors::SafeTensors;
 
 #[test]
-fn other_sizes_match_reference() {
+fn other_sizes_match_comfyui() {
     let Ok(dir) = std::env::var("OJAS_FLUX2_VARIANTS") else { return };
     for name in ["flux2_wide", "flux2_guided"] {
         let mut g = Gguf::open_safetensors(&format!("{dir}/{name}_model.safetensors"), "model.diffusion_model.").unwrap();

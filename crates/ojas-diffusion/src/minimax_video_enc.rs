@@ -406,26 +406,26 @@ mod tests {
         Video { shape: [s[1], s[2], s[3], s[4]], data: io.read_f32(name).unwrap() }
     }
 
-    /// `python tools/minimax/video_encoder_reference.py <the reference implementation> <dir>`, then `OJAS_MINIMAX_VIDEO_ENC_REF=<dir>`.
+    /// `python tools/minimax/video_encoder_reference.py <pipeline> <dir>`, then `OJAS_MINIMAX_VIDEO_ENC_REF=<dir>`.
     #[test]
-    fn a_clip_matches_reference() {
+    fn a_clip_matches_comfyui() {
         let Some((enc, io)) = reference() else { return };
         let got = enc.encode(&pixels(&io, "clip")).unwrap();
         let want = io.read_f32("clip_z").unwrap();
         assert_eq!(got.data.len(), want.len(), "{:?}", got.shape);
         let err = rel_l2(&got.data, &want);
-        println!("MiniMax video encoder, a clip to {:?}, against the reference implementation: rel-L2 {err:.2e}", got.shape);
+        println!("MiniMax video encoder, a clip to {:?}, against the reference pipeline: rel-L2 {err:.2e}", got.shape);
         assert!(err < 1e-4, "{err}");
     }
 
     #[test]
-    fn a_still_matches_reference() {
+    fn a_still_matches_comfyui() {
         let Some((enc, io)) = reference() else { return };
         let got = enc.encode(&pixels(&io, "still")).unwrap();
         let want = io.read_f32("still_z").unwrap();
         assert_eq!(got.data.len(), want.len());
         let err = rel_l2(&got.data, &want);
-        println!("MiniMax video encoder, a still, against the reference implementation: rel-L2 {err:.2e}");
+        println!("MiniMax video encoder, a still, against the reference pipeline: rel-L2 {err:.2e}");
         assert!(err < 1e-4, "{err}");
     }
 }

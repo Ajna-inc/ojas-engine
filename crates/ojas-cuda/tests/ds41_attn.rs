@@ -9,7 +9,7 @@
 use ojas_core::{Device, KernelRuntime};
 use ojas_cpu::cpu_ds41_attn as o;
 use ojas_cpu::cpu_ds41_attn::{CompWeights, Dims, IndexWeights, Inputs, LayerMode, LayerSpec, LayerWeights, RopeParams};
-use ojas_cuda::deepseek41::attn::{self as a, Ds41AttnLayer, Source};
+use ojas_cuda::deepseek41::attn::{self as a, Ds41AttnLayer, Ds41Opts, Source};
 use ojas_cuda::CudaGpu;
 
 struct Rng(u64);
@@ -29,7 +29,20 @@ impl Rng {
 fn gpu() -> CudaGpu {
     let mut g = CudaGpu::new(0).expect("requires a CUDA box: cargo test -- --ignored");
     g.ensure_family(a::FAMILY).expect("deepseek41_attn family compiles");
+    g.ensure_family(a::FAMILY_GEMM).expect("gemm_f16 family compiles");
     g
+}
+
+/// Cosine similarity and the largest |x - y| relative to the rms of y.
+fn cos_maxrel(x: &[f32], y: &[f32]) -> (f64, f64) {
+    let (mut dot, mut nx, mut ny, mut mx) = (0f64, 0f64, 0f64, 0f64);
+    for (a, b) in x.iter().zip(y) {
+        dot += *a as f64 * *b as f64;
+        nx += (*a as f64).powi(2);
+        ny += (*b as f64).powi(2);
+        mx = mx.max((*a as f64 - *b as f64).abs());
+    }
+    (dot / (nx.sqrt() * ny.sqrt()).max(1e-30), mx / (ny / y.len() as f64).sqrt().max(1e-30))
 }
 
 fn rel_l2(x: &[f32], y: &[f32]) -> f64 {
@@ -368,9 +381,16 @@ fn compressor_rows_are_identical_for_every_chunking() {
 }
 
 fn modes_pipeline(ratio: u32, n: usize, cand: Option<(usize, usize)>) {
+    modes_pipeline_v(ratio, n, cand, 64, Ds41Opts::default(), 5e-3);
+}
+
+fn modes_pipeline_v(ratio: u32, n: usize, cand: Option<(usize, usize)>, hd: usize, opts: Ds41Opts, tol: f64) {
     // a Full layer feeding a Reindex (if candidates) and a Reuse layer, as in the model
-    let mut d = dims(64, 16);
+    let mut d = dims(hd, if hd == 512 { 64 } else { 16 });
     d.top_k = 6;
+    if hd == 512 {
+        d.idx_dim = 128;
+    }
     let g = gpu();
     let mut r = Rng(40 + ratio as u64);
     let wf = weights(&mut r, &d, true, ratio == 2, true);
@@ -389,9 +409,9 @@ fn modes_pipeline(ratio: u32, n: usize, cand: Option<(usize, usize)>) {
         Inputs { kv: full.rows.as_ref(), topk: full.topk.as_deref(), cand: None });
 
     for sizes in [vec![n], vec![n - 5, 5], vec![n / 2, n / 4, n - n / 2 - n / 4]] {
-        let mut lf = Ds41AttnLayer::new(&g, &d, &sf, &wf, *sizes.iter().max().unwrap(), n + 4).unwrap();
-        let mut lr = Ds41AttnLayer::new(&g, &d, &spec(LayerMode::Reindex, ratio, yarn()), &wr, *sizes.iter().max().unwrap(), n + 4).unwrap();
-        let mut lu = Ds41AttnLayer::new(&g, &d, &spec(LayerMode::Reuse, ratio, yarn()), &wu, *sizes.iter().max().unwrap(), n + 4).unwrap();
+        let mut lf = Ds41AttnLayer::with_opts(&g, &d, &sf, &wf, *sizes.iter().max().unwrap(), n + 4, opts).unwrap();
+        let mut lr = Ds41AttnLayer::with_opts(&g, &d, &spec(LayerMode::Reindex, ratio, yarn()), &wr, *sizes.iter().max().unwrap(), n + 4, opts).unwrap();
+        let mut lu = Ds41AttnLayer::with_opts(&g, &d, &spec(LayerMode::Reuse, ratio, yarn()), &wu, *sizes.iter().max().unwrap(), n + 4, opts).unwrap();
         let (mut y_re, mut y_ru, mut sel_re, mut sel_f) = (vec![], vec![], vec![], vec![]);
         for (p0, s) in chunks_of(n, &sizes) {
             let buf = g.upload(&flat(&a_host[p0..p0 + s]));
@@ -413,12 +433,14 @@ fn modes_pipeline(ratio: u32, n: usize, cand: Option<(usize, usize)>) {
         if let Some(re) = &reindex {
             let (c, t, _) = overlap(&wrap_idx(sel_re, n, d.top_k), re.topk.as_ref().unwrap());
             let e = rel_l2(&y_re, &flat(&re.attn));
-            eprintln!("  Reindex: top-k overlap {c}/{t}, attn rel-L2 {e:.2e}");
-            assert!(c as f64 >= 0.97 * t as f64 && e < 5e-3);
+            let (cs, mr) = cos_maxrel(&y_re, &flat(&re.attn));
+            eprintln!("  Reindex: top-k overlap {c}/{t}, attn rel-L2 {e:.2e}, cosine {cs:.6}, max err/rms {mr:.2e}");
+            assert!(c as f64 >= 0.97 * t as f64 && e < tol);
         }
         let e = rel_l2(&y_ru, &flat(&reuse.attn));
-        eprintln!("  Reuse: attn rel-L2 {e:.2e}");
-        assert!(e < 5e-3);
+        let (cs, mr) = cos_maxrel(&y_ru, &flat(&reuse.attn));
+        eprintln!("  Reuse: attn rel-L2 {e:.2e}, cosine {cs:.6}, max err/rms {mr:.2e}");
+        assert!(e < tol);
     }
 }
 
@@ -430,6 +452,24 @@ fn reuse_and_reindex_layers_match_oracle() {
     // 2-row blocks, 3 kept: the restriction is active (up to 30 rows, 6 allowed)
     modes_pipeline(1, 60, Some((2, 3)));
     modes_pipeline(2, 60, Some((2, 3)));
+}
+
+/// Head width 512 (the tensor-core kernel) with compressed rows: f32 weights and f16 KV, f16
+/// weights, and f16 weights with int8 KV rows. The oracle is f32 in every case.
+#[test]
+#[ignore = "requires NVIDIA GPU"]
+fn hd512_modes_and_variants_match_oracle() {
+    eprintln!("-- f32 weights, f16 KV");
+    modes_pipeline_v(2, 70, None, 512, Ds41Opts::default(), 2e-3);
+    modes_pipeline_v(1, 70, Some((2, 3)), 512, Ds41Opts::default(), 2e-3);
+    eprintln!("-- f16 weights, f16 KV");
+    let o = Ds41Opts { f16_weights: true, kv_q8: false };
+    modes_pipeline_v(2, 70, None, 512, o, 3e-3);
+    modes_pipeline_v(1, 70, Some((2, 3)), 512, o, 3e-3);
+    eprintln!("-- f16 weights, int8 KV");
+    let o = Ds41Opts { f16_weights: true, kv_q8: true };
+    modes_pipeline_v(2, 70, None, 512, o, 2e-2);
+    modes_pipeline_v(1, 70, Some((2, 3)), 512, o, 2e-2);
 }
 
 /// The short-last-chunk class of stale-mask bug: after another request has used the same

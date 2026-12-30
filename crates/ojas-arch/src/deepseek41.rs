@@ -689,6 +689,46 @@ pub fn validate_tensors(c: &Ds41Config, lookup: impl Fn(&str) -> Option<(Vec<u64
     Ok(())
 }
 
+/// Rows of the Engram table read for the token at `pos` by Engram layer number `ei` (its index
+/// among `cfg.layers`): `n_heads()` row ids, `heads_per_ngram` per n-gram order 2 ..= ngram_size.
+///
+/// `token_map` maps a vocabulary id to the id the hash sees (negative or out of range = dead).
+/// Tokens are taken at shifts 0 ..= ngram_size - 1 back from `pos`. A shift that falls before the
+/// start of the text or on a dead token, and every longer shift, is replaced by the pad token's
+/// mapped id. The mixing is `rolling = t0 * m0`, then per order `o`: `rolling ^= t_o * m_o` and
+/// per head `h` the row `rolling % size + offset` of column `(o - 1) * heads + h`; all in
+/// wrapping u64.
+pub fn engram_rows(e: &EngramConfig, ei: usize, token_map: &[i64], toks: &[u32], pos: usize) -> Vec<u64> {
+    let n = e.ngram_size as usize;
+    let per = e.heads_per_ngram as usize;
+    let cols = e.n_heads();
+    let map = |t: u32| -> Option<u64> { token_map.get(t as usize).and_then(|v| u64::try_from(*v).ok()) };
+    let pad = map(e.pad_token_id).unwrap_or(0);
+    let mut mapped = vec![pad; n];
+    let mut cut = false;
+    for (s, slot) in mapped.iter_mut().enumerate() {
+        if cut || pos < s {
+            cut = true;
+            continue;
+        }
+        match map(toks[pos - s]) {
+            Some(v) => *slot = v,
+            None => cut = true,
+        }
+    }
+    let mult = &e.multipliers[ei * n..(ei + 1) * n];
+    let mut rolling = mapped[0].wrapping_mul(mult[0]);
+    let mut rows = Vec::with_capacity(cols);
+    for o in 1..n {
+        rolling ^= mapped[o].wrapping_mul(mult[o]);
+        for h in 0..per {
+            let col = ei * cols + (o - 1) * per + h;
+            rows.push(rolling % e.head_vocab_sizes[col] + e.head_offsets[col]);
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,5 +1061,44 @@ mod tests {
         assert_eq!(counts.get(&T_IQ1_M), Some(&60));
         assert_eq!(counts.get(&T_IQ2_XXS), Some(&42));
         assert_eq!(counts.get(&T_IQ2_XS), Some(&18));
+    }
+
+    #[test]
+    fn engram_rows_follow_the_definition() {
+        let e = EngramConfig {
+            layers: vec![1, 14], ngram_size: 4, heads_per_ngram: 2, head_dim: 256,
+            multipliers: vec![3, 5, 7, 11, 13, 17, 19, 23],
+            head_offsets: (0..12).map(|i| 1000 * i).collect(),
+            head_vocab_sizes: (0..12).map(|i| 97 + i).collect(),
+            pad_token_id: 2, token_map_len: 10,
+        };
+        let map: Vec<i64> = vec![0, 1, 2, 3, 4, 5, 6, -1, 8, 9];
+        let toks = [4u32, 5, 6, 7, 3];
+        let by_hand = |ei: usize, m: [u64; 4]| -> Vec<u64> {
+            let mu = &e.multipliers[ei * 4..ei * 4 + 4];
+            let mut r = m[0] * mu[0];
+            let mut out = vec![];
+            for o in 1..4 {
+                r ^= m[o] * mu[o];
+                for h in 0..2 {
+                    let c = ei * 6 + (o - 1) * 2 + h;
+                    out.push(r % e.head_vocab_sizes[c] + e.head_offsets[c]);
+                }
+            }
+            out
+        };
+        // pos 2: full window 6,5,4 then the start of the text -> pad (id 2)
+        assert_eq!(engram_rows(&e, 0, &map, &toks, 2), by_hand(0, [6, 5, 4, 2]));
+        // pos 3 is token 7 (dead): every shift is pad
+        assert_eq!(engram_rows(&e, 1, &map, &toks, 3), by_hand(1, [2, 2, 2, 2]));
+        // pos 4: token 3, then dead token 7 at shift 1 cuts shifts 1.. to pad
+        assert_eq!(engram_rows(&e, 0, &map, &toks, 4), by_hand(0, [3, 2, 2, 2]));
+        // pos 0: only the token itself
+        assert_eq!(engram_rows(&e, 0, &map, &toks, 0), by_hand(0, [4, 2, 2, 2]));
+        // every row stays inside its own bucket range
+        for (i, r) in engram_rows(&e, 1, &map, &toks, 2).iter().enumerate() {
+            let c = 6 + i;
+            assert!(*r >= e.head_offsets[c] && *r < e.head_offsets[c] + e.head_vocab_sizes[c]);
+        }
     }
 }

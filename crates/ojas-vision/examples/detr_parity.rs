@@ -1,11 +1,11 @@
 //! Compares the detections the engine decodes from a DETR export against
-//! onnxruntime's — the gate for a new D-FINE / DEIM model.
+//! a reference runtime's — the gate for a new D-FINE / DEIM model.
 //!
 //! Runs the export over the first `limit` frames of a COCO image list with the engine's own
 //! preprocessing (stretch to the input square, 0–1 RGB — `person_survey`'s DETR path), and writes
 //! per frame `<work>/<id>.in.f32` (the preprocessed input, once) and `<work>/<id>.<device>.{0,1}.f32`
-//! (raw logits and boxes). When `<work>/<id>.ref.{0,1}.f32` exist (onnxruntime on the same
-//! `.in.f32`: `training/deim/export_onnx.py ref --onnx … --dir <work>`) it compares: the raw max
+//! (raw logits and boxes). When `<work>/<id>.ref.{0,1}.f32` exist (outputs of a reference runtime on the same
+//! `.in.f32`) it compares: the raw max
 //! |Δ| per output, and the decoded detections (top class per query, sigmoid score ≥ `conf`, no
 //! NMS): fraction of the reference boxes matched by ours at IoU ≥ 0.9 with the same class, the
 //! reverse fraction, the worst IoU among the matched pairs, the largest score and box-corner
@@ -195,10 +195,10 @@ fn main() -> anyhow::Result<()> {
     std::fs::write(format!("{work}/{tag}.dets.json"), serde_json::to_string(&dets_out)?)?;
     println!("{} frames, {:.1} ms/frame on {device}, {n_ours} detections ≥ {conf} → {work}/{tag}.dets.json", images.len(), ms / images.len() as f64);
     if compared == 0 {
-        println!("no reference outputs in {work} — run `export_onnx.py ref --onnx <model> --dir {work}` and rerun");
+        println!("no reference outputs in {work} — write the reference runtime's outputs into {work} and rerun");
         return Ok(());
     }
-    println!("vs onnxruntime on {compared} frames: raw max |Δ| logits {:.2e}, boxes {:.2e}", raw[0], raw[1]);
+    println!("vs the reference runtime on {compared} frames: raw max |Δ| logits {:.2e}, boxes {:.2e}", raw[0], raw[1]);
     println!(
         "  detections ≥ {conf}: reference {n_ref}, ours {n_ours}; reference matched by ours (same class, IoU ≥ 0.9) {m_fwd}/{n_ref} = {:.4}, ours matched by reference {m_rev}/{n_ours} = {:.4}",
         m_fwd as f64 / n_ref.max(1) as f64,

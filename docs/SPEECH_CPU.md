@@ -34,7 +34,7 @@ pinned to the 12 physical cores for the comparisons.
 | Model | Ojas CPU | Reference on the same CPU | Peak RSS |
 |---|---|---|---|
 | Whisper large-v3-turbo, 3 s clip | 0.99 s warm (3.0x real time); was 15.4 s | faster-whisper int8: 3.58 s | 950 MB vs 1354 MB |
-| Kokoro, 4.2 s of speech | 0.44 s (9.5x real time) | PyTorch CPU: 0.38 s (11x) | 690 MB vs 1930 MB |
+| Kokoro, 4.2 s of speech | 0.44 s (9.5x real time) | reference CPU: 0.38 s (11x) | 690 MB vs 1930 MB |
 | Indic-Mio (8-bit), 3.8 s of speech | 1.47x real time, 16 ms per token | not measured | 890 MB |
 | Veena (4-bit), 2 s of speech | 0.20x real time, 16.5 tokens/s | not measured | 1.8 GB |
 

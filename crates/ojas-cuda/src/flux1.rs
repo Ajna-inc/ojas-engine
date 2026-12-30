@@ -12,6 +12,7 @@
 use anyhow::{ensure, Context, Result};
 use ojas_diffusion::flux1::{self as host, Config, AXES, NORM_EPS, PATCH, QK_EPS, TIME};
 use ojas_diffusion::ltx::embed::timestep_embedding;
+use ojas_diffusion::mmdit::Reference;
 use ojas_formats::safetensors::SafeIndex;
 
 use crate::adapt::{Adapted, Beside, Part};
@@ -75,8 +76,8 @@ pub struct Flux1 {
     /// `[picture, caption]` of each double block.
     double: Vec<[Stream; 2]>,
     single: Vec<Single>,
-    final_mod: Lin,
-    final_linear: Lin,
+    /// `None` for a ControlNet (no final layer).
+    last: Option<[Lin; 2]>,
 }
 
 impl Flux1 {
@@ -106,10 +107,48 @@ impl Flux1 {
                 out.push(Part::new(format!("single_blocks.{i}.{part}"), l));
             }
         }
-        out.push(Part::new("final_layer.adaLN_modulation.1", &mut self.final_mod));
-        out.push(Part::new("final_layer.linear", &mut self.final_linear));
+        if let Some([m, l]) = &mut self.last {
+            out.push(Part::new("final_layer.adaLN_modulation.1", m));
+            out.push(Part::new("final_layer.linear", l));
+        }
         out
     }
+}
+
+/// A ControlNet's outputs for one step on the device: one buffer for each block of the network (`[picture tokens][hidden]`, f32), and
+/// how they spread over the main model's blocks.
+pub struct Flux1ControlOut {
+    double: Vec<CuBuf>,
+    single: Vec<CuBuf>,
+    /// Each output repeated in place (latent hints) or the whole list repeated (XLabs' picture hints).
+    in_place: bool,
+}
+
+/// A FLUX.1 ControlNet (`ControlNetFlux`) on the device.
+pub struct Flux1Control {
+    model: Flux1,
+    blocks: Vec<Lin>,
+    singles: Vec<Lin>,
+    modes: Option<(Vec<f32>, usize)>,
+    pos_embed: Lin,
+    hint_block: Option<host::HintBlock>,
+    info: ojas_diffusion::control::ControlInfo,
+}
+
+impl Flux1Control {
+    pub fn info(&self) -> &ojas_diffusion::control::ControlInfo {
+        &self.info
+    }
+}
+
+/// Which output of a list of `len` covers main block `i` of `to`.
+fn spread_index(len: usize, to: usize, in_place: bool, i: usize) -> Option<usize> {
+    if len == 0 || i >= to {
+        return None;
+    }
+    let repeat = to.div_ceil(len);
+    let at = if in_place { i / repeat } else { i % len };
+    (at < len).then_some(at)
 }
 
 /// A caption ready for the blocks: it does not depend on the noise level.
@@ -176,11 +215,109 @@ impl LtxGpu<'_> {
                 .enumerate()
                 .map(|(i, b)| b.with_context(|| format!("loading single block {i}")))
                 .collect::<Result<_>>()?,
-            final_mod: outside("final_layer.adaLN_modulation.1")?,
-            final_linear: outside("final_layer.linear")?,
+            last: if ix.contains(&format!("{p}final_layer.linear.weight")) { Some([outside("final_layer.adaLN_modulation.1")?, outside("final_layer.linear")?]) } else { None },
         };
         self.sync()?;
         Ok(model)
+    }
+
+
+    /// A ControlNet file (latent hints: union, Union-Pro, InstantX; or XLabs' picture hints) on the device.
+    pub fn load_flux1_control(&self, path: &str) -> Result<Flux1Control> {
+        self.load_flux1_control_with(&ojas_diffusion::control::ControlInfo::read(path)?)
+    }
+
+    /// [`Self::load_flux1_control`] for a file whose header was read.
+    pub fn load_flux1_control_with(&self, info: &ojas_diffusion::control::ControlInfo) -> Result<Flux1Control> {
+        let path = info.path.as_str();
+        let ix = SafeIndex::open_file(path)?;
+        let p = host::prefix_of(&ix);
+        ensure!(ix.contains(&format!("{p}pos_embed_input.weight")), "not a FLUX.1 ControlNet: no pos_embed_input");
+        let model = self.load_flux1(path)?;
+        let c = model.config;
+        let blocks = (0..c.double).map(|i| self.f1_lin(&ix, &format!("{p}controlnet_blocks.{i}"), false)).collect::<Result<Vec<_>>>()?;
+        let singles = (0..c.single).map(|i| self.f1_lin(&ix, &format!("{p}controlnet_single_blocks.{i}"), false)).collect::<Result<Vec<_>>>()?;
+        let mode_name = format!("{p}controlnet_mode_embedder.weight");
+        let modes = if ix.contains(&mode_name) { let n = ix.shape(&mode_name)?[0]; Some((host::read(&ix, &mode_name)?, n)) } else { None };
+        let pos_embed = self.f1_lin(&ix, &format!("{p}pos_embed_input"), true)?;
+        self.sync()?;
+        Ok(Flux1Control { model, blocks, singles, modes, pos_embed, hint_block: host::HintBlock::load(&ix)?, info: info.clone() })
+    }
+
+    /// The ControlNet's outputs for a step: the model's blocks over the picture plus the hint (`hint`: a latent `[hint channels][h][w]`,
+    /// or for XLabs' files a picture `[3][8h][8w]` in `[0, 1]`), one linear after each block.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux1_control_outputs(&self, ctl: &Flux1Control, latent: &[f32], height: usize, width: usize, hint: &[f32], sigma: f32, guidance: Option<f32>, pooled: &[f32], context: &[f32], control_type: &[usize]) -> Result<Flux1ControlOut> {
+        let f = &ctl.model;
+        let c = &f.config;
+        let d = c.hidden;
+        ensure!(height % PATCH == 0 && width % PATCH == 0 && latent.len() == c.channels * height * width, "a latent of {} values is not {}x{height}x{width}", latent.len(), c.channels);
+        ensure!(control_type.len() <= 1, "a union mode list of {}", control_type.len());
+        ensure!(c.head == AXES.iter().sum::<usize>(), "heads of {}", c.head);
+        let hc = ctl.pos_embed.k / (PATCH * PATCH);
+        let converted;
+        let hint = match &ctl.hint_block {
+            Some(b) => {
+                converted = b.apply(hint, height, width)?;
+                &converted[..]
+            }
+            None => hint,
+        };
+        ensure!(hint.len() == hc * height * width, "a hint of {} values is not {hc}x{height}x{width}", hint.len());
+        let images = height / PATCH * (width / PATCH);
+        let vec = self.f1_condition(f, sigma, guidance, pooled)?;
+        let img = self.f1_mm(&self.f32(&host::patches(latent, c.channels, height, width))?, images, &f.img_in)?;
+        let cond = self.f1_mm(&self.f32(&host::patches(hint, hc, height, width))?, images, &ctl.pos_embed)?;
+        self.k("na_add", &[(&img, 0), (&cond, 0)], &[(images * d) as u32], [blocks(images * d, 256), 1, 1], [256, 1, 1])?;
+        let text = self.flux1_text(f, context)?;
+        let mut words = text.words;
+        let txt;
+        if let (Some((rows, n)), Some(&t)) = (&ctl.modes, control_type.first()) {
+            ensure!(t < *n, "union mode {t} of {n}");
+            let row = self.f32(&rows[t * d..(t + 1) * d])?;
+            txt = self.alloc((words + 1) * d)?;
+            self.mmdit_copy((&row, 0, d), (&txt, 0, d), d, 1)?;
+            self.mmdit_copy((&text.rows, 0, d), (&txt, d, d), d, words)?;
+            words += 1;
+        } else {
+            txt = self.alloc(words * d)?;
+            self.mmdit_copy((&text.rows, 0, d), (&txt, 0, d), d, words)?;
+        }
+        let positions = [host::text_positions(words), host::picture_positions(height / PATCH, width / PATCH)].concat();
+        let (cos, sin) = c.rope(&positions);
+        let pe = (self.f32(&cos)?, self.f32(&sin)?);
+        let rows = words + images;
+        let total = f.double.len() + f.single.len();
+        let mut double = Vec::new();
+        for (i, block) in f.double.iter().enumerate() {
+            self.tick(i, total)?;
+            self.f1_double(c, block, (&img, images), (&txt, words), &vec, &pe)?;
+            double.push(self.f1_mm(&img, images, &ctl.blocks[i])?);
+        }
+        let x = self.alloc(rows * d)?;
+        self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
+        self.mmdit_copy((&img, 0, d), (&x, words * d, d), d, images)?;
+        let mut single = Vec::new();
+        for (i, block) in f.single.iter().enumerate() {
+            self.tick(f.double.len() + i, total)?;
+            self.f1_single(c, block, &x, rows, &vec, &pe)?;
+            let pic = self.alloc(images * d)?;
+            self.mmdit_copy((&x, words * d, d), (&pic, 0, d), d, images)?;
+            single.push(self.f1_mm(&pic, images, &ctl.singles[i])?);
+        }
+        self.sync()?;
+        Ok(Flux1ControlOut { double, single, in_place: ctl.hint_block.is_none() })
+    }
+
+    /// The outputs the main model's block `i` takes (double or single), each scaled by its strength, added to the picture rows at `at`.
+    fn f1_add_controls(&self, controls: &[(&Flux1ControlOut, f32)], double: bool, i: usize, at: (&CuBuf, u64), images: usize, d: usize) -> Result<()> {
+        for (out, strength) in controls {
+            let (list, to) = if double { (&out.double, host::MAIN_DOUBLE) } else { (&out.single, host::MAIN_SINGLE) };
+            let Some(k) = spread_index(list.len(), to, out.in_place, i) else { continue };
+            let scale = self.f32(&vec![*strength; d])?;
+            self.k("dit_addcmul", &[(at.0, at.1), (&list[k], 0), (&scale, 0)], &[d as u32, images as u32, (images * d) as u32], [blocks(images * d, 256), 1, 1], [256, 1, 1])?;
+        }
+        Ok(())
     }
 
     /// `x[rows][k] · Wᵀ + bias`, `x` f32 from its start.
@@ -324,19 +461,42 @@ impl LtxGpu<'_> {
     /// `sigma`, for a caption from [`LtxGpu::flux1_text`].
     #[allow(clippy::too_many_arguments)]
     pub fn flux1_step(&self, f: &Flux1, latent: &[f32], height: usize, width: usize, sigma: f32, guidance: Option<f32>, pooled: &[f32], text: &Flux1Text) -> Result<Vec<f32>> {
+        self.flux1_step_beside(f, latent, height, width, sigma, guidance, pooled, text, &[])
+    }
+
+    /// [`Self::flux1_step`] with reference pictures (FLUX.1 Kontext): their tokens follow the
+    /// picture's, under their own places, and give nothing back.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux1_step_beside(&self, f: &Flux1, latent: &[f32], height: usize, width: usize, sigma: f32, guidance: Option<f32>, pooled: &[f32], text: &Flux1Text, references: &[Reference]) -> Result<Vec<f32>> {
+        self.flux1_step_controlled(f, latent, height, width, sigma, guidance, pooled, text, references, &[])
+    }
+
+    /// [`Self::flux1_step_beside`] with ControlNets' outputs (each with its strength) added after the blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux1_step_controlled(&self, f: &Flux1, latent: &[f32], height: usize, width: usize, sigma: f32, guidance: Option<f32>, pooled: &[f32], text: &Flux1Text, references: &[Reference], controls: &[(&Flux1ControlOut, f32)]) -> Result<Vec<f32>> {
         let c = &f.config;
+        for r in references {
+            ensure!(c.channels == c.out_channels, "reference pictures with a model that takes {} channels in and {} out", c.channels, c.out_channels);
+            ensure!(r.height % PATCH == 0 && r.width % PATCH == 0 && r.latent.len() == c.channels * r.height * r.width && !r.latent.is_empty(), "a reference of {} values is not {}x{}x{}", r.latent.len(), c.channels, r.height, r.width);
+        }
         ensure!(height % PATCH == 0 && width % PATCH == 0, "a latent of {height}x{width}: the sides must be even");
         ensure!(latent.len() == c.channels * height * width && !latent.is_empty(), "a latent of {} values is not {}x{height}x{width}", latent.len(), c.channels);
         ensure!(c.head == AXES.iter().sum::<usize>(), "heads of {}", c.head);
         let (d, words) = (c.hidden, text.words);
-        let images = height / PATCH * (width / PATCH);
+        let target = height / PATCH * (width / PATCH);
+        let mut tokens = host::patches(latent, c.channels, height, width);
+        let mut positions = [host::text_positions(words), host::picture_positions(height / PATCH, width / PATCH)].concat();
+        for r in references {
+            tokens.extend(host::patches(r.latent, c.channels, r.height, r.width));
+            positions.extend(host::reference_positions(r));
+        }
+        let images = tokens.len() / (c.channels * PATCH * PATCH);
         let rows = words + images;
         let vec = self.f1_condition(f, sigma, guidance, pooled)?;
 
-        let img = self.f1_mm(&self.f32(&host::patches(latent, c.channels, height, width))?, images, &f.img_in)?;
+        let img = self.f1_mm(&self.f32(&tokens)?, images, &f.img_in)?;
         let txt = self.alloc(words * d)?;
         self.mmdit_copy((&text.rows, 0, d), (&txt, 0, d), d, words)?;
-        let positions = [host::text_positions(words), host::picture_positions(height / PATCH, width / PATCH)].concat();
         let (cos, sin) = c.rope(&positions);
         let pe = (self.f32(&cos)?, self.f32(&sin)?);
 
@@ -344,6 +504,7 @@ impl LtxGpu<'_> {
         for (i, block) in f.double.iter().enumerate() {
             self.tick(i, blocks)?;
             self.f1_double(c, block, (&img, images), (&txt, words), &vec, &pe)?;
+            self.f1_add_controls(controls, true, i, (&img, 0), target, d)?;
         }
         let x = self.alloc(rows * d)?;
         self.mmdit_copy((&txt, 0, d), (&x, 0, d), d, words)?;
@@ -351,13 +512,15 @@ impl LtxGpu<'_> {
         for (i, block) in f.single.iter().enumerate() {
             self.tick(f.double.len() + i, blocks)?;
             self.f1_single(c, block, &x, rows, &vec, &pe)?;
+            self.f1_add_controls(controls, false, i, (&x, (words * d * 4) as u64), target, d)?;
         }
 
-        let last = self.f1_mm(&vec, 1, &f.final_mod)?;
-        let normed = self.f1_norm((&x, (words * d * 4) as u64), images, d, &last, [0, 1])?;
-        let out = self.f1_mm(&normed, images, &f.final_linear)?;
-        let out = self.download(&out, images * f.final_linear.n)?;
-        Ok(host::unpatch(&out, c.channels, height, width))
+        let [final_mod, final_linear] = f.last.as_ref().context("this is a ControlNet: it has no final layer")?;
+        let last = self.f1_mm(&vec, 1, final_mod)?;
+        let normed = self.f1_norm((&x, (words * d * 4) as u64), target, d, &last, [0, 1])?;
+        let out = self.f1_mm(&normed, target, final_linear)?;
+        let out = self.download(&out, target * final_linear.n)?;
+        Ok(host::unpatch(&out, c.out_channels, height, width))
     }
 }
 
@@ -372,11 +535,11 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against the reference implementation on the tiny models of `tools/flux1/reference.py`
+    /// The device against the reference pipeline on the tiny models of `tools/flux1/reference.py`
     /// (`OJAS_FLUX1_GOLDEN`): bf16 and E4M3 weights, dev and schnell.
     #[test]
     #[ignore = "needs a CUDA device and OJAS_FLUX1_GOLDEN"]
-    fn flux1_matches_reference() {
+    fn flux1_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_FLUX1_GOLDEN") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
@@ -395,6 +558,75 @@ mod tests {
                 if !(e < 5e-3) {
                     wrong.push(format!("{name} case {case}: {e}"));
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Kontext's reference pictures, Fill's 96 input channels and a longer caption (Redux) on the device against
+    /// The reference pipeline on the tiny models of `tools/flux1/variants.py` (`OJAS_FLUX1_VARIANTS`).
+    #[test]
+    #[ignore = "needs a CUDA device and OJAS_FLUX1_VARIANTS"]
+    fn flux1_variants_match_comfyui() {
+        let Ok(dir) = std::env::var("OJAS_FLUX1_VARIANTS") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let mut wrong = Vec::new();
+        for (name, cases) in [("flux1_kontext", 4), ("flux1_fill", 2), ("flux1_redux", 1)] {
+            let model = ltx.load_flux1(&format!("{dir}/{name}_model.safetensors")).unwrap();
+            let golden = SafeTensors::open(&format!("{dir}/{name}_golden.safetensors")).unwrap();
+            for case in 0..cases {
+                let f = |n: &str| golden.f32(&format!("{case}.{n}")).unwrap();
+                let size = f("size");
+                let n = f("nrefs")[0] as usize;
+                let latents: Vec<Vec<f32>> = (0..n).map(|i| f(&format!("ref{i}"))).collect();
+                let refs: Vec<Reference> = (0..n)
+                    .map(|i| {
+                        let shape = golden.shape(&format!("{case}.ref{i}")).unwrap().to_vec();
+                        let at = f(&format!("at{i}"));
+                        Reference { latent: &latents[i], height: shape[1], width: shape[2], at: [at[0] as u32, at[1] as u32, at[2] as u32] }
+                    })
+                    .collect();
+                let text = ltx.flux1_text(&model, &f("context")).unwrap();
+                let out = ltx.flux1_step_beside(&model, &f("latent"), size[0] as usize, size[1] as usize, f("sigma")[0], Some(f("guidance")[0]), &f("pooled"), &text, &refs).unwrap();
+                let e = rel_l2(&out, &f("out"));
+                eprintln!("{name} case {case} ({n} references): rel-L2 {e:.2e}");
+                if !(e < 5e-3) {
+                    wrong.push(format!("{name} case {case}: {e}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The ControlNet on the device against the reference implementation on the tiny files of `tools/flux1/reference_control.py`
+    /// (`OJAS_FLUX_CONTROL_REF`): the model with the network's outputs added at strength 0.8 (union with a mode, plain, XLabs' picture hint).
+    #[test]
+    #[ignore = "needs a CUDA device and OJAS_FLUX_CONTROL_REF"]
+    fn flux1_control_matches_comfyui() {
+        let Ok(dir) = std::env::var("OJAS_FLUX_CONTROL_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = ltx.load_flux1(&format!("{dir}/control_model.safetensors")).unwrap();
+        let nets = ["union", "plain", "xlabs"].map(|n| ltx.load_flux1_control(&format!("{dir}/control_{n}.safetensors")).unwrap());
+        let golden = SafeTensors::open(&format!("{dir}/control_golden.safetensors")).unwrap();
+        let mut wrong = Vec::new();
+        for (case, which) in [0usize, 0, 1, 0, 2, 2].into_iter().enumerate() {
+            let f = |n: &str| golden.f32(&format!("{case}.{n}")).unwrap();
+            let size = f("size");
+            let (h, w) = (size[0] as usize, size[1] as usize);
+            let mode = f("mode")[0];
+            let types: Vec<usize> = if mode >= 0.0 { vec![mode as usize] } else { vec![] };
+            let (sigma, g) = (f("sigma")[0], Some(f("guidance")[0]));
+            let out = ltx.flux1_control_outputs(&nets[which], &f("latent"), h, w, &f("hint"), sigma, g, &f("pooled"), &f("context"), &types).unwrap();
+            let text = ltx.flux1_text(&model, &f("context")).unwrap();
+            let y = ltx.flux1_step_controlled(&model, &f("latent"), h, w, sigma, g, &f("pooled"), &text, &[], &[(&out, 0.8)]).unwrap();
+            let e = rel_l2(&y, &f("out"));
+            let none = ltx.flux1_step(&model, &f("latent"), h, w, sigma, g, &f("pooled"), &text).unwrap();
+            let moved = rel_l2(&none, &f("out"));
+            eprintln!("flux control case {case} (net {which}, mode {mode}): rel-L2 {e:.2e} against the reference pipeline (without control {moved:.2e})");
+            if !(e < 5e-3 && moved > 5.0 * e) {
+                wrong.push(format!("case {case}: {e} (without {moved})"));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));

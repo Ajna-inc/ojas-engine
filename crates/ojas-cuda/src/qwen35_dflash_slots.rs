@@ -63,6 +63,9 @@ impl CudaSsm {
         Ok(())
     }
 
+    /// What waits of slot 0's rows is in the long ring, where a chunk of its prompt has left it.
+    pub(in super::super::super) fn follow_long(&self) { if let Some((_, j)) = self.joint() { j.short.set(false); } }
+
     /// Slot 0's sequence stands before `pos`.
     pub(in super::super::super) fn follow_tip(&self, pos: usize) { if let Some((_, j)) = self.joint() { j.tip.set(pos); } }
 
@@ -103,7 +106,7 @@ impl CudaSsm {
         let Some((df, j)) = self.joint() else { return Ok(()) };
         let wide = (df.cfg.taps.len() * self.d * 4) as u64;
         let all: Vec<(usize, usize)> = parts.iter().flat_map(|(rows, slot, base)| (0..rows.len()).map(move |i| (*slot, base + i))).collect();
-        for (i, part) in all.chunks(TAKE).enumerate() { self.take(df, j, st, (&df.ring, (i * TAKE) as u64 * wide), part)?; }
+        for (i, part) in all.chunks(TAKE).enumerate() { self.take(df, j, st, (&df.ring.borrow(), (i * TAKE) as u64 * wide), part)?; }
         for (rows, slot, base) in parts {
             Self::set_synced(df, j, *slot, base + rows.len());
             if *slot == 0 { j.tip.set(base + rows.len()); }
@@ -170,7 +173,7 @@ impl CudaSsm {
     #[allow(clippy::too_many_arguments)]
     fn heads_slots(&self, st: &State, df: &Dflash, j: &Joint, w: &CuBuf, cache: &CuBuf, m: usize, width: usize, col: usize, heads: usize, flags: u32) -> Result<()> {
         let c = &df.cfg;
-        self.k("dflash_heads_slots", &[(&st.comb, 0), (w, 0), (&j.lines.borrow(), 0), (&st.comb, st.at.q), (cache, 0)],
+        self.k(if self.opts.keys8 { "dflash_heads_slots_k8" } else { "dflash_heads_slots" }, &[(&st.comb, 0), (w, 0), (&j.lines.borrow(), 0), (&st.comb, st.at.q), (cache, 0)],
                &[m as u32, width as u32, col as u32, heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits(), flags, self.opts.context as u32],
                [blocks(m * heads, 4), 1, 1], [128, 1, 1])
     }
@@ -183,6 +186,7 @@ impl CudaSsm {
         let run = seqs.iter().map(|s| self.opts.context - s.2).min().unwrap_or(2).min(most + 1).min(WIDE_ROWS);
         // the rows a step of several sequences may have, and so the wide products, are the draft's too
         let mu = self.multi.as_ref().context("no slots to draft for")?;
+        for s in seqs { self.grow(s.0, s.2 + 1)?; }
         self.follow_runs(&seqs.iter().map(|s| (s.0, s.2, 0)).collect::<Vec<_>>())?;
         // a prompt that waits between two layers keeps its rows
         mu.lend(&mut self.st.borrow_mut());
@@ -234,10 +238,10 @@ impl CudaSsm {
         let (mu, w) = (m as u32, c.kv_heads * c.head_dim);
         let (ids, lines) = (j.ids.borrow(), j.lines.borrow());
         self.dflash_layers(df, st, (&ids, 0), m, run, true, &|l, ly| {
-            self.k("dflash_qkv_slots", &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), (&lines, 0), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
+            self.k(if self.opts.keys8 { "dflash_qkv_slots_k8" } else { "dflash_qkv_slots" }, &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), (&lines, 0), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
                    &[mu, ly.qkv.n as u32, c.heads as u32, c.kv_heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits(), self.opts.context as u32],
                    [blocks(m * (c.heads + 2 * c.kv_heads), 4), 1, 1], [128, 1, 1])?;
-            self.k("dflash_attn_slots", &[(&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0), (&st.po, 0), (&st.pml, 0), (&lines, 0)],
+            self.k(if self.opts.keys8 { "dflash_attn_slots_k8" } else { "dflash_attn_slots" }, &[(&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0), (&st.po, 0), (&st.pml, 0), (&lines, 0)],
                    &[c.heads as u32, (c.heads / c.kv_heads) as u32, w as u32, self.opts.context as u32, split as u32, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
                    [mu, c.heads as u32, splits as u32], [256, 1, 1])?;
             Ok(splits)

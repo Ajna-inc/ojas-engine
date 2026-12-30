@@ -16,7 +16,7 @@ For performance claims, establish numerical agreement first. Report cold and war
 
 Do not regenerate snapshots simply to make a failure disappear. Review the difference and its cause before deliberately updating a baseline. Never add model weights, credentials, private prompts, or reference checkouts to a contribution.
 
-Use the [independent comparison tools](scripts/release/README.md) to record full vocabulary logits and tokenizer agreement. Set `OJAS_REQUIRE_MODEL_TESTS=1` for required fixture jobs. Missing or empty fixture configuration and missing baselines must fail; `OJAS_REGOLD=1` is an explicit recording operation and must stay out of verification jobs.
+Use the comparison scripts in `scripts/release/` to record full vocabulary logits and tokenizer agreement. Set `OJAS_REQUIRE_MODEL_TESTS=1` for required fixture jobs. Missing or empty fixture configuration and missing baselines must fail; `OJAS_REGOLD=1` is an explicit recording operation and must stay out of verification jobs.
 
 The model contract exposes allocated context capacity. Frontends must bound normal and speculative positions, and a reuse hook must restore all recurrent state before reporting a reusable prefix. Test through `EngineCore`, because its progress chunks can change which prefix the decoder sees.
 

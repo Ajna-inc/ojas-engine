@@ -1,7 +1,7 @@
-//! One-step parity of the Rust DEIM criterion against PyTorch: the production D-FINE decoder with
+//! One-step parity of the Rust DEIM criterion against the reference framework: the production D-FINE decoder with
 //! contrastive denoising, every weighted loss term and every decoder parameter's gradient.
 //! Reference written by `training/rust_parity/loss_ref.py` (which also records the exact
-//! denoising group PyTorch drew). `deim_loss_parity <ref.safetensors>`
+//! denoising group the reference framework drew). `deim_loss_parity <ref.safetensors>`
 use ojas_learn::cpu::Cpu;
 use ojas_learn::models::deim_loss::DeimCriterion;
 use ojas_learn::models::detr_loss::{DnGroup, Target};
@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         let (_, boxes) = get(&format!("ref.tgt{b}.boxes"))?;
         targets.push(Target { labels: labels.iter().map(|&l| l as usize).collect(), boxes: boxes.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect() });
     }
-    // the denoising group PyTorch drew
+    // the denoising group the reference framework drew
     let (cs, classes) = get("ref.dn.classes")?;
     let (bsz, d) = (cs[0], cs[1]);
     let classes: Vec<usize> = classes.iter().map(|&c| c as usize).collect();
@@ -74,17 +74,17 @@ fn main() -> anyhow::Result<()> {
     let mut seen = 0;
     for (name, v) in &terms {
         let got = t.value(*v)[0];
-        let (_, r) = get(&format!("loss.{name}")).map_err(|_| anyhow::anyhow!("PyTorch has no term {name}"))?;
+        let (_, r) = get(&format!("loss.{name}")).map_err(|_| anyhow::anyhow!("the reference framework has no term {name}"))?;
         let rel = (got - r[0]).abs() / r[0].abs().max(1e-3);
         worst_loss = worst_loss.max(rel);
         seen += 1;
         if rel > 1e-4 {
-            println!("  term {name:<22} rust {got:.6} torch {:.6} rel {rel:.2e}", r[0]);
+            println!("  term {name:<22} rust {got:.6} reference {:.6} rel {rel:.2e}", r[0]);
         }
     }
     let torch_terms = tensors.iter().filter(|(n, _, _)| n.starts_with("loss.") && n != "loss.total").count();
     let (_, rt) = get("loss.total")?;
-    println!("{seen} loss terms (PyTorch {torch_terms}); total rust {total_v:.6} torch {:.6}; worst term relative error {worst_loss:.2e}", rt[0]);
+    println!("{seen} loss terms (the reference framework {torch_terms}); total rust {total_v:.6} reference {:.6}; worst term relative error {worst_loss:.2e}", rt[0]);
     anyhow::ensure!(seen == torch_terms, "term count differs");
 
     // gradients
@@ -111,6 +111,6 @@ fn main() -> anyhow::Result<()> {
     }
     println!("{count} parameter gradients; worst relative error {:.2e} ({})", worst.0, worst.1);
     anyhow::ensure!(worst_loss < 1e-3 && worst.0 < 1e-2, "DEIM loss parity failed");
-    println!("DEIM criterion matches PyTorch");
+    println!("DEIM criterion matches the reference framework");
     Ok(())
 }

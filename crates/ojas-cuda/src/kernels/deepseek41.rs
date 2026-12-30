@@ -120,6 +120,101 @@ extern "C" __global__ void ds41_post(const float* y, const float* x, const float
     for (unsigned src = 0; src < 4u; ++src) a += c[dst + 4u * src] * xt[src * dim + i];
     out[gid] = a;
 }
+
+// Router: one block (256 threads) per token. `logits = wr[E][d] . f[d]` in f32, `p = sqrt(softplus(logit))`,
+// the top-K of `p + bias` (lowest index on a tie), weights are the unbiased `p` of those, divided by
+// max(sum, 6.103515625e-5) when `norm`, times `scale`. ids and weights are `[n][K]`.
+extern "C" __global__ void ds41_router(const float* f, const float* wr, const float* bias,
+                                       unsigned* ids, float* wgt, unsigned d, unsigned n_exp,
+                                       unsigned k_sel, unsigned scale_bits, unsigned norm) {
+    __shared__ float p[256];
+    __shared__ float sel[256];
+    const float* ft = f + (unsigned long long)blockIdx.x * d;
+    unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    for (unsigned e = warp; e < n_exp; e += 8u) {
+        const float* w = wr + (unsigned long long)e * d;
+        float a = 0.0f;
+        for (unsigned i = lane; i < d; i += 32u) a += w[i] * ft[i];
+        a = warp_sum(a);
+        if (lane == 0u) {
+            float sp = a > 20.0f ? a : log1pf(expf(a));
+            float pv = sqrtf(sp);
+            p[e] = pv;
+            sel[e] = pv + bias[e];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        float w[16]; unsigned id[16];
+        float sum = 0.0f;
+        for (unsigned j = 0; j < k_sel; ++j) {
+            unsigned best = 0xffffffffu; float bv = -3.0e38f;
+            for (unsigned e = 0; e < n_exp; ++e) {
+                bool used = false;
+                for (unsigned q = 0; q < j; ++q) used |= (id[q] == e);
+                if (!used && sel[e] > bv) { bv = sel[e]; best = e; }
+            }
+            id[j] = best; w[j] = p[best]; sum += w[j];
+        }
+        float sc = __uint_as_float(scale_bits);
+        float den = norm ? fmaxf(sum, 6.103515625e-5f) : 1.0f;
+        for (unsigned j = 0; j < k_sel; ++j) {
+            ids[(unsigned long long)blockIdx.x * k_sel + j] = id[j];
+            wgt[(unsigned long long)blockIdx.x * k_sel + j] = w[j] / den * sc;
+        }
+    }
+}
+
+// Engram injection: one block per token. kv[t] = [key 0..3 | value], each `d` wide. For each
+// stream s, dot = sum_i rms(x_s)[i] * rms(key_s)[i] * gate_w[s][i] / sqrt(d) with parameter-free
+// rms norms; gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)); x_s += value * gate.
+extern "C" __global__ void ds41_engram_gate(float* x, const float* kv, const float* gw,
+                                            unsigned d, unsigned eps_bits) {
+    __shared__ float red[3][8];
+    __shared__ float gate[4];
+    float eps = __uint_as_float(eps_bits);
+    float* xt = x + (unsigned long long)blockIdx.x * 4ull * d;
+    const float* kt = kv + (unsigned long long)blockIdx.x * 5ull * d;
+    unsigned lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    for (unsigned s = 0; s < 4u; ++s) {
+        float sxx = 0.0f, skk = 0.0f, sxk = 0.0f;
+        for (unsigned i = threadIdx.x; i < d; i += blockDim.x) {
+            float a = xt[s * d + i], b = kt[s * d + i];
+            sxx += a * a; skk += b * b; sxk += a * b * gw[s * d + i];
+        }
+        sxx = warp_sum(sxx); skk = warp_sum(skk); sxk = warp_sum(sxk);
+        if (lane == 0u) { red[0][warp] = sxx; red[1][warp] = skk; red[2][warp] = sxk; }
+        __syncthreads();
+        if (threadIdx.x == 0u) {
+            float a = 0.0f, b = 0.0f, c = 0.0f;
+            for (unsigned w = 0; w < blockDim.x / 32u; ++w) { a += red[0][w]; b += red[1][w]; c += red[2][w]; }
+            float dot = c / sqrtf(a / (float)d + eps) / sqrtf(b / (float)d + eps) / sqrtf((float)d);
+            float g = copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot);
+            gate[s] = 1.0f / (1.0f + expf(-g));
+        }
+        __syncthreads();
+    }
+    for (unsigned s = 0; s < 4u; ++s)
+        for (unsigned i = threadIdx.x; i < d; i += blockDim.x) xt[s * d + i] += kt[4u * d + i] * gate[s];
+}
+
+// out = min(g, lim) * sigmoid(min(g, lim)) * clamp(u, -lim, lim); lim <= 0 is plain SwiGLU.
+extern "C" __global__ void ds41_swiglu(const float* g, const float* u, float* out, unsigned n, unsigned lim_bits) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float lim = __uint_as_float(lim_bits);
+    float a = g[i], b = u[i];
+    if (lim > 0.0f) { a = fminf(a, lim); b = fminf(fmaxf(b, -lim), lim); }
+    out[i] = a / (1.0f + expf(-a)) * b;
+}
+
+// x[t][s][i] = e[t][i] for the four streams.
+extern "C" __global__ void ds41_spread(const float* e, float* x, unsigned d, unsigned n_tok) {
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (unsigned long long)n_tok * d) return;
+    unsigned long long t = i / d; unsigned j = (unsigned)(i % d);
+    for (unsigned s = 0; s < 4u; ++s) x[(t * 4ull + s) * d + j] = e[i];
+}
 "#;
 
-pub const NAMES: &[&str] = &["ds41_hc_mix", "ds41_sinkhorn", "ds41_collapse", "ds41_post"];
+pub const NAMES: &[&str] = &["ds41_hc_mix", "ds41_sinkhorn", "ds41_collapse", "ds41_post", "ds41_router", "ds41_engram_gate", "ds41_swiglu", "ds41_spread"];

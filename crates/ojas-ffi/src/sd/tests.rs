@@ -2,7 +2,7 @@
 //! that this writes (on the CPU):
 //!
 //! ```text
-//! python -I tools/unet/reference.py tiny <the reference implementation> <dir>
+//! python -I tools/unet/reference.py tiny <pipeline> <dir>
 //! OJAS_UNET_REF=<dir> cargo test -p ojas-ffi -- --ignored sd:: --test-threads=1 --nocapture
 //! ```
 

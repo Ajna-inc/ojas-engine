@@ -1124,17 +1124,17 @@ mod gpu {
         assert!(max_rel_err(&got, &want) < 1e-5);
     }
 
-    /// gemv_q4 uses the q4_ggml (block_q4_0 split-half) packing, the CUDA-side format, packed by
+    /// gemv_q4 uses the q4_split (block_q4_0 split-half) packing, the CUDA-side format, packed by
     /// the shared ojas-formats implementation.
     #[test]
     #[ignore = "requires NVIDIA GPU"]
-    fn gemv_q4_matches_oracle_q4_ggml() {
+    fn gemv_q4_matches_oracle_q4_split() {
         let mut g = gpu();
         g.ensure_family("gemv").unwrap();
         let (k, n) = (2048usize, 512usize);
         let w = tvec(n * k, 5);
         let x = tvec(k, 6);
-        let (w4, scales) = ojas_formats::quant::q4_ggml_from_f32(&w, n, k);
+        let (w4, scales) = ojas_formats::quant::q4_split_from_f32(&w, n, k);
         // CPU oracle on the dequantized weights (same rounding as the kernel sees)
         let nblk = k / 32;
         let mut want = vec![0.0f32; n];
@@ -1223,7 +1223,7 @@ mod gpu {
         assert!(max_rel_err(&ga, &wa) < 1e-4 && max_rel_err(&gb, &wb) < 1e-5);
     }
 
-    // ---------- cnn family vs PyTorch, bit for bit ----------
+    // ---------- cnn family vs the reference framework, bit for bit ----------
 
     use ojas_cuda::CuBuf;
     use serde_json::Value;
@@ -1407,7 +1407,7 @@ mod gpu {
                 failures.push(format!("{}: {e}", case["name"].as_str().unwrap()));
             }
         }
-        assert!(failures.is_empty(), "{} of {} cases differ from torch {}:\n{}",
+        assert!(failures.is_empty(), "{} of {} cases differ from the reference {}:\n{}",
                 failures.len(), cases.len(), manifest["torch"], failures.join("\n"));
     }
 }

@@ -3,7 +3,7 @@
 Ojas runs the transformers, text encoders and autoencoders of a set of image and video models on the CPU
 (host references, used as the oracle for every check) and on CUDA, and exposes them through a C interface
 (`crates/ojas-ffi/include/ojas.h`, library `ojas_ffi`). The interface carries a version number
-(`ojas_abi_version()`, currently **8**), raised by one on every change of the header. A caller built against another
+(`ojas_abi_version()`, currently **11**), raised by one on every change of the header. A caller built against another
 number must not use the library.
 
 This page says what runs, how far each part has been checked, what it costs against a reference pipeline, and
@@ -43,6 +43,11 @@ measured on a second card, and no number is an estimate unless it says so.
 | MOSS-Image | tiny; released file not run | tiny (Qwen3.5) | the reference's own | tiny | missing |
 | Lumina-Image 2 and PixArt (Alpha, Sigma) | tiny; released files not run | tiny (Gemma 2 for Lumina) | the reference's own | tiny | missing |
 | AuraFlow, HiDream-I1, Kandinsky 5 Image Lite | tiny (host 3e-6 to 5e-6, card 6e-4 to 2.7e-3); released files not run | not run | not run | tiny | missing |
+| Hunyuan-DiT (v1 layout) | tiny (host 2e-6, card 1.2e-3 to 1.9e-3); released file not run | not run | not run | tiny (adapters match merged weights) | tiny, host and card |
+| Cosmos-Predict2 and Anima | tiny (host 5e-7, card 1.3e-3); released files not run | not run (the Anima adapter is on the host) | not run | not run | missing |
+| OmniGen2 | tiny, host and card, with reference pictures; released file not run | not run | not run | not run | missing |
+| SeedVR2 (3B and 7B layouts) | tiny, host only (a clip at a time); no card path, released file not run | not applicable | tiny, host only (whole clips, tiled) | not applicable | not applicable |
+| T2I-Adapter (SDXL and SD 1.5 layouts) | not applicable | not applicable | not applicable | not applicable | tiny, host only |
 | Wan 2.2 TI2V 5B | released (whole clips; 46.1 dB against the reference) | released (UMT5-XXL, int8) | released | released, through a server | missing |
 | Wan 2.2 T2V 14B (two experts, fp8) | released, both experts, 11 cases (1.1e-3 and 3.9e-3) | released | tiny | released, through a server (4-step adapters) | missing |
 | Wan 2.1 T2V 1.3B | released (27.1 dB against the reference, SSIM 0.956) | released | released | tiny | missing |

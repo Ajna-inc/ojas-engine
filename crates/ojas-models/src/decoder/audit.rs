@@ -3,7 +3,7 @@
 //! The symptom it was written for: with a 48 GiB pooled expert cache the Flash
 //! decoder emits different (coherent) tokens than the same build with a 16 or
 //! 32 GiB cache, or with pooling off entirely; the scratch path agrees with
-//! the reference engine at every size, pooled-direct at 48 GiB does not. Output that is
+//! a reference engine at every size, pooled-direct at 48 GiB does not. Output that is
 //! coherent but different means slightly wrong expert bytes rather than a wild
 //! pointer, so this checks:
 //!
@@ -171,7 +171,7 @@ pub struct SlotRecord {
     /// scratch layer yields stale addresses from whichever direct layer last wrote
     /// them, interpreted with this layer's stride, and reports false mismatches.
     pub direct: bool,
-    /// GGML type of this weight tensor. Q8_0 down weights disqualify a layer from
+    /// tensor type of this weight tensor. Q8_0 down weights disqualify a layer from
     /// direct addressing, so the type explains the path.
     pub ggml_type: u32,
 }

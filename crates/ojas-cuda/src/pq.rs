@@ -49,6 +49,9 @@ impl PqFmt {
     fn id(self) -> u32 { self as u32 }
     /// Chains a row's block sums are added in by the `pq_few` kernels.
     fn chains(self) -> usize { match self { PqFmt::Q4K | PqFmt::Iq4Xs | PqFmt::Iq4Nl => 8, _ => 16 } }
+    /// Bytes of the planes of 256 weights together.
+    pub fn plane_sum(self) -> usize { self.planes().iter().sum() }
+
     /// Bytes per 256 weights in the planes `[nib, ext, hdr, dd]`.
     fn planes(self) -> [usize; 4] {
         match self {
@@ -71,6 +74,9 @@ fn offsets(fmt: PqFmt, supers: usize) -> ([usize; 4], usize) {
     }
     (off, at)
 }
+
+/// Bytes of a row of `k` weights of GGUF type `ty`.
+pub(crate) fn file_row_bytes(ty: u32, k: usize) -> Option<usize> { file_bytes(ty).map(|b| b * k / 256) }
 
 /// Bytes of a GGUF type's 256 weights.
 fn file_bytes(ty: u32) -> Option<usize> {
@@ -195,6 +201,11 @@ fn repack256(ty: u32, src: &[u8], nib: &mut [u8], ext: &mut [u8], hdr: &mut [u8]
 /// `src` (blocks of GGUF type `ty`, whole 256-runs) appended to the planes of `out` from
 /// 256-block `at` on, over all cores.
 fn repack_into(ty: u32, fmt: PqFmt, src: &[u8], out: &mut [u8], off: [usize; 4], at: usize) {
+    repack_into_with(ty, fmt, src, out, off, at, std::thread::available_parallelism().map_or(1, |n| n.get()).min(16));
+}
+
+/// [`repack_into`] on `th` threads (1: on the caller's own, for rows that are many small jobs of their own).
+fn repack_into_with(ty: u32, fmt: PqFmt, src: &[u8], out: &mut [u8], off: [usize; 4], at: usize, th: usize) {
     let (sb, p) = (file_bytes(ty).expect("a planar source type"), fmt.planes());
     let supers = src.len() / sb;
     let (nib, rest) = out[off[0]..].split_at_mut(off[1] - off[0]);
@@ -202,19 +213,20 @@ fn repack_into(ty: u32, fmt: PqFmt, src: &[u8], out: &mut [u8], off: [usize; 4],
     let (hdr, dd) = rest.split_at_mut(off[3] - off[2]);
     let cut = |b: &mut [u8], w: usize| -> *mut u8 { b[at * w..(at + supers) * w].as_mut_ptr() };
     let ptrs = [cut(nib, p[0]), cut(ext, p[1]), cut(hdr, p[2]), cut(dd, p[3])].map(|q| q as usize);
-    let th = std::thread::available_parallelism().map_or(1, |n| n.get()).min(16);
-    let per = supers.div_ceil(th).max(1);
+    let per = supers.div_ceil(th.max(1)).max(1);
+    let work = move |t: usize, part: &[u8]| {
+        for (i, blk) in part.chunks_exact(sb).enumerate() {
+            let j = t * per + i;
+            // SAFETY: 256-block j's slice of each plane, inside the ranges cut above and
+            // written by one thread only.
+            let [a, b, c, d] = std::array::from_fn(|k| unsafe { std::slice::from_raw_parts_mut((ptrs[k] as *mut u8).add(j * p[k]), p[k]) });
+            repack256(ty, blk, a, b, c, d);
+        }
+    };
+    if th <= 1 { return work(0, src); }
     std::thread::scope(|s| {
         for (t, part) in src.chunks(per * sb).enumerate() {
-            s.spawn(move || {
-                for (i, blk) in part.chunks_exact(sb).enumerate() {
-                    let j = t * per + i;
-                    // SAFETY: 256-block j's slice of each plane, inside the ranges cut above and
-                    // written by this thread only.
-                    let [a, b, c, d] = std::array::from_fn(|k| unsafe { std::slice::from_raw_parts_mut((ptrs[k] as *mut u8).add(j * p[k]), p[k]) });
-                    repack256(ty, blk, a, b, c, d);
-                }
-            });
+            s.spawn(move || work(t, part));
         }
     });
 }
@@ -230,6 +242,14 @@ pub struct PqGroup {
     pub col: usize,
     /// Its matmuls take activations of sixteen bits where the model's mode would take eight.
     pub wide: bool,
+}
+
+/// Whole rows of weights in planar form, from [`PqGroup::stage`].
+pub struct Staged { bytes: Vec<u8>, off: [usize; 4], supers: usize, fmt: PqFmt }
+
+impl Staged {
+    /// Host bytes held.
+    pub fn len(&self) -> usize { self.bytes.len() }
 }
 
 /// Some rows of a [`PqGroup`].
@@ -391,6 +411,38 @@ impl PqGroup {
         Ok(PqGroup { fmt, buf: gpu.upload_bytes(&out)?, off, n: supers / (k / 256), k, col, wide: false })
     }
 
+    /// A group of `n` rows of `k` weights of format `fmt` that holds nothing yet (zeros): its rows are filled one range at a
+    /// time by [`write_rows`](Self::write_rows). The planes lie as in a group made from `n` rows of blocks.
+    pub fn empty(gpu: &CudaGpu, fmt: PqFmt, n: usize, k: usize) -> Result<PqGroup> {
+        ensure!(k % 256 == 0, "planar weights are in runs of 256, K = {k}");
+        let (off, len) = offsets(fmt, n * k / 256);
+        let buf = gpu.alloc_bytes(len)?;
+        gpu.zero_bytes(&buf, 0, len)?;
+        Ok(PqGroup { fmt, buf, off, n, k, col: 0, wide: false })
+    }
+
+    /// The planar form of whole rows of blocks `raw` (GGUF type `ty`, rows of `k`), ready for [`write_rows`](Self::write_rows).
+    pub fn stage(fmt: PqFmt, ty: u32, raw: &[u8], k: usize) -> Result<Staged> {
+        let sb = file_bytes(ty).context("a planar source type")?;
+        ensure!(PqFmt::of(ty) == Some(fmt) && k % 256 == 0 && raw.len() % (sb * (k / 256)) == 0, "{} bytes of type {ty} are not rows of {k}", raw.len());
+        let supers = raw.len() / sb;
+        let (off, len) = offsets(fmt, supers);
+        let mut bytes = vec![0u8; len];
+        repack_into_with(ty, fmt, raw, &mut bytes, off, 0, 1);
+        Ok(Staged { bytes, off, supers, fmt })
+    }
+
+    /// Put staged rows at rows `row0..` of the group.
+    pub fn write_rows(&mut self, gpu: &CudaGpu, row0: usize, s: &Staged) -> Result<()> {
+        ensure!(s.fmt == self.fmt && row0 * self.k % 256 == 0 && row0 * self.k / 256 + s.supers <= self.n * self.k / 256, "staged rows do not fit");
+        let (p, at) = (self.fmt.planes(), row0 * self.k / 256);
+        for i in 0..4 {
+            if p[i] == 0 { continue; }
+            gpu.write_bytes(&mut self.buf, self.off[i] + at * p[i], &s.bytes[s.off[i]..s.off[i] + s.supers * p[i]])?;
+        }
+        Ok(())
+    }
+
     /// The tensors `names`, stacked along n, as groups of consecutive same-format tensors;
     /// `None` when one of them has no planar form.
     pub fn load(gpu: &CudaGpu, g: &mut Gguf, names: &[String]) -> Result<Option<Vec<PqGroup>>> {
@@ -514,6 +566,28 @@ fn line_grid(n: usize, k: usize) -> ([u32; 3], [u32; 3]) {
     ([blocks(n, warps), 1, 1], [32 * warps as u32, 1, 1])
 }
 
+/// Rows up to which the weights are read in the structure of one row (`pq_line2_`; at three and four rows the tensor-core form was faster): the
+/// bits of every row are those of the other forms. `OJAS_PQ_LINE_FEW=0` takes the tensor-core form for them.
+pub const LINE_FEW_MAX: usize = 2;
+
+pub(crate) fn line_few(m: usize) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !(2..=LINE_FEW_MAX).contains(&m) { return false; }
+    match LINE_FEW.load(Relaxed) {
+        0 => false,
+        1 => true,
+        _ => { static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new(); *ENV.get_or_init(|| std::env::var("OJAS_PQ_LINE_FEW").map_or(true, |v| v != "0")) }
+    }
+}
+
+/// Takes the choice of `line_few` from the caller (`Some`) or the environment (`None`); for tests and timings.
+pub fn set_line_few(on: Option<bool>) {
+    LINE_FEW.store(match on { Some(false) => 0, Some(true) => 1, None => 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+static LINE_FEW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
+
+fn line_groups_name(_m: usize) -> &'static str { "pq_line2_groups" }
+
 fn line_warps(k: usize) -> usize { if k > 8192 { 2 } else { 1 } }
 
 /// The groups of a fused weight by one row or a few, three groups to a launch: the narrow ones first,
@@ -532,8 +606,9 @@ fn few_groups(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, ldy: 
         let warps = line_warps(part[0].k);
         let fmts: Vec<_> = part.iter().map(|g| (g.fmt, g.n)).collect();
         let form = act.form(m, part[0].k, &fmts);
-        let (name, threads) = if m == 1 { ("pq_line_groups", 32 * warps) } else { (form.groups, form.threads) };
-        let grid = part.iter().map(|g| blocks(g.n, if m == 1 { warps } else { form.rows(g.fmt) })).sum();
+        let line = m == 1 || (line_few(m) && act.force.get().is_none());
+        let (name, threads) = if m == 1 { ("pq_line_groups", 32 * warps) } else if line { (line_groups_name(m), 32 * warps) } else { (form.groups, form.threads) };
+        let grid = part.iter().map(|g| blocks(g.n, if line { warps } else { form.rows(g.fmt) })).sum();
         launch(name, &bufs, &c, [grid, 1, 1], [threads as u32, 1, 1])?;
     }
     Ok(())
@@ -559,6 +634,48 @@ pub fn fetch(groups: &[PqGroup], bytes: usize, sink: &CuBuf, launch: &crate::qwe
     launch("replay_fetch", &bufs, &kb, [85, 1, 1], [256, 1, 1])
 }
 
+/// [`matmul_act`] of one group for up to [`WIDE_ROWS`] rows whose 16-bit activations (`hi`, `lo`, factors) are at the given places, in the
+/// form a step takes: the bits of a row are those of any step's. For the many-row paths that keep their rows' bits equal to a step's.
+pub fn matmul_rows_at(g: &PqGroup, act: [(&CuBuf, u64); 3], y: (&CuBuf, u64), m: usize, ldy: usize, blackwell: bool, launch: &crate::qwen35::Launch) -> Result<()> {
+    ensure!((1..=WIDE_ROWS).contains(&m), "{m} rows");
+    let k = g.k;
+    for r in g.rounds(m) {
+        let (t, w) = (r.fmt.tag(), r.off.map(|o| (r.buf, o as u64)));
+        let out = (y.0, y.1 + 4 * r.col as u64);
+        let bufs = [act[0], act[1], act[2], w[0], w[1], w[2], w[3], out];
+        let c = [k as u32, r.n as u32, m as u32, ldy as u32, 0];
+        if m == 1 {
+            let (grid, block) = line_grid(r.n, k);
+            launch(&format!("pq_line_{t}"), &bufs, &c, grid, block)?;
+        } else {
+            let form = Form::of(m, k, &[(r.fmt, r.n)], blackwell);
+            launch(&format!("{}_{t}", form.name), &bufs, &c, [blocks(r.n, form.rows(r.fmt)), 1, 1], [form.threads as u32, 1, 1])?;
+        }
+    }
+    Ok(())
+}
+
+/// [`matmul_rows_at`] for any number of rows: sixteen-row groups side by side in one launch per round of the weight (`pq_widey2_*`), each row
+/// with the bits of a step's. The many-row paths that keep their rows' bits equal to a step's.
+pub fn matmul_rows_many(g: &PqGroup, act: [(&CuBuf, u64); 3], y: (&CuBuf, u64), m: usize, ldy: usize, launch: &crate::qwen35::Launch) -> Result<()> {
+    ensure!(m >= 1 && g.k % 256 == 0, "{m} rows");
+    let k = g.k;
+    // the rows of W a block takes (`PqWideMem::NR` for 1,024 threads)
+    let nr = |f: PqFmt| 1024 / (2 * f.chains());
+    // rows of X to a block: 16 or 32 (`OJAS_Q4_Y_ROWS`)
+    let mx = std::env::var("OJAS_Q4_Y_ROWS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|v| [16, 32].contains(v)).unwrap_or(16);
+    let groups = m.div_ceil(mx);
+    let kern = if mx == 16 { "pq_widey2" } else { "pq_widey4" };
+    for r in g.rounds(1) {
+        let (t, w) = (r.fmt.tag(), r.off.map(|o| (r.buf, o as u64)));
+        let out = (y.0, y.1 + 4 * r.col as u64);
+        let bufs = [act[0], act[1], act[2], w[0], w[1], w[2], w[3], out];
+        let c = [k as u32, r.n as u32, m as u32, ldy as u32, 0];
+        launch(&format!("{kern}_{t}"), &bufs, &c, [(r.n.div_ceil(nr(r.fmt)) * groups) as u32, 1, 1], [1024, 1, 1])?;
+    }
+    Ok(())
+}
+
 /// `y[m, col..] (+)= x[m, :] . W` for every group of a fused weight, rows of `y` being `ldy`
 /// apart, of the activations already in `act`. Up to [`GEMV_ROWS`] rows take one pass of
 /// 16-bit activations (a row's result has the same bits however many run together); more take the GEMM at `prec`.
@@ -579,6 +696,9 @@ pub fn matmul_act(groups: &[PqGroup], act: &PqAct, y: (&CuBuf, u64), m: usize, l
             if m == 1 {
                 let (grid, block) = line_grid(g.n, k);
                 launch(&format!("pq_line_{t}"), &bufs, &c(accum), grid, block)?;
+            } else if line_few(m) && act.force.get().is_none() {
+                let (grid, block) = line_grid(g.n, k);
+                launch(&format!("pq_line{m}_{t}"), &bufs, &c(accum), grid, block)?;
             } else {
                 let form = act.form(m, k, &[(g.fmt, g.n)]);
                 launch(&format!("{}_{t}", form.name), &bufs, &c(accum), [blocks(g.n, form.rows(g.fmt)), 1, 1], [form.threads as u32, 1, 1])?;

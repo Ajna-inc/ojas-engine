@@ -1,4 +1,4 @@
-//! Markdown tables from the `score_detections.py --json` files that `training/field/audit_models.sh`
+//! Markdown tables from the `score_detections.py --json` files that the audit script
 //! writes (`<preset>.<set>.<size>.json`): one row per model × input size, mAP per test set plus the
 //! mean of the three field sets and the UVH-26 val score, then per-set detail (AP50, AP75,
 //! small / medium / large, AR100) and per-class AP on the field sets.

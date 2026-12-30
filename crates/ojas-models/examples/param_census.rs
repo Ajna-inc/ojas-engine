@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("usage: param_census <gguf>");
     let g = ojas_formats::gguf::Gguf::open(&path)?;
 
-    // bytes-per-weight for the ggml types this file uses
+    // bytes-per-weight for the tensor types this file uses
     let bpw = |t: u32| -> f64 {
         match t {
             0 => 4.0, 1 => 2.0,                 // F32, F16

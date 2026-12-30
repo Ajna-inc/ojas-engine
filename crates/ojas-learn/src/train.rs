@@ -1,4 +1,4 @@
-//! DETR training loop pieces: AdamW parameter groups (the IISc / RT-DETRv2 recipe, or DEIM's),
+//! DETR training loop pieces: AdamW parameter groups (the RT-DETRv2 recipe, or DEIM's),
 //! linear warmup or DEIM's flat-cosine schedule, global-norm gradient clipping, the model EMA
 //! and safetensors checkpoints. [`Trainer`] trains RT-DETRv2; [`DfineTrainer`] trains D-FINE
 //! with the DEIM loss.
@@ -74,7 +74,7 @@ impl FlatCosine {
 }
 
 impl TrainCfg {
-    /// IISc's UVH-26 RT-DETRv2-S settings.
+    /// The UVH-26 RT-DETRv2-S settings.
     pub fn rtdetrv2_uvh26() -> Self {
         TrainCfg { lr: 1e-4, lr_backbone: 1e-5, weight_decay: 1e-4, betas: (0.9, 0.999), warmup_steps: 2000, clip: 0.1, ema_decay: 0.9999, ema_warmup: 2000.0, num_denoising: 100, label_noise: 0.5, box_noise: 1.0, schedule: None, groups: Groups::RtDetrV2 }
     }
@@ -82,7 +82,7 @@ impl TrainCfg {
     /// `training/deim/step3_ojas_n32.yml` (batch 48): lr 6e-4, backbone 3e-4, wd 1e-4, clip 0.1,
     /// warm-up 1333 iterations, EMA 0.99985 with 667 warm-up updates. The schedule is flat-cosine
     /// with `lr_gamma: 1.0`, inherited from DEIM's `deim_hgnetv2_n_coco.yml` — min lr = base lr,
-    /// so after the warm-up the lr is constant (the PyTorch run logs base = min for every group).
+    /// so after the warm-up the lr is constant (the reference framework run logs base = min for every group).
     pub fn deim_ojas_n32(iters_per_epoch: u64) -> Self {
         TrainCfg {
             lr: 6e-4,

@@ -35,11 +35,26 @@ impl OjasVae {
         let (jobs, inbox) = mpsc::channel::<Job>();
         let (ready, opened) = mpsc::channel::<Result<Info>>();
         let worker = std::thread::Builder::new().name("ojas-vae".into()).spawn(move || {
+            let clock = std::time::Instant::now();
+            let timed = std::env::var_os("OJAS_TIMINGS").is_some();
             let mut gpu = match CudaGpu::new(device) {
                 Ok(g) => g,
                 Err(e) => return drop(ready.send(Err(e))),
             };
-            let opened = CudaVae::new(&mut gpu).and_then(|b| Vae::load(&b, &path, true, encoder).map(|v| (b, v)));
+            let context = clock.elapsed();
+            let opened = CudaVae::new(&mut gpu).and_then(|mut b| {
+                let kernels = clock.elapsed();
+                Vae::load(&b, &path, true, encoder).map(|v| {
+                    // a video autoencoder's clips are many frames of convolutions: half the time
+                    if v.time_scale > 1 && !encoder {
+                        b.prefer_half_sums();
+                    }
+                    if timed {
+                        eprintln!("ojas vae open: card context {context:.2?}, kernels {:.2?}, weights {:.2?}", kernels - context, clock.elapsed() - kernels);
+                    }
+                    (b, v)
+                })
+            });
             match opened {
                 Ok((b, v)) => {
                     let _ = ready.send(Ok(Info { z: v.z, scale: v.scale, time_scale: v.time_scale, colours: v.colours }));
@@ -138,11 +153,16 @@ pub unsafe extern "C" fn ojas_vae_decode(p: *mut OjasVae, latent: *const f32, fr
         ensure!(frames > 0 && height > 0 && width > 0 && !out.is_null(), "an empty latent or no output");
         let want = i.colours * (1 + i.time_scale * (frames - 1)) * height * i.scale * width * i.scale;
         ensure!(out_len == want, "the pixels are {want} values, the output {out_len}");
+        let clock = std::time::Instant::now();
         let shape = Shape::new(frames, height, width, i.z);
         let z = Planar::new(copy(latent, shape.len())?, shape)?;
         let px = h.call(move |b, v| Ok(v.decode(b, &z)?.data))?;
+        let made = clock.elapsed();
         ensure!(px.len() == out_len, "decoded {} values", px.len());
         std::slice::from_raw_parts_mut(out, out_len).copy_from_slice(&px);
+        if std::env::var_os("OJAS_TIMINGS").is_some() {
+            eprintln!("ojas vae decode: call {made:.2?}, with the copy out {:.2?}", clock.elapsed());
+        }
         Ok(0)
     })
 }

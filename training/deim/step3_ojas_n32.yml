@@ -1,5 +1,5 @@
 # Step 3 — the production-size model. Same data, same recipe, same evaluation as Step 2; only the
-# size changes, so the accuracy-per-compute comparison against yolo11n and IISc's YOLO11-S is clean.
+# size changes, so the accuracy-per-compute comparison against yolo11n and a published YOLO11-S is clean.
 # Sized to the production budget: **3.20 M parameters** at our 15 classes, against yolo11n's 2.6 M —
 # and Apache-2.0, which yolo11n (AGPL-3.0) is not. Published D-FINE-N is 3.74 M here, so the encoder
 # and decoder are narrowed from 128 to 96 and the decoder given a fourth layer: measured on the
@@ -11,7 +11,7 @@
 # DEIM's 72-epoch schedule (flat-cosine, Mosaic/mixup off after epoch 40, all augs off for the last 8).
 # Batch 16; LR, EMA and warm-up follow DEIM's linear-scaling note (16/32 = 0.5 of batch 32).
 __include__: ['../deim_dfine/deim_hgnetv2_n_coco.yml']
-output_dir: /data/dev-cache/train/out/step3_ojas_n32
+output_dir: data/train/out/step3_ojas_n32
 
 num_classes: 15              # UVH ids 1..14
 remap_mscoco_category: False
@@ -54,8 +54,8 @@ ema:
 
 train_dataloader:
   dataset:
-    img_folder: /data/dev-cache/train/data/images/
-    ann_file: /data/dev-cache/train/data/annotations/step2_train_uvhst_bmdclean.json
+    img_folder: data/train/data/images/
+    ann_file: data/train/data/annotations/step2_train_uvhst_bmdclean.json
     transforms:
       policy:
         epoch: [4, 40, 64]
@@ -66,7 +66,7 @@ train_dataloader:
   num_workers: 8
 val_dataloader:
   dataset:
-    img_folder: /data/dev-cache/train/data/images/
-    ann_file: /data/dev-cache/train/data/annotations/uvh_val_st.json
+    img_folder: data/train/data/images/
+    ann_file: data/train/data/annotations/uvh_val_st.json
   total_batch_size: 16
   num_workers: 4

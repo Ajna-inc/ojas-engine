@@ -29,7 +29,7 @@ use std::ffi::c_void;
 pub(crate) enum Act {
     /// Tanh-approximated GELU: the qwen3vl ViT.
     GeluTanh,
-    /// Exact erf GELU: PyTorch `nn.GELU()`, ModernBERT.
+    /// Exact erf GELU: the reference framework `nn.GELU()`, ModernBERT.
     GeluErf,
     Relu,
 }
@@ -78,7 +78,7 @@ pub(crate) enum Keys<'b> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Rope {
     pub(crate) base: f32,
-    /// `hd` for a text rope; `hd/2` for ggml's vision rope.
+    /// `hd` for a text rope; `hd/2` for a vision rope.
     pub(crate) freq_dims: u32,
 }
 

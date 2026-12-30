@@ -1730,7 +1730,7 @@ pub fn moe_entries() -> String {
     s
 }
 
-/// The `ink_moe_<tag>` entry for a GGML type, when there is one.
+/// The `ink_moe_<tag>` entry for a tensor type, when there is one.
 pub fn moe_entry(ty: u32) -> Option<&'static str> {
     match ty {
         12 => Some("ink_moe_q4k"),

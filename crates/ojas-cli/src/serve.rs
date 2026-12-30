@@ -37,6 +37,7 @@ mod logprobs;
 mod speech;
 mod metrics;
 mod ocr_route;
+mod rerank_llm;
 mod tools;
 mod voice;
 mod ws;
@@ -515,6 +516,9 @@ pub fn serve(model: &str, opts: &RunOpts, context: usize) -> Result<()> {
         return crate::decide::serve(model, opts, front, loading, hashing);
     }
     // Before the embedding check: a reranker may declare rank pooling.
+    if rerank_llm::is_llm_reranker(model) {
+        return rerank_llm::serve(model, opts, context, front, loading, hashing);
+    }
     if classify::is_classifier_model(model) {
         return classify::serve(model, opts, front, loading, hashing);
     }

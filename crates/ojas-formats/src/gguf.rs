@@ -354,7 +354,7 @@ impl Gguf {
         Ok(model)
     }
 
-    /// A Hugging Face Whisper checkpoint folder read through the interface of a converted
+    /// A published Whisper checkpoint folder read through the interface of a converted
     /// file: the checkpoint's own tensors (bf16, f16 or f32, nothing copied or widened until
     /// read) under the names the speech loaders use, the `whisper.*` and tokenizer metadata
     /// built from `config.json` and `tokenizer.json`, and the mel filter bank computed from
@@ -704,6 +704,9 @@ impl Gguf {
         }
     }
 
+    /// The open file of a part, for what [`Gguf::read_at`] has no call for (advice to the system on what is read next).
+    pub fn file(&self, part: usize) -> &std::fs::File { &self.files[part] }
+
     /// (part, absolute file offset, raw byte length, ggml_type) — for zero-copy mmap streaming
     /// (no read). None if the type has no fixed raw size this reader supports.
     pub fn tensor_meta(&self, name: &str) -> Option<(usize, u64, u64, u32)> {
@@ -718,7 +721,7 @@ impl Gguf {
 /// reader does not know. Every type with a native kernel must be listed: a missing
 /// one cannot be mapped zero-copy and falls back to requantization, and a wrong
 /// size mis-offsets every later tensor in the file.
-/// The type number this reader gives an `F8_E4M3` weight of a safetensors file (no GGML type has the number).
+/// The type number this reader gives an `F8_E4M3` weight of a safetensors file (no tensor type has the number).
 pub const FP8_SCALED: u32 = 100;
 
 fn stored_bytes(ty: u32, elems: u64) -> Option<u64> {

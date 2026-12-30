@@ -37,6 +37,37 @@ extern "C" __global__ void pixart_unpad_heads(const float* in, float* out, unsig
     unsigned rem = g % per, h = rem / hd, c = rem % hd;
     out[g] = in[r * heads * hp + h * hp + c];
 }
+
+// Hunyuan-DiT's long skip: out[row] = layernorm over the 2d values (x[row], skip[row]) * w + b, as f16;
+// one block per row.
+extern "C" __global__ void hydit_cat_norm_h(const float* x, const float* skip, const float* w,
+    const float* b, __half* out, unsigned d, float eps) {
+    unsigned m = blockIdx.x, lid = threadIdx.x, ts = blockDim.x, lane = lid & 31, sg = lid >> 5;
+    __shared__ float part[32];
+    const float* xr = x + (unsigned long long)m * d;
+    const float* sr = skip + (unsigned long long)m * d;
+    unsigned n = 2 * d;
+    auto over_row = [&](float s) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
+        if (lane == 0) part[sg] = s;
+        __syncthreads();
+        float tot = 0.0f;
+        for (unsigned j = 0; j < (ts >> 5); j++) tot += part[j];
+        __syncthreads();
+        return tot;
+    };
+    float s = 0.0f;
+    for (unsigned i = lid; i < n; i += ts) s += i < d ? xr[i] : sr[i - d];
+    float mean = over_row(s) / (float)n;
+    float q = 0.0f;
+    for (unsigned i = lid; i < n; i += ts) { float v = (i < d ? xr[i] : sr[i - d]) - mean; q += v * v; }
+    float inv = rsqrtf(over_row(q) / (float)n + eps);
+    for (unsigned i = lid; i < n; i += ts) {
+        float v = (i < d ? xr[i] : sr[i - d]) - mean;
+        out[(unsigned long long)m * n + i] = __float2half(v * inv * w[i] + b[i]);
+    }
+}
 "#;
 
-pub const NAMES: &[&str] = &["pixart_pad_heads", "pixart_pad_heads_half", "pixart_unpad_heads"];
+pub const NAMES: &[&str] = &["pixart_pad_heads", "pixart_pad_heads_half", "pixart_unpad_heads", "hydit_cat_norm_h"];

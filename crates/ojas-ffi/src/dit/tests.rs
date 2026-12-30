@@ -2,9 +2,9 @@
 //! second needs a CUDA device and the small models that these write (on the CPU):
 //!
 //! ```text
-//! python -I tools/mmdit/reference.py tiny <the reference implementation> <dir>/mmdit
-//! python -I scripts/wan_reference.py <the reference implementation> <dir>/wan
-//! python scripts/qwen_image21_reference.py <the reference implementation> <dir>/qwen
+//! python -I tools/mmdit/reference.py tiny <pipeline> <dir>/mmdit
+//! python -I scripts/wan_reference.py <pipeline> <dir>/wan
+//! python scripts/qwen_image21_reference.py <pipeline> <dir>/qwen
 //! python -I tools/lora/tiny_dit.py <dir>/mmdit/*_model.safetensors <dir>/wan/wan_{f16,fp8}.safetensors <dir>/qwen/weights.safetensors
 //! OJAS_DIT_TINY=<dir> cargo test -p ojas-ffi -- --ignored dit --test-threads=1 --nocapture
 //! ```
@@ -65,6 +65,11 @@ impl Open {
         let mut out = vec![0.0; self.info().1.out_channels * x.shape.iter().product::<usize>()];
         let id = self.condition(&x.caption);
         assert!(id > 0, "{}", last_error());
+        if !(x.wan.0.is_empty() && x.wan.1.is_empty() && x.wan.2.is_empty()) {
+            let vace: Vec<OjasWanVace> = x.wan.2.iter().map(|(v, s)| OjasWanVace { video: v.as_ptr(), len: v.len(), strength: *s }).collect();
+            let (r, a) = (&x.wan.0, &x.wan.1);
+            assert_eq!(unsafe { ojas_dit_set_wan(self.0, r.as_ptr(), r.len(), a.as_ptr(), a.len(), vace.as_ptr(), vace.len()) }, 0, "{}", last_error());
+        }
         if let Some((pooled, guidance)) = &x.extra {
             assert_eq!(unsafe { ojas_dit_set_extra(self.0, pooled.as_ptr(), pooled.len(), guidance.unwrap_or(0.0), c_int::from(guidance.is_some())) }, 0, "{}", last_error());
         }
@@ -159,6 +164,47 @@ fn a_header_is_enough_to_open_and_to_refuse_wrong_sizes() {
     assert_eq!(unsafe { ojas_dit_cancel(m.0) }, 0);
     assert_eq!(unsafe { ojas_dit_unload(m.0) }, 0, "nothing was loaded");
     assert_eq!(m.info().1.loaded, 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+fn wan_variant_header(dir: &std::path::Path, tag: &str, extra: &[(&str, &[usize])]) -> String {
+    let mut t: Vec<(&str, &[usize])> = vec![
+        ("patch_embedding.weight", &[128, 8, 1, 2, 2]),
+        ("blocks.0.modulation", &[1, 6, 128]),
+        ("blocks.0.ffn.0.weight", &[256, 128]),
+        ("blocks.0.self_attn.q.weight", &[128, 128]),
+        ("head.head.weight", &[32, 128]),
+        ("text_embedding.0.weight", &[128, 64]),
+        ("time_embedding.0.weight", &[128, 32]),
+    ];
+    t.extend_from_slice(extra);
+    write(dir, &format!("{tag}.safetensors"), &t)
+}
+
+#[test]
+fn wan_files_with_more_inputs_open_and_say_what_they_take() {
+    let dir = scratch("wanvar");
+    let none = std::ptr::null();
+    let plain = Open::new(&wan_header(&dir));
+    let (_, i) = plain.info();
+    assert_eq!((i.wan_reference_channels, i.wan_camera, i.wan_vace_channels), (0, 0, 0));
+    // a plain file takes none of them, and says which it lacks
+    let some = [0.0f32; 4];
+    assert_eq!(unsafe { ojas_dit_set_wan(plain.0, some.as_ptr(), 4, none, 0, std::ptr::null(), 0) }, -1);
+    assert!(last_error().contains("no reference convolution"), "{}", last_error());
+    assert_eq!(unsafe { ojas_dit_set_wan(plain.0, none, 0, some.as_ptr(), 4, std::ptr::null(), 0) }, -1);
+    assert!(last_error().contains("no camera adapter"), "{}", last_error());
+    let video = OjasWanVace { video: some.as_ptr(), len: 4, strength: 1.0 };
+    assert_eq!(unsafe { ojas_dit_set_wan(plain.0, none, 0, none, 0, &video, 1) }, -1);
+    assert!(last_error().contains("no VACE blocks"), "{}", last_error());
+    assert_eq!(unsafe { ojas_dit_set_wan(plain.0, none, 0, none, 0, std::ptr::null(), 0) }, 0, "{}", last_error());
+
+    // the reference convolution and the camera adapter, by the names of the reference pipeline's classes
+    let m = Open::new(&wan_variant_header(&dir, "ref", &[("ref_conv.weight", &[128, 8, 2, 2]), ("ref_conv.bias", &[128])]));
+    let (_, i) = m.info();
+    assert_eq!((i.wan_reference_channels, i.wan_camera, i.wan_vace_channels), (8, 0, 0));
+    assert_eq!(unsafe { ojas_dit_set_wan(m.0, none, 0, none, 0, &video, 1) }, -1);
+    assert!(last_error().contains("no VACE blocks"), "{}", last_error());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -266,9 +312,11 @@ struct Inputs {
     out: Vec<f32>,
     /// FLUX.1: the pooled caption vector and, for dev, the guidance scale.
     extra: Option<(Vec<f32>, Option<f32>)>,
+    /// Wan: a reference picture, the camera adapter's tokens, VACE's second videos with their strengths.
+    wan: (Vec<f32>, Vec<f32>, Vec<(Vec<f32>, f32)>),
 }
 
-/// The first case the reference implementation's outputs were written for.
+/// The first case the reference pipeline's outputs were written for.
 fn golden(file: &str) -> Inputs {
     let r = SafeTensors::open(file).unwrap();
     let f = |n: &str| r.f32(n).unwrap();
@@ -276,29 +324,55 @@ fn golden(file: &str) -> Inputs {
         let s = r.shape("latent").unwrap();
         // a model with a picture encoder is given the CLIP vision features as its pooled vector
         let extra = r.shape("clip").is_ok().then(|| (f("clip"), None));
-        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra }
+        let reference = if r.shape("reference").is_ok() { f("reference") } else { vec![] };
+        // the camera adapter's tokens, made here on the host as the nodes make them (with the reference pipeline's adapter) for a clip
+        let addend = if r.shape("camera").is_ok() {
+            let model = ojas_diffusion::wan::Reference::open(&file.replace(".ref.", ".")).unwrap();
+            model.camera_addend(&f("camera"), s[1], s[2], s[3]).unwrap()
+        } else {
+            vec![]
+        };
+        let vace = if r.shape("vace").is_ok() {
+            let (v, strength) = (f("vace"), f("strength"));
+            let per = v.len() / strength.len();
+            strength.iter().enumerate().map(|(i, st)| (v[i * per..(i + 1) * per].to_vec(), *st)).collect()
+        } else {
+            vec![]
+        };
+        Inputs { latent: f("latent"), shape: [s[1], s[2], s[3]], sigmas: f("sigmas"), caption: f("caption"), out: f("out"), extra, wan: (reference, addend, vace) }
+    } else if file.contains("/hydit/") {
+        let s = r.shape("0.x").unwrap();
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)), wan: Default::default() }
+    } else if file.contains("/cosmos2/") {
+        let s = r.shape("0.x").unwrap();
+        // Anima is given the prompt's token ids as its pooled input
+        let extra = r.shape("0.ids").is_ok().then(|| (f("0.ids"), None));
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra, wan: Default::default() }
+    } else if file.contains("/omnigen2/") {
+        let s = r.shape("0.x").unwrap();
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra: None, wan: Default::default() }
     } else if file.contains("/kandinsky5/") {
         let s = r.shape("0.x").unwrap();
-        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)) }
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)), wan: Default::default() }
     } else if file.contains("/hidream/") {
         let s = r.shape("0.x").unwrap();
-        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)) }
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra: Some((f("0.pooled"), None)), wan: Default::default() }
     } else if file.contains("/auraflow/") {
         let s = r.shape("0.x").unwrap();
-        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra: None }
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra: None, wan: Default::default() }
     } else if file.contains("/pixart/") {
         let s = r.shape("0.x").unwrap();
-        // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which the reference implementation fills in from the latent when no conditioning names them
+        // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which the reference pipeline fills in from the latent when no conditioning names them
         let extra = file.contains("alpha").then(|| (vec![(s[1] * 8) as f32, (s[2] * 8) as f32, s[1] as f32 / s[2] as f32], None));
-        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra }
+        Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra, wan: Default::default() }
     } else if file.contains("/qwen/") {
         let s = r.shape("t2i.x").unwrap();
-        Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out"), extra: None }
+        Inputs { latent: f("t2i.x"), shape: [1, s[1], s[2]], sigmas: f("t2i.sigma"), caption: f("t2i.context"), out: f("t2i.out"), extra: None, wan: Default::default() }
     } else {
         let s = f("0.size");
         // the FLUX.1 reference has a pooled vector, and a guidance scale where the model is guided
         let extra = r.shape("0.pooled").is_ok().then(|| (f("0.pooled"), (!file.contains("schnell")).then(|| f("0.guidance")[0])));
-        Inputs { latent: f("0.latent"), shape: [1, s[0] as usize, s[1] as usize], sigmas: f("0.sigma")[..1].to_vec(), caption: f("0.context"), out: f("0.out"), extra }
+        Inputs { latent: f("0.latent"), shape: [1, s[0] as usize, s[1] as usize], sigmas: f("0.sigma")[..1].to_vec(), caption: f("0.context"), out: f("0.out"), extra, wan: Default::default() }
     }
 }
 
@@ -307,8 +381,8 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     (num / b.iter().map(|y| f64::from(*y).powi(2)).sum::<f64>()).sqrt() as f32
 }
 
-/// Model, the reference implementation's outputs, and the largest relative error allowed.
-const TINY: [(&str, &str, f32); 25] = [
+/// Model, the reference pipeline's outputs, and the largest relative error allowed.
+const TINY: [(&str, &str, f32); 32] = [
     ("moss/moss", "moss/moss_golden", 0.02),
     ("moss/moss_fused", "moss/moss_fused_golden", 0.02),
     ("moss/moss_int8", "moss/moss_int8_golden", 0.05),
@@ -327,12 +401,19 @@ const TINY: [(&str, &str, f32); 25] = [
     ("auraflow/aura", "auraflow/aura_io", 0.02),
     ("hidream/hidream", "hidream/hidream_io", 0.02),
     ("kandinsky5/kandinsky5", "kandinsky5/kandinsky5_io", 0.02),
+    ("omnigen2/omnigen2", "omnigen2/omnigen2_io", 0.02),
+    ("hydit/hydit", "hydit/hydit_io", 0.02),
+    ("cosmos2/cosmos2", "cosmos2/cosmos2_io", 0.02),
+    ("cosmos2/anima", "cosmos2/anima_io", 0.02),
     ("wan/wan_f16", "wan/wan_f16.ref", 0.02),
     ("wan/wan_fp8", "wan/wan_fp8.ref", 0.02),
     ("wan/wan_i2v", "wan/wan_i2v.ref", 0.02),
     ("wan/wan_fun", "wan/wan_fun.ref", 0.02),
     ("wan/wan_clip", "wan/wan_clip.ref", 0.02),
     ("wan/wan_flf", "wan/wan_flf.ref", 0.02),
+    ("wan/wan_ref", "wan/wan_ref.ref", 0.02),
+    ("wan/wan_cam", "wan/wan_cam.ref", 0.02),
+    ("wan/wan_vace", "wan/wan_vace.ref", 0.02),
     ("qwen/weights", "qwen/io", 0.02),
 ];
 
@@ -345,10 +426,10 @@ fn tiny() -> Option<String> {
     std::env::var("OJAS_DIT_TINY").ok()
 }
 
-/// Steps against the reference implementation's, twice with the model given back and loaded again between.
+/// Steps against the reference pipeline's, twice with the model given back and loaded again between.
 #[test]
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
-fn dit_steps_match_reference() {
+fn dit_steps_match_comfyui() {
     let Some(dir) = tiny() else { return };
     for (model, reference, limit) in TINY.into_iter().filter(|m| selected(m.0)) {
         let x = golden(&format!("{dir}/{reference}.safetensors"));
@@ -370,7 +451,7 @@ fn dit_steps_match_reference() {
 /// Two pictures of different sizes between the words of a caption, and what is refused of them.
 #[test]
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
-fn dit_steps_with_references_match_reference() {
+fn dit_steps_with_references_match_comfyui() {
     let Some(dir) = tiny() else { return };
     let r = SafeTensors::open(&format!("{dir}/qwen/io.safetensors")).unwrap();
     let f = |n: &str| r.f32(n).unwrap();
@@ -418,12 +499,12 @@ fn dit_loras_do_what_merged_weights_do() {
         eprintln!("{model}: the adapter changes the output by {size:.2}; error of the change {e:.3}");
         assert!(size > 0.05 && e < 0.05, "{model}: {e}");
 
-        // the names of the diffusers layout (FLUX.1), which split the joined weights, give the same
+        // the names of the reference library layout (FLUX.1), which split the joined weights, give the same
         let diffusers = format!("{at}.lora_diffusers.safetensors");
         if std::path::Path::new(&diffusers).exists() {
             assert_eq!(m.loras(&[(&diffusers, 1.0)]), 0, "{}", last_error());
             let split = rel_l2(&m.step(&x), &with);
-            eprintln!("{model}: diffusers names against the file's own: {split:.2e}");
+            eprintln!("{model}: the reference layout names against the file's own: {split:.2e}");
             assert!(split < 1e-3, "{model}: {split}");
             assert_eq!(m.loras(&[(&lora, 1.0)]), 0);
         }
@@ -433,7 +514,7 @@ fn dit_loras_do_what_merged_weights_do() {
         let halves = m.step(&x);
         // int8 rounds the activations, so how close "the same" is depends on the model: no further
         // apart than a few times what a millionth more of the latent does
-        let nudged = Inputs { latent: x.latent.iter().map(|v| v * (1.0 + 1e-6)).collect(), shape: x.shape, sigmas: x.sigmas.clone(), caption: x.caption.clone(), out: vec![], extra: x.extra.clone() };
+        let nudged = Inputs { latent: x.latent.iter().map(|v| v * (1.0 + 1e-6)).collect(), shape: x.shape, sigmas: x.sigmas.clone(), caption: x.caption.clone(), out: vec![], extra: x.extra.clone(), wan: Default::default() };
         assert_eq!(m.loras(&[(&lora, 1.0)]), 0);
         let (apart, floor) = (rel_l2(&halves, &with), rel_l2(&m.step(&nudged), &with));
         // FLUX.1 rounds its activations to f16 before every product, so that a millionth more of the latent changes nothing
@@ -461,11 +542,11 @@ fn dit_loras_do_what_merged_weights_do() {
     }
 }
 
-/// Two experts that take turns on the device, each with its adapter, under the reference implementation's sampling of
+/// Two experts that take turns on the device, each with its adapter, under the reference pipeline's sampling of
 /// the pair (`wan_pair.ref` of `scripts/wan_reference.py`).
 #[test]
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
-fn dit_two_experts_match_reference() {
+fn dit_two_experts_match_comfyui() {
     let Some(dir) = tiny() else { return };
     let r = SafeTensors::open(&format!("{dir}/wan/wan_pair.ref.safetensors")).unwrap();
     let f = |n: &str| r.f32(n).unwrap();
@@ -483,7 +564,7 @@ fn dit_two_experts_match_reference() {
             assert_eq!(m.loras(&[(lora.as_str(), 1.0)][..usize::from(adapted)]), 0, "{}", last_error());
             assert_eq!(experts[1 - e].info().1.loaded, 0, "one expert at a time");
             for i in steps {
-                let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![], extra: None });
+                let run = |caption: &str| m.step(&Inputs { latent: x.clone(), shape, sigmas: vec![sigmas[i]], caption: f(caption), out: vec![], extra: None, wan: Default::default() });
                 let (yes, no) = (run("positive"), run("negative"));
                 let by = sigmas[i + 1] - sigmas[i];
                 x.iter_mut().zip(yes.iter().zip(&no)).for_each(|(x, (y, n))| *x += (n + guidance * (y - n)) * by);
@@ -589,7 +670,7 @@ fn a_control_file_is_checked_against_the_model_before_any_device() {
     assert!(unsafe { ojas_dit_control_open(std::ptr::null(), c(&file).as_ptr()) }.is_null());
     // the controls of a step: a null item, and a null array
     assert_eq!(unsafe { ojas_dit_set_controls(z.0, std::ptr::null(), 1) }, -1);
-    let item = OjasDitControl { control: std::ptr::null(), latent: std::ptr::null(), latent_len: 0, strength: 1.0 };
+    let item = OjasDitControl { control: std::ptr::null(), latent: std::ptr::null(), latent_len: 0, strength: 1.0, mode: -1 };
     assert_eq!(unsafe { ojas_dit_set_controls(z.0, &item, 1) }, -1);
     assert!(last_error().contains("no control"), "{}", last_error());
     assert_eq!(unsafe { ojas_dit_set_controls(z.0, std::ptr::null(), 0) }, 0, "none is allowed");
@@ -606,14 +687,14 @@ impl Drop for OpenControl {
     }
 }
 
-/// The step through the C functions with a control file against the reference implementation's: a tiny Z-Image of
+/// The step through the C functions with a control file against the reference pipeline's: a tiny Z-Image of
 /// 30 layers with the three kinds of file, a tiny Qwen-Image 2.1 with both feed-forwards; the
 /// control given and taken away, a strength of zero, a wrong size.
-/// `python scripts/control_reference.py <the reference implementation> <dir>`, then
+/// `python scripts/control_reference.py <pipeline> <dir>`, then
 /// `OJAS_CONTROL_REF=<dir> cargo test -p ojas-ffi --lib -- --ignored dit_controls --test-threads=1 --nocapture`
 #[test]
 #[ignore = "needs a CUDA device and OJAS_CONTROL_REF"]
-fn dit_controls_match_reference() {
+fn dit_controls_match_comfyui() {
     let Ok(dir) = std::env::var("OJAS_CONTROL_REF") else { return };
     for (family, kinds, case, x) in [("zimage", &["first", "big", "lite"][..], "1", "latent"), ("qwen", &["split", "fused"][..], "t2i", "x")] {
         let model = Open::new(&format!("{dir}/{family}/model.safetensors"));
@@ -634,7 +715,7 @@ fn dit_controls_match_reference() {
             let id = model.condition(&f("context"));
             let step = |out: &mut [f32]| model.raw_step(&latent, [1, size[1], size[2]], &sigma, id, out);
             let set = |picture: &[f32], strength: f32| {
-                let item = OjasDitControl { control: control.0, latent: picture.as_ptr(), latent_len: picture.len(), strength };
+                let item = OjasDitControl { control: control.0, latent: picture.as_ptr(), latent_len: picture.len(), strength, mode: -1 };
                 unsafe { ojas_dit_set_controls(model.0, &item, 1) }
             };
             let mut plain = vec![0.0; latent.len()];
@@ -645,7 +726,7 @@ fn dit_controls_match_reference() {
                 let mut out = vec![0.0; latent.len()];
                 assert_eq!(step(&mut out), 0, "{}", last_error());
                 let e = rel_l2(&out, &f(key));
-                eprintln!("{family}/{kind} strength {strength}: rel-L2 {e:.2e} against the reference implementation; control moves the step by {:.2}", rel_l2(&out, &plain));
+                eprintln!("{family}/{kind} strength {strength}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
                 assert!(e < 0.02, "{family}/{kind} {strength}: {e}");
             }
             // zero is no control, and is not run; a control given up is no control
@@ -667,5 +748,137 @@ fn dit_controls_match_reference() {
         let other = if family == "zimage" { format!("{dir}/qwen/control_split.safetensors") } else { format!("{dir}/zimage/control_big.safetensors") };
         assert!(unsafe { ojas_dit_control_open(model.0, c(&other).as_ptr()) }.is_null());
         assert!(last_error().contains("cannot be used with"), "{}", last_error());
+    }
+}
+
+/// FLUX.1 ControlNet files through the C functions against the reference implementation on the tiny files of
+/// `tools/flux1/reference_control.py` (union with a mode, plain, XLabs' picture hint; strength 0.8; zero and none are the plain step).
+/// `OJAS_FLUX_CONTROL_REF=<dir> cargo test -p ojas-ffi --lib -- --ignored flux1_controls --test-threads=1 --nocapture`
+#[test]
+#[ignore = "needs a CUDA device and OJAS_FLUX_CONTROL_REF"]
+fn flux1_controls_match_comfyui() {
+    let Ok(dir) = std::env::var("OJAS_FLUX_CONTROL_REF") else { return };
+    let model = Open::new(&format!("{dir}/control_model.safetensors"));
+    let nets = ["union", "plain", "xlabs"].map(|n| OpenControl(unsafe { ojas_dit_control_open(model.0, c(&format!("{dir}/control_{n}.safetensors")).as_ptr()) }));
+    for n in &nets {
+        assert!(!n.0.is_null(), "{}", last_error());
+    }
+    let r = SafeTensors::open(&format!("{dir}/control_golden.safetensors")).unwrap();
+    for (case, which) in [0usize, 0, 1, 0, 2, 2].into_iter().enumerate() {
+        let f = |n: &str| r.f32(&format!("{case}.{n}")).unwrap();
+        let size = f("size");
+        let (latent, sigma, hint, mode) = (f("latent"), f("sigma"), f("hint"), f("mode")[0] as i32);
+        let (pooled, guidance) = (f("pooled"), f("guidance")[0]);
+        assert_eq!(unsafe { ojas_dit_set_extra(model.0, pooled.as_ptr(), pooled.len(), guidance, 1) }, 0, "{}", last_error());
+        let id = model.condition(&f("context"));
+        let step = |out: &mut [f32]| model.raw_step(&latent, [1, size[0] as usize, size[1] as usize], &sigma, id, out);
+        let set = |strength: f32| {
+            let item = OjasDitControl { control: nets[which].0, latent: hint.as_ptr(), latent_len: hint.len(), strength, mode };
+            unsafe { ojas_dit_set_controls(model.0, &item, 1) }
+        };
+        let mut plain = vec![0.0; latent.len()];
+        assert_eq!(step(&mut plain), 0, "{}", last_error());
+        assert_eq!(set(0.8), 0, "{}", last_error());
+        let mut out = vec![0.0; latent.len()];
+        assert_eq!(step(&mut out), 0, "{}", last_error());
+        let e = rel_l2(&out, &f("out"));
+        eprintln!("flux control through C, case {case}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
+        assert!(e < 5e-3, "case {case}: {e}");
+        assert_eq!(set(0.0), 0);
+        assert_eq!(step(&mut out), 0);
+        assert_eq!(out, plain, "strength zero");
+        assert_eq!(unsafe { ojas_dit_set_controls(model.0, std::ptr::null(), 0) }, 0);
+    }
+    // a mode the file does not have
+    let item = OjasDitControl { control: nets[1].0, latent: std::ptr::null(), latent_len: 0, strength: 1.0, mode: 2 };
+    let g = r.f32("0.hint").unwrap();
+    let item = OjasDitControl { latent: g.as_ptr(), latent_len: g.len(), ..item };
+    assert_eq!(unsafe { ojas_dit_set_controls(model.0, &item, 1) }, 0);
+    let latent = r.f32("0.latent").unwrap();
+    let size = r.f32("0.size").unwrap();
+    let id = model.condition(&r.f32("0.context").unwrap());
+    let mut out = vec![0.0; latent.len()];
+    assert_eq!(model.raw_step(&latent, [1, size[0] as usize, size[1] as usize], &r.f32("0.sigma").unwrap(), id, &mut out), -1);
+    assert!(last_error().contains("mode 2 of 0"), "{}", last_error());
+}
+
+/// Qwen-Image's, SD3's and Hunyuan-DiT's ControlNets through the C functions against the reference pipeline's outputs on tiny weights
+/// (`OJAS_QWEN_CONTROL_REF`, `OJAS_SD3_CONTROL_REF`, `OJAS_HYDIT_REF`; each is skipped when unset):
+/// `cargo test -p ojas-ffi --release -- --ignored other_controls --nocapture`
+#[test]
+#[ignore]
+fn other_controls_match_comfyui() {
+    // (variable, model, control, io file, cases, case names' prefix, strength, key of the sigma and whether it is a timestep, pooled key)
+    let kinds: [(&str, &str, &str, &str, &[usize], f32, &str, bool, Option<&str>); 3] = [
+        ("OJAS_QWEN_CONTROL_REF", "weights", "control", "io", &[0, 1], 0.7, "sigma", false, None),
+        ("OJAS_SD3_CONTROL_REF", "model", "control", "io", &[0, 1], 0.6, "sigma", false, Some("pooled")),
+        ("OJAS_HYDIT_REF", "hydit", "hydit_control", "hydit_io", &[2, 3], 0.7, "t", true, Some("pooled")),
+    ];
+    for (var, model_name, control_name, io, cases, strength, sigma_key, timestep, pooled_key) in kinds {
+        let Ok(dir) = std::env::var(var) else { continue };
+        let model = Open::new(&format!("{dir}/{model_name}.safetensors"));
+        let net = OpenControl(unsafe { ojas_dit_control_open(model.0, c(&format!("{dir}/{control_name}.safetensors")).as_ptr()) });
+        assert!(!net.0.is_null(), "{var}: {}", last_error());
+        let r = SafeTensors::open(&format!("{dir}/{io}.safetensors")).unwrap();
+        for &case in cases {
+            let f = |n: &str| r.f32(&format!("{case}.{n}")).unwrap();
+            let s = r.shape(&format!("{case}.x")).unwrap().to_vec();
+            let (latent, hint) = (f("x"), f("hint"));
+            let sigma = if timestep { f(sigma_key)[0] / 1000.0 } else { f(sigma_key)[0] };
+            let id = model.condition(&f("context"));
+            assert!(id > 0, "{}", last_error());
+            if let Some(key) = pooled_key {
+                let pooled = f(key);
+                assert_eq!(unsafe { ojas_dit_set_extra(model.0, pooled.as_ptr(), pooled.len(), 0.0, 0) }, 0, "{}", last_error());
+            }
+            let step = |out: &mut [f32]| model.raw_step(&latent, [1, s[1], s[2]], &[sigma], id, out);
+            let mut plain = vec![0.0; latent.len()];
+            assert_eq!(step(&mut plain), 0, "{}", last_error());
+            let item = OjasDitControl { control: net.0, latent: hint.as_ptr(), latent_len: hint.len(), strength, mode: -1 };
+            assert_eq!(unsafe { ojas_dit_set_controls(model.0, &item, 1) }, 0, "{}", last_error());
+            let mut out = vec![0.0; latent.len()];
+            assert_eq!(step(&mut out), 0, "{}", last_error());
+            let e = rel_l2(&out, &f("out"));
+            eprintln!("{var} through C, case {case}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
+            assert!(e < 5e-3, "{var} case {case}: {e}");
+            let zero = OjasDitControl { strength: 0.0, ..item };
+            assert_eq!(unsafe { ojas_dit_set_controls(model.0, &zero, 1) }, 0);
+            assert_eq!(step(&mut out), 0);
+            assert_eq!(out, plain, "{var}: strength zero");
+            assert_eq!(unsafe { ojas_dit_set_controls(model.0, std::ptr::null(), 0) }, 0);
+        }
+    }
+}
+
+/// OmniGen2 with one and two reference pictures through the C functions (`OJAS_OMNI_REF`, written by `tools/omnigen2/reference.py`):
+/// the pictures' places are the network's own, so `at` and `words_before` are not read.
+/// `OJAS_OMNI_REF=<dir> cargo test -p ojas-ffi --release -- --ignored omnigen2_references --nocapture`
+#[test]
+#[ignore = "needs a CUDA device and OJAS_OMNI_REF"]
+fn omnigen2_references_match_comfyui() {
+    let Ok(dir) = std::env::var("OJAS_OMNI_REF") else { return };
+    let model = Open::new(&format!("{dir}/omnigen2.safetensors"));
+    let r = SafeTensors::open(&format!("{dir}/omnigen2_io.safetensors")).unwrap();
+    for case in 0..4 {
+        let f = |n: &str| r.f32(&format!("{case}.{n}")).unwrap();
+        let s = r.shape(&format!("{case}.x")).unwrap().to_vec();
+        let pictures: Vec<(Vec<f32>, usize, usize)> = (0..).map(|j| format!("{case}.ref{j}")).take_while(|n| r.shape(n).is_ok()).map(|n| {
+            let shape = r.shape(&n).unwrap();
+            (r.f32(&n).unwrap(), shape[1], shape[2])
+        }).collect();
+        let references: Vec<OjasDitReference> = pictures.iter().map(|(l, h, w)| OjasDitReference { latent: l.as_ptr(), latent_len: l.len(), height: *h, width: *w, at: [0; 3], words_before: 0 }).collect();
+        let id = model.condition(&f("context"));
+        assert!(id > 0, "{}", last_error());
+        let mut out = vec![0.0; f("x").len()];
+        assert_eq!(model.raw_step_beside(&f("x"), [1, s[1], s[2]], &f("t"), id, &references, &mut out), 0, "{}", last_error());
+        let e = rel_l2(&out, &f("out"));
+        eprintln!("omnigen2 through C, case {case} ({} references): rel-L2 {e:.2e} against the reference pipeline", references.len());
+        assert!(e < 5e-3, "case {case}: {e}");
+        // a reference that is not whole patches is refused with its size
+        if let Some(first) = references.first() {
+            let odd = OjasDitReference { height: first.height - 1, latent_len: 16 * (first.height - 1) * first.width, ..*first };
+            assert_eq!(model.raw_step_beside(&f("x"), [1, s[1], s[2]], &f("t"), id, &[odd], &mut out), -1);
+            assert!(last_error().contains("not multiples"), "{}", last_error());
+        }
     }
 }

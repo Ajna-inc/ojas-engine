@@ -15,12 +15,12 @@ exclusive window as well. "Whole path" is language model plus SNAC decode.
 
 | Model | Path | LM tokens/s | Real-time factor (whole path) | First sound | Card memory | Host RSS peak |
 |---|---|---|---|---|---|---|
-| Veena | PyTorch bf16 (no streaming) | 85.0 | 1.03x | 3.06 s (whole clip) | 7.75 GB | n/a |
+| Veena | reference bf16 (no streaming) | 85.0 | 1.03x | 3.06 s (whole clip) | 7.75 GB | n/a |
 | Veena | Ojas bf16 | 139.9 | 1.70x | 203 ms | 6.1 GB | 0.68 GB |
 | Veena | Ojas int8 | 224.7 | 2.73x | 154 ms | 3.4 GB | 0.68 GB |
 | Veena | Ojas int4 | 331.2 | 4.02x | 102 ms | 2.1 GB | 0.69 GB |
 | Veena | Ojas int4e | 312.0 | 3.79x | 109 ms | 2.3 GB | 0.69 GB |
-| Svara | PyTorch bf16 (no streaming) | 85.5 | 1.04x | 3.05 s (whole clip) | 6.8 GB | n/a |
+| Svara | reference bf16 (no streaming) | 85.5 | 1.04x | 3.05 s (whole clip) | 6.8 GB | n/a |
 | Svara | Ojas bf16 | 138.6 | 1.68x | 218 ms | 6.1 GB | 0.68 GB |
 | Svara | Ojas int8 | 220.7 | 2.68x | 173 ms | 3.4 GB | 0.68 GB |
 | Svara | Ojas int4 | 323.8 | 3.93x | 114 ms | 2.1 GB | 0.69 GB |
@@ -28,11 +28,11 @@ exclusive window as well. "Whole path" is language model plus SNAC decode.
 
 `int4e` is `int4` with the first two and last two layers kept in int8.
 
-Against PyTorch: int4 is 3.9x (Veena) and 3.8x (Svara) in real-time factor and 3.9x / 3.8x in tokens per
+Against the reference framework: int4 is 3.9x (Veena) and 3.8x (Svara) in real-time factor and 3.9x / 3.8x in tokens per
 second (int4e 3.7x / 3.6x); int8 is 2.6x; bf16 is 1.65x (the bf16 weights are at 93 % of the 150 tokens/s bandwidth
 ceiling, so bf16 cannot reach 2x on this card). First sound is measured from the start of the request
-(prefill included) to the first PCM chunk; PyTorch as run here does not stream, so its first sound is
-the whole clip. The PyTorch SNAC decode is 5 ms warm (0.3 s on the first call).
+(prefill included) to the first PCM chunk; the reference framework as run here does not stream, so its first sound is
+the whole clip. The the reference framework SNAC decode is 5 ms warm (0.3 s on the first call).
 
 Numbers taken while other programs used the card (an earlier shared-card run and the nsys profiles)
 are marked as such in the commit messages and are not used in the table.

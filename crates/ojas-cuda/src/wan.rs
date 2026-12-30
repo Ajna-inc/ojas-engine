@@ -105,6 +105,15 @@ struct Block {
     modulation: Vec<f32>,
 }
 
+/// The blocks VACE adds, which read a second video and feed the main blocks.
+struct VaceBlocks {
+    patch: Lin,
+    blocks: Vec<Block>,
+    /// Before the first block only.
+    before: Lin,
+    after: Vec<Lin>,
+}
+
 /// One transformer on the device.
 pub struct Wan {
     pub config: WanConfig,
@@ -119,6 +128,10 @@ pub struct Wan {
     blocks: Vec<Block>,
     head: Lin,
     head_modulation: Vec<f32>,
+    /// The reference picture's convolution, as a product over its patches (MagRef, Fun reference).
+    ref_conv: Option<Lin>,
+    /// VACE's patch embedding, extra blocks and the projections around them.
+    vace: Option<VaceBlocks>,
     /// The file, and the tokens its picture encoder made of the CLIP vision features of the last step (the features, the tokens): the
     /// same features come with every step of a clip.
     path: String,
@@ -226,6 +239,22 @@ impl Adapted for Lin {
     }
 }
 
+/// The matrices of one block by their names in the file.
+fn block_parts<'a>(out: &mut Vec<Part<'a>>, prefix: &str, b: &'a mut Block) {
+    for (name, a) in [("self_attn", &mut b.own), ("cross_attn", &mut b.text)] {
+        for (part, l) in [("q", &mut a.q), ("k", &mut a.k), ("v", &mut a.v), ("o", &mut a.o)] {
+            out.push(Part::new(format!("{prefix}.{name}.{part}"), l));
+        }
+        // the picture attention of a model with a picture encoder
+        if let Some(img) = &mut a.img {
+            out.push(Part::new(format!("{prefix}.{name}.k_img"), &mut img.k));
+            out.push(Part::new(format!("{prefix}.{name}.v_img"), &mut img.v));
+        }
+    }
+    out.push(Part::new(format!("{prefix}.ffn.0"), &mut b.up));
+    out.push(Part::new(format!("{prefix}.ffn.2"), &mut b.down));
+}
+
 impl Wan {
     /// Every matrix by its weight's name in the file.
     pub(crate) fn parts(&mut self) -> Vec<Part<'_>> {
@@ -239,18 +268,18 @@ impl Wan {
         }
         out.push(Part::new("time_projection.1", &mut self.projection));
         for (i, b) in self.blocks.iter_mut().enumerate() {
-            for (name, a) in [("self_attn", &mut b.own), ("cross_attn", &mut b.text)] {
-                for (part, l) in [("q", &mut a.q), ("k", &mut a.k), ("v", &mut a.v), ("o", &mut a.o)] {
-                    out.push(Part::new(format!("blocks.{i}.{name}.{part}"), l));
-                }
-                // the picture attention of a model with a picture encoder
-                if let Some(img) = &mut a.img {
-                    out.push(Part::new(format!("blocks.{i}.{name}.k_img"), &mut img.k));
-                    out.push(Part::new(format!("blocks.{i}.{name}.v_img"), &mut img.v));
-                }
+            block_parts(&mut out, &format!("blocks.{i}"), b);
+        }
+        if let Some(conv) = &mut self.ref_conv {
+            out.push(Part::new("ref_conv", conv));
+        }
+        if let Some(v) = &mut self.vace {
+            out.push(Part::new("vace_patch_embedding", &mut v.patch));
+            for (i, (b, after)) in v.blocks.iter_mut().zip(&mut v.after).enumerate() {
+                block_parts(&mut out, &format!("vace_blocks.{i}"), b);
+                out.push(Part::new(format!("vace_blocks.{i}.after_proj"), after));
             }
-            out.push(Part::new(format!("blocks.{i}.ffn.0"), &mut b.up));
-            out.push(Part::new(format!("blocks.{i}.ffn.2"), &mut b.down));
+            out.push(Part::new("vace_blocks.0.before_proj", &mut v.before));
         }
         out.push(Part::new("head.head", &mut self.head));
         out
@@ -315,7 +344,10 @@ impl<'a> LtxGpu<'a> {
     }
 
     fn wan_block(&self, ix: &SafeIndex, i: usize) -> Result<Block> {
-        let p = format!("blocks.{i}");
+        self.wan_block_named(ix, &format!("blocks.{i}"))
+    }
+
+    fn wan_block_named(&self, ix: &SafeIndex, p: &str) -> Result<Block> {
         let mut weight = ix.read_f32(&format!("{p}.norm3.weight"))?;
         weight.iter_mut().for_each(|w| *w -= 1.0);
         Ok(Block {
@@ -345,6 +377,17 @@ impl<'a> LtxGpu<'a> {
             blocks: (0..config.layers).map(|i| self.wan_block(&ix, i).with_context(|| format!("loading blocks.{i}"))).collect::<Result<_>>()?,
             head: lin("head.head")?,
             head_modulation: ix.read_f32("head.modulation")?,
+            ref_conv: if config.ref_in > 0 { Some(self.wan_lin(&ix, "ref_conv", None)?) } else { None },
+            vace: if config.vace_layers > 0 {
+                Some(VaceBlocks {
+                    patch: self.wan_lin(&ix, "vace_patch_embedding", None)?,
+                    blocks: (0..config.vace_layers).map(|i| self.wan_block_named(&ix, &format!("vace_blocks.{i}")).with_context(|| format!("loading vace_blocks.{i}"))).collect::<Result<_>>()?,
+                    before: lin("vace_blocks.0.before_proj")?,
+                    after: (0..config.vace_layers).map(|i| lin(&format!("vace_blocks.{i}.after_proj"))).collect::<Result<_>>()?,
+                })
+            } else {
+                None
+            },
             path: path.to_string(),
             picture: std::sync::Mutex::new(None),
             config,
@@ -515,7 +558,7 @@ impl<'a> LtxGpu<'a> {
             let narrow = if b.up.lora.is_empty() && fused_act() {
                 // the product's own pass turns the sums into the f16 the next one reads
                 let wide = self.alloc((r.count * c.ffn).div_ceil(2))?;
-                self.profile.span(self.gpu, &format!("gemm_half_gelu {}x{}x{}", r.count, b.up.k, b.up.n), || crate::conv::matmul_half_act16(self.gpu, &narrow, &up, &wide, Some(&b.up.bias), r.count, b.up.n, b.up.k, CNN_GELU_TANH))?;
+                self.profile.span(self.gpu, &format!("gemm_half_gelu {}x{}x{}", r.count, b.up.k, b.up.n), || crate::conv::matmul_half_act16_summed(self.gpu, &narrow, &up, &wide, Some(&b.up.bias), r.count, b.up.n, b.up.k, CNN_GELU_TANH, b.up.exact))?;
                 wide
             } else {
                 let wide = self.wan_product(&narrow, r.count, &b.up, &up)?;
@@ -543,12 +586,22 @@ impl<'a> LtxGpu<'a> {
     /// [`Self::wan_step`] of a model with a picture encoder, given the CLIP vision features `[tokens][1280]` of the picture.
     #[allow(clippy::too_many_arguments)]
     pub fn wan_step_with(&self, m: &Wan, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32]) -> Result<Vec<f32>> {
+        self.wan_step_extras(m, latent, frames, height, width, sigmas, caption, clip, &host::Extras::default())
+    }
+
+    /// [`Self::wan_step_with`] of a model with more than a plain Wan model has: a reference picture's tokens in front of the clip, the
+    /// camera adapter's tokens (made by `Reference::camera_addend` or by the reference pipeline's own adapter) added, VACE's blocks on a second video.
+    #[allow(clippy::too_many_arguments)]
+    pub fn wan_step_extras(&self, m: &Wan, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32], extras: &host::Extras) -> Result<Vec<f32>> {
         let c = &m.config;
         host::check(c, latent, frames, height, width, sigmas, caption)?;
         ensure!(clip.len() == c.img_tokens * host::CLIP_DIM, "{} CLIP vision values: this model takes {} tokens of {}", clip.len(), c.img_tokens, host::CLIP_DIM);
+        host::check_extras(c, extras, frames, height, width, sigmas.len())?;
         let dim = c.dim;
         let (gh, gw) = (height / PATCH, width / PATCH);
-        let rows = frames * gh * gw;
+        let main = frames * gh * gw;
+        let ahead = if extras.reference.is_some() { gh * gw } else { 0 };
+        let rows = main + ahead;
         let levels = sigmas.len();
 
         let upload_half = |v: &[f32]| -> Result<CuBuf> { self.wan_half(&self.f32(v)?, 0, v.len()) };
@@ -557,7 +610,18 @@ impl<'a> LtxGpu<'a> {
             v
         };
         let row = m.patch.k;
-        let x = self.wan_mm(&upload_half(&host::patchify(latent, c.in_dim, frames, height, width, row))?, rows, &m.patch)?;
+        let mut x = self.wan_mm(&upload_half(&host::patchify(latent, c.in_dim, frames, height, width, row))?, main, &m.patch)?;
+        if let Some(addend) = extras.addend {
+            self.wan_add((&x, 0), &self.f32(addend)?, &self.f32(&vec![1.0; dim])?, 0, main, main, dim)?;
+        }
+        if let Some(reference) = extras.reference {
+            let conv = m.ref_conv.as_ref().context("a reference picture, and a model with no reference convolution")?;
+            let tokens = self.wan_mm(&upload_half(&host::patchify(reference, c.ref_in, 1, height, width, conv.k))?, ahead, conv)?;
+            let joined = self.alloc(rows * dim)?;
+            self.mmdit_copy((&tokens, 0, dim), (&joined, 0, dim), dim, ahead)?;
+            self.mmdit_copy((&x, 0, dim), (&joined, ahead * dim, dim), dim, main)?;
+            x = joined;
+        }
 
         let words = caption.len() / c.text_dim;
         let hidden = self.wan_mm(&upload_half(caption)?, words, &m.text[0])?;
@@ -583,7 +647,7 @@ impl<'a> LtxGpu<'a> {
             Some((upload_half(&tokens)?, tokens.len() / dim))
         };
 
-        let (cos, sin) = host::rope(frames, gh, gw);
+        let (cos, sin) = host::rope(frames + usize::from(ahead > 0), gh, gw);
         let s = Step {
             img,
             rows,
@@ -594,15 +658,46 @@ impl<'a> LtxGpu<'a> {
             given: self.download(&projected, levels * 6 * dim)?,
             ones: self.f32(&vec![1.0; dim])?,
         };
+
+        // VACE: a stream of tokens for each second video, through the extra blocks that sit beside the main ones
+        let mut streams = Vec::new();
+        let x_orig = match (&m.vace, extras.vace.is_empty()) {
+            (Some(v), false) => {
+                for video in extras.vace {
+                    let embedded = self.wan_mm(&upload_half(&host::patchify(video.context, c.vace_in, frames, height, width, v.patch.k))?, main, &v.patch)?;
+                    streams.push((embedded, self.f32(&vec![video.strength; dim])?));
+                }
+                let copy = self.alloc(rows * dim)?;
+                self.mmdit_copy((&x, 0, dim), (&copy, 0, dim), dim, rows)?;
+                Some(copy)
+            }
+            _ => None,
+        };
+        let every = if c.vace_layers > 0 { c.layers / c.vace_layers } else { 0 };
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
             self.wan_forward(m, b, &x, &s)?;
+            if let (Some(v), Some(x_orig)) = (&m.vace, &x_orig) {
+                if every > 0 && i % every == 0 && i / every < c.vace_layers {
+                    let ii = i / every;
+                    for (stream, strength) in &mut streams {
+                        if ii == 0 {
+                            let before = self.wan_mm(&self.wan_half(stream, 0, rows * dim)?, rows, &v.before)?;
+                            self.wan_add((&before, 0), x_orig, &s.ones, 0, rows, rows, dim)?;
+                            *stream = before;
+                        }
+                        self.wan_forward(m, &v.blocks[ii], stream, &s)?;
+                        let skip = self.wan_mm(&self.wan_half(stream, 0, rows * dim)?, rows, &v.after[ii])?;
+                        self.wan_add((&x, 0), &skip, strength, 0, rows, rows, dim)?;
+                    }
+                }
+            }
         }
 
         let [shift, scale] = host::tables::<2>(&m.head_modulation, &embedded, dim, true);
-        let h = self.wan_norm((&x, 0), &self.f32(&scale)?, &self.f32(&shift)?, 0, rows, s.per_level, dim)?;
-        let out = self.wan_mm(&self.wan_half(&h, 0, rows * dim)?, rows, &m.head)?;
-        let out = self.download(&out, rows * m.head.n)?;
+        let h = self.wan_norm((&x, (ahead * dim * 4) as u64), &self.f32(&scale)?, &self.f32(&shift)?, 0, main, main / levels, dim)?;
+        let out = self.wan_mm(&self.wan_half(&h, 0, main * dim)?, main, &m.head)?;
+        let out = self.download(&out, main * m.head.n)?;
         Ok(host::unpatchify(&out, c.out_dim, frames, height, width))
     }
 }
@@ -612,11 +707,11 @@ mod tests {
     use super::*;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// Below this noise level the 14B high-noise expert is never used (see [`released_wan_matches_reference`]).
+    /// Below this noise level the 14B high-noise expert is never used (see [`released_wan_matches_comfyui`]).
     const EXPERT_NOISE_FLOOR: f32 = 0.875;
 
-    /// The limit of one case of [`released_wan_matches_reference`]: `each`, but where the noise is
-    /// under the floor of the experts' hand-over, no less than the reference implementation's own f16 error there.
+    /// The limit of one case of [`released_wan_matches_comfyui`]: `each`, but where the noise is
+    /// under the floor of the experts' hand-over, no less than the reference pipeline's own f16 error there.
     fn case_limit(noise: f32, half: Option<f32>, each: f32) -> f32 {
         match half {
             Some(half) if noise < EXPERT_NOISE_FLOOR => half.max(each),
@@ -625,7 +720,7 @@ mod tests {
     }
 
     /// The numbers of the 14B high-noise expert run that failed on its case at noise 0.7
-    /// (1.27e-2 for the reference implementation's f16 at 1.68e-2, limit 1.06e-2): it passes there now, and a case in
+    /// (1.27e-2 for the reference pipeline's f16 at 1.68e-2, limit 1.06e-2): it passes there now, and a case in
     /// the range the expert serves keeps the strict limit.
     #[test]
     fn the_wide_limit_is_only_under_the_hand_over_noise() {
@@ -674,7 +769,7 @@ mod tests {
     /// The 14B experts beside a card of 24 GB; `--nocapture` prints the plan.
     #[test]
     fn a_14b_expert_and_its_step_fit_24_gb() {
-        let c = WanConfig { dim: 5120, heads: 40, layers: 40, ffn: 13824, in_dim: 16, out_dim: 16, text_dim: 4096, freq_dim: 256, img_tokens: 0 };
+        let c = WanConfig { dim: 5120, heads: 40, layers: 40, ffn: 13824, in_dim: 16, out_dim: 16, text_dim: 4096, freq_dim: 256, img_tokens: 0, ref_in: 0, vace_layers: 0, vace_in: 0, camera_in: 0 };
         let (file, rank) = (14_293_923_632u64, 64);
         let lora = 40 * 2 * 64 * (8 * (5120 + 5120) + 2 * (5120 + 13824)) as u64;
         for (what, tokens) in [("832x480x81", 21 * 30 * 52), ("1280x720x81", 21 * 45 * 80)] {
@@ -720,8 +815,8 @@ mod tests {
         }
     }
 
-    /// Small models on the GPU against the CPU reference and the reference implementation's outputs. Make them
-    /// with `scripts/wan_reference.py <the reference implementation> <dir>`, then
+    /// Small models on the GPU against the CPU reference and the reference pipeline's outputs. Make them
+    /// with `scripts/wan_reference.py <pipeline> <dir>`, then
     /// `OJAS_WAN_TINY=<dir> cargo test -p ojas-cuda --release -- --ignored wan_tiny --nocapture`
     #[test]
     #[ignore = "needs a CUDA device"]
@@ -747,36 +842,70 @@ mod tests {
                 (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
                 let out = g.wan_step_with(&model, &latent, frames, height, width, &sigmas, &caption, &clip).unwrap();
                 let (a, b) = (rel_l2(&out, &host_out), rel_l2(&out, &want));
-                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference implementation");
+                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference pipeline");
                 assert!(a < 0.02 && b < 0.02, "{a}, {b}");
             }
         }
     }
 
-    /// The released transformer against the reference implementation in float32 on the same file: `OJAS_WAN` is
+    /// A reference picture's tokens in front, the camera adapter and VACE on the device, against the reference pipeline on the tiny models of
+    /// `scripts/wan_variants.py` (`OJAS_WAN_VARIANTS`); the runs that split the clip as well.
+    #[test]
+    #[ignore = "needs a CUDA device and OJAS_WAN_VARIANTS"]
+    fn wan_variants_match_comfyui() {
+        let Ok(dir) = std::env::var("OJAS_WAN_VARIANTS") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let g = LtxGpu::for_wan(&mut gpu).unwrap();
+        for tag in ["ref", "cam", "vace"] {
+            let path = format!("{dir}/wan_{tag}.safetensors");
+            let mut model = g.load_wan(&path).unwrap();
+            let cpu = host::Reference::open(&path).unwrap();
+            let r = SafeTensors::open(&format!("{dir}/wan_{tag}.ref.safetensors")).unwrap();
+            let f = |n: &str| r.f32(n).unwrap();
+            let shape = r.shape("latent").unwrap().to_vec();
+            let (frames, height, width) = (shape[1], shape[2], shape[3]);
+            let (latent, sigmas, caption, want) = (f("latent"), f("sigmas"), f("caption"), f("out"));
+            let clip = if r.shape("clip").is_ok() { f("clip") } else { vec![] };
+            let (reference, camera, vace) = (r.shape("reference").is_ok().then(|| f("reference")), r.shape("camera").is_ok().then(|| f("camera")), r.shape("vace").is_ok().then(|| f("vace")));
+            let strength = if r.shape("strength").is_ok() { f("strength") } else { vec![] };
+            let addend = camera.as_ref().map(|c| cpu.camera_addend(c, frames, height, width).unwrap());
+            let per = vace.as_ref().map_or(0, |v| v.len() / strength.len());
+            let streams: Vec<host::Vace> = (0..strength.len()).map(|i| host::Vace { context: &vace.as_ref().unwrap()[i * per..(i + 1) * per], strength: strength[i] }).collect();
+            let extras = host::Extras { reference: reference.as_deref(), addend: addend.as_deref(), vace: &streams };
+            for (attn_rows, ffn_rows) in [(ATTN_ROWS, FFN_ROWS), (32, 32)] {
+                (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
+                let out = g.wan_step_extras(&model, &latent, frames, height, width, &sigmas, &caption, &clip, &extras).unwrap();
+                let e = rel_l2(&out, &want);
+                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {e:.5} against the reference pipeline");
+                assert!(e < 0.02, "{tag}: {e}");
+            }
+        }
+    }
+
+    /// The released transformer against the reference pipeline in float32 on the same file: `OJAS_WAN` is
     /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote, or one of the
-    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference implementation's f16 pass too; or
+    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference pipeline's f16 pass too; or
     /// several, with colons between them, whose cases are judged together.
     ///
     /// The limit. How far f16 arithmetic takes a velocity from the float32 one depends on the
     /// case far more than on the arithmetic: in the 14B high-noise expert one case turns a
-    /// change of 1e-4 in its latent into 1.2e-3 and the other two into 1e-4, and the reference implementation's own
+    /// change of 1e-4 in its latent into 1.2e-3 and the other two into 1e-4, and the reference pipeline's own
     /// f16 pass, what it runs on these files, is 1.7e-2 from its float32 one there and 2.3e-3
     /// and 1.7e-3 in the others. No fixed number suits both. So where the file holds that f16
     /// pass (`half<i>`), it is the measure: over all cases this may be a quarter further from
-    /// float32 than the reference implementation's f16, and no case twice as far as those are together. A single
+    /// float32 than the reference pipeline's f16, and no case twice as far as those are together. A single
     /// case varies about that much with the rounding alone. A fault in one operation shows in
     /// [`released_wan_block_by_block`], whose limit has no such spread.
     ///
     /// Cases whose noise is under `EXPERT_NOISE_FLOOR` (0.875, where the 14B pair hands over
     /// from the high-noise expert to the low-noise one) are not ones the high-noise expert
     /// ever runs on. There the file's own f16 pass is the only meaningful measure (a case at
-    /// 0.7 is 1.7e-2 from float32 in the reference implementation's f16 and 1.3e-2 here), so such a case may be as
-    /// far from float32 as the reference implementation's f16 is in that case; in the range the expert serves the
+    /// 0.7 is 1.7e-2 from float32 in the reference pipeline's f16 and 1.3e-2 here), so such a case may be as
+    /// far from float32 as the reference pipeline's f16 is in that case; in the range the expert serves the
     /// strict per-case limit stays.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the dump of tools/wan/dump_step.py"]
-    fn released_wan_matches_reference() {
+    fn released_wan_matches_comfyui() {
         let (Ok(path), Ok(reference)) = (std::env::var("OJAS_WAN"), std::env::var("OJAS_WAN_REF")) else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let g = LtxGpu::for_wan(&mut gpu).unwrap();
@@ -794,13 +923,13 @@ mod tests {
                 let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
                 let error = rel_l2(&out, &want);
                 let half = f("half").ok().map(|half| rel_l2(&half, &want));
-                eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {error:.2e}{}", half.map_or(String::new(), |e| format!(", the reference implementation in f16 {e:.2e}")));
+                eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {error:.2e}{}", half.map_or(String::new(), |e| format!(", the reference pipeline in f16 {e:.2e}")));
                 ours.push(error);
                 halves.extend(half);
                 noise.push(sigmas.iter().cloned().fold(0.0f32, f32::max));
             }
             assert!(ours.len() > first, "no cases in {reference}");
-            eprintln!("this file: {:.2e}, the reference implementation in f16 {:.2e}", together(&ours[first..]), together(&halves[first_half..]));
+            eprintln!("this file: {:.2e}, the reference pipeline in f16 {:.2e}", together(&ours[first..]), together(&halves[first_half..]));
         }
         let (all, each) = if halves.len() == ours.len() { (1.25 * together(&halves), 2.0 * together(&halves)) } else { (0.01, 0.01) };
         eprintln!("together {:.2e} of {all:.2e}, a case of {each:.2e}", together(&ours));
@@ -809,19 +938,19 @@ mod tests {
         assert!(together(&ours) <= all && (0..ours.len()).all(within), "{ours:?} against {halves:?} (noise {noise:?})");
     }
 
-    /// Each block of the released transformer against the reference implementation's in float32, over the blocks file
+    /// Each block of the released transformer against the reference pipeline's in float32, over the blocks file
     /// of `tools/wan/sensitivity.py ... roundings` (`OJAS_WAN_BLOCKS`): the error carried from
     /// block to block, and that of the change one block makes to the true tokens. Rounding
     /// is not the same in every block, so a block's limit is half as much again as what
-    /// The reference implementation's network is off by in the same block of the same file with this one's roundings
+    /// The reference pipeline's network is off by in the same block of the same file with this one's roundings
     /// (`rounded`).
     ///
     /// The limit was 5e-3 for every block, from the high-noise expert alone. Block 33 of the
     /// low-noise one failed it with 6.83e-3; the roundings alone give 6.44e-3 there, and still
     /// 2.2e-3 without the f16 sums, where most blocks have 2e-4 to 7e-4. The new limit is
     /// the stricter one for most blocks. It says whether something is wrong beside the
-    /// roundings, not whether they are acceptable: that is [`released_wan_matches_reference`]'s
-    /// to decide, whose limit is the reference implementation's own f16.
+    /// roundings, not whether they are acceptable: that is [`released_wan_matches_comfyui`]'s
+    /// to decide, whose limit is the reference pipeline's own f16.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the blocks file of tools/wan/sensitivity.py"]
     fn released_wan_block_by_block() {

@@ -343,7 +343,7 @@ pub struct Input<'a> {
     pub vector: Option<&'a [f32]>,
 }
 
-/// What a ControlNet or a T2I-adapter adds to the UNet's features, as the reference implementation applies it: after
+/// What a ControlNet or a T2I-adapter adds to the UNet's features, as the reference pipeline applies it: after
 /// each input block, after the middle block, and to each skip an output block joins. Every
 /// entry is `[batch][channels][height][width]` of the feature it joins, or `None`.
 #[derive(Default)]

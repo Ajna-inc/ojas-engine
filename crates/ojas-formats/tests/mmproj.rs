@@ -85,7 +85,7 @@ fn attach_with_meta_brings_the_clip_config_across() {
             .unwrap_or_else(|| panic!("{name} does not resolve after attach"));
         assert_ne!(part, 0, "{name} must resolve into the attached part, not the decoder's file");
         assert!(bytes > 0 && off + bytes <= proj_len, "{name}: [{off},{bytes}) outside {proj} ({proj_len} bytes)");
-        assert!(matches!(ty, 0 | 1), "{name}: unexpected ggml type {ty}");
+        assert!(matches!(ty, 0 | 1), "{name}: unexpected tensor type {ty}");
         assert_eq!(g.tensors[name].dims, side.tensors[name].dims);
     }
     // ...and at least one actually reads back through the attached file handle.

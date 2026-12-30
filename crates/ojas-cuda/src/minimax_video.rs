@@ -188,7 +188,7 @@ mod tests {
     /// `OJAS_MINIMAX_VIDEO_REF` is the folder `tools/minimax/video_decoder_reference.py` wrote.
     #[test]
     #[ignore]
-    fn minimax_video_decoder_matches_reference() {
+    fn minimax_video_decoder_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_VIDEO_REF") else { return };
         let config = Config { heads: 2, dim_head: 16, tile: 64, tile_overlap: 32 };
         let mut gpu = CudaGpu::new(0).unwrap();

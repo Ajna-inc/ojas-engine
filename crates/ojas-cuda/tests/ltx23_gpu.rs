@@ -1,4 +1,4 @@
-//! The tiny LTX-2.3-shaped transformer of `tools/ltx/tiny23.py` (feed-forward biases) on the GPU, against the reference implementation's
+//! The tiny LTX-2.3-shaped transformer of `tools/ltx/tiny23.py` (feed-forward biases) on the GPU, against the reference pipeline's
 //! output stored with it. `cargo test -p ojas-cuda --release --test ltx23_gpu -- --ignored --nocapture`
 //! with `OJAS_LTX23_GOLDEN=<dir>` holding the files `tools/ltx/tiny23.py` writes (run under the card's lock).
 
@@ -16,6 +16,11 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 fn run(name: &str, drop_ff_bias: bool) -> (f32, f32) {
+    run_with(name, drop_ff_bias, false)
+}
+
+fn run_with(name: &str, drop_ff_bias: bool, int8: bool) -> (f32, f32) {
+    ojas_cuda::ltx::set_int8_at_load(int8);
     let path = format!("{}/{name}.safetensors", std::env::var("OJAS_LTX23_GOLDEN").unwrap());
     let mut g = Gguf::open_safetensors(&path, "model.diffusion_model.").unwrap();
     let c = LtxConfig::from_gguf(&g).unwrap();
@@ -60,4 +65,21 @@ fn ltx23_tiny_on_the_gpu() {
     let (ev, ea) = run("ltx23_tiny_ffbias0", false);
     eprintln!("2.5 shape (no biases): video rel-L2 {ev:.2e}, audio {ea:.2e}");
     assert!(ev < 2e-3 && ea < 2e-3);
+}
+
+/// Matrices turned and quantised to int8 as they are read (the video width is a multiple of 256, the audio's is
+/// not, so both paths are in one run): the released-file route for a 22B model on 24 GB.
+#[test]
+#[ignore]
+fn ltx23_tiny_int8_at_load() {
+    let Ok(_) = std::env::var("OJAS_LTX23_GOLDEN") else { return };
+    for name in ["ltx23_tiny_ffbias1", "ltx23_tiny_bf16", "ltx23_tiny_fp8"] {
+        if !std::path::Path::new(&format!("{}/{name}.safetensors", std::env::var("OJAS_LTX23_GOLDEN").unwrap())).exists() {
+            continue;
+        }
+        let (fv, fa) = run_with(name, false, false);
+        let (qv, qa) = run_with(name, false, true);
+        eprintln!("{name}: float video {fv:.2e} audio {fa:.2e}; int8 at load video {qv:.2e} audio {qa:.2e}");
+        assert!(qv < 5e-2 && qa < 5e-2, "{name}: int8 video {qv}, audio {qa}");
+    }
 }

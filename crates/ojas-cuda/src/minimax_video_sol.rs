@@ -223,7 +223,7 @@ mod tests {
     /// `OJAS_MINIMAX_SOL_REF` is the folder `tools/minimax/sol_decoder_reference.py` wrote.
     #[test]
     #[ignore]
-    fn minimax_sol_decoder_matches_reference() {
+    fn minimax_sol_decoder_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_SOL_REF") else { return };
         let config = SolConfig { heads: 2, dim_head: 16, window: 4, block: 3, time_shift: 2, frames_to_trim: 3 };
         let mut gpu = CudaGpu::new(0).unwrap();

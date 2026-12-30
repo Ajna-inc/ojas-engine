@@ -2,7 +2,7 @@
 //! attention over both) and many single blocks (one stream: the text rows, then the picture's),
 //! all with bias-free products, a SwiGLU feed-forward and a LayerNorm without weights on every
 //! head of the queries and keys; learned positions for the picture, 8 learned register rows in front of the
-//! text. A CPU reference of the whole pass after the reference implementation's `ldm/aura/mmdit.py`; the device
+//! text. A CPU reference of the whole pass after the reference implementation's the reference implementation; the device
 //! pass is `ojas_cuda::auraflow`.
 //!
 //! The blocks are not the usual ones: the attention's gated result is added to the block's input, and the
@@ -19,7 +19,7 @@ use crate::mmdit::{attention, layer_norm_mod, silu};
 use crate::qwen_image_v1::{lin, patches, Named};
 
 pub const PATCH: usize = 2;
-/// The reference implementation builds every AuraFlow with 12 heads; the files do not say.
+/// The reference pipeline builds every AuraFlow with 12 heads; the files do not say.
 pub const HEADS: usize = 12;
 pub const EPS: f32 = 1e-5;
 pub const TIME: usize = 256;
@@ -245,7 +245,7 @@ mod tests {
 
     /// `tools/auraflow/reference.py` writes the directory: `OJAS_AURA_REF=<dir>`.
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_AURA_REF") else { return };
         let ix = SafeIndex::open_file(format!("{dir}/aura.safetensors")).unwrap();
         let f = Named { ix: &ix, prefix: "" };

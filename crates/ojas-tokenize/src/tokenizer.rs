@@ -77,7 +77,7 @@ pub struct Bpe {
     scores: Vec<f32>,               // SPM: per-token score (higher merges first)
     spm: bool,                      // true = SentencePiece score-BPE (model="llama", gemma3)
     g4: bool,                       // gemma-4: SPM-style BPE (▁ spaces, merge-by-rank, <0xXX> fallback)
-    /// SPM-style BPE options, as Hugging Face's `Metaspace` pre-tokenizer spells them:
+    /// SPM-style BPE options, as published's `Metaspace` pre-tokenizer spells them:
     /// prepend `▁` to each text segment that does not start with one
     /// (`tokenizer.ggml.add_space_prefix`), and split into words before every `▁` so
     /// merges never cross a word (`tokenizer.ggml.pre = "metaspace"`). Both are off for
@@ -100,8 +100,8 @@ pub struct Bpe {
     /// rather than gpt2 byte-encoded, so it must not be mapped back through `dec`:
     /// a real 0x20 in the text has no `dec` entry (space is `\u{0120}` there) and is
     /// dropped. One shipped vocab has 71 such tokens, where `<div data-bbox="`
-    /// (id 1168) came out as `<divdata-bbox="`. The reference engine's `token_to_piece` copies
-    /// USER_DEFINED text raw for the same reason.
+    /// (id 1168) came out as `<divdata-bbox="`. The GGUF convention is
+    /// to copy USER_DEFINED text raw for the same reason.
     literal: std::collections::HashSet<usize>,
     /// Ids of CONTROL(3) and UNUSED(5) tokens: markers such as `<|im_end|>` that
     /// are never text, which constrained decoding must not produce.

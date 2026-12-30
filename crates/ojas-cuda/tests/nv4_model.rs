@@ -31,15 +31,16 @@ fn steps_and_prompts_repeat_to_the_bit() {
     };
     prompt(N);
     m.save_state().unwrap();
-    let mut bad = Vec::new();
-    let mut check = |what: String, rounds: usize, run: &dyn Fn() -> u64| {
+    let mut bad: Vec<String> = Vec::new();
+    let check = |bad: &mut Vec<String>, what: String, rounds: usize, run: &dyn Fn() -> u64| {
         let first = run();
         let wrong = (1..rounds).filter(|_| run() != first).count();
-        println!("{what}: {wrong} of {} differ", rounds - 1);
+        // the hash is for a comparison of runs with other settings, such as `OJAS_CUDA_OVERLAP`
+        println!("{what}: {wrong} of {} differ, hash {first:016x}", rounds - 1);
         if wrong > 0 { bad.push(what); }
     };
     for rows in [16usize, 12, 8, 5, 2] {
-        check(format!("{rows} rows"), if rows == 16 { 301 } else { 101 }, &|| {
+        check(&mut bad, format!("{rows} rows"), if rows == 16 { 301 } else { 101 }, &|| {
             m.restore_state().unwrap();
             m.verify_ids(&ids[N..N + rows], N).unwrap();
             hash(&m.verify_logits(rows).unwrap())
@@ -49,6 +50,20 @@ fn steps_and_prompts_repeat_to_the_bit() {
     let row = |rows: usize| { m.restore_state().unwrap(); m.verify_ids(&ids[N..N + rows], N).unwrap(); m.verify_logits(1).unwrap() };
     let alone = { m.restore_state().unwrap(); bytes(&m.step_logits(ids[N], N).unwrap()) };
     for rows in [2usize, 5, 8, 9, 16] { println!("the first of {rows} rows as alone: {}", row(rows)[..alone.len()] == alone[..]); }
-    for (n, rounds) in [(4095usize, 41), (1024, 101), (300, 101), (100, 101)] { check(format!("a prompt of {n}"), rounds, &|| prompt(n)); }
+    // every row of verifies in a row, some of them taken back, against steps of one token
+    m.restore_state().unwrap();
+    let alone: Vec<Vec<u8>> = (N..N + 96).map(|i| bytes(&m.step_logits(ids[i], i).unwrap())).collect();
+    m.restore_state().unwrap();
+    let (mut at, mut wrong) = (N, 0);
+    for (rows, taken) in [(16usize, 16usize), (16, 7), (8, 8), (12, 1), (5, 3), (16, 16), (2, 1), (9, 9), (16, 2), (7, 7), (1, 1), (16, 9)] {
+        let logits = if rows == 1 { bytes(&m.step_logits(ids[at], at).unwrap()) } else { m.verify_ids(&ids[at..at + rows], at).unwrap(); m.verify_logits(rows).unwrap() };
+        let each = logits.len() / rows;
+        let off: Vec<usize> = (0..rows).filter(|r| logits[r * each..(r + 1) * each] != alone[at - N + r][..]).collect();
+        if !off.is_empty() { wrong += 1; println!("{rows} rows at {at}: rows {off:?} are not those of single steps"); }
+        at += taken;
+    }
+    println!("verifies unlike single steps: {wrong} of 12");
+    if wrong > 0 { bad.push("rows against single steps".into()); }
+    for (n, rounds) in [(4095usize, 41), (1024, 101), (300, 101), (100, 101)] { check(&mut bad, format!("a prompt of {n}"), rounds, &|| prompt(n)); }
     assert!(bad.is_empty(), "{bad:?}");
 }

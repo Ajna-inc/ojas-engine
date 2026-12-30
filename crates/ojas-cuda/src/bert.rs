@@ -45,6 +45,7 @@ pub use ojas_arch::text_encoder::{is_text_encoder, Pooling};
 /// `ffn_act` codes.
 const ACT_GELU_ERF: u32 = 3;
 const ACT_RELU: u32 = 4;
+const ACT_SILU: u32 = 2;
 
 /// A LayerNorm's weight and, for the head's norms, bias.
 struct Norm {
@@ -64,6 +65,9 @@ struct Block {
     up_b: Option<CuBuf>,
     down: Lin,
     down_b: Option<CuBuf>,
+    /// Post-norm layout: the LayerNorm after the MLP's residual add (`ffn_norm` is the one
+    /// after the attention's).
+    out_norm: Option<Norm>,
 }
 
 struct Head {
@@ -140,7 +144,12 @@ pub struct CudaBert {
     /// `[vocab, d]` f16.
     embd: CuBuf,
     embd_norm: CuBuf,
-    out_norm: CuBuf,
+    embd_norm_b: Option<CuBuf>,
+    out_norm: Option<CuBuf>,
+    /// Post-norm layout: `[positions, d]` f16, and the row of `token_types` every token
+    /// takes (all inputs are one segment).
+    positions: Option<CuBuf>,
+    type_row: Option<CuBuf>,
     blocks: Vec<Block>,
     head: Option<Head>,
     /// The maps applied to a pooled vector, in order.
@@ -156,8 +165,10 @@ pub struct CudaBert {
 impl CudaBert {
     pub fn load(ordinal: usize, g: &mut Gguf) -> Result<CudaBert> {
         let spec = TextEncoderSpec::from_gguf(g)?;
-        ensure!(matches!(spec.layout, Layout::Fused),
-            "{}: the CUDA text encoder runs fused-projection blocks; this file projects Q, K and V separately", g.arch());
+        ensure!(matches!(spec.layout, Layout::Fused | Layout::Post | Layout::Nomic),
+            "{}: the CUDA text encoder runs fused-projection blocks and the post-norm BERT block; this file projects Q, K and V separately with pre-norms", g.arch());
+        let nomic = matches!(spec.layout, Layout::Nomic);
+        let post = nomic || matches!(spec.layout, Layout::Post);
         let mut gpu = CudaGpu::new(ordinal)?;
         // One tensor-core pass per matmul: with Q carried at f32 precision through the
         // attention the encoders hold parity with it (Julia-1 within 8e-3), and the
@@ -196,11 +207,57 @@ impl CudaBert {
                 ffn_norm: norm(g, &p("ffn_norm"))?,
                 up: lin(g, &p("ffn_up.weight"))?, up_b: opt(g, &p("ffn_up.bias"))?,
                 down: lin(g, &p("ffn_down.weight"))?, down_b: opt(g, &p("ffn_down.bias"))?,
+                out_norm: None,
             })
         };
         let d = spec.d as usize;
+        let f16_bytes = |g: &mut Gguf, name: &str| -> Result<Vec<u8>> {
+            let (_, ty, bytes) = g.read_tensor(name).with_context(|| format!("reading {name}"))?;
+            match ty {
+                1 => Ok(bytes),
+                0 => Ok(bytes_f32(&bytes).iter().flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes()).collect()),
+                t => bail!("{name}: unsupported GGUF type {t}"),
+            }
+        };
         let mut blocks_v = Vec::with_capacity(spec.layers as usize);
         for i in 0..spec.layers {
+            if nomic {
+                // gate and up become one fused map, the gate's rows first, which is what
+                // the gated activation reads
+                let p = |t: &str| format!("blk.{i}.{t}");
+                let mut gu = f16_bytes(g, &p("ffn_gate.weight"))?;
+                gu.extend(f16_bytes(g, &p("ffn_up.weight"))?);
+                blocks_v.push(Block {
+                    attn_norm: None, qkv: lin(g, &p("attn_qkv.weight"))?, qkv_b: None,
+                    out: lin(g, &p("attn_output.weight"))?, out_b: None,
+                    ffn_norm: norm(g, &p("attn_output_norm"))?,
+                    up: Lin::f16(&gpu, &gu, 2 * spec.ffn as usize, d)?, up_b: None,
+                    down: lin(g, &p("ffn_down.weight"))?, down_b: None,
+                    out_norm: Some(norm(g, &p("layer_output_norm"))?),
+                });
+                continue;
+            }
+            if post {
+                // Q, K and V become one fused projection, so the packed attention path
+                // runs unchanged.
+                let p = |t: &str| format!("blk.{i}.{t}");
+                let mut w = Vec::new();
+                let mut bias = Vec::new();
+                for t in ["attn_q", "attn_k", "attn_v"] {
+                    w.extend(f16_bytes(g, &p(&format!("{t}.weight")))?);
+                    bias.extend(read_f32_tensor(g, &p(&format!("{t}.bias")))?);
+                }
+                let qkv = Lin::f16(&gpu, &w, 3 * d, d)?;
+                blocks_v.push(Block {
+                    attn_norm: None, qkv, qkv_b: Some(gpu.upload_bytes(&f32_bytes(&bias))?),
+                    out: lin(g, &p("attn_output.weight"))?, out_b: opt(g, &p("attn_output.bias"))?,
+                    ffn_norm: norm(g, &p("attn_output_norm"))?,
+                    up: lin(g, &p("ffn_up.weight"))?, up_b: opt(g, &p("ffn_up.bias"))?,
+                    down: lin(g, &p("ffn_down.weight"))?, down_b: opt(g, &p("ffn_down.bias"))?,
+                    out_norm: Some(norm(g, &p("layer_output_norm"))?),
+                });
+                continue;
+            }
             blocks_v.push(block(g, i, g.tensors.contains_key(&format!("blk.{i}.attn_norm.weight")))?);
         }
         let head = match &spec.marker_head {
@@ -227,7 +284,12 @@ impl CudaBert {
         let Repr::F16(table) = embd.w else { unreachable!("lin uploads f16") };
         let bert = CudaBert {
             vocab: embd.n, embd: table,
-            embd_norm: vf(g, "token_embd_norm.weight")?, out_norm: vf(g, "output_norm.weight")?,
+            embd_norm: vf(g, "token_embd_norm.weight")?, embd_norm_b: opt(g, "token_embd_norm.bias")?,
+            out_norm: if post { None } else { Some(vf(g, "output_norm.weight")?) },
+            positions: if matches!(spec.layout, Layout::Post) { Some(gpu.upload_bytes(&f16_bytes(g, "position_embd.weight")?)?) } else { None },
+            type_row: if post && g.tensors.contains_key("token_types.weight") {
+                Some(gpu.upload_bytes(&f32_bytes(&read_f32_tensor(g, "token_types.weight")?[..d]))?)
+            } else { None },
             zero: gpu.upload_bytes(&vec![0u8; d * 4])?,
             gemm, blocks: blocks_v, head, dense, spec, gpu,
             arena: RefCell::new(None), gpu_s: std::cell::Cell::new(0.0), profile: crate::KernelProfile::from_env(),
@@ -347,6 +409,31 @@ impl CudaBert {
         self.bias((x, 0), b.down_b.as_ref(), d, rows)
     }
 
+    /// One BERT block over `m` rows: `x = norm(x + attn_out(attention(x)))`, then
+    /// `x = norm(x + down(gelu(up(x))))`, in place on `a.x`.
+    fn post_block(&self, a: &Arena, b: &Block, m: usize) -> Result<()> {
+        let te = &self.spec;
+        let (d, ffn) = (te.d as usize, te.ffn as usize);
+        let nomic = matches!(te.layout, Layout::Nomic);
+        self.attention_half(a, b, te.n_head as usize, te.eps, nomic.then_some(te.rope_base), false, m)?;
+        self.mm(a, (&a.h, 0), &b.out, (&a.x, 0), m, true)?;
+        self.bias((&a.x, 0), b.out_b.as_ref(), d, m)?;
+        self.layernorm((&a.x, 0), (&a.x, 0), &b.ffn_norm.w, b.ffn_norm.b.as_ref(), te.eps, m)?;
+        let t = m * ffn;
+        if nomic {
+            self.mm(a, (&a.x, 0), &b.up, (&a.ffn_wide, 0), m, false)?;
+            self.k("ffn_gu_rows", &[(&a.ffn_wide, 0), (&a.ffn, 0)], &[ffn as u32, t as u32, ACT_SILU], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        } else {
+            self.mm(a, (&a.x, 0), &b.up, (&a.ffn, 0), m, false)?;
+            self.bias((&a.ffn, 0), b.up_b.as_ref(), ffn, m)?;
+            self.k("act_m", &[(&a.ffn, 0), (&a.ffn, 0)], &[t as u32, ACT_GELU_ERF], [blocks(t, 256), 1, 1], [256, 1, 1])?;
+        }
+        self.mm(a, (&a.ffn, 0), &b.down, (&a.x, 0), m, true)?;
+        self.bias((&a.x, 0), b.down_b.as_ref(), d, m)?;
+        let n = b.out_norm.as_ref().expect("post blocks carry their second norm");
+        self.layernorm((&a.x, 0), (&a.x, 0), &n.w, n.b.as_ref(), te.eps, m)
+    }
+
     /// The arena, grown to hold `m` rows, with the request's tokens, positions and key
     /// spans written into it.
     fn arena(&self, seqs: &[Vec<u32>]) -> Result<std::cell::RefMut<'_, Arena>> {
@@ -425,14 +512,23 @@ impl CudaBert {
         let m: usize = seqs.iter().map(Vec::len).sum();
         let t0 = std::time::Instant::now();
         self.k("bert_embed_f16", &[(&self.embd, 0), (&a.tokens, 0), (&a.x, 0)], &[te.d, m as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])?;
-        self.layernorm((&a.x, 0), (&a.x, 0), &self.embd_norm, None, te.eps, m)?;
+        if let Some(table) = &self.positions {
+            // learned positions: a.pos holds each row's place in its sequence
+            self.k("bert_add_rows_f16", &[(table, 0), (&a.pos, 0), (&a.x, 0)], &[te.d, m as u32], [blocks(m * d, 256), 1, 1], [256, 1, 1])?;
+        }
+        if let Some(t) = &self.type_row { self.bias((&a.x, 0), Some(t), d, m)?; }
+        self.layernorm((&a.x, 0), (&a.x, 0), &self.embd_norm, self.embd_norm_b.as_ref(), te.eps, m)?;
         for (l, b) in self.blocks.iter().enumerate() {
+            if !matches!(te.layout, Layout::Fused) {
+                self.post_block(a, b, m)?;
+                continue;
+            }
             let local = te.is_local(l);
             let base = if local { te.rope_base_local } else { te.rope_base };
             self.attention_half(a, b, te.n_head as usize, te.eps, Some(base), local, m)?;
             self.mlp_half(a, b, &a.x, &a.h, te.eps, te.ffn as usize, true, ACT_GELU_ERF, m)?;
         }
-        self.layernorm((&a.x, 0), (&a.x, 0), &self.out_norm, None, te.eps, m)?;
+        if let Some(w) = &self.out_norm { self.layernorm((&a.x, 0), (&a.x, 0), w, None, te.eps, m)?; }
         tail(a, m)?;
         self.gpu.sync()?;
         let s = t0.elapsed().as_secs_f64();

@@ -1,4 +1,4 @@
-//! Dump per-layer hidden states + logits for comparison against HuggingFace.
+//! Dump per-layer hidden states + logits for comparison against published.
 //!
 //! `q6k_gate` and `requant_gate` check one kernel's arithmetic, and `decode_gate` checks
 //! that a token sequence did not move; neither catches a layer that is subtly wrong in a

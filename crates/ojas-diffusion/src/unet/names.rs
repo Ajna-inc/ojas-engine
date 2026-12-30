@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use crate::source::Source;
 
-/// The layer `stem` under diffusers' names, where the blocks are counted by level. `per` is
+/// The layer `stem` under the reference library's names, where the blocks are counted by level. `per` is
 /// how many blocks a level has: its residual blocks and, on the way down, the resampling.
-fn diffusers(stem: &str, per: usize) -> Option<String> {
+fn reference_layout(stem: &str, per: usize) -> Option<String> {
     let whole = match stem {
         "time_embed.0" => "time_embedding.linear_1",
         "time_embed.2" => "time_embedding.linear_2",
@@ -57,15 +57,15 @@ fn diffusers(stem: &str, per: usize) -> Option<String> {
 }
 
 /// Every name an adapter file may have for a layer of the UNet, and the layer's own (without
-/// `.weight`): latent-diffusion's and diffusers', with dots or, as kohya's trainer writes them,
+/// `.weight`): latent-diffusion's and the reference library's, with dots or, as kohya's trainer writes them,
 /// underscores.
 pub fn adapter_names(w: &Source) -> HashMap<String, String> {
     let per = (1..).take_while(|i| w.names().any(|n| n.starts_with(&format!("input_blocks.{i}.")))).find(|i| w.has(&format!("input_blocks.{i}.0.op.weight"))).unwrap_or(3);
     let mut out = HashMap::new();
     for name in w.names() {
         let Some(stem) = name.strip_suffix(".weight") else { continue };
-        let theirs = diffusers(stem, per);
-        // diffusers' first LoRA files hang an attention's matrices on its "processor"
+        let theirs = reference_layout(stem, per);
+        // the reference library's first LoRA files hang an attention's matrices on its "processor"
         let old = theirs.as_ref().and_then(|t| {
             let (at, m) = t.split_once(".to_")?;
             Some(format!("{at}.processor.to_{}", m.trim_end_matches(".0")))
@@ -83,7 +83,7 @@ pub fn adapter_names(w: &Source) -> HashMap<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::diffusers;
+    use super::reference_layout;
 
     #[test]
     fn blocks_are_counted_by_level() {
@@ -97,7 +97,7 @@ mod tests {
             ("output_blocks.5.1.proj_out", "up_blocks.1.attentions.2.proj_out"),
             ("output_blocks.8.0.skip_connection", "up_blocks.2.resnets.2.conv_shortcut"),
         ] {
-            assert_eq!(diffusers(ours, 3).as_deref(), Some(theirs), "{ours}");
+            assert_eq!(reference_layout(ours, 3).as_deref(), Some(theirs), "{ours}");
         }
     }
 }

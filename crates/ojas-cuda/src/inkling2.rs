@@ -442,7 +442,7 @@ impl CudaInkling {
             (6, true) => "gemm_mm_q5_0_h",
             (8, false) => "gemm_mm_q8_0",
             (8, true) => "gemm_mm_q8_0_h",
-            (t, _) => anyhow::bail!("no chunk GEMM for GGML type {t}"),
+            (t, _) => anyhow::bail!("no chunk GEMM for tensor type {t}"),
         };
         self.k(name, &[x, (&w.buf, 0), y], &[w.k as u32, w.n as u32, 0, m as u32],
                [groups(w.n, 128), groups(m, 64), 1], [256, 1, 1])
@@ -464,7 +464,7 @@ impl CudaInkling {
             (6, true) => "gemm_moe_q5_0_h",
             (8, false) => "gemm_moe_q8_0",
             (8, true) => "gemm_moe_q8_0_h",
-            (t, _) => anyhow::bail!("no expert GEMM for GGML type {t}"),
+            (t, _) => anyhow::bail!("no expert GEMM for tensor type {t}"),
         };
         self.k(name, &[(x, 0), (&e.buf, 0), (y, 0), (offs, 0)], &[e.k as u32, e.n as u32, e.ebytes as u32],
                [groups(e.n, 128), groups(m, 64), self.n_expert as u32], [256, 1, 1])

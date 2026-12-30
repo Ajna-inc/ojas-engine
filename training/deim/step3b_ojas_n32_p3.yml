@@ -1,5 +1,5 @@
-# Step 3b — the production model with the stride-8 level (P3) that IISc RT-DETRv2-S and our 10 M
-# model both have. Step 3 lost to IISc S almost entirely on small and medium objects (AR_small 0.580
+# Step 3b — the production model with the stride-8 level (P3) that the published RT-DETRv2-S and our 10 M
+# model both have. Step 3 lost to the published S almost entirely on small and medium objects (AR_small 0.580
 # vs 0.625, AP_medium 0.433 vs 0.462, Two-wheeler 0.727 vs 0.771); D-FINE-N sees only strides 16
 # and 32. Everything else is Step 3 (merged by __include__).
 __include__: ['step3_ojas_n32.yml']

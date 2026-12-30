@@ -111,27 +111,27 @@ fn gated_products_match_two_steps() {
     let enc = gpu.begin();
     let launch = |n: &str, b: &[(&ojas_cuda::CuBuf, u64)], c: &[u32], g: [u32; 3], t: [u32; 3]| gpu.dispatch(&enc, n, b, c, g, t);
     let mut r = Rng(5);
-    let (k, ffn, most) = (1024usize, 1536usize, 1100usize);
+    let (k, ffn, most) = (5120usize, 17408usize, 1100usize);
     let weight = |r: &mut Rng, n: usize, k: usize, input: f32| {
         let codes: Vec<u8> = (0..n * k / 2).map(|_| r.next() as u8).collect();
         let scales: Vec<u8> = (0..n * k / 16).map(|_| (r.next() % 0x5f) as u8).collect();
         let rows: Vec<f32> = (0..n).map(|_| 1e-3 * (1.5 + r.unit())).collect();
         Nv4::new(&gpu, &codes, &scales, &rows, input, k).unwrap()
     };
-    let (wide, down) = (weight(&mut r, 2 * ffn, k, 30.0), weight(&mut r, 512, ffn, 3.0));
+    let (wide, down) = (weight(&mut r, 2 * ffn, k, 30.0), weight(&mut r, 1280, ffn, 3.0));
     let x: Vec<u8> = (0..most * k).flat_map(|_| (r.unit().powi(3) * 10.0).to_le_bytes()).collect();
     let xb = gpu.upload_bytes(&x).unwrap();
     let rows = most.next_multiple_of(128);
     let bufs: Vec<_> = [k, k, ffn, ffn].iter().map(|k| (gpu.alloc_bytes(rows * k / 2).unwrap(), gpu.alloc_bytes(rows * k / 16).unwrap())).collect();
     let room = |i: usize| Room { codes: &bufs[i].0, scales: &bufs[i].1 };
-    let (y, z) = (gpu.alloc_bytes(most * 2 * ffn * 4).unwrap(), [0, 1].map(|_| gpu.alloc_bytes(most * 512 * 4).unwrap()));
-    for m in [17usize, 128, 200, 257, 1100] {
+    let (y, z) = (gpu.alloc_bytes(most * 2 * ffn * 4).unwrap(), [0, 1].map(|_| gpu.alloc_bytes(most * 1280 * 4).unwrap()));
+    for m in [1usize, 3, 4, 17, 128, 200, 257, 1100] {
         matmul(&wide, Before::Plain((&xb, 0)), &room(0), ((&y, 0), 2 * ffn), m, false, false, &launch).unwrap();
-        matmul(&down, Before::Swiglu { x: &y, half: false }, &room(2), ((&z[0], 0), 512), m, false, false, &launch).unwrap();
+        matmul(&down, Before::Swiglu { x: &y, half: false }, &room(2), ((&z[0], 0), 1280), m, false, false, &launch).unwrap();
         // the activations of `wide` are in the room of the first product
         matmul_glu(&wide, &down, &room(0), &room(3), m, &launch).unwrap();
-        matmul(&down, Before::Done, &room(3), ((&z[1], 0), 512), m, false, false, &launch).unwrap();
-        let read = |b: &ojas_cuda::CuBuf| { let mut o = vec![0u8; m * 512 * 4]; gpu.read_bytes(b, 0, &mut o).unwrap(); o };
+        matmul(&down, Before::Done, &room(3), ((&z[1], 0), 1280), m, false, false, &launch).unwrap();
+        let read = |b: &ojas_cuda::CuBuf| { let mut o = vec![0u8; m * 1280 * 4]; gpu.read_bytes(b, 0, &mut o).unwrap(); o };
         let (a, b) = (read(&z[0]), read(&z[1]));
         assert!(a.iter().any(|v| *v != 0));
         assert!(a == b, "{m} rows");

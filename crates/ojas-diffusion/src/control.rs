@@ -5,7 +5,7 @@
 //! Both are the same construction: a second, shorter stack of copies of the model's own blocks,
 //! run on a stream that starts from the control picture's latents and the main stream. The
 //! output of each control block, scaled, is added to the main stream after one main block.
-//! The formats were read from the published files' headers; the behaviour is that of the reference implementation's
+//! The formats were read from the published files' headers; the behaviour is that of the reference pipeline's
 //! `ZImage_Control` and `QwenImage21FunControl`, described here in our own words.
 
 use anyhow::{bail, ensure, Context, Result};
@@ -24,6 +24,14 @@ pub const Z_PATCH: usize = 2;
 pub enum Family {
     ZImage,
     QwenImage21,
+    /// FLUX.1's `ControlNetFlux` (union, Union-Pro, InstantX, XLabs).
+    Flux1,
+    /// Qwen-Image's `QwenImageControlNetModel` (InstantX's union).
+    QwenImage,
+    /// SD3's own ControlNet class (`cldm.mmdit.ControlNet`).
+    Sd3,
+    /// Hunyuan-DiT's `HunYuanControlNet`.
+    HunyuanDit,
 }
 
 impl Family {
@@ -31,6 +39,10 @@ impl Family {
         match self {
             Family::ZImage => "zimage",
             Family::QwenImage21 => "qwen_image21",
+            Family::Flux1 => "flux1",
+            Family::QwenImage => "qwen_image",
+            Family::Sd3 => "sd3",
+            Family::HunyuanDit => "hydit",
         }
     }
 }
@@ -55,6 +67,9 @@ pub struct ControlInfo {
     /// Qwen-Image: the feed-forward's inner width, and whether gate and up are one tensor.
     pub hidden: usize,
     pub fused: bool,
+    /// FLUX.1: the union modes the file knows (0: none), and whether the hint is a picture (XLabs: `[3][8h][8w]` in 0..1) and not a latent.
+    pub modes: usize,
+    pub picture_hint: bool,
     pub bytes: u64,
 }
 
@@ -68,7 +83,7 @@ fn shape2(ix: &SafeIndex, name: &str) -> Result<(usize, usize)> {
 fn allowed(name: &str, wanted: &[String]) -> bool {
     wanted.iter().any(|w| {
         name == w
-            || w.strip_suffix(".weight").is_some_and(|stem| [".weight_scale", ".reference_quant", ".bias"].iter().any(|s| name == format!("{stem}{s}")))
+            || w.strip_suffix(".weight").is_some_and(|stem| [".weight_scale", ".comfy_quant", ".bias"].iter().any(|s| name == format!("{stem}{s}")))
     })
 }
 
@@ -82,7 +97,18 @@ impl ControlInfo {
         if has("control_transformer_blocks.") {
             bail!("{path}: a FLUX.2 control file (it is for FLUX.2 dev, 6144 wide, which is not run); FLUX.2 klein has no control file");
         }
-        let info = if ix.contains("control_all_x_embedder.2-1.weight") {
+        let flux = ["", "model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.contains(&format!("{p}pos_embed_input.weight")) && ix.contains(&format!("{p}controlnet_blocks.0.weight")));
+        let qwen = ["", "model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.contains(&format!("{p}controlnet_x_embedder.weight")) && ix.contains(&format!("{p}controlnet_blocks.0.weight")));
+        let sd3 = ["", "model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.contains(&format!("{p}pos_embed_input.proj.weight")) && ix.contains(&format!("{p}controlnet_blocks.0.weight")));
+        let info = if ix.contains("before_proj.weight") && ix.contains("after_proj_list.0.weight") {
+            Self::read_hydit(&ix, path, bytes)?
+        } else if let Some(prefix) = sd3 {
+            Self::read_sd3(&ix, path, prefix, bytes)?
+        } else if let Some(prefix) = qwen {
+            Self::read_qwen_image(&ix, path, prefix, bytes)?
+        } else if let Some(prefix) = flux {
+            Self::read_flux1(&ix, path, prefix, bytes)?
+        } else if ix.contains("control_all_x_embedder.2-1.weight") {
             Self::read_z_image(&ix, path, bytes)?
         } else if ix.contains("control_img_in.weight") && has("control_blocks.") {
             Self::read_qwen(&ix, path, bytes)?
@@ -92,6 +118,44 @@ impl ControlInfo {
             bail!("{path}: not a control file: it has no control_layers or control_blocks");
         };
         Ok(info)
+    }
+
+    fn read_flux1(ix: &SafeIndex, path: &str, p: &str, bytes: u64) -> Result<ControlInfo> {
+        let (dim, columns) = shape2(ix, &format!("{p}pos_embed_input.weight"))?;
+        ensure!(columns % 4 == 0, "{path}: pos_embed_input takes {columns} values, not whole patches");
+        let picture_hint = ix.contains(&format!("{p}input_hint_block.0.weight"));
+        ensure!(!ix.contains(&format!("{p}input_cond_block.encoder.0.weight")), "{path}: Mistoline's condition block is not read");
+        let blocks = (0..).take_while(|i| ix.contains(&format!("{p}controlnet_blocks.{i}.weight"))).count();
+        let singles = (0..).take_while(|i| ix.contains(&format!("{p}controlnet_single_blocks.{i}.weight"))).count();
+        ensure!(blocks > 0, "{path}: no controlnet_blocks");
+        let modes = if ix.contains(&format!("{p}controlnet_mode_embedder.weight")) { shape2(ix, &format!("{p}controlnet_mode_embedder.weight"))?.0 } else { 0 };
+        ensure!(!picture_hint || columns / 4 == 16, "{path}: a picture hint file whose pos_embed_input takes {columns} values");
+        Ok(ControlInfo { family: Family::Flux1, path: path.to_string(), dim, channels: columns / 4, blocks: blocks + singles, refiner: 0, refiner_control: false, hidden: 0, fused: false, modes, picture_hint, bytes })
+    }
+
+    fn read_hydit(ix: &SafeIndex, path: &str, bytes: u64) -> Result<ControlInfo> {
+        let shape = ix.shape("x_embedder.proj.weight")?;
+        ensure!(shape.len() == 4 && shape[2] == 2 && shape[3] == 2, "{path}: x_embedder.proj is {shape:?}");
+        let blocks = (0..).take_while(|i| ix.contains(&format!("after_proj_list.{i}.weight"))).count();
+        ensure!(blocks > 0 && ix.contains(&format!("blocks.{}.attn1.Wqkv.weight", blocks - 1)), "{path}: {blocks} outputs and a different number of blocks");
+        Ok(ControlInfo { family: Family::HunyuanDit, path: path.to_string(), dim: shape[0], channels: shape[1], blocks, refiner: 0, refiner_control: false, hidden: 0, fused: false, modes: 0, picture_hint: false, bytes })
+    }
+
+    fn read_sd3(ix: &SafeIndex, path: &str, p: &str, bytes: u64) -> Result<ControlInfo> {
+        let shape = ix.shape(&format!("{p}pos_embed_input.proj.weight"))?;
+        ensure!(shape.len() == 4 && shape[2] == 2 && shape[3] == 2, "{path}: pos_embed_input.proj is {shape:?}");
+        let blocks = (0..).take_while(|i| ix.contains(&format!("{p}controlnet_blocks.{i}.weight"))).count();
+        ensure!(blocks > 0, "{path}: no controlnet_blocks");
+        Ok(ControlInfo { family: Family::Sd3, path: path.to_string(), dim: shape[0], channels: shape[1], blocks, refiner: 0, refiner_control: false, hidden: 0, fused: false, modes: 0, picture_hint: false, bytes })
+    }
+
+    fn read_qwen_image(ix: &SafeIndex, path: &str, p: &str, bytes: u64) -> Result<ControlInfo> {
+        let (dim, columns) = shape2(ix, &format!("{p}controlnet_x_embedder.weight"))?;
+        let (_, img) = shape2(ix, &format!("{p}img_in.weight"))?;
+        ensure!(columns == img, "{path}: controlnet_x_embedder takes {columns} values and img_in {img}: a ControlNet with extra input channels (its inpainting file) is not run");
+        let blocks = (0..).take_while(|i| ix.contains(&format!("{p}controlnet_blocks.{i}.weight"))).count();
+        ensure!(blocks > 0, "{path}: no controlnet_blocks");
+        Ok(ControlInfo { family: Family::QwenImage, path: path.to_string(), dim, channels: columns / 4, blocks, refiner: 0, refiner_control: false, hidden: 0, fused: false, modes: 0, picture_hint: false, bytes })
     }
 
     fn read_z_image(ix: &SafeIndex, path: &str, bytes: u64) -> Result<ControlInfo> {
@@ -142,7 +206,7 @@ impl ControlInfo {
             ensure!(after.iter().any(|&v| v != 0.0), "{path}: control_noise_refiner.0.after_proj is all zero: this is the 2.0 release of the union, which runs its control layers in the refiner's place and is not supported (use 2.1 or the first union)");
         }
         let (hidden, _) = shape2(ix, "control_layers.0.feed_forward.w1.weight")?;
-        Ok(ControlInfo { family: Family::ZImage, path: path.to_string(), dim, channels, blocks, refiner, refiner_control, hidden, fused: false, bytes })
+        Ok(ControlInfo { family: Family::ZImage, path: path.to_string(), dim, channels, blocks, refiner, refiner_control, hidden, fused: false, modes: 0, picture_hint: false, bytes })
     }
 
     fn read_qwen(ix: &SafeIndex, path: &str, bytes: u64) -> Result<ControlInfo> {
@@ -172,7 +236,7 @@ impl ControlInfo {
         }
         let (n, k) = shape2(ix, "control_blocks.0.attn.to_q.weight")?;
         ensure!((n, k) == (dim, dim), "{path}: control_blocks.0.attn.to_q is {n}x{k} for a model {dim} wide");
-        Ok(ControlInfo { family: Family::QwenImage21, path: path.to_string(), dim, channels: QWEN_CHANNELS, blocks, refiner: 0, refiner_control: false, hidden, fused, bytes })
+        Ok(ControlInfo { family: Family::QwenImage21, path: path.to_string(), dim, channels: QWEN_CHANNELS, blocks, refiner: 0, refiner_control: false, hidden, fused, modes: 0, picture_hint: false, bytes })
     }
 
     /// Main blocks between the blocks control blocks are added after.
@@ -180,6 +244,14 @@ impl ControlInfo {
         let layers = match self.family {
             Family::ZImage => Z_IMAGE_LAYERS,
             Family::QwenImage21 => main_layers,
+            // spread over the main model's blocks by repeating, whatever the counts
+            Family::Flux1 | Family::QwenImage | Family::Sd3 => return Ok(1),
+            // each output joins one skip: the blocks past the middle one take them
+            Family::HunyuanDit => {
+                let taken = main_layers - main_layers / 2 - 1;
+                ensure!(self.blocks == taken, "{} control blocks do not fit a Hunyuan-DiT model of {main_layers} blocks, which takes {taken} (one for each skip)", self.blocks);
+                return Ok(1);
+            }
         };
         ensure!(main_layers >= layers && layers % self.blocks == 0, "{} control blocks do not fit a {} model of {main_layers} blocks", self.blocks, self.family.name());
         Ok(layers / self.blocks)

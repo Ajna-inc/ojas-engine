@@ -76,7 +76,7 @@ kernel void nullk(device uint* out [[buffer(0)]], uint gid [[thread_position_in_
 "#;
 
 /// The 2-D weights a surya-2 SSM (gated-DeltaNet) layer reads per decoded token.
-/// (K, N) in ggml order: the GGUF stores [ne0=K, ne1=N], one N-row of K values.
+/// (K, N) in file order: the GGUF stores [ne0=K, ne1=N], one N-row of K values.
 #[cfg(unix)]
 const SSM_SHAPES: &[(&str, u32, u32)] = &[
     ("attn_qkv", 1024, 6144),

@@ -17,8 +17,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "speech_quality"))
 import metrics as M  # noqa: E402
 
-PY = os.environ.get("OJAS_SPEECH_PY", str(Path.home() / "ajna-cs" / "tts-venv" / "bin" / "python"))
-GATE = os.environ.get("OJAS_WHISPER_GATE", str(Path.home() / "ajna-cs" / "whisper-direct-target" / "release" / "examples" / "whisper_gate"))
+PY = os.environ.get("OJAS_SPEECH_PY", str(Path.home() / ".ojas" / "tts-venv" / "bin" / "python"))
+GATE = os.environ.get("OJAS_WHISPER_GATE", str(Path.home() / ".ojas" / "whisper-direct-target" / "release" / "examples" / "whisper_gate"))
 
 
 def run(cmd, out, env=None):

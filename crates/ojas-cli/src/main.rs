@@ -6,7 +6,7 @@
 //! compiled out where there is no Metal.
 //!
 //! Engine flags may appear anywhere and are removed before the subcommand's
-//! positionals are read. They use the reference engine's names where one exists.
+//! positionals are read. They use the names common to GGUF tools where one exists.
 
 mod access;
 mod backend;
@@ -70,7 +70,7 @@ const SWARM_USAGE: &str =
     "  ojas diloco-hub <port> <n_workers> <rounds>   delta aggregation (no GPU)\n";
 
 const FLAGS: &str = "\
-engine flags (the reference engine names where one exists):
+engine flags (the names common to GGUF tools where one exists):
   -c,    --ctx-size N     context length
   -cram, --cache-ram N    expert cache budget, MiB
   -b,    --batch-size N   prefill chunk, tokens
@@ -78,6 +78,7 @@ engine flags (the reference engine names where one exists):
          --prefix-cache-gb N  memory for cached prompt prefixes (0 disables)
          --doc-cache-gb N  memory for documents reused at any position (approximate; 0 disables)
   -np,   --parallel N     serve: requests run at once, up to 4 on Metal and 32 on CUDA, each with a context of its own
+         --kv f16|int8    keys and values of the full-attention layers and the draft model on CUDA (default f16; int8 takes half the memory, other results)
          --prefix-cache-dir PATH  keep cached prefixes in PATH across runs
          --prefix-cache-readonly  use PATH's prefixes without changing it
          --prefix-cache-disk-gb N  size cap for PATH (default 20, at most a quarter of free space)

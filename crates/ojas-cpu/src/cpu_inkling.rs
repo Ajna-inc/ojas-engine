@@ -104,7 +104,7 @@ fn row_bytes(ty: u32, k: usize) -> Result<usize> {
         8 => k / 32 * 34,
         12 => k / 256 * 144,
         14 => k / 256 * 210,
-        t => bail!("no CPU dot for GGML type {t}"),
+        t => bail!("no CPU dot for tensor type {t}"),
     })
 }
 

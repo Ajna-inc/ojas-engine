@@ -337,7 +337,7 @@ pub const DECODERS: &str = r#"
 //
 // The nibbles are INTERLEAVED, unlike the GGUF legacy formats: weight 2j is the
 // LOW nibble of qs[j] and weight 2j+1 the HIGH nibble (so consecutive weights
-// share a byte). This matches the HF `*_blocks` tensor's K/2-byte rows, so the
+// share a byte). This matches the published `*_blocks` tensor's K/2-byte rows, so the
 // loader packs those bytes verbatim behind the scale byte.
 #define MXFP4_SUB(WR, BLK, IL, BODY) { (void)(IL); \
     QG uchar* _b = (WR) + (QU64)(BLK)*17u; \

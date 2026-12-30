@@ -3,10 +3,10 @@
 # waits for Step 1c to release the GPU, resumes from last.pth if present, retries a crashed trainer, skips
 # finished evaluations. Scores best.pth and last.pth on ST val, MV val, the de-leaked ST val and de-leaked BMD val.
 set -u
-R="/data/dev-cache/train/DEIM"
-DATA="/data/dev-cache/train/data"
-OUT="/data/dev-cache/train/out"
-INIT="/data/dev-cache/train/weights/dfine_n_coco.pth"
+R="data/train/DEIM"
+DATA="data/train/data"
+OUT="data/train/out"
+INIT="data/train/weights/dfine_n_coco.pth"
 LOGS="$OUT/step3_logs"; mkdir -p "$LOGS"
 cd "$R"
 export PYTHONUNBUFFERED=1   # the trainer prints through a block-buffered stdout when redirected

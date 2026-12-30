@@ -1,6 +1,6 @@
 # Indic-Mio text to speech
 
-`ojas tts-llm` and `ojas serve` speak with Indic-Mio straight from its Hugging Face folder: the bf16 safetensors are read as they
+`ojas tts-llm` and `ojas serve` speak with Indic-Mio straight from its published folder: the bf16 safetensors are read as they
 are (quantised while loading if asked) and the MioCodec decoder reads its own safetensors. There is no conversion step.
 
 Licences: the language model is Apache-2.0 (a fine-tune of an Apache-2.0 model); the codec (MioCodec) is MIT; the four preset
@@ -54,7 +54,7 @@ The codec folder is `<dir>/codec`, else `codecs/miocodec-25hz-24khz` beside the 
 
 ## Checks
 
-Goldens against PyTorch (CPU float32 reference; transformers for the language model):
+Goldens against the reference framework (CPU float32 reference; the reference library for the language model):
 
 | Part | Result |
 |---|---|

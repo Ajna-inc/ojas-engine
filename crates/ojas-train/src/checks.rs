@@ -1232,8 +1232,8 @@ pub fn moe_6b_perf(gpu: &MetalGpu) -> Result<()> {
     Ok(())
 }
 
-/// Full GDN decoder-layer forward and backward on Metal (f32, HF layout), weights keyed by
-/// stripped HF names. Returns "out" and the grads as host vectors for the gradcheck comparator.
+/// Full GDN decoder-layer forward and backward on Metal (f32, published layout), weights keyed by
+/// stripped published names. Returns "out" and the grads as host vectors for the gradcheck comparator.
 pub fn gdn_layer_check(gpu: &MetalGpu, w: &HashMap<String, (Vec<usize>, Vec<f32>)>,
                        x: &[f32], dy: &[f32], t: usize) -> Result<HashMap<String, Vec<f32>>> {
     let (d, hk, hv, s, ffn) = (4096usize, 16usize, 32usize, 128usize, 12288usize);
@@ -1405,7 +1405,7 @@ pub fn gdn_layer_check(gpu: &MetalGpu, w: &HashMap<String, (Vec<usize>, Vec<f32>
     Ok(res)
 }
 
-/// Full attention decoder-layer forward and backward on Metal (f32, HF layout). Same contract as
+/// Full attention decoder-layer forward and backward on Metal (f32, published layout). Same contract as
 /// gdn_layer_check.
 pub fn attn_layer_check(gpu: &MetalGpu, w: &HashMap<String, (Vec<usize>, Vec<f32>)>,
                         x: &[f32], dy: &[f32], t: usize) -> Result<HashMap<String, Vec<f32>>> {

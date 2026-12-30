@@ -182,8 +182,8 @@ fn main() -> Result<()> {
     //
     //   N  pos3 = None         the baseline B above, re-run so the fingerprints come from a
     //                          cache the negative control C has not touched.
-    //   D  t == h == w, e = 0  what the reference engine writes for a text token under M-RoPE
-    //                          (`llama-graph.cpp`, `llm_graph_input_pos::set_input`: "the 3
+    //   D  t == h == w, e = 0  the coordinates of a text token under M-RoPE
+    //                          (`llm_graph_input_pos::set_input`: "the 3
     //                          first dims are the same, and 4th dim is all 0"). Every section
     //                          then reads the same number, so the sectioned kernel has to
     //                          reproduce plain rope bit-for-bit — the regression guard for
@@ -192,7 +192,7 @@ fn main() -> Result<()> {
     //                          nothing about the values, so D runs the sectioned kernel, and E,
     //                          which differs from D only in the numbers, proves the mode was on.
     //   E  a real patch grid   (pos_0, pos_0 + row, pos_0 + col, 0) per
-    //                          `mtmd_image_tokens_get_decoder_pos` (MTMD_POS_TYPE_MROPE). Must
+    //                          the reference's M-RoPE image positions. Must
     //                          move the logits, or the coordinates are being ignored and §3.2
     //                          is not wired at all.
     //

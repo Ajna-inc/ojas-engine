@@ -16,7 +16,7 @@ SETTINGS = [
     {"name": "f16-encoder", "env": {"OJAS_STT_F16": "1"}},
     {"name": "f16-cross", "env": {"OJAS_STT_CROSS16": "1"}},
 ]
-REAL = Path.home() / "ajna-cs" / "stt-clips"
+REAL = Path.home() / ".ojas" / "stt-clips"
 
 
 def phone(a16, seed):

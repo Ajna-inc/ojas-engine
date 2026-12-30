@@ -150,7 +150,7 @@ impl Win {
         let ext = |i: usize, k: usize, s: usize, a: usize, b: usize| {
             let span = i + a + b - k;
             let mut o = if ceil { span.div_ceil(s) + 1 } else { span / s + 1 };
-            // PyTorch: the last pooling window must start inside the input or left padding
+            // The reference framework: the last pooling window must start inside the input or left padding
             if ceil && (o - 1) * s >= i + a {
                 o -= 1;
             }

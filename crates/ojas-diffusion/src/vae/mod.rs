@@ -343,6 +343,8 @@ impl<B: Backend> Vae<B> {
         let s = z.shape;
         ensure!(s.t >= 1 && s.h >= 1 && s.w >= 1, "an empty latent");
         ensure!(self.family == Family::Wan21 || self.family == Family::Wan22 || s.t == 1, "an image autoencoder takes one frame");
+        let clock = std::time::Instant::now();
+        let timed = std::env::var_os("OJAS_TIMINGS").is_some();
         let interleaved = z.interleaved();
         let per = s.h * s.w * s.c;
         let mut state = d.state();
@@ -359,15 +361,20 @@ impl<B: Backend> Vae<B> {
             frames += ys.t;
             size = Some(ys);
             out.extend(b.download(&y)?);
+            if timed {
+                eprintln!("ojas vae decode: latent frame {t} done at {:.2?}", clock.elapsed());
+            }
         }
         let ys = size.context("no frames")?;
+        let on_card = clock.elapsed();
         let y = Planar::from_interleaved(&out, Shape { t: frames, ..ys });
         // a long clip's pixels are a gigabyte: not three times
         drop(out);
-        if self.patch == 1 {
-            return Ok(y);
+        let y = if self.patch == 1 { y } else { latent::unpatchify(&y, self.patch)? };
+        if timed {
+            eprintln!("ojas vae decode: card {on_card:.2?}, then the host's reordering {:.2?}", clock.elapsed() - on_card);
         }
-        latent::unpatchify(&y, self.patch)
+        Ok(y)
     }
 
     /// The encoder's output for pixels `[c][t][h][w]` in -1..1, `1 + time_scale * n` frames:

@@ -641,9 +641,9 @@ mod tests {
         Some((AudioVae::open(format!("{dir}/weights.safetensors")).unwrap(), SafeIndex::open_file(format!("{dir}/io.safetensors")).unwrap()))
     }
 
-    /// `python tools/minimax/audio_reference.py <the reference implementation> <dir>`, then `OJAS_MINIMAX_AUDIO_REF=<dir>`.
+    /// `python tools/minimax/audio_reference.py <pipeline> <dir>`, then `OJAS_MINIMAX_AUDIO_REF=<dir>`.
     #[test]
-    fn the_decoder_matches_reference() {
+    fn the_decoder_matches_comfyui() {
         let Some((vae, io)) = reference() else { return };
         let z = io.read_f32("z").unwrap();
         let frames = io.shape("z").unwrap()[3];
@@ -651,12 +651,12 @@ mod tests {
         let want = io.read_f32("decoded").unwrap();
         assert_eq!(got.len(), want.len());
         let err = rel_l2(&got, &want);
-        println!("MiniMax audio decoder against the reference implementation: rel-L2 {err:.2e}");
+        println!("MiniMax audio decoder against the reference pipeline: rel-L2 {err:.2e}");
         assert!(err < 1e-4, "{err}");
     }
 
     #[test]
-    fn the_encoder_matches_reference() {
+    fn the_encoder_matches_comfyui() {
         let Some((vae, io)) = reference() else { return };
         let wave = io.read_f32("wave").unwrap();
         let len = io.shape("wave").unwrap()[2];
@@ -664,7 +664,7 @@ mod tests {
         let want = io.read_f32("encoded").unwrap();
         assert_eq!(got.len(), want.len());
         let err = rel_l2(&got, &want);
-        println!("MiniMax audio encoder against the reference implementation: rel-L2 {err:.2e}");
+        println!("MiniMax audio encoder against the reference pipeline: rel-L2 {err:.2e}");
         assert!(err < 1e-4, "{err}");
     }
 

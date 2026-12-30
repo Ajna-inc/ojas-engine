@@ -1,7 +1,7 @@
 //! ojas-vision — ONNX CNN runtime for detection and plate OCR.
 //!
 //! CPU-first: the executor runs on `ojas-cpu`'s operators (the oracle), gated
-//! against onnxruntime per-node dumps (`examples/cnn_gate.rs`). Device
+//! against a reference runtime's per-node dumps (`examples/cnn_gate.rs`). Device
 //! backends (Metal/CUDA) plug in behind the same IR + plan later.
 //!
 //! ```no_run
@@ -297,7 +297,7 @@ fn probe_gpus() -> Result<Vec<GpuInfo>> {
 }
 
 /// Bind a model's input dim_params: dim 0 → batch, dim 1 → 3 channels, dim 2 → `height`
-/// and dim 3 → `width` when given (HF exports leave all four symbolic). Errors early on
+/// and dim 3 → `width` when given (published exports leave all four symbolic). Errors early on
 /// anything still symbolic.
 fn bind_input_dims(model: &OnnxModel, batch: usize, width: Option<usize>, height: Option<usize>) -> Result<HashMap<String, usize>> {
     let mut binds = HashMap::new();
@@ -619,7 +619,7 @@ pub struct OcrCfg {
     pub height: usize,
     pub width: usize,
     /// Which normalization this export expects — see `pre::OcrNorm` and the
-    /// per-model line in models/MANIFEST.md. The wrong choice produces confident
+    /// per-model line in the model card. The wrong choice produces confident
     /// garbage rather than an error.
     pub norm: pre::OcrNorm,
     /// Feed planes in BGR order (Paddle-native exports trained on cv2 BGR).

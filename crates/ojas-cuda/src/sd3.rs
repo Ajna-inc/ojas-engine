@@ -46,12 +46,35 @@ pub struct Sd3 {
     config: Config,
     time: [HostLin; 2],
     pooled: [HostLin; 2],
-    final_mod: HostLin,
+    /// Absent in a ControlNet's file.
+    final_mod: Option<HostLin>,
     positions: Vec<f32>,
     x_embedder: Lin,
     context_embedder: Lin,
     blocks: Vec<Joint>,
-    final_linear: Lin,
+    final_linear: Option<Lin>,
+}
+
+/// A ControlNet's outputs for one step on the device (`[picture tokens][dim]`, f32, one for each block of the network) and which of
+/// them each main block takes.
+pub struct Sd3ControlOut {
+    outs: Vec<CuBuf>,
+    /// The output main block `i` adds, if any.
+    per_block: Vec<usize>,
+}
+
+/// SD3's own ControlNet class (`cldm.mmdit.ControlNet`) on the device.
+pub struct Sd3Control {
+    net: Sd3,
+    hint: Lin,
+    outs: Vec<Lin>,
+    info: ojas_diffusion::control::ControlInfo,
+}
+
+impl Sd3Control {
+    pub fn info(&self) -> &ojas_diffusion::control::ControlInfo {
+        &self.info
+    }
 }
 
 impl Sd3 {
@@ -62,13 +85,19 @@ impl Sd3 {
     pub(crate) fn small(&mut self) -> Vec<adapt::Small<'_>> {
         let [a, b] = &mut self.time;
         let [c, d] = &mut self.pooled;
-        let all = [("t_embedder.mlp.0", a), ("t_embedder.mlp.2", b), ("y_embedder.mlp.0", c), ("y_embedder.mlp.2", d), ("final_layer.adaLN_modulation.1", &mut self.final_mod)];
-        all.map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).into()
+        let mut all = vec![("t_embedder.mlp.0", a), ("t_embedder.mlp.2", b), ("y_embedder.mlp.0", c), ("y_embedder.mlp.2", d)];
+        if let Some(f) = &mut self.final_mod {
+            all.push(("final_layer.adaLN_modulation.1", f));
+        }
+        all.into_iter().map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).collect()
     }
 
     pub(crate) fn parts(&mut self) -> Vec<adapt::Part<'_>> {
         let d = self.config.dim;
-        let mut out: Vec<adapt::Part> = vec![adapt::Part::new("x_embedder.proj", &mut self.x_embedder), adapt::Part::new("context_embedder", &mut self.context_embedder), adapt::Part::new("final_layer.linear", &mut self.final_linear)];
+        let mut out: Vec<adapt::Part> = vec![adapt::Part::new("x_embedder.proj", &mut self.x_embedder), adapt::Part::new("context_embedder", &mut self.context_embedder)];
+        if let Some(l) = &mut self.final_linear {
+            out.push(adapt::Part::new("final_layer.linear", l));
+        }
         for (i, b) in self.blocks.iter_mut().enumerate() {
             for (side, name) in [(&mut b.ctx, "context_block"), (&mut b.img, "x_block")] {
                 let p = format!("joint_blocks.{i}.{name}");
@@ -124,7 +153,14 @@ impl LtxGpu<'_> {
     pub fn load_sd3(&self, path: &str) -> Result<Sd3> {
         let ix = SafeIndex::open_file(path)?;
         let f = Named { ix: &ix, prefix: Named::prefix_of(&ix) };
-        let config = Config::read(&f)?;
+        let model = self.sd3_net(&f, true)?;
+        self.sync()?;
+        Ok(model)
+    }
+
+    /// The blocks and first layers; the output layers too when `output` (a ControlNet's file has none).
+    fn sd3_net(&self, f: &Named, output: bool) -> Result<Sd3> {
+        let config = Config::read(f)?;
         let host_lin = |name: &str| -> Result<HostLin> {
             let shape = f.shape(&format!("{name}.weight"))?;
             let bias = if f.has(&format!("{name}.bias")) { Some(f.f32(&format!("{name}.bias"))?) } else { None };
@@ -133,12 +169,12 @@ impl LtxGpu<'_> {
         let blocks = (0..config.depth)
             .map(|i| -> Result<Joint> {
                 let x = format!("joint_blocks.{i}.x_block");
-                let second = if Config::dual(&f, i) {
-                    Some(Second { qkv: self.sd3_qkv(&f, &format!("{x}.attn2"), config.dim)?, norms: self.sd3_norms(&f, &config, &format!("{x}.attn2"))?, proj: self.qi_lin(&f, &format!("{x}.attn2.proj"), false)? })
+                let second = if Config::dual(f, i) {
+                    Some(Second { qkv: self.sd3_qkv(f, &format!("{x}.attn2"), config.dim)?, norms: self.sd3_norms(f, &config, &format!("{x}.attn2"))?, proj: self.qi_lin(f, &format!("{x}.attn2.proj"), false)? })
                 } else {
                     None
                 };
-                Ok(Joint { ctx: self.sd3_side(&f, &config, &format!("joint_blocks.{i}.context_block"))?, img: self.sd3_side(&f, &config, &x)?, second })
+                Ok(Joint { ctx: self.sd3_side(f, &config, &format!("joint_blocks.{i}.context_block"))?, img: self.sd3_side(f, &config, &x)?, second })
             })
             .map(|b| b.with_context(|| "loading a joint block"))
             .collect::<Result<Vec<_>>>()?;
@@ -146,15 +182,25 @@ impl LtxGpu<'_> {
             config,
             time: [host_lin("t_embedder.mlp.0")?, host_lin("t_embedder.mlp.2")?],
             pooled: [host_lin("y_embedder.mlp.0")?, host_lin("y_embedder.mlp.2")?],
-            final_mod: host_lin("final_layer.adaLN_modulation.1")?,
+            final_mod: if output { Some(host_lin("final_layer.adaLN_modulation.1")?) } else { None },
             positions: f.f32("pos_embed")?,
-            x_embedder: self.qi_lin(&f, "x_embedder.proj", true)?,
-            context_embedder: self.qi_lin(&f, "context_embedder", true)?,
-            final_linear: self.qi_lin(&f, "final_layer.linear", true)?,
+            x_embedder: self.qi_lin(f, "x_embedder.proj", true)?,
+            context_embedder: self.qi_lin(f, "context_embedder", true)?,
+            final_linear: if output { Some(self.qi_lin(f, "final_layer.linear", true)?) } else { None },
             blocks,
         };
-        self.sync()?;
         Ok(model)
+    }
+
+    /// A ControlNet file (`info` read from its header) on the device.
+    pub fn load_sd3_control_with(&self, info: &ojas_diffusion::control::ControlInfo) -> Result<Sd3Control> {
+        let ix = SafeIndex::open_file(&info.path)?;
+        let f = Named { ix: &ix, prefix: Named::prefix_of(&ix) };
+        let net = self.sd3_net(&f, false)?;
+        let hint = self.qi_lin(&f, "pos_embed_input.proj", true)?;
+        let outs = (0..info.blocks).map(|i| self.qi_lin(&f, &format!("controlnet_blocks.{i}"), true)).collect::<Result<Vec<_>>>()?;
+        self.sync()?;
+        Ok(Sd3Control { net, hint, outs, info: info.clone() })
     }
 
     /// q, k, v of `h` (f16 rows) as f32, each normed per head; k and v also into `keys`/`values`
@@ -187,6 +233,44 @@ impl LtxGpu<'_> {
 
     /// The velocity of the latent at a noise level, `[channels][height][width]`.
     pub fn sd3_step(&self, m: &Sd3, x: &Step) -> Result<Vec<f32>> {
+        self.sd3_step_controlled(m, x, &[])
+    }
+
+    /// [`Self::sd3_step`] with ControlNets' outputs, each scaled by its strength, added to the picture rows after the first blocks.
+    pub fn sd3_step_controlled(&self, m: &Sd3, x: &Step, controls: &[(&Sd3ControlOut, f32)]) -> Result<Vec<f32>> {
+        let c = m.config;
+        let d = c.dim;
+        let (img, t) = self.sd3_stack(m, x, None, controls, None)?;
+        let ni = (x.height / PATCH) * (x.width / PATCH);
+        let (final_mod, final_linear) = (m.final_mod.as_ref().context("a ControlNet's file has no output layers")?, m.final_linear.as_ref().context("a ControlNet's file has no output layers")?);
+        let emb = final_mod.apply(&t);
+        let (shift, scale) = (self.f32(&emb[..d])?, self.f32(&emb[d..])?);
+        let normed = self.alloc(ni * d)?;
+        self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, ni as u32, EPS.to_bits()], [ni as u32, 1, 1], [256, 1, 1])?;
+        let out = self.download(&self.qi_mm(&normed, ni, final_linear)?, ni * c.channels * 4)?;
+        Ok(host::unpatch(&out, c.channels, x.height, x.width))
+    }
+
+    /// A ControlNet's outputs for a step: `hint` is a latent `[hint channels][height][width]` of the picture's size. Each block's output
+    /// covers `main depth / blocks` main blocks (one less for the last), as the reference pipeline spreads them.
+    pub fn sd3_control_outputs(&self, ctl: &Sd3Control, x: &Step, hint: &[f32]) -> Result<Sd3ControlOut> {
+        let mut taps = Vec::new();
+        self.sd3_stack(&ctl.net, x, Some((&ctl.hint, hint)), &[], Some(&mut taps))?;
+        let ni = (x.height / PATCH) * (x.width / PATCH);
+        let outs = taps.iter().zip(&ctl.outs).map(|(t, l)| self.qi_mm(t, ni, l)).collect::<Result<Vec<_>>>()?;
+        self.sync()?;
+        let blocks = taps.len();
+        let mut per_block = Vec::new();
+        for k in 0..blocks {
+            let count = (ctl.net.config.dim / HEAD) / blocks - usize::from(k == blocks - 1);
+            per_block.extend(std::iter::repeat(k).take(count));
+        }
+        Ok(Sd3ControlOut { outs, per_block })
+    }
+
+    /// The picture rows after the last block (and the conditioning vector). With `hint` the hint's embedding joins the picture's and
+    /// the pooled vector is zero (a ControlNet); `taps` takes a copy of the picture rows after each block.
+    fn sd3_stack(&self, m: &Sd3, x: &Step, hint: Option<(&Lin, &[f32])>, controls: &[(&Sd3ControlOut, f32)], mut taps: Option<&mut Vec<CuBuf>>) -> Result<(CuBuf, Vec<f32>)> {
         let c = m.config;
         let d = c.dim;
         anyhow::ensure!(x.height % PATCH == 0 && x.width % PATCH == 0 && x.latent.len() == c.channels * x.height * x.width, "a latent of {} values is not {}x{}x{}", x.latent.len(), c.channels, x.height, x.width);
@@ -211,6 +295,12 @@ impl LtxGpu<'_> {
         };
         let (table, ones) = (self.f32(&table)?, self.f32(&vec![1.0; d])?);
         self.k("dit_addcmul", &[(&img, 0), (&table, 0), (&ones, 0)], &[d as u32, ni as u32, (ni * d) as u32], [blocks(ni * d, 256), 1, 1], [256, 1, 1])?;
+        if let Some((embed, hint)) = hint {
+            let cin = embed.k / (PATCH * PATCH);
+            anyhow::ensure!(hint.len() == cin * x.height * x.width, "a hint of {} values is not {cin}x{}x{}", hint.len(), x.height, x.width);
+            let add = self.qi_mm(&self.f32(&patches(hint, cin, x.height, x.width))?, ni, embed)?;
+            self.k("dit_addcmul", &[(&img, 0), (&add, 0), (&ones, 0)], &[d as u32, ni as u32, (ni * d) as u32], [blocks(ni * d, 256), 1, 1], [256, 1, 1])?;
+        }
         let txt = self.qi_mm(&self.f32(x.context)?, nt, &m.context_embedder)?;
 
         // the conditioning vector
@@ -218,7 +308,8 @@ impl LtxGpu<'_> {
         let mut t = m.time[0].apply(&timestep_embedding(x.sigma * 1000.0, TIME));
         silu(&mut t);
         let mut t = m.time[1].apply(&t);
-        let mut y = m.pooled[0].apply(x.pooled);
+        let zero_pooled = vec![0.0f32; c.pooled];
+        let mut y = m.pooled[0].apply(if hint.is_some() { &zero_pooled } else { x.pooled });
         silu(&mut y);
         t.iter_mut().zip(m.pooled[1].apply(&y)).for_each(|(a, b)| *a += b);
         silu(&mut t);
@@ -263,6 +354,17 @@ impl LtxGpu<'_> {
             }
             let (up, down) = b.img.mlp.as_ref().context("no mlp")?;
             self.qi_ff((up, down), &img, (d, c.mlp), &img_runs, &img_mod)?;
+            for (out, strength) in controls {
+                if let Some(&k) = out.per_block.get(i) {
+                    let scale = self.f32(&vec![*strength; d])?;
+                    self.k("dit_addcmul", &[(&img, 0), (&out.outs[k], 0), (&scale, 0)], &[d as u32, ni as u32, (ni * d) as u32], [blocks(ni * d, 256), 1, 1], [256, 1, 1])?;
+                }
+            }
+            if let Some(t) = taps.as_deref_mut() {
+                let copy = self.alloc(ni * d)?;
+                self.mmdit_copy((&img, 0, d), (&copy, 0, d), d, ni)?;
+                t.push(copy);
+            }
             if !last {
                 let y = self.qi_mm(&out_t, nt, b.ctx.proj.as_ref().context("no proj")?)?;
                 self.qi_gate(&txt, &y, d, &txt_runs, &txt_mod, 2)?;
@@ -271,12 +373,7 @@ impl LtxGpu<'_> {
             }
         }
 
-        let emb = m.final_mod.apply(&t);
-        let (shift, scale) = (self.f32(&emb[..d])?, self.f32(&emb[d..])?);
-        let normed = self.alloc(ni * d)?;
-        self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, ni as u32, EPS.to_bits()], [ni as u32, 1, 1], [256, 1, 1])?;
-        let out = self.download(&self.qi_mm(&normed, ni, &m.final_linear)?, ni * c.channels * 4)?;
-        Ok(host::unpatch(&out, c.channels, x.height, x.width))
+        Ok((img, t))
     }
 }
 
@@ -286,7 +383,37 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against the reference implementation's on the tiny models `tools/sd3/reference.py` writes
+    /// A ControlNet's outputs and the model with them against the reference pipeline's (`OJAS_SD3_CONTROL_REF`, written by `tools/sd3/reference_control.py`):
+    /// `cargo test -p ojas-cuda --release -- --ignored sd3_control --nocapture`
+    #[test]
+    #[ignore]
+    fn sd3_control_matches_comfyui() {
+        let Ok(dir) = std::env::var("OJAS_SD3_CONTROL_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = ltx.load_sd3(&format!("{dir}/model.safetensors")).unwrap();
+        let info = ojas_diffusion::control::ControlInfo::read(&format!("{dir}/control.safetensors")).unwrap();
+        let control = ltx.load_sd3_control_with(&info).unwrap();
+        let st = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        for case in 0..2 {
+            let get = |n: &str| st.f32(&format!("{case}.{n}")).unwrap();
+            let s = st.shape(&format!("{case}.x")).unwrap().to_vec();
+            let (x, context, pooled, hint) = (get("x"), get("context"), get("pooled"), get("hint"));
+            let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("sigma")[0], context: &context, pooled: &pooled };
+            let out = ltx.sd3_control_outputs(&control, &step, &hint).unwrap();
+            assert_eq!(out.per_block.len() as f32, get("n")[0]);
+            let worst = out.per_block.iter().enumerate().map(|(i, &k)| {
+                let want = get(&format!("o.{i}"));
+                ojas_diffusion::rel_l2(&ltx.download(&out.outs[k], want.len()).unwrap(), &want)
+            }).fold(0f64, f64::max);
+            let ours = ltx.sd3_step_controlled(&model, &step, &[(&out, 0.6)]).unwrap();
+            let e = ojas_diffusion::rel_l2(&ours, &get("out"));
+            eprintln!("case {case}: control outputs {worst:.2e}, model with control {e:.2e}");
+            assert!(worst < 2e-2 && e < 2e-2, "case {case}: {worst} {e}");
+        }
+    }
+
+    /// The device pass against the reference pipeline's on the tiny models `tools/sd3/reference.py` writes
     /// (`OJAS_SD3_REF`): `cargo test -p ojas-cuda --release -- --ignored sd3_step --nocapture`
     #[test]
     #[ignore]
@@ -303,7 +430,7 @@ mod tests {
                 let (x, context, pooled) = (get("x"), get("context"), get("pooled"));
                 let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("sigma")[0], context: &context, pooled: &pooled };
                 let e = ojas_diffusion::rel_l2(&ltx.sd3_step(&model, &step).unwrap(), &get("out"));
-                eprintln!("{name} case {case}: rel-L2 {e:.2e} against the reference implementation");
+                eprintln!("{name} case {case}: rel-L2 {e:.2e} against the reference pipeline");
                 assert!(e < 2e-2, "{name} {case}: {e}");
             }
         }

@@ -26,7 +26,7 @@ fn area(b: [f32; 4]) -> f32 {
     (b[2] - b[0]) * (b[3] - b[1])
 }
 
-/// (IoU, GIoU) of two xyxy boxes (torchvision box_iou / generalized_box_iou).
+/// (IoU, GIoU) of two xyxy boxes (the reference vision library box_iou / generalized_box_iou).
 pub fn iou_giou(a: [f32; 4], b: [f32; 4]) -> (f32, f32) {
     let iw = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
     let ih = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
@@ -386,7 +386,7 @@ impl Criterion {
         targets.iter().enumerate().map(|(b, tg)| self.matcher.assign(&lv[b * q * c..(b + 1) * q * c], &bv[b * q * 4..(b + 1) * q * 4], c, tg)).collect()
     }
 
-    /// Total loss of a training forward, and every term by its PyTorch name.
+    /// Total loss of a training forward, and every term by its the reference framework name.
     pub fn forward<B: Backend>(&self, t: &mut Tape<B>, out: &Outputs, targets: &[Target], dn: Option<&DnGroup>) -> Result<(Var, Vec<(String, Var)>)> {
         let num_boxes = (targets.iter().map(|x| x.labels.len()).sum::<usize>() as f32).max(1.0);
         let layers = out.logits.len();

@@ -8,13 +8,13 @@
 //! transcribes as fluent nonsense or as almost the right text.
 //!
 //! The reference is `ojas_cpu::cpu_vit::CpuVit`, a literal transcription of
-//! its Qwen3-VL vision code with a unit test for each of the five things that are not
+//! the reference's Qwen3-VL graph with a unit test for each of the five things that are not
 //! what you would write from the config. Both sides are handed the same preprocessed pixels,
 //! produced once by `ojas_cpu::VitPreproc`; the resampler is out of scope and has its own gate.
 //!
 //! The two sides are not bit-identical by construction: `gemm_mm_f16` (`gemv.rs:1820`) rounds
 //! activations to f16 into the MMA tile and the attention kernels read K and V as `half` (as
-//! does `ggml_flash_attn_ext`, the reference here), while the oracle keeps activations and K/V
+//! does the reference's fused attention), while the oracle keeps activations and K/V
 //! in f32 with f16 weights — ~5e-4 of relative rounding per matmul that the oracle does not
 //! carry. The tower is also chaotically ill-conditioned: last-layer activations reach 1500–3000
 //! and `v.post_ln` divides by a std those channels dominate, so a 1.14e-4 relative perturbation

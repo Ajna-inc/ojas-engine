@@ -1,5 +1,5 @@
 //! The FLUX.2 transformer (klein): the latent as tokens, the positions, and the CPU
-//! reference of one denoising step. The device pass is `ojas_cuda::flux2`; the reference implementation's
+//! reference of one denoising step. The device pass is `ojas_cuda::flux2`; the reference pipeline's
 //! `flux/model.py` and `flux/layers.py` are the reference for both.
 
 use anyhow::{ensure, Context, Result};
@@ -160,7 +160,7 @@ impl Model {
     }
 
     /// The velocity of `latent_in` (`[channels][height][width]`) at noise level `sigma`, for
-    /// the text encoder's states `[tokens][context]` (the reference implementation pads them to 512 tokens).
+    /// the text encoder's states `[tokens][context]` (the reference pipeline pads them to 512 tokens).
     pub fn step(&self, latent_in: &[f32], height: usize, width: usize, sigma: f32, context: &[f32]) -> Result<Vec<f32>> {
         self.step_guided(latent_in, height, width, sigma, None, context)
     }

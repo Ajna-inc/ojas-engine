@@ -687,7 +687,7 @@ impl Backend for Cpu {
     }
 }
 
-/// PyTorch AvgPool2d divisor.
+/// The reference framework AvgPool2d divisor.
 fn avg_div(oy: usize, ox: usize, g: &Win, cip: bool) -> f32 {
     let (y0, x0) = ((oy * g.sh) as isize - g.pt as isize, (ox * g.sw) as isize - g.pl as isize);
     let (y1, x1) = (y0 + g.kh as isize, x0 + g.kw as isize);
@@ -699,7 +699,7 @@ fn avg_div(oy: usize, ox: usize, g: &Win, cip: bool) -> f32 {
     }
 }
 
-/// One bilinear sample point (PyTorch grid_sampler_2d, align_corners = false):
+/// One bilinear sample point (the reference framework grid_sampler_2d, align_corners = false):
 /// the four corners nw, ne, sw, se, their in-image flags and weights.
 struct Sample {
     off: [usize; 4],

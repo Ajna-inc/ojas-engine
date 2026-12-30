@@ -1,6 +1,6 @@
 //! The DFlash 2 draft model on the qwen35 decoder: a block of masked rows drafted in one pass over
-//! what five of the target's layers left behind. the design note has the
-//! algorithm, `ojas_cpu::cpu_dflash` the plain form of it.
+//! what five of the target's layers left behind. `ojas_cpu::cpu_dflash` has the
+//! algorithm in its plain form.
 //!
 //! What a step does: the rows committed by the last verify become keys and values of the draft
 //! layers (`context`), the block runs (`block`), the selector's path and its confidences come back
@@ -57,8 +57,8 @@ pub(in super::super) struct Dflash {
     sel_next: CuBuf,
     kc: Vec<CuBuf>,
     vc: Vec<CuBuf>,
-    ring: CuBuf,
-    ring_rows: usize,
+    ring: RefCell<CuBuf>,
+    ring_rows: std::cell::Cell<usize>,
     e: CuBuf,
     y: CuBuf,
     top: [(CuBuf, CuBuf); 2],
@@ -102,6 +102,9 @@ pub struct BlockDraft {
 }
 
 impl Dflash {
+    /// The keys and values of the context, by layer.
+    pub(in super::super) fn caches(&self) -> impl Iterator<Item = &CuBuf> { self.kc.iter().chain(&self.vc) }
+
     /// Its matrices that go through [`CudaSsm::mm`].
     fn weights(&self) -> Vec<&Lin> {
         self.layers.iter().flat_map(|l| [&l.attn_proj, &l.qkv, &l.wo, &l.ffn_proj, &l.gate_up, &l.down]).chain([&self.kv, &self.sel_hidden]).collect()
@@ -152,7 +155,7 @@ impl Dflash {
         let kv = lin(g, &names)?;
         let fc = PqGroup::load(gpu, g, &["fc.weight".into()])?.context("the draft model's weights have to be Q4_K_M, Q8_0 or another block format")?;
         let alloc = |n: usize| gpu.alloc_bytes(4 * n);
-        let kvs = |_| gpu.alloc_bytes(m.opts.slots * m.opts.context * w * 2);
+        let kvs = |_| super::super::pages::key_buffer(gpu, m.opts.slots * m.opts.context * m.draft_row(w), m.opts.slots);
         // a chunk, and what waits before it is taken in
         let ring_rows = 512usize.max(chunk + 256);
         let table = |g: &mut Gguf, n: &str| -> Result<CuBuf> {
@@ -165,7 +168,7 @@ impl Dflash {
             out_norm: f32buf(g, "output_norm.weight")?, sel_hidden: lin(g, &["selector_hidden.weight".into()])?,
             sel_prev: table(g, "selector_predecessor.weight")?, sel_next: table(g, "selector_successor.weight")?,
             kc: (0..c.layers).map(kvs).collect::<Result<_>>()?, vc: (0..c.layers).map(kvs).collect::<Result<_>>()?,
-            ring: alloc(ring_rows * c.taps.len() * d)?, ring_rows,
+            ring: RefCell::new(alloc(ring_rows * c.taps.len() * d)?), ring_rows: std::cell::Cell::new(ring_rows),
             e: alloc(PARTS * 16 * 4 * d / c.group)?, y: alloc(PARTS * 16 * d)?,
             top: [(alloc(16 * 16 * m.vocab.div_ceil(2048))?, alloc(16 * 16 * m.vocab.div_ceil(2048))?), (alloc(16 * 16)?, alloc(16 * 16)?)],
             z: alloc(16 * c.rank)?, score: alloc(16 * 16)?, tab: RefCell::new(alloc(at::WORDS)?),
@@ -197,6 +200,7 @@ impl CudaSsm {
         self.make_room_for(&df.weights())?;
         self.gpu.sync()?;
         self.dflash = Some(df);
+        self.keys_changed();
         self.allow_wide_rows()?;
         // the steps recorded so far do not keep the tapped rows
         self.forget_steps();
@@ -230,7 +234,7 @@ impl CudaSsm {
     pub(in super::super) fn dflash_tap(&self, st: &State, l: usize, m: usize, ctl: (&CuBuf, u64)) -> Result<()> {
         let Some(df) = &self.dflash else { return Ok(()) };
         let Some(tap) = df.cfg.taps.iter().position(|&t| t == l) else { return Ok(()) };
-        self.k("dflash_tap", &[(&st.x, 0), (&df.ring, 0), ctl], &[self.d as u32, m as u32, tap as u32, df.cfg.taps.len() as u32, df.ring_rows as u32],
+        self.k("dflash_tap", &[(&st.x, 0), (&df.ring.borrow(), 0), ctl], &[self.d as u32, m as u32, tap as u32, df.cfg.taps.len() as u32, df.ring_rows.get() as u32],
                [blocks(m * self.d, 256).min(2048), 1, 1], [256, 1, 1])
     }
 
@@ -267,22 +271,22 @@ impl CudaSsm {
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
         let mut done = 0;
         if recorded {
-            self.k("pq_quant2_ring", &[(&df.ring, 0), (&df.tab.borrow(), 4 * at::CTX as u64), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
-                   &[wide as u32, df.ring_rows as u32, m as u32], [blocks(m * wide / 32, 256), 1, 1], [256, 1, 1])?;
+            self.k("pq_quant2_ring", &[(&df.ring.borrow(), 0), (&df.tab.borrow(), 4 * at::CTX as u64), (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
+                   &[wide as u32, df.ring_rows.get() as u32, m as u32], [blocks(m * wide / 32, 256), 1, 1], [256, 1, 1])?;
             crate::pq::matmul_act(&df.fc, &st.act, (&st.h, 0), m, d, false, PqPrec::Int16, &launch)?;
             done = m;
         }
         // the ring wraps at most once
         while done < m {
-            let row = (first + done) % df.ring_rows;
-            let n = (m - done).min(df.ring_rows - row);
-            crate::pq::matmul(&df.fc, (&df.ring, (row * wide * 4) as u64), &st.act, (&st.h, (done * d * 4) as u64), n, d, false, PqPrec::Int16, &launch)?;
+            let row = (first + done) % df.ring_rows.get();
+            let n = (m - done).min(df.ring_rows.get() - row);
+            crate::pq::matmul(&df.fc, (&df.ring.borrow(), (row * wide * 4) as u64), &st.act, (&st.h, (done * d * 4) as u64), n, d, false, PqPrec::Int16, &launch)?;
             done += n;
         }
         self.k("rmsnorm_m", &[(&st.h, 0), (&df.ctx_norm, 0), (&st.tmp, 0)], &[d as u32, c.eps.to_bits()], [m as u32, 1, 1], [256, 1, 1])?;
         self.mm(st, (&st.tmp, 0), &df.kv, &st.comb, m, false)?;
         let tab = df.tab.borrow();
-        let own = (slot * self.opts.context * c.kv_heads * c.head_dim * 2) as u64;
+        let own = (slot * self.opts.context * self.draft_row(c.kv_heads * c.head_dim)) as u64;
         for (l, ly) in df.layers.iter().enumerate() {
             let (k, v) = df.kv_cols[l];
             self.dflash_heads(st, df, &ly.k_norm, (&tab, 4 * at::CTX as u64), (&df.kc[l], own), m, df.kv.n, k, c.kv_heads, 3)?;
@@ -294,7 +298,7 @@ impl CudaSsm {
     #[allow(clippy::too_many_arguments)]
     fn dflash_heads(&self, st: &State, df: &Dflash, w: &CuBuf, ctl: (&CuBuf, u64), cache: (&CuBuf, u64), m: usize, width: usize, col: usize, heads: usize, flags: u32) -> Result<()> {
         let c = &df.cfg;
-        self.k("dflash_heads", &[(&st.comb, 0), (w, 0), ctl, (&st.comb, st.at.q), cache],
+        self.k(if self.opts.keys8 { "dflash_heads_k8" } else { "dflash_heads" }, &[(&st.comb, 0), (w, 0), ctl, (&st.comb, st.at.q), cache],
                &[m as u32, width as u32, col as u32, heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits(), flags],
                [blocks(m * heads, 4), 1, 1], [128, 1, 1])
     }
@@ -311,14 +315,15 @@ impl CudaSsm {
         let total = pos + m - low;
         self.dflash_layers(df, st, word(at::IDS), m, m, m > GEMV_ROWS, &|l, ly| {
             let all = c.heads + 2 * c.kv_heads;
-            self.k("dflash_qkv", &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), word(at::POS), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
+            self.k(if self.opts.keys8 { "dflash_qkv_k8" } else { "dflash_qkv" }, &[(&st.comb, 0), (&ly.q_norm, 0), (&ly.k_norm, 0), word(at::POS), (&st.comb, st.at.q), (&df.kc[l], 0), (&df.vc[l], 0)],
                    &[mu, ly.qkv.n as u32, c.heads as u32, c.kv_heads as u32, c.head_dim as u32, c.theta.to_bits(), c.eps.to_bits()], [blocks(m * all, 4), 1, 1], [128, 1, 1])?;
             let keys = keys_per_split(total, self.max_split);
-            let (nsplit, off) = (total.div_ceil(keys), (low * w * 2) as u64);
+            let (nsplit, off) = (total.div_ceil(keys), (low * self.draft_row(w)) as u64);
             // the card works out the same split from the table
             let (nsplit, keys) = if recorded { (self.max_split, 0) } else { (nsplit, keys) };
             let group = (c.heads / c.kv_heads) as u32;
             let (name, grid, block) = kernels::qwen35::few_rows_launch(c.head_dim, group, m, c.kv_heads as u32, nsplit as u32).context("no attention kernel for the draft model's heads")?;
+            let name = if self.opts.keys8 { "q35_attn_128_w8_k8" } else { name };
             self.k(name, &[(&st.comb, st.at.q), (&df.kc[l], off), (&df.vc[l], off), (&st.comb, st.at.att), (&st.po, 0), (&st.pml, 0), word(at::ATTN)],
                    &[w as u32, mu, group, c.heads as u32, keys as u32, 0, (1.0f32 / (c.head_dim as f32).sqrt()).to_bits()],
                    grid, block)?;
@@ -484,7 +489,7 @@ impl CudaSsm {
         let mut out = Vec::new();
         for p in rows {
             let mut b = vec![0u8; wide];
-            self.gpu.read_bytes(&df.ring, p % df.ring_rows * wide, &mut b)?;
+            self.gpu.read_bytes(&df.ring.borrow(), p % df.ring_rows.get() * wide, &mut b)?;
             out.extend(bytes_f32(&b));
         }
         Ok(out)
@@ -499,6 +504,16 @@ impl CudaSsm {
 
     /// Steps with drafts looked up in the text, those drafts, and the right ones among them.
     pub fn dflash_looked(&self) -> [u64; 3] { self.dflash.as_ref().map_or([0; 3], |d| d.looked.get()) }
+
+    /// The long ring gives its place to `ring` of `rows` rows, or takes it back: `ring` and its rows are the other's then.
+    pub(in super::super) fn swap_ring(&self, ring: &mut CuBuf, rows: &mut usize) {
+        let Some(df) = &self.dflash else { return };
+        std::mem::swap(ring, &mut df.ring.borrow_mut());
+        *rows = df.ring_rows.replace(*rows);
+    }
+
+    /// Values that a row of the long ring has.
+    pub(in super::super) fn ring_width(&self) -> usize { self.dflash.as_ref().map_or(0, |df| df.cfg.taps.len() * self.d) }
 
     pub(super) fn dflash_stats(&self) -> Option<MtpStats> { self.dflash.as_ref().map(|d| *d.stats.borrow()) }
 
@@ -515,6 +530,7 @@ impl CudaSsm {
     pub(super) fn dflash_step(&self, df: &Dflash, cur: u32, pos: usize) -> Result<Vec<u32>> {
         self.finish_paused()?;
         self.follow_alone(pos)?;
+        self.grow(0, pos + 1)?;
         let t0 = std::time::Instant::now();
         let room = self.opts.context - pos;
         let block = df.block.get().unwrap_or_else(|| df.plan.borrow().block()).min(max_rows()).min(room);

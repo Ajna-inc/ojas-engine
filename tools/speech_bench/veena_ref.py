@@ -3,7 +3,7 @@ import time,sys,statistics,torch
 T0=time.time()
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 from snac import SNAC
-D="/media/vinay/Seagate Bac/ojas-models/tts"
+D="models/tts"
 q=BitsAndBytesConfig(load_in_4bit=True,bnb_4bit_quant_type="nf4",bnb_4bit_compute_dtype=torch.bfloat16,bnb_4bit_use_double_quant=True)
 model=AutoModelForCausalLM.from_pretrained(f"{D}/veena",quantization_config=q,device_map="auto",trust_remote_code=True)
 tok=AutoTokenizer.from_pretrained(f"{D}/veena",trust_remote_code=True)

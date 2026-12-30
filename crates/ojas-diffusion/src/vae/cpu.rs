@@ -308,7 +308,7 @@ mod tests {
     }
 
     /// `OJAS_VAE_REF` is a folder from `tools/vae/reference.py`: for each case the weights
-    /// `<case>.safetensors` and the the reference framework modules' inputs and outputs `<case>.ref.safetensors`.
+    /// `<case>.safetensors` and the reference framework modules' inputs and outputs `<case>.ref.safetensors`.
     #[test]
     #[ignore = "needs the folder tools/vae/reference.py writes (OJAS_VAE_REF)"]
     fn the_networks_match_the_published_modules() {

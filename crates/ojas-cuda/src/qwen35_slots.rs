@@ -50,10 +50,13 @@ pub(super) struct Multi {
     picks: CuBuf,
     /// Recorded steps, by rows.
     pub(super) graphs: RefCell<Vec<(usize, crate::Recorded)>>,
-    /// A slot's rows that are kept beside its state, and a layer's room for those of all slots,
-    /// made for the first run of more than a row (one word until then).
-    kept: RefCell<Vec<Option<Kept>>>,
-    room: RefCell<Vec<Option<CuBuf>>>,
+    /// A slot's rows that are kept beside its state, and a layer's pool for those of all slots with its
+    /// floats a value head, made for the first run of more than a row (one word until then).
+    pub(super) kept: RefCell<Vec<Option<kept::Rows>>>,
+    pub(super) room: RefCell<Vec<Option<CuBuf>>>,
+    pub(super) pool: std::cell::Cell<kept::Size>,
+    /// Steps since slot 0 went on by itself.
+    pub(super) since_lone: std::cell::Cell<usize>,
     on: std::cell::Cell<bool>,
     /// The first row that each entry of the last step had, and how many rows it was.
     rows: RefCell<Vec<usize>>,
@@ -64,6 +67,10 @@ pub(super) struct Multi {
     /// Seconds of the last step, and of a layer of a prompt chunk for a row.
     step_s: std::cell::Cell<f64>,
     layer_s: std::cell::Cell<f64>,
+    /// Layers a waiting chunk goes through at a time, whatever was measured.
+    turn: std::cell::Cell<Option<usize>>,
+    /// How a prompt's parts are kept to a time, and the pass beside the one that waits.
+    pub(super) parts: parts::Parts,
 }
 
 /// A chunk of one prompt or several that waits before layer `next`. Its rows are in `st.x`, their
@@ -85,10 +92,10 @@ const PROMPT_SHARE: f64 = 3.0;
 /// Layers a chunk goes through at a time before anything is measured.
 const FIRST_LAYERS: usize = 4;
 
-struct Own { x: CuBuf, ids: CuBuf, mpos: CuBuf, ctl: CuBuf }
+pub(super) struct Own { pub x: CuBuf, pub ids: CuBuf, pub mpos: CuBuf, pub ctl: CuBuf }
 
 impl Own {
-    fn swap(&mut self, st: &mut State) {
+    pub(super) fn swap(&mut self, st: &mut State) {
         std::mem::swap(&mut self.x, &mut st.x);
         std::mem::swap(&mut self.ids, &mut st.ids);
         std::mem::swap(&mut self.mpos, &mut st.mpos);
@@ -106,7 +113,8 @@ impl CudaSsm {
     /// the kernels of a few rows.
     pub(super) fn load_multi(&mut self) -> Result<Option<Multi>> {
         let planar = |w: &Lin| w.planar();
-        let fits = (2..=MOST_SLOTS).contains(&self.opts.slots) && self.ksplit.is_none() && self.hd == 256 && self.kv_elem() == 2 && self.n_rot == 64
+        // `gdn_step_slots` moves the base of a row'"'"'s factors by `r * Hv * 4` blocks, which must be whole groups of eight (`pq_factors`): an even Hv
+        let fits = self.h_v % 2 == 0 && (2..=MOST_SLOTS).contains(&self.opts.slots) && self.ksplit.is_none() && self.hd == 256 && self.kv_elem() == 2 && self.n_rot == 64
             && self.n_head / self.n_kv <= 6 && self.head.as_ref().is_some_and(|h| matches!(h.w, Repr::Pq(_))) && self.keeps(MOST)
             && self.layers.iter().all(|ly| planar(&ly.gate_up) && planar(&ly.down) && match &ly.mixer {
                 Mixer::Ssm { win, wout, .. } => planar(win) && planar(wout),
@@ -118,12 +126,14 @@ impl CudaSsm {
         Ok(Some(Multi {
             own: RefCell::new(Own { x: words(ROWS * self.d)?, ids: words(ROWS)?, mpos: words(4 * ROWS)?, ctl: words(8)? }),
             tab: RefCell::new(words(ROWS * LINE)?),
-            cnt: self.gpu.upload_bytes(&vec![0u8; 4 * ROWS * self.h_k.max(self.n_kv)])?,
+            cnt: self.gpu.upload_bytes(&vec![0u8; 4 * ROWS * self.h_k.max(self.n_head)])?,
             logits: words(ROWS * self.vocab)?,
             picks: words(ROWS)?,
             graphs: Default::default(),
             kept: RefCell::new(vec![None; self.opts.slots]),
-            room: RefCell::new(self.kept_room(0)?),
+            room: RefCell::new(self.layers.iter().map(|ly| Ok(if let Mixer::Ssm { .. } = ly.mixer { Some(words(1)?) } else { None })).collect::<Result<_>>()?),
+            pool: Default::default(),
+            since_lone: Default::default(),
             on: Default::default(),
             rows: Default::default(),
             all: Default::default(),
@@ -131,15 +141,9 @@ impl CudaSsm {
             tops: Default::default(),
             step_s: Default::default(),
             layer_s: Default::default(),
+            turn: Default::default(),
+            parts: Default::default(),
         }))
-    }
-
-    /// Each recurrent layer's room for the kept rows of `slots` slots.
-    fn kept_room(&self, slots: usize) -> Result<Vec<Option<CuBuf>>> {
-        self.layers.iter().map(|ly| Ok(match ly.mixer {
-            Mixer::Ssm { .. } => Some(self.gpu.alloc_bytes(4 * (slots * self.h_v * kernels::step::KEPT).max(1))?),
-            Mixer::Attn { .. } => None,
-        })).collect()
     }
 
     /// Whether it is not known yet how many rows of `slot`'s last run count.
@@ -158,18 +162,44 @@ impl CudaSsm {
         let Some(mu) = &self.multi else { return Ok(()) };
         let Some(k) = mu.kept.borrow_mut()[slot].take() else { return Ok(()) };
         // a table of its own: `st.ctl` may hold what a waiting prompt needs
-        self.gpu.write_bytes(&mut mu.tab.borrow_mut(), 0, &u32s_bytes(&[0, 0, 0, 0, pos.saturating_sub(k.base).min(k.rows) as u32, 0, 0, 0]))?;
+        self.gpu.write_bytes(&mut mu.tab.borrow_mut(), 0, &u32s_bytes(&k.settle(pos, mu.pool.get())))?;
         let (cb, sb, _) = self.slot_bytes();
         for (l, room) in mu.room.borrow().iter().enumerate() {
             let (Some(s), Some(c), Some(room)) = (&st.ssm[l], &st.conv[l], room) else { continue };
-            self.k("gdn_step_settle", &[(s, (slot * sb) as u64), (c, (slot * cb) as u64), (room, (4 * slot * self.h_v * kernels::step::KEPT) as u64), (&mu.tab.borrow(), 0)],
-                   &[self.h_k as u32, self.h_v as u32], [self.h_v as u32, 1, 1], [1024, 1, 1])?;
+            self.k("gdn_slots_settle", &[(s, (slot * sb) as u64), (c, (slot * cb) as u64), (room, 0), (&mu.tab.borrow(), 0)],
+                   &[self.h_k as u32, self.h_v as u32, mu.pool.get().floats() as u32], [self.h_v as u32, 1, 1], [1024, 1, 1])?;
         }
         Ok(())
     }
 
     /// Whether the launches being issued are those of a step of several sequences.
     pub(super) fn stepping_slots(&self) -> bool { self.multi.as_ref().is_some_and(|m| m.on.get()) }
+
+    /// Whether chunks of these many rows, of a sequence each, together go through the kernels of a step of several
+    /// sequences: those that each takes alone. [`CudaSsm::shares_pass`] is the same for longer chunks.
+    pub(super) fn joins_steps(&self, chunks: &[usize]) -> bool {
+        let few = if self.wide.get() { crate::pq::WIDE_ROWS } else { MOST };
+        self.multi.is_some() && chunks.iter().sum::<usize>() <= self.plain_rows() && chunks.iter().all(|&c| c <= few.min(kernels::step::KEPT_ROWS))
+    }
+
+    /// The layers over such chunks, `(rows, slot, first cache row)` each, whose embedded rows and positions are in `st`.
+    /// They write the recurrent states in place.
+    pub(super) fn run_joined(&self, st: &State, m: usize, mode: u32, segs: &[(std::ops::Range<usize>, usize, usize)]) -> Result<()> {
+        let mu = self.multi.as_ref().context("no slots to step")?;
+        let tab: Vec<u32> = segs.iter().flat_map(|(rows, slot, base)| Self::plain_lines(&Run { slot: *slot, pos: *base, tokens: &vec![0; rows.len()] })).collect();
+        self.gpu.write_bytes(&mut mu.tab.borrow_mut(), 0, &u32s_bytes(&tab))?;
+        self.run_lines(mu, st, m, mode)
+    }
+
+    /// The layers over the `m` rows whose lines are in the table, which has their slots and positions.
+    fn run_lines(&self, mu: &Multi, st: &State, m: usize, mode: u32) -> Result<()> {
+        let tab = mu.tab.borrow();
+        let segs: Vec<Seg> = (0..m).map(|r| Seg { rows: r..r + 1, slot: r, base: 0, ctl: (&tab, (4 * LINE * r) as u64) }).collect();
+        mu.on.set(true);
+        let r = self.run_layers(st, m, mode, true, &segs, &mut |_| Ok(()));
+        mu.on.set(false);
+        r
+    }
 
     /// An unrelated sequence begins in the current slot.
     pub(super) fn begin_sequence(&self) {
@@ -180,9 +210,10 @@ impl CudaSsm {
     /// all that are left when chunks may not stop. How it is cut does not show in its results.
     pub(super) fn run_paused(&self, st: &State, mut p: Paused) -> Result<()> {
         let mu = self.multi.as_ref().context("a chunk waits in a model without slots")?;
+        if self.pause.get() && mu.turn.get().is_none() && mu.parts.timed() { return self.run_within(mu, st, p); }
         let t0 = std::time::Instant::now();
         let (all, cost) = (self.layers.len(), mu.layer_s.get() * p.m as f64);
-        let n = if !self.pause.get() { all } else if cost > 0.0 { ((PROMPT_SHARE * mu.step_s.get() / cost) as usize).max(1) } else { FIRST_LAYERS };
+        let n = if !self.pause.get() { all } else if let Some(n) = mu.turn.get() { n.max(1) } else if cost > 0.0 { ((PROMPT_SHARE * mu.step_s.get() / cost) as usize).max(1) } else { FIRST_LAYERS };
         let to = (p.next + n).min(all);
         let before = self.cur_slot.replace(p.parts[0].slot);
         self.span.set(Some((p.next, to)));
@@ -203,15 +234,15 @@ impl CudaSsm {
     }
 
     /// The segments of a chunk's parts. A chunk of one prompt has its control words in `st.ctl`.
-    fn segs<'a>(st: &'a State, parts: &[Part]) -> Vec<Seg<'a>> {
+    pub(super) fn segs<'a>(st: &'a State, parts: &[Part]) -> Vec<Seg<'a>> {
         parts.iter().enumerate().map(|(i, p)| Seg { rows: p.rows.clone(), slot: p.slot, base: p.base, ctl: if parts.len() == 1 { (&st.ctl, 0) } else { (&st.ctls, 16 * i as u64) } }).collect()
     }
 
     /// A chunk has been through every layer: the draft model takes what it left.
-    fn chunk_read(&self, st: &State, parts: &[Part], m: usize, ids: Option<&[u32]>) -> Result<()> {
+    pub(super) fn chunk_read(&self, st: &State, parts: &[Part], m: usize, ids: Option<&[u32]>) -> Result<()> {
         if let Some(ids) = ids { for p in parts.iter().filter(|p| p.slot > 0) { self.note_text(p.slot, p.base, &ids[p.rows.clone()]); } }
         match parts {
-            [p] if p.slot == 0 => self.mtp_capture(st, p.base, m, ids),
+            [p] if p.slot == 0 => self.chunk_read_first(st, p.base, m, ids),
             [p] => self.follow_chunk(st, p.slot, p.base, m),
             _ => {
                 if let Some(p) = parts.iter().find(|p| p.slot == 0) { self.dflash_note(p.base, p.rows.len(), ids.map(|ids| &ids[p.rows.clone()])); }
@@ -257,6 +288,7 @@ impl CudaSsm {
             }
         }
         self.follow_release()?;
+        for &(slot, t, base) in jobs { self.grow(slot, base + t.len())?; }
         let (mut parts, mut at) = (Vec::new(), 0);
         for &(slot, t, base) in jobs { parts.push(Part { rows: at..at + t.len(), slot, base }); at += t.len(); }
         let ids: Vec<u32> = jobs.iter().flat_map(|j| j.1.iter().copied()).collect();
@@ -281,6 +313,11 @@ impl CudaSsm {
         Ok(())
     }
 
+    /// Chunks that may stop do so after every `layers` layers, or again where the time of a step says.
+    pub fn stop_after(&self, layers: Option<usize>) {
+        if let Some(mu) = &self.multi { mu.turn.set(layers); }
+    }
+
     pub(super) fn resume_paused(&self) -> Result<()> {
         let Some(p) = self.paused.borrow_mut().take() else { return Ok(()) };
         self.run_paused(&self.st.borrow(), p)
@@ -288,6 +325,7 @@ impl CudaSsm {
 
     /// The chunk that waits is brought to its end: what comes next needs its buffers.
     pub(super) fn finish_paused(&self) -> Result<()> {
+        self.finish_aside()?;
         if self.paused.borrow().is_none() { return Ok(()); }
         let on = self.pause.replace(false);
         let r = self.resume_paused();
@@ -303,6 +341,7 @@ impl CudaSsm {
             self.finish_paused().expect("CUDA qwen35 prefill");
         }
         self.paused.borrow_mut().take_if(|p| mine(p));
+        self.drop_aside(slot);
     }
 
     /// Feed `(slot, token, position)` of each sequence and return the token its logits put first.
@@ -338,13 +377,9 @@ impl CudaSsm {
         let mut order: Vec<usize> = (0..runs.len()).collect();
         order.sort_by_key(|&i| runs[i].slot);
         let fed: Vec<&Run> = order.iter().map(|&i| &runs[i]).collect();
+        for r in &fed { self.grow(r.slot, r.pos + r.tokens.len())?; }
         for r in &fed { self.note_text(r.slot, r.pos, r.tokens); }
         self.follow_runs(&fed.iter().map(|r| (r.slot, r.pos, r.tokens.len())).collect::<Vec<_>>())?;
-        if fed.iter().any(|r| r.tokens.len() > 1) && mu.room.borrow().iter().flatten().any(|b| b.len() <= 4) {
-            let room = self.kept_room(self.opts.slots)?;
-            mu.graphs.borrow_mut().clear(); // recorded with the old one
-            *mu.room.borrow_mut() = room;
-        }
         mu.own.borrow_mut().swap(&mut self.st.borrow_mut());
         let done = self.step_rows(mu, &fed, m);
         mu.own.borrow_mut().swap(&mut self.st.borrow_mut());
@@ -365,18 +400,10 @@ impl CudaSsm {
         Ok(out)
     }
 
-    /// The table's lines of a run, and what is kept of its slot from here on.
-    fn lines(r: &Run, kept: &mut Option<Kept>) -> Vec<u32> {
+    /// The table's lines of a run whose rows go into the state, as `kept_lines` makes them for a slot that keeps nothing.
+    fn plain_lines(r: &Run) -> Vec<u32> {
         let (pos, m) = (r.pos, r.tokens.len());
-        let mut run = [pos as u32, (pos + m) as u32, r.slot as u32, 0, 0, 0, 1, 0];
-        let had = *kept;
-        if m > 1 || had.is_some() {
-            // as in `CudaSsm::feed`
-            let (base, count) = had.map_or((pos, 0), |k| (k.base, pos.saturating_sub(k.base).min(k.rows)));
-            let write = count >= 8 || count + m > kernels::step::KEPT_ROWS;
-            run[3..7].copy_from_slice(&[1, count as u32, write as u32, had.is_none() as u32]);
-            *kept = Some(if write { Kept { base: pos, rows: m, open: m > 1 } } else { Kept { base, rows: count + m, open: m > 1 } });
-        }
+        let run = [pos as u32, (pos + m) as u32, r.slot as u32, 0, 0, 0, 1, 0];
         (0..m).flat_map(|j| run.into_iter().chain([pos as u32, (pos + j + 1) as u32, r.slot as u32, j as u32, 0, 0, 0, 0])).collect()
     }
 
@@ -388,11 +415,11 @@ impl CudaSsm {
                 self.settle_in(st, fed[0].pos)?;
                 for (j, &t) in fed[0].tokens.iter().enumerate() { self.mtp_note_token(fed[0].pos + j, t); }
             }
+            self.lone_rows_idle(mu, st)?;
             let words = |f: &dyn Fn(&Run) -> Vec<u32>| u32s_bytes(&fed.iter().flat_map(|r| f(r)).collect::<Vec<u32>>());
             self.gpu.write_bytes(&mut st.ids, 0, &words(&|r| r.tokens.to_vec()))?;
             self.gpu.write_bytes(&mut st.mpos, 0, &words(&|r| (r.pos..r.pos + r.tokens.len()).flat_map(|p| [p as u32, p as u32, p as u32, 0]).collect()))?;
-            let mut kept = mu.kept.borrow_mut();
-            let tab: Vec<u32> = fed.iter().flat_map(|r| Self::lines(r, &mut kept[r.slot])).collect();
+            let tab = self.kept_lines(mu, &fed.iter().map(|r| (r.slot, r.pos, r.tokens.len())).collect::<Vec<_>>())?;
             self.gpu.write_bytes(&mut mu.tab.borrow_mut(), 0, &u32s_bytes(&tab))?;
         }
         let st = self.st.borrow();
@@ -406,19 +433,14 @@ impl CudaSsm {
                 graphs.len() - 1
             }
         };
-        self.gpu.replay(&graphs[at].1)
+        // the reads of the step's answers wait for it
+        self.gpu.replay_nowait(&graphs[at].1)
     }
 
     /// The launches of a step of `m` rows.
     fn slots_body(&self, mu: &Multi, st: &State, m: usize) -> Result<()> {
-        let tab = mu.tab.borrow();
-        // slots and positions come from the table
-        let segs: Vec<Seg> = (0..m).map(|r| Seg { rows: r..r + 1, slot: r, base: 0, ctl: (&tab, (4 * LINE * r) as u64) }).collect();
         self.embed(st, m)?;
-        mu.on.set(true);
-        let r = self.run_layers(st, m, 0, true, &segs, &mut |_| Ok(()));
-        mu.on.set(false);
-        r?;
+        self.run_lines(mu, st, m, 0)?;
         self.rmsnorm(&st.x, 0, &self.output_norm, &st.h, 0, m)?;
         let Some(Lin { w: Repr::Pq(head), .. }) = &self.head else { bail!("no block-quantised head") };
         // the head has a form of few rows of its own, whose bits do not depend on their number either
@@ -436,7 +458,7 @@ impl CudaSsm {
         let (conv_bytes, ssm_bytes, _) = self.slot_bytes();
         self.k(if four_bit { "nv4_gdn_step_slots" } else { "gdn_step_slots" }, &[(&st.comb, 0), (st.ssm[l].as_ref().unwrap(), 0), (st.conv[l].as_ref().unwrap(), 0), (conv_w, 0), (dt, 0), (a, 0), (norm, 0),
                                    (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0), (mu.room.borrow()[l].as_ref().unwrap(), 0)],
-               &[self.h_k as u32, self.h_v as u32, (conv_bytes / 4) as u32, (ssm_bytes / 4) as u32, self.eps.to_bits()],
+               &[self.h_k as u32, self.h_v as u32, (conv_bytes / 4) as u32, (ssm_bytes / 4) as u32, self.eps.to_bits(), mu.pool.get().floats() as u32],
                [self.h_v as u32, m as u32, 1], [1024, 1, 1])
     }
 
@@ -444,9 +466,16 @@ impl CudaSsm {
     /// how each row's keys are split.
     pub(super) fn attn_slots(&self, st: &State, (q_norm, k_norm): (&CuBuf, &CuBuf), (kc, vc): (&CuBuf, &CuBuf), four_bit: bool, m: usize) -> Result<()> {
         let mu = self.multi.as_ref().context("no slots to step")?;
-        self.k(if four_bit { "nv4_attn_slots" } else { "q35_attn_slots_h" }, &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, 0), (vc, 0), (&st.po, 0), (&st.pml, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0),
+        if four_bit {
+            let (keys, splits) = self.nv4_splits();
+            return self.k("nv4_attn_slots", &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, 0), (vc, 0), (&st.po, 0), (&st.pml, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0), (&st.act.hi, 0)],
+                          &[self.n_head as u32, self.n_kv as u32, (self.slot_bytes().2 / self.kv_elem()) as u32, keys, self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
+                          [self.n_head as u32, splits, m as u32], [256, 1, 1]);
+        }
+        let (name, slot) = if self.opts.keys8 { ("q35_attn_slots_k8", self.slot_bytes().2) } else { ("q35_attn_slots_h", self.slot_bytes().2 / self.kv_elem()) };
+        self.k(name, &[(&st.comb, 0), (q_norm, 0), (k_norm, 0), (&st.rot, 0), (kc, 0), (vc, 0), (&st.po, 0), (&st.pml, 0), (&mu.tab.borrow(), 0), (&mu.cnt, 0),
                                      (&st.act.hi, 0), (&st.act.lo, 0), (&st.act.meta, 0)],
-               &[self.n_head as u32, self.n_kv as u32, (self.slot_bytes().2 / self.kv_elem()) as u32, 0, self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
+               &[self.n_head as u32, self.n_kv as u32, slot as u32, 0, self.eps.to_bits(), (1.0f32 / (self.hd as f32).sqrt()).to_bits()],
                [m as u32, self.n_kv as u32, self.max_split as u32], [(32 * self.n_head / self.n_kv) as u32, 1, 1])
     }
 

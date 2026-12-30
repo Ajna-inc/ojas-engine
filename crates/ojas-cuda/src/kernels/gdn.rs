@@ -76,8 +76,15 @@ __device__ __forceinline__ void gdn_conv_t(const float* src, float* out, const f
         ring[j] = t < 0 ? *(const float4*)(cstate + (long long)(t + K - 1) * n_ch) : gdn_load4(src + (long long)t * lds);
     }
     const int t1 = min(t0 + 32, M);
-    for (int t = t0; t < t1; t++) {
-        const float4 x = gdn_load4(src + (long long)t * lds);
+    for (int t8 = t0; t8 < t1; t8 += 8) {
+      float4 next[8];                                   // eight rows' loads on their way at once
+      #pragma unroll
+      for (int j = 0; j < 8; j++) next[j] = t8 + j < t1 ? gdn_load4(src + (long long)(t8 + j) * lds) : make_float4(0.f, 0.f, 0.f, 0.f);
+      #pragma unroll
+      for (int j8 = 0; j8 < 8; j8++) {
+        const int t = t8 + j8;
+        if (t >= t1) break;
+        const float4 x = next[j8];
         float4 s = make_float4(tap[K - 1].x * x.x, tap[K - 1].y * x.y, tap[K - 1].z * x.z, tap[K - 1].w * x.w);
         for (int j = 0; j < K - 1; j++) {
             s.x = fmaf(tap[j].x, ring[j].x, s.x); s.y = fmaf(tap[j].y, ring[j].y, s.y);
@@ -87,6 +94,7 @@ __device__ __forceinline__ void gdn_conv_t(const float* src, float* out, const f
         ring[K - 2] = x;
         *(float4*)(out + (long long)t * n_ch) = make_float4(s.x / (1.0f + expf(-s.x)), s.y / (1.0f + expf(-s.y)),
                                                            s.z / (1.0f + expf(-s.z)), s.w / (1.0f + expf(-s.w)));
+      }
     }
 }
 

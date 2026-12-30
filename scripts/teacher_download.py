@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 repo = 'google/siglip2-so400m-patch14-384'
-cache = Path('/data/dev-cache/train/teacher-cache')
+cache = Path('data/train/teacher-cache')
 os.environ['HF_XET_CACHE'] = str(cache / 'xet')
 from huggingface_hub import snapshot_download
 revision = 'e8e487298228002f3d8a82e0cd5c8ea9c567f57f'
