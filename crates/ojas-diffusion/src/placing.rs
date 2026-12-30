@@ -67,7 +67,7 @@ fn between<'s>(sites: &'s Sites, before: &'s str, after: &'s str) -> impl Iterat
     sites.keys().filter_map(move |w| w.strip_prefix(before)?.strip_suffix(after))
 }
 
-/// Z-Image: the separate attention projections and the names of the diffusers layout.
+/// Z-Image: the separate attention projections and the names of the reference library layout.
 pub fn zimage_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
     for block in between(sites, "", ".attention.qkv") {
@@ -92,7 +92,7 @@ pub fn zimage_names(sites: &Sites) -> Vec<Alias> {
     to.out
 }
 
-/// FLUX.2: the names of the diffusers layout.
+/// FLUX.2: the names of the reference library layout.
 pub fn flux2_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
     for i in between(sites, "double_blocks.", ".img_attn.qkv") {
@@ -148,7 +148,7 @@ pub fn flux2_names(sites: &Sites) -> Vec<Alias> {
     to.out
 }
 
-/// FLUX.1: the names of the diffusers layout (the file's own names and the kohya spelling of them need no alias).
+/// FLUX.1: the names of the reference library layout (the file's own names and the flat spelling of them need no alias).
 pub fn flux1_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
     for i in between(sites, "double_blocks.", ".img_attn.qkv") {
@@ -200,7 +200,7 @@ pub fn flux1_names(sites: &Sites) -> Vec<Alias> {
     to.out
 }
 
-/// Krea-2: the names of the diffusers layout.
+/// Krea-2: the names of the reference library layout.
 pub fn krea2_names(sites: &Sites) -> Vec<Alias> {
     let mut to = Names { sites, out: Vec::new() };
     for block in between(sites, "", ".attn.wq") {
@@ -263,7 +263,7 @@ pub fn place(file: &LoraFile, sites: &Sites, aliases: &[Alias]) -> Result<Vec<Pl
         let k = sites[weight].1;
         let (n, wide) = update::size(adapter).with_context(|| format!("{module} cannot be applied"))?;
         ensure!((n, wide) == (rows, k), "{module} is made for a {n}x{wide} weight, {name} is {rows}x{k}: the adapter is for another model");
-        // like ComfyUI: as many entries as rows in the first dimension is a magnitude a row
+        // like the reference pipeline: as many entries as rows in the first dimension is a magnitude a row
         let by_row = m.module.dora.as_ref().is_some_and(|d| d.shape.first() == Some(&rows));
         if let Some(d) = &m.module.dora {
             let want = if by_row { rows } else { k };
@@ -346,7 +346,7 @@ mod tests {
         says(file(vec![("layers.0.attention.out", torn)]), "rank");
     }
     #[test]
-    fn the_diffusers_names_of_every_model() {
+    fn the_reference_names_of_every_model() {
         let sites = |all: &[(&str, usize, usize)]| -> Sites { all.iter().map(|&(name, n, k)| (name.to_string(), (n, k))).collect() };
         let has = |aliases: &[Alias], name: &str, weight: &str, first: usize, rows: usize| {
             let a = aliases.iter().find(|a| a.name == name).unwrap_or_else(|| panic!("{name}"));
@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn flux1_diffusers_names_land_on_the_rows_of_the_joined_weights() {
+    fn flux1_reference_names_land_on_the_rows_of_the_joined_weights() {
         // a model 4 wide: linear1 holds q, k, v and the feed-forward's 16
         let s: Sites = [("single_blocks.0.linear1", (28, 4)), ("single_blocks.0.linear2", (4, 20)), ("double_blocks.1.img_attn.qkv", (12, 4)), ("double_blocks.1.txt_attn.qkv", (12, 4)), ("final_layer.linear", (8, 4))]
             .into_iter()

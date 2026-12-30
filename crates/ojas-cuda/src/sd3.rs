@@ -252,7 +252,7 @@ impl LtxGpu<'_> {
     }
 
     /// A ControlNet's outputs for a step: `hint` is a latent `[hint channels][height][width]` of the picture's size. Each block's output
-    /// covers `main depth / blocks` main blocks (one less for the last), as ComfyUI spreads them.
+    /// covers `main depth / blocks` main blocks (one less for the last), as the reference pipeline spreads them.
     pub fn sd3_control_outputs(&self, ctl: &Sd3Control, x: &Step, hint: &[f32]) -> Result<Sd3ControlOut> {
         let mut taps = Vec::new();
         self.sd3_stack(&ctl.net, x, Some((&ctl.hint, hint)), &[], Some(&mut taps))?;
@@ -383,7 +383,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// A ControlNet's outputs and the model with them against ComfyUI's (`OJAS_SD3_CONTROL_REF`, written by `tools/sd3/reference_control.py`):
+    /// A ControlNet's outputs and the model with them against the reference pipeline's (`OJAS_SD3_CONTROL_REF`, written by `tools/sd3/reference_control.py`):
     /// `cargo test -p ojas-cuda --release -- --ignored sd3_control --nocapture`
     #[test]
     #[ignore]
@@ -413,7 +413,7 @@ mod tests {
         }
     }
 
-    /// The device pass against ComfyUI's on the tiny models `tools/sd3/reference.py` writes
+    /// The device pass against the reference pipeline's on the tiny models `tools/sd3/reference.py` writes
     /// (`OJAS_SD3_REF`): `cargo test -p ojas-cuda --release -- --ignored sd3_step --nocapture`
     #[test]
     #[ignore]
@@ -430,7 +430,7 @@ mod tests {
                 let (x, context, pooled) = (get("x"), get("context"), get("pooled"));
                 let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("sigma")[0], context: &context, pooled: &pooled };
                 let e = ojas_diffusion::rel_l2(&ltx.sd3_step(&model, &step).unwrap(), &get("out"));
-                eprintln!("{name} case {case}: rel-L2 {e:.2e} against ComfyUI");
+                eprintln!("{name} case {case}: rel-L2 {e:.2e} against the reference pipeline");
                 assert!(e < 2e-2, "{name} {case}: {e}");
             }
         }

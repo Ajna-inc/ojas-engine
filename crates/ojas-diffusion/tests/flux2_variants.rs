@@ -1,4 +1,4 @@
-//! The FLUX.2 CPU reference against ComfyUI on tiny models in the shapes of the other released
+//! The FLUX.2 CPU reference against the reference pipeline on tiny models in the shapes of the other released
 //! sizes (heads of 128; FLUX.2 dev's guidance embedding), written by `tools/mmdit/flux2_variants.py`:
 //! `OJAS_FLUX2_VARIANTS=<dir> cargo test -p ojas-diffusion --release --test flux2_variants -- --nocapture`
 

@@ -1,4 +1,4 @@
-//! SD3's ControlNet class (`comfy.cldm.mmdit.ControlNet`) against ComfyUI on tiny random weights (`tools/sd3/reference_control.py`).
+//! SD3's ControlNet class the reference implementation against the reference pipeline on tiny random weights (`tools/sd3/reference_control.py`).
 //! `OJAS_SD3_CONTROL_REF=<dir> cargo test -p ojas-diffusion --release --test sd3_control -- --nocapture`
 
 use ojas_diffusion::qwen_image_v1::Named;

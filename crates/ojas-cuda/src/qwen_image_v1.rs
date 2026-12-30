@@ -4,7 +4,7 @@
 //! picture tokens, then each reference's). `ojas_diffusion::qwen_image_v1` holds the host
 //! side and the CPU reference.
 //!
-//! Weights stay as the file has them: `F8_E4M3` (the files ComfyUI ships have it in every
+//! Weights stay as the file has them: `F8_E4M3` (the files the reference pipeline ships have it in every
 //! tensor, with no scales), BF16 or F16. An fp8 weight is widened to f16 just before the
 //! product that reads it, as for Wan, so the model takes its file's size on the card: 20.4 GB for
 //! the fp8 files.
@@ -585,7 +585,7 @@ mod tests {
     use ojas_diffusion::qwen_image_v1::Picture;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against ComfyUI's on the tiny model (`OJAS_QWEN_IMAGE1_REF`, written by
+    /// The device pass against the reference pipeline's on the tiny model (`OJAS_QWEN_IMAGE1_REF`, written by
     /// `tools/qwen_image/reference.py`):
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_step --nocapture`
     #[test]
@@ -609,12 +609,12 @@ mod tests {
             let step = Step { target: Picture { latent: &x, height: h, width: w, at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &references, zero_references: case == "zero" };
             let ours = ltx.qwen_image_v1_step(&model, &step).unwrap();
             let error = ojas_diffusion::rel_l2(&ours, &get("out"));
-            eprintln!("{case}: rel-L2 {error:.5} against ComfyUI");
+            eprintln!("{case}: rel-L2 {error:.5} against the reference pipeline");
             assert!(error < 2e-2, "{case}: {error}");
         }
     }
 
-    /// ControlNet outputs and the model with them against ComfyUI's (`OJAS_QWEN_CONTROL_REF`, written by
+    /// ControlNet outputs and the model with them against the reference pipeline's (`OJAS_QWEN_CONTROL_REF`, written by
     /// `tools/qwen_image/reference_control.py`):
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_control --nocapture`
     #[test]
@@ -770,7 +770,7 @@ mod tests {
         eprintln!("all shapes agree");
     }
 
-    /// A released file's pass against ComfyUI's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
+    /// A released file's pass against the reference pipeline's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
     /// `OJAS_QWEN_IMAGE1_DUMP` (the directory). `OJAS_QWEN_IMAGE1_EXACT=1` keeps every product's sums in f32.
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_real --nocapture`
     #[test]
@@ -793,7 +793,7 @@ mod tests {
             let t = std::time::Instant::now();
             let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
             let e = ojas_diffusion::rel_l2(&out, &get("out"));
-            eprintln!("step {:.3} s, rel-L2 {e:.4} against ComfyUI", t.elapsed().as_secs_f64());
+            eprintln!("step {:.3} s, rel-L2 {e:.4} against the reference pipeline", t.elapsed().as_secs_f64());
         }
     }
 }

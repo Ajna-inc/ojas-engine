@@ -442,7 +442,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against ComfyUI's on the model `tools/hydit/reference.py` writes (`OJAS_HYDIT_REF`):
+    /// The device pass against the reference pipeline's on the model `tools/hydit/reference.py` writes (`OJAS_HYDIT_REF`):
     /// `cargo test -p ojas-cuda --release -- --ignored hydit_step --nocapture`
     #[test]
     #[ignore]
@@ -478,7 +478,7 @@ mod tests {
             };
             step.controls = &controls;
             let e = ojas_diffusion::rel_l2(&ltx.hydit_step(if case >= 4 { &style } else { &plain }, &step).unwrap(), &get("out"));
-            eprintln!("hydit case {case} ({} controls): rel-L2 {e:.2e} against ComfyUI", controls.len());
+            eprintln!("hydit case {case} ({} controls): rel-L2 {e:.2e} against the reference pipeline", controls.len());
             assert!(e < 2e-2, "{case}: {e}");
         }
     }

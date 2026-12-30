@@ -1,4 +1,4 @@
-//! The text encoders of several files on the host against ComfyUI's `FluxClipModel`, `SD3ClipModel`, `SDXLClipModel`
+//! The text encoders of several files on the host against the reference implementation, `SD3ClipModel`, `SDXLClipModel`
 //! and `SD1ClipModel` on the files `scripts/textenc_set_reference.py` writes (`OJAS_TE_SET_REF`). The forward passes are
 //! slow: build with `--release`.
 
@@ -46,14 +46,14 @@ fn sets_match_comfyui() {
             // the nodes follow the shorter prompt with windows of an empty one
             let (stock, ours) = (windows(tokens), tokenizer.prompt(p, pad).unwrap());
             if stock.len() < ours.len() || stock[..ours.len()] != ours[..] {
-                wrong.push(format!("{name}: {tower} tokens differ from ComfyUI's"));
+                wrong.push(format!("{name}: {tower} tokens differ from the reference pipeline's"));
             }
         }
         let pr = &case["prompts"];
         let out = compose(recipe, set as &mut dyn Parts, &Prompts { l: pr["l"].as_str().unwrap(), g: pr["g"].as_str().unwrap(), t5: pr["t5"].as_str().unwrap() }).unwrap();
         let shape: Vec<usize> = case["rows"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as usize).collect();
         if (out.rows, out.width) != (shape[0], shape[1]) || out.pooled.len() != case["pooled"].as_u64().unwrap() as usize {
-            wrong.push(format!("{name}: {} rows of {}, pooled {}; ComfyUI {shape:?}", out.rows, out.width, out.pooled.len()));
+            wrong.push(format!("{name}: {} rows of {}, pooled {}; the reference pipeline {shape:?}", out.rows, out.width, out.pooled.len()));
             continue;
         }
         let (rows, pooled) = (rel_l2(&out.data, &golden.f32(&format!("{name}.rows")).unwrap()), rel_l2(&out.pooled, &golden.f32(&format!("{name}.pooled")).unwrap()));

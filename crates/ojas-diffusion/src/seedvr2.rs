@@ -1,5 +1,5 @@
-//! SeedVR2's transformer ("NaDiT", the 3B layout) on the CPU, one clip at a time: a reference after ComfyUI's
-//! `comfy/ldm/seedvr/model.py` (`NaDiT`, `NaMMSRTransformerBlock`, `NaSwinAttention`, `NaMMRotaryEmbedding3d`, `AdaSingle`).
+//! SeedVR2's transformer ("NaDiT", the 3B layout) on the CPU, one clip at a time: a reference after the reference implementation's
+//! the reference implementation (`NaDiT`, `NaMMSRTransformerBlock`, `NaSwinAttention`, `NaMMRotaryEmbedding3d`, `AdaSingle`).
 //!
 //! The clip's latent (noisy, 16 channels) and its conditioning (17 channels) are joined, cut into 1x2x2 patches and projected
 //! to tokens. Every block norms its input without weights and modulates it with `x * (scale + scale_param) + shift +
@@ -160,7 +160,7 @@ fn pixel_angles(freqs: &[f32], pos: [f32; 3]) -> Vec<f32> {
     pos.iter().flat_map(|&p| freqs.iter().map(move |f| p * f)).collect()
 }
 
-/// `linspace(-1, 1, n)[i]` as torch makes it.
+/// `linspace(-1, 1, n)[i]` as the reference framework makes it.
 fn lin_pos(i: usize, n: usize) -> f32 {
     if n == 1 { -1.0 } else { (-1.0 + 2.0 * i as f64 / (n - 1) as f64) as f32 }
 }

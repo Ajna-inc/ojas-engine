@@ -1,4 +1,4 @@
-//! List a PyTorch checkpoint's tensors: `pth_dump file.pth [prefix]`.
+//! List a the reference framework checkpoint's tensors: `pth_dump file.pth [prefix]`.
 fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let bytes = std::fs::read(&a[1])?;

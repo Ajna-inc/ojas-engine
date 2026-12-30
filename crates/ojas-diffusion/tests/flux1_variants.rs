@@ -1,5 +1,5 @@
 //! The CPU reference of the FLUX.1 variants (Kontext's reference pictures, Fill's 96 input channels, a longer caption as
-//! Redux makes it) against ComfyUI's module on tiny models, from `tools/flux1/variants.py`:
+//! Redux makes it) against the reference pipeline's module on tiny models, from `tools/flux1/variants.py`:
 //! `OJAS_FLUX1_VARIANTS=<dir> cargo test -p ojas-diffusion --release --test flux1_variants -- --nocapture`
 //! Without the variable the test passes without running.
 
@@ -41,7 +41,7 @@ fn flux1_variants_match_comfyui() {
             eprintln!("{name} case {case} ({n} references): rel-L2 {e:.2e}");
             assert!(e < 5e-3, "{name} case {case}: {e}");
             if n > 0 {
-                // the references change the answer: without them it is not ComfyUI's
+                // the references change the answer: without them it is not the reference pipeline's
                 let bare = model.step_beside(&f("latent"), h, w, f("sigma")[0], Some(f("guidance")[0]), &f("pooled"), &f("context"), &[]).unwrap();
                 assert!(rel_l2(&bare, &f("out")) > 20.0 * e, "{name} case {case}: the references changed nothing");
             }

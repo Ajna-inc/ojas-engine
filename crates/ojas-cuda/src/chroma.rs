@@ -263,7 +263,7 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against ComfyUI on the tiny model of `tools/chroma/reference.py`
+    /// The device against the reference pipeline on the tiny model of `tools/chroma/reference.py`
     /// (`OJAS_CHROMA_GOLDEN`): bf16 and E4M3 weights.
     #[test]
     #[ignore = "needs a CUDA device and OJAS_CHROMA_GOLDEN"]

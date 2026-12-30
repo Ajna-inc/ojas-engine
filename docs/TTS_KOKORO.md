@@ -7,10 +7,10 @@ median of n passes and the real-time factor (seconds of audio per wall second).
 
 ## Speed (warm median, real-time factor)
 
-Texts: short 6.2 s of audio, medium 24.2 s, long 63.9 s (three pieces). Reference: the PyTorch
+Texts: short 6.2 s of audio, medium 24.2 s, long 63.9 s (three pieces). Reference: the reference framework
 Kokoro package on the same machine (RTX 3090 Ti, Ryzen 9 7900X), same phonemes.
 
-| device | text | Ojas | PyTorch | ratio |
+| device | text | Ojas | reference | ratio |
 |---|---|---|---|---|
 | card | short | 509x | 140x | 3.6x |
 | card | medium | 629x | 185x | 3.4x |
@@ -23,7 +23,7 @@ machine (a busy machine gave 8x to 10x); the host figures above are the best of 
 load average under 5.
 
 Memory: card path about 1.1 to 1.4 GB of video memory and 1.1 GB resident; host path 0.64 GB
-(short) to 1.4 GB (medium) resident. PyTorch: 1.1 GB video memory and 1.8 GB resident on the card,
+(short) to 1.4 GB (medium) resident. the reference framework: 1.1 GB video memory and 1.8 GB resident on the card,
 2.9 GB resident on the host.
 
 ## What makes it fast

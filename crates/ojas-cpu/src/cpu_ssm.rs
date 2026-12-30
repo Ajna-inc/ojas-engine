@@ -350,7 +350,7 @@ pub struct CpuSsm {
     mrope_mode: u32,
     exact: bool,
     /// GDN grouped-value-attention: v-head → k/q-head. GGUF layout = hh % h_k
-    /// (validated vs the reference); HF safetensors = hh / (h_v/h_k)
+    /// (validated vs the reference); published safetensors = hh / (h_v/h_k)
     /// (repeat_interleave in modeling_qwen3_5).
     kmap: Vec<usize>,
     layers: Vec<Layer>,
@@ -536,7 +536,7 @@ impl CpuSsm {
         })
     }
 
-    /// Load from an HF safetensors checkpoint dir (Qwen3_5 VL layout, e.g.
+    /// Load from a published safetensors checkpoint dir (Qwen3_5 VL layout, e.g.
     /// 9B-class dense: text decoder under `model.language_model.*`, vision
     /// tower skipped). Weights stay exact f32 (bf16 widened, no re-quant) —
     /// this is the parity/training oracle path, not the fast path.
@@ -564,7 +564,7 @@ impl CpuSsm {
         let eps = tc["rms_norm_eps"].as_f64().unwrap_or(1e-6) as f32;
         let head_v = d_inner / h_v.max(1);
         let conv_ch = 2 * h_k * s_st + d_inner;
-        // HF: rope_parameters.mrope_section ([11,11,10] for 64 rot dims); the
+        // Published: rope_parameters.mrope_section ([11,11,10] for 64 rot dims); the
         // fourth (e) section is implicit zero, as in the GGUF converter.
         let mut mrope_sections = [0u32; 4];
         if let Some(a) = tc["rope_parameters"]["mrope_section"].as_array() {
@@ -734,7 +734,7 @@ impl CpuSsm {
     /// Forward one token, recording the residual stream: returns
     /// (trace, logits) where trace = [embedding, after layer 0, ..., after
     /// layer L-1, post-final-norm] — i.e. trace[i] is the input to layer i
-    /// for i < L (matches HF `output_hidden_states` indexing; HF's last
+    /// for i < L (matches published `output_hidden_states` indexing; the published model's last
     /// entry corresponds to the post-final-norm one).
     pub fn forward_trace(&self, token: usize, pos: usize) -> (Vec<Vec<f32>>, Vec<f32>) {
         let (mut logits, mut hid) = self.forward_rows(vec![self.embed_row(token)], &[RopeAt::Scalar(pos)], pos, true, false, true);

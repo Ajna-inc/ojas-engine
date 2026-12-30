@@ -1,4 +1,4 @@
-//! The CPU reference of the FLUX.1 transformer against ComfyUI's module, on the tiny random
+//! The CPU reference of the FLUX.1 transformer against the reference pipeline's module, on the tiny random
 //! models `tools/flux1/reference.py` writes (bf16 and E4M3 weights, dev and schnell):
 //! `OJAS_FLUX1_GOLDEN=<dir> cargo test -p ojas-diffusion --release --test flux1_golden -- --nocapture`
 //! Without the variable the test passes without running.

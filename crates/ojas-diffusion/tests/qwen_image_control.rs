@@ -1,4 +1,4 @@
-//! Qwen-Image's ControlNet (`QwenImageControlNetModel`, the union class) against ComfyUI on tiny random weights
+//! Qwen-Image's ControlNet (`QwenImageControlNetModel`, the union class) against the reference pipeline on tiny random weights
 //! (`tools/qwen_image/reference_control.py`): the outputs, and the model with them added at strength 0.7.
 //! `OJAS_QWEN_CONTROL_REF=<dir> cargo test -p ojas-diffusion --release --test qwen_image_control -- --nocapture`
 

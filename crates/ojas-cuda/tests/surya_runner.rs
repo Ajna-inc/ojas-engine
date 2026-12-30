@@ -10,7 +10,7 @@
 //! ```
 //!
 //! The model tests find surya-2 as `ojas-cpu/tests/cpu_ssm_oracle.rs` does
-//! (`OJAS_SURYA_GGUF` / `OJAS_SURYA_MMPROJ`, else an HF cache snapshot) and print `skip:`
+//! (`OJAS_SURYA_GGUF` / `OJAS_SURYA_MMPROJ`, else a published cache snapshot) and print `skip:`
 //! without it. The page test reads `OJAS_OCR_PAGES` (default `data/ocr-pages`).
 //!
 //! Compared:

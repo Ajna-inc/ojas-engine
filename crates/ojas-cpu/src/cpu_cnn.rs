@@ -29,7 +29,7 @@ pub fn apply_act(a: Act, x: f32) -> f32 {
         Act::None => x,
         Act::Relu => x.max(0.0),
         Act::Sigmoid => sigmoid(x),
-        // PyTorch 2.8 `silu_kernel` form, not x·σ(x): the two differ in the last bit.
+        // The reference framework 2.8 `silu_kernel` form, not x·σ(x): the two differ in the last bit.
         Act::Silu => x / (1.0 + (-x).exp()),
         Act::HardSigmoid => (x / 6.0 + 0.5).clamp(0.0, 1.0),
         Act::HardSwish => x * (x / 6.0 + 0.5).clamp(0.0, 1.0),
@@ -59,7 +59,7 @@ pub fn gelu_erf(x: f32) -> f32 {
     0.5 * x * (1.0 + erf(x * std::f32::consts::FRAC_1_SQRT_2))
 }
 
-/// The tanh approximation, as HF / GPT-2 define it.
+/// The tanh approximation, as the published GPT-2 reference defines it.
 pub fn gelu_tanh(x: f32) -> f32 {
     0.5 * x * (1.0 + (0.797_884_56 * (x + 0.044715 * x * x * x)).tanh())
 }
@@ -442,7 +442,7 @@ pub struct PoolShape {
     pub stride: [usize; 2],
     pub pads: [usize; 4],
     /// ONNX ceil_mode: round the output extent up; windows starting past the
-    /// input + left pad are dropped (the torch rule).
+    /// input + left pad are dropped (the reference framework rule).
     pub ceil: bool,
 }
 
@@ -505,7 +505,7 @@ fn pool2d(x: &[f32], s: &PoolShape, threads: usize, out: &mut [f32], is_max: boo
                         }
                         let v = xc[iy as usize * s.w + ix as usize];
                         if is_max {
-                            // PyTorch `max_pool_forward_nchw`: strictly greater wins, NaN always wins.
+                            // The reference framework `max_pool_forward_nchw`: strictly greater wins, NaN always wins.
                             if v > acc || v.is_nan() {
                                 acc = v;
                             }
@@ -807,7 +807,7 @@ pub fn softmax_axis(x: &[f32], shape: &[usize], axis: usize, out: &mut [f32]) {
             rem /= extent;
             origin += coord * st;
         }
-        // PyTorch `cunn_SpatialSoftMaxForward` order: max seeded with -FLT_MAX
+        // The reference framework `cunn_SpatialSoftMaxForward` order: max seeded with -FLT_MAX
         // (`a < b ? b : a`), serial Σexp(x-max), then exp(x-max)/sum.
         let mut m = f32::MIN;
         for i in 0..d {
@@ -1047,7 +1047,7 @@ mod tests {
 
     #[test]
     fn ceil_mode_extents() {
-        // torch: MaxPool2d(k=3, s=2, ceil_mode=True) on 5 -> ceil((5-3)/2)+1 = 2
+        // the reference framework: MaxPool2d(k=3, s=2, ceil_mode=True) on 5 -> ceil((5-3)/2)+1 = 2
         assert_eq!(pool_out(5, 3, 0, 0, 2, true), 2);
         assert_eq!(pool_out(5, 3, 0, 0, 2, false), 2);
         // on 6: floor -> 2, ceil -> 3 (last window starts at 4 < 6, kept)

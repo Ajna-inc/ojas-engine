@@ -354,7 +354,7 @@ impl Gguf {
         Ok(model)
     }
 
-    /// A Hugging Face Whisper checkpoint folder read through the interface of a converted
+    /// A published Whisper checkpoint folder read through the interface of a converted
     /// file: the checkpoint's own tensors (bf16, f16 or f32, nothing copied or widened until
     /// read) under the names the speech loaders use, the `whisper.*` and tokenizer metadata
     /// built from `config.json` and `tokenizer.json`, and the mel filter bank computed from

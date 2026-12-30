@@ -1,4 +1,4 @@
-//! FLUX.1's ControlNet (`ControlNetFlux`, latent hint) against ComfyUI's class on tiny random weights
+//! FLUX.1's ControlNet (`ControlNetFlux`, latent hint) against the reference pipeline's class on tiny random weights
 //! (`tools/flux1/reference_control.py`): the network's own outputs, and the model's output with them added at strength 0.8.
 //! `OJAS_FLUX_CONTROL_REF=<dir> cargo test -p ojas-diffusion --release --test flux1_control -- --nocapture`
 

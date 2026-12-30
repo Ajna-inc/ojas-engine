@@ -2,7 +2,7 @@
 //! T5-XXL, SD3's CLIP-L, CLIP-bigG and T5-XXL, SDXL's two CLIP towers, and the single CLIP towers of SD 1.5 and SDXL's
 //! refiner.
 //!
-//! The rows and the pooled vector are what ComfyUI's `FluxClipModel`, `SD3ClipModel` and `SDXLClipModel` return for a
+//! The rows and the pooled vector are what the reference implementation, `SD3ClipModel` and `SDXLClipModel` return for a
 //! prompt. The towers and the T5 stack run behind [`Parts`], so that the reference on the host and the one on the card
 //! share this assembly.
 
@@ -20,7 +20,7 @@ pub const POOLED_G: usize = 1280;
 /// How the files of an encoder are put together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recipe {
-    /// CLIP-L alone, as SD 1.5 reads it: the last state through the final norm, the pooled state not projected (ComfyUI's SD1CheckpointClipModel).
+    /// CLIP-L alone, as SD 1.5 reads it: the last state through the final norm, the pooled state not projected (the reference pipeline's SD1CheckpointClipModel).
     ClipL,
     /// CLIP-bigG alone, as SDXL's refiner reads it: the next-to-last state, the pooled state projected.
     ClipG,

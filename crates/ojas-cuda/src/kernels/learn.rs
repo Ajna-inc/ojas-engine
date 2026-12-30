@@ -396,7 +396,7 @@ extern "C" __global__ void learn_bcast_scalar(const float* dy, float* dx, int n,
     if (i < n) learn_store(dx, i, scale * dy[0], accum);
 }
 
-// AdamW (decoupled weight decay, PyTorch torch.optim.AdamW order):
+// AdamW (decoupled weight decay, the reference framework's optim.AdamW order):
 // p ← p − lr·wd·p; m ← b1·m + (1−b1)·g; v ← b2·v + (1−b2)·g²;
 // p ← p − lr·(m/bc1) / (sqrt(v/bc2) + eps)
 extern "C" __global__ void learn_adamw(float* p, const float* g, float* m, float* v, int n, float lr,
@@ -527,7 +527,7 @@ extern "C" __global__ void learn_bn_bwd(const float* x, const float* mean, const
     learn_store(dx, i, g[c] * rstd[c] * (dy[i] - db[c] * inv_m - xh * dg[c] * inv_m), accum);
 }
 
-// running stats (PyTorch): rm ← (1−mom)·rm + mom·mean; rv ← (1−mom)·rv + mom·var·M/(M−1)
+// running stats (the reference framework): rm ← (1−mom)·rm + mom·mean; rv ← (1−mom)·rv + mom·var·M/(M−1)
 extern "C" __global__ void learn_bn_running(const float* mean, const float* rstd, float* rm, float* rv, int C,
                                             float mom, float eps, float unbias) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -588,7 +588,7 @@ extern "C" __global__ void learn_maxpool_bwd(const float* dy, const float* idx, 
 }
 
 // Average pool; divisor = the window clipped to the image (count_include_pad = 0)
-// or clipped to the padded image (1), as PyTorch AvgPool2d.
+// or clipped to the padded image (1), as the reference framework AvgPool2d.
 __device__ __forceinline__ int learn_avg_div(int oy, int ox, int H, int W, int kh, int kw, int sh, int sw,
                                               int pt, int pl, int cip) {
     int y0 = oy * sh - pt, x0 = ox * sw - pl;
@@ -666,7 +666,7 @@ extern "C" __global__ void learn_upsample_bwd(const float* dy, float* dx, int pl
     learn_store(dx, i, acc, accum);
 }
 
-// GridSample, bilinear, zeros padding, align_corners = false — PyTorch
+// GridSample, bilinear, zeros padding, align_corners = false — the reference framework
 // grid_sampler_2d (the forward in ojas-vision's detr_ops is the same formula).
 // x [N,C,H,W], grid [N,Ho,Wo,2] (x, y in [-1, 1]) → y [N,C,Ho,Wo]
 extern "C" __global__ void learn_grid_sample(const float* x, const float* grid, float* y, int N, int C, int H,
@@ -695,7 +695,7 @@ extern "C" __global__ void learn_grid_sample(const float* x, const float* grid, 
     }
 }
 
-// Backward: dx via atomicAdd (a sample point feeds 4 arbitrary pixels; PyTorch
+// Backward: dx via atomicAdd (a sample point feeds 4 arbitrary pixels; the reference framework
 // also scatters), dgrid (+)= Σ_c over the corners (one thread per sample point).
 extern "C" __global__ void learn_grid_sample_bwd(const float* x, const float* grid, const float* dy, float* dx,
                                                  float* dgrid, int N, int C, int H, int W, int Ho, int Wo,
@@ -761,7 +761,7 @@ extern "C" __global__ void learn_gather_rows_bwd(const float* dy, const float* i
 
 // ------------------------------------------------------- tensor cores ---
 // learn_gemm on TF32 tensor cores (mma.sync m16n8k8, f32 accumulate) — the
-// precision PyTorch uses for convolutions by default. 64×64 block tile, k step
+// precision the reference framework uses for convolutions by default. 64×64 block tile, k step
 // 16, 4 warps × 32×32. Split-K: blockIdx.z = batch·splits + split; with
 // splits > 1 each split writes alpha·partial to the workspace C [batch][splits][M][N]
 // and learn_splitk_reduce adds them in split order (deterministic).
@@ -870,7 +870,7 @@ extern "C" __global__ void __launch_bounds__(128) learn_gemm_tc(const float* A, 
 
 // ------------------------------------------------ bf16 tensor cores ---
 // Mixed precision: f32 in memory, rounded to bf16 as tiles land in shared
-// memory, mma.sync m16n8k16 bf16 with f32 accumulation (PyTorch autocast's
+// memory, mma.sync m16n8k16 bf16 with f32 accumulation (the reference framework autocast's
 // bf16 GEMMs). bf16 keeps f32's exponent range: no loss scaling. Block 128×128,
 // k step 32, 8 warps × 64×32; the next k tile is prefetched into registers
 // while the current one is multiplied. Same arguments, split-K and implicit

@@ -1,6 +1,6 @@
 //! Wan 2.x video transformers: the file's shape, the latent as tokens and back, the rotary
 //! tables, the noise level's modulations, and a CPU reference of the whole forward pass. The
-//! blocks run on the device (`ojas_cuda::wan`); ComfyUI's `wan/model.py` is the reference.
+//! blocks run on the device (`ojas_cuda::wan`); the reference implementation is the reference.
 //!
 //! Weights are F16, or `F8_E4M3` with one scale a tensor (`<layer>.scale_weight`): the weight
 //! is the fp8 value times the scale. The `scale_input` such files also carry is for hardware
@@ -62,7 +62,7 @@ pub struct WanConfig {
 pub const CLIP_DIM: usize = 1280;
 /// Tokens of the features of one picture: a class token and 16 x 16 patches.
 pub const CLIP_TOKENS: usize = 257;
-/// Epsilon of the picture encoder's layer norms (PyTorch's default).
+/// Epsilon of the picture encoder's layer norms (the reference framework's default).
 const LAYER_NORM_EPS: f32 = 1e-5;
 
 /// Noise levels of `steps` flow steps, evenly spaced and then moved towards noise by
@@ -77,7 +77,7 @@ pub fn flow_sigmas(steps: usize, shift: f32) -> Vec<f32> {
 }
 
 /// What a file may hold for a matrix beside its weight and bias: the scales of fp8, and
-/// ComfyUI's note of the format.
+/// The reference pipeline's note of the format.
 const BESIDE: [&str; 4] = ["scale_weight", "weight_scale", "scale_input", "comfy_quant"];
 
 impl WanConfig {
@@ -215,7 +215,7 @@ impl WanConfig {
     }
 }
 
-/// A Wan transformer's file: the names as ComfyUI's network has them, whether the file's carry `model.diffusion_model.` (the
+/// A Wan transformer's file: the names as the reference pipeline's network has them, whether the file's carry `model.diffusion_model.` (the
 /// repackaged Wan 2.1 files do) or `diffusion_model.` or not.
 pub fn open(path: &str) -> Result<SafeIndex> {
     let ix = SafeIndex::open_file(path)?;
@@ -226,7 +226,7 @@ pub fn open(path: &str) -> Result<SafeIndex> {
     })
 }
 
-/// The kind of Wan model a tensor that has no place in a plain one belongs to, by ComfyUI's own way of telling them apart.
+/// The kind of Wan model a tensor that has no place in a plain one belongs to, by the reference pipeline's own way of telling them apart.
 pub fn variant_of(name: &str) -> Option<&'static str> {
     const KINDS: [(&str, &str); 11] = [
         ("vace_", "Wan VACE (extra blocks on a second video input)"),
@@ -256,7 +256,7 @@ pub fn e4m3(b: u8) -> f32 {
     }
 }
 
-/// The `F8_E4M3` byte nearest `x` (ties to even), as `torch.float8_e4m3fn` converts it:
+/// The `F8_E4M3` byte nearest `x` (ties to even), as the reference framework's `float8_e4m3fn` converts it:
 /// past 464 (the midpoint above 448) the result is NaN, there is no infinity.
 pub fn to_e4m3(x: f32) -> u8 {
     let sign = if x.is_sign_negative() { 0x80u8 } else { 0 };
@@ -528,7 +528,7 @@ impl Reference {
         Ok(())
     }
 
-    /// The camera adapter's tokens `[tokens][dim]` for a camera-pose video `[camera_in][frames][8 * height][8 * width]`: what ComfyUI's
+    /// The camera adapter's tokens `[tokens][dim]` for a camera-pose video `[camera_in][frames][8 * height][8 * width]`: what the reference pipeline's
     /// `WanCamAdapter` adds to the tokens after the patch embedding. It depends on the camera only, so it is made once for a clip.
     pub fn camera_addend(&self, camera: &[f32], frames: usize, height: usize, width: usize) -> Result<Vec<f32>> {
         let c = &self.config;
@@ -837,7 +837,7 @@ mod tests {
         let enc = &g[(257 + n) * 4..];
         assert_eq!(enc.len(), n);
         for i in 0..n {
-            assert_eq!(to_e4m3(xs(i)), enc[i], "{} encodes to {:#04x}, torch {:#04x}", xs(i), to_e4m3(xs(i)), enc[i]);
+            assert_eq!(to_e4m3(xs(i)), enc[i], "{} encodes to {:#04x}, reference {:#04x}", xs(i), to_e4m3(xs(i)), enc[i]);
         }
         // Every byte survives decode then encode.
         for b in 0..=255u8 {
@@ -871,8 +871,8 @@ mod tests {
         assert!((cos[64] - 1.0f32.cos()).abs() < 1e-7 && cos[64 + 22..].iter().all(|&c| c == 1.0));
     }
 
-    /// The CPU reference against ComfyUI's own outputs on tiny models: make them with
-    /// `scripts/wan_reference.py <ComfyUI> <dir>`, then
+    /// The CPU reference against the reference pipeline's own outputs on tiny models: make them with
+    /// `scripts/wan_reference.py <pipeline> <dir>`, then
     /// `OJAS_WAN_TINY=<dir> cargo test -p ojas-diffusion --release -- wan --nocapture`
     #[test]
     fn reference_matches_comfyui() {
@@ -888,7 +888,7 @@ mod tests {
             assert_eq!(out.len(), want.len());
             let num: f32 = out.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
             let error = (num / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
-            eprintln!("{tag}: rel-L2 {error:.6} against ComfyUI");
+            eprintln!("{tag}: rel-L2 {error:.6} against the reference pipeline");
             assert!(error < 1e-3, "{tag}: {error}");
         }
     }
@@ -934,7 +934,7 @@ mod tests {
         ojas_formats::safetensors::write_f32(to, &tensors).unwrap();
     }
 
-    /// The two experts by turns, without and with their adapters, against ComfyUI's sampler:
+    /// The two experts by turns, without and with their adapters, against the reference pipeline's sampler:
     /// files and command as in `reference_matches_comfyui`.
     #[test]
     fn two_experts_match_comfyui() {
@@ -967,7 +967,7 @@ mod tests {
             }
             let want = f(if adapted { "adapted" } else { "out" });
             let error = (x.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
-            eprintln!("two experts, adapters {adapted}: rel-L2 {error:.6} against ComfyUI");
+            eprintln!("two experts, adapters {adapted}: rel-L2 {error:.6} against the reference pipeline");
             assert!(error < 1e-3, "{error}");
         }
     }

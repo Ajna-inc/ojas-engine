@@ -958,7 +958,7 @@ kernel void gemm_mm_q4l_skfat(device const float* x [[buffer(0)]], device const 
 // f16-accumulator twin of gemm_mm_q4l_fatx: 16 fragments of vec<half,64> is 16
 // registers per lane against 32, and register pressure decides every experiment in
 // this file. The risk is precision — K=2048 of f16 accumulation — so it ships only if
-// the per-layer parity gate against HF holds, not merely if decode stays
+// the per-layer parity gate against published holds, not merely if decode stays
 // token-identical.
 
 

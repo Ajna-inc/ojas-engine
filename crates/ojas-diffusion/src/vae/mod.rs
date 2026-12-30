@@ -4,7 +4,7 @@
 //!
 //! A network is a list of stages of a few kinds of modules, built from the tensor names of its
 //! file and run over a [`Backend`]: [`cpu::Cpu`] here is the reference, checked against the
-//! published PyTorch modules, and `ojas_cuda::vae` runs the same networks on the device.
+//! published the reference framework modules, and `ojas_cuda::vae` runs the same networks on the device.
 //! A tensor is `[frames, height, width, channels]`, channels last; an image has one frame.
 
 use anyhow::{ensure, Context, Result};

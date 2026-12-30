@@ -1,6 +1,6 @@
 //! The Chroma transformer: FLUX.1's double and single blocks with their modulation linears
 //! taken out. One small network (the "approximator") makes all of the modulations from the noise
-//! level, the guidance scale and an index; ComfyUI's `chroma/model.py` is the reference. The
+//! level, the guidance scale and an index; the reference implementation is the reference. The
 //! device pass is `ojas_cuda::chroma`.
 //!
 //! Differences from FLUX.1 (`crate::flux1`): no pooled CLIP vector and no guidance embedder (the
@@ -89,13 +89,13 @@ impl Config {
 }
 
 /// The approximator's inputs, one row each: the embedded noise level and guidance scale (both as
-/// ComfyUI embeds them, times 1000) and the embedded index, `[344][2 * 16 + 32]`.
+/// The reference pipeline embeds them, times 1000) and the embedded index, `[344][2 * 16 + 32]`.
 pub fn approximator_input(sigma: f32, guidance: f32) -> Vec<f32> {
     let head = [embed(sigma * 1000.0, TIME), embed(guidance * 1000.0, TIME)].concat();
     (0..MODS).flat_map(|i| head.iter().copied().chain(embed(i as f32 * 1000.0, INDEX))).collect()
 }
 
-/// ComfyUI's `timestep_embedding` of an already scaled `t`: cosines then sines, in the order of its float32 arithmetic.
+/// The reference implementation of an already scaled `t`: cosines then sines, in the order of its float32 arithmetic.
 pub fn embed(t: f32, dim: usize) -> Vec<f32> {
     let half = dim / 2;
     let log = -(10000.0f64.ln() as f32);

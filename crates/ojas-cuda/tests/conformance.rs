@@ -1223,7 +1223,7 @@ mod gpu {
         assert!(max_rel_err(&ga, &wa) < 1e-4 && max_rel_err(&gb, &wb) < 1e-5);
     }
 
-    // ---------- cnn family vs PyTorch, bit for bit ----------
+    // ---------- cnn family vs the reference framework, bit for bit ----------
 
     use ojas_cuda::CuBuf;
     use serde_json::Value;
@@ -1407,7 +1407,7 @@ mod gpu {
                 failures.push(format!("{}: {e}", case["name"].as_str().unwrap()));
             }
         }
-        assert!(failures.is_empty(), "{} of {} cases differ from torch {}:\n{}",
+        assert!(failures.is_empty(), "{} of {} cases differ from the reference {}:\n{}",
                 failures.len(), cases.len(), manifest["torch"], failures.join("\n"));
     }
 }

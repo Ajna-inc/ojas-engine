@@ -1,4 +1,4 @@
-//! ONNX graphs exported from PyTorch modules (random weights) run by the vision IR against PyTorch's own
+//! ONNX graphs exported from the reference framework modules (random weights) run by the vision IR against the reference framework's own
 //! output: `OJAS_GRAPH_GOLDEN=<dir>` holds `cases.json` (`[{"name", "tol_host", "tol_card"}]`) and per case
 //! `<name>.onnx`, `<name>.in` (f32, the graph's single input) and `<name>.out` (f32, the first output).
 //! Written by `scripts/graph_reference.py`. The card runs with `--features cuda -- --include-ignored` and

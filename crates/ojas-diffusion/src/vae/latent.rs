@@ -1,5 +1,5 @@
 //! Rearrangements done on the host, and each model's latent format: what turns the sampler's
-//! latent into the one its autoencoder reads (ComfyUI's `latent_formats.py`).
+//! latent into the one its autoencoder reads (the reference implementation).
 
 use anyhow::{ensure, Result};
 

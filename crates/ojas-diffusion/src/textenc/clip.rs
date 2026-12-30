@@ -2,7 +2,7 @@
 //! their tensors, and the forward pass on the CPU that the device one (`ojas_cuda::clip`) is
 //! checked against. The architecture is that of OpenAI's CLIP and of `open_clip` (both MIT).
 //!
-//! Tensors go by their Hugging Face names: `text_model.encoder.layers.{i}.` with
+//! Tensors go by their published names: `text_model.encoder.layers.{i}.` with
 //! `self_attn.{q,k,v,out}_proj`, `mlp.fc1`, `mlp.fc2`, `layer_norm1` and `layer_norm2`.
 
 use std::collections::HashMap;
@@ -62,7 +62,7 @@ pub const SDXL: Tap = Tap { skip: 1, normed: false };
 /// SD 1.5 reads the last layer through the final norm.
 pub const SD15: Tap = Tap { skip: 0, normed: true };
 
-/// The tower's tensors in `file` under `prefix`, in Hugging Face's layout or `open_clip`'s.
+/// The tower's tensors in `file` under `prefix`, in published's layout or `open_clip`'s.
 pub fn source(file: Arc<SafeIndex>, prefix: &str) -> Result<Source> {
     let mut places = HashMap::new();
     let in_file = |n: &str| format!("{prefix}{n}");

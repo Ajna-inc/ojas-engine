@@ -26,7 +26,7 @@ inline float erf_as(float x) {
 // Activation selector shared by every FFN and elementwise kernel:
 //   act=0 SiLU (Qwen/Llama)
 //   act=1 GeLU, tanh approximation (Gemma, the qwen3vl ViT)
-//   act=3 GeLU, exact erf form (PyTorch nn.GELU(), ModernBERT)
+//   act=3 GeLU, exact erf form (the reference framework nn.GELU(), ModernBERT)
 //   act=4 ReLU
 // act=2 is reserved: gemm_fat's epilogue uses it for an identity bisect.
 // The tanh cube can overflow to inf and fast-math tanh(inf) is NaN, so its

@@ -5,7 +5,7 @@
 //! an image span as injected rows. Each is pinned on a small synthetic qwen35
 //! written to a real GGUF (so the production loader is exercised); the
 //! text-level checks repeat on surya-2 itself when its weights are present
-//! (`OJAS_SURYA_GGUF=<surya-2.gguf>`, optional `OJAS_SURYA_MMPROJ`, or the HF
+//! (`OJAS_SURYA_GGUF=<surya-2.gguf>`, optional `OJAS_SURYA_MMPROJ`, or the published
 //! cache snapshot of `datalab-to/surya-ocr-2-gguf`); without them they print
 //! `skip:` and pass.
 

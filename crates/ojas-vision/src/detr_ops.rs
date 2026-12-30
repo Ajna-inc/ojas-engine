@@ -1,7 +1,7 @@
 //! CPU reference for the DETR-family ops: the
 //! ground truth the CUDA and Vulkan kernels are checked against.
 //!
-//! - [`grid_sample`] ports PyTorch `grid_sampler_2d` (aten/src/ATen/native/
+//! - [`grid_sample`] ports the reference framework `grid_sampler_2d` (aten/src/ATen/native/
 //!   GridSampler.cpp / cuda/GridSampler.cu), bilinear, zeros padding,
 //!   `align_corners = false`: the same unnormalise, corner weights and
 //!   bounds checks, accumulated in the same order.
@@ -11,13 +11,13 @@
 
 use crate::ir::ReduceOp;
 
-/// PyTorch `grid_sampler_compute_source_index` for align_corners = false.
+/// The reference framework `grid_sampler_compute_source_index` for align_corners = false.
 #[inline]
 fn unnormalize(coord: f32, size: usize) -> f32 {
     ((coord + 1.0) * size as f32 - 1.0) / 2.0
 }
 
-/// torchvision `deform_conv2d` (ONNX `DeformConv`, group 1): x (N,C,H,W), weight (Co,C,kh,kw), offset
+/// the reference vision library `deform_conv2d` (ONNX `DeformConv`, group 1): x (N,C,H,W), weight (Co,C,kh,kw), offset
 /// (N, G*2*kh*kw, Ho, Wo) as (dy, dx) per kernel point, mask (N, G*kh*kw, Ho, Wo) if any, bias (Co) → out (N,Co,Ho,Wo).
 /// A sample is the bilinear value at `(oy*stride - pad + i*dilation + dy, ...)`, zero for a corner outside the image
 /// and for a point beyond one pixel of its border, times its mask; `G` offset groups share the channels evenly.

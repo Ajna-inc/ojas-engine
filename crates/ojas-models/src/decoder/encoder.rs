@@ -29,7 +29,7 @@ use std::ffi::c_void;
 pub(crate) enum Act {
     /// Tanh-approximated GELU: the qwen3vl ViT.
     GeluTanh,
-    /// Exact erf GELU: PyTorch `nn.GELU()`, ModernBERT.
+    /// Exact erf GELU: the reference framework `nn.GELU()`, ModernBERT.
     GeluErf,
     Relu,
 }

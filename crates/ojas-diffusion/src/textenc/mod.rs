@@ -1,7 +1,7 @@
 //! Text encoders that condition picture and video models: Qwen3, the text path of
 //! Qwen3-VL, and UMT5. This module is everything but the forward pass: what a prompt
 //! becomes (chat template and token ids), which layers' states a model reads, and how
-//! those states are cut and laid out, as ComfyUI does each. [`reference`] is the forward
+//! those states are cut and laid out, as the reference pipeline does each. [`reference`] is the forward
 //! pass on the CPU, which the device one is checked against.
 
 pub mod cache;
@@ -48,7 +48,7 @@ pub enum Target {
     /// Qwen3-VL 32B cut after 50 layers: the last one.
     MiniMaxH3,
     /// T5-XXL (Flux.1): the last layer, at least 256 rows, padding included (every row is
-    /// read by attention, as ComfyUI runs it).
+    /// read by attention, as the reference pipeline runs it).
     Flux1,
     /// T5-XXL as SD3 reads it: the last layer, at least 77 rows, padding included.
     Sd3T5,
@@ -64,7 +64,7 @@ pub enum Target {
     QwenImageEdit,
     /// Gemma-2 2B (Lumina-Image 2): the next-to-last layer, the prompt's own tokens.
     Lumina2,
-    /// Gemma 3 (4B, 12B), as ComfyUI's text-to-image encoders read it: the next-to-last layer.
+    /// Gemma 3 (4B, 12B), as the reference pipeline's text-to-image encoders read it: the next-to-last layer.
     Gemma3,
     /// Gemma 3 12B as LTX reads it: every layer's state (the last one normalized), the prompt
     /// padded on the left to 1024 rows.
@@ -123,12 +123,12 @@ impl Target {
         }
     }
 
-    /// Whether the last layer's state is read after the stack's final norm (ComfyUI's `layer="last"`).
+    /// Whether the last layer's state is read after the stack's final norm (the reference implementation).
     pub fn final_norm(self) -> bool {
         matches!(self, Target::Moss | Target::QwenImage | Target::QwenImageEdit)
     }
 
-    /// The token ComfyUI pads with and ends the attended rows at.
+    /// The token the reference pipeline pads with and ends the attended rows at.
     pub fn pad_id(self) -> u32 {
         if self == Target::Moss {
             MOSS_PAD
@@ -231,7 +231,7 @@ fn qwen_rows(target: Target, mut ids: Vec<u32>) -> Prompt {
     if ids.is_empty() {
         ids.push(target.pad_id());
     }
-    // ComfyUI masks everything after the first end-of-text token, which is also its padding
+    // The reference pipeline masks everything after the first end-of-text token, which is also its padding
     let pad = target.pad_id();
     let real = ids.iter().skip(1).position(|&i| i == pad).map_or(ids.len(), |p| p + 1);
     if target == Target::Klein && ids.len() < 512 {
@@ -318,7 +318,7 @@ pub fn arrange(p: &Prompt, taps: &[Vec<f32>], d: usize) -> Vec<f32> {
     out
 }
 
-/// ComfyUI's prompt weighting: each row moves from the empty prompt's towards its own by
+/// The reference pipeline's prompt weighting: each row moves from the empty prompt's towards its own by
 /// its token's weight. `empty` is row 0 of the empty prompt's encoding; its other rows
 /// are padding, which is zero.
 pub fn weigh(out: &mut [f32], weights: &[f32], empty: &[f32]) {
@@ -356,7 +356,7 @@ impl Target {
     }
 }
 
-/// The tokens ComfyUI weighs a prompt against: an empty prompt's, as long as `p`'s.
+/// The tokens the reference pipeline weighs a prompt against: an empty prompt's, as long as `p`'s.
 /// UMT5 (Wan) is given one end token; T5-XXL (Flux.1) an end token and the padding,
 /// every row of it read.
 pub fn empty_ids(target: Target, p: &Prompt) -> (Vec<u32>, usize) {
@@ -410,7 +410,7 @@ impl Picture {
     }
 }
 
-/// The three-axis position of every token (time, row, column), as ComfyUI's `qwen2vl_mrope_position_ids`
+/// The three-axis position of every token (time, row, column), as the reference implementation
 /// makes them: text runs on, a picture's rows and columns count from where it starts, and the text
 /// after it resumes past the longest side of its grid.
 pub fn mrope_positions(pictures: &[Picture], seq: usize) -> [Vec<i64>; 3] {

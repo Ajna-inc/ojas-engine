@@ -10,7 +10,7 @@ use std::time::Instant;
 use ojas_core::{Device, KernelRuntime};
 use ojas_cuda::CudaGpu;
 
-// (M = pixels, K = cin, N = cout, cuDNN b32 ms)
+// (M = pixels, K = cin, N = cout, the vendor convolution library b32 ms)
 const SHAPES: &[(usize, usize, usize, f64)] = &[
     (15360, 2176, 512, 1.431),
     (7680, 3328, 1024, 2.201),
@@ -86,7 +86,7 @@ fn main() -> anyhow::Result<()> {
             tot += ts[5];
             ref_tot += cudnn;
         }
-        println!("{line} | sum {tot:.3} ms (cuDNN {ref_tot:.3}, ratio {:.2})", tot / ref_tot);
+        println!("{line} | sum {tot:.3} ms (the vendor convolution library {ref_tot:.3}, ratio {:.2})", tot / ref_tot);
     }
     Ok(())
 }

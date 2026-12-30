@@ -403,7 +403,7 @@ impl<'s, B: Backend> RtDetr<'s, B> {
         let mut idx = Vec::with_capacity(b * k);
         for bi in 0..b {
             let mut best: Vec<(f32, usize)> = (0..n).map(|i| (v[(bi * n + i) * c..(bi * n + i + 1) * c].iter().cloned().fold(f32::NEG_INFINITY, f32::max), i)).collect();
-            // torch.topk: largest first (ties: lower index first here)
+            // the reference framework's topk: largest first (ties: lower index first here)
             best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
             idx.extend(best[..k].iter().map(|x| x.1));
         }

@@ -1863,7 +1863,7 @@ fn reuse_buffers<G: GpuDev>(steps: &[Step<G>], sizes: &[usize], kinds: &[Kind], 
     (map, phys)
 }
 
-/// Per-conv variant choice by measurement on the real buffers (cuDNN
+/// Per-conv variant choice by measurement on the real buffers (the vendor convolution library
 /// "benchmark" style): each candidate is timed `REPS` times and the medians
 /// compared. Buffers hold zeros at plan time, which is fine for timing.
 ///

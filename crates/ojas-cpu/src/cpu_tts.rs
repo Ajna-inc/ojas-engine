@@ -1079,7 +1079,7 @@ impl Kokoro {
     }
 }
 
-/// `torch.round`: halves go to the even neighbour.
+/// the reference framework's `round`: halves go to the even neighbour.
 pub fn round_even(v: f32) -> f32 {
     let r = v.round();
     if (v - v.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
@@ -1122,7 +1122,7 @@ fn hann(n: usize) -> Vec<f32> {
     (0..n).map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos() as f32).collect()
 }
 
-/// `torch.stft` with a centred Hann window, reflect padding: magnitudes then angles,
+/// the reference framework's `stft` with a centred Hann window, reflect padding: magnitudes then angles,
 /// `[2 * bins][frames]`.
 pub fn stft(x: &[f32], nf: usize, hop: usize) -> (Vec<f32>, usize) {
     let bins = nf / 2 + 1;
@@ -1155,7 +1155,7 @@ pub fn stft(x: &[f32], nf: usize, hop: usize) -> (Vec<f32>, usize) {
     (out, frames)
 }
 
-/// `torch.istft` for a centred Hann window: magnitudes and phases `[bins][frames]` to samples.
+/// the reference framework's `istft` for a centred Hann window: magnitudes and phases `[bins][frames]` to samples.
 pub fn istft(mag: &[f32], phase: &[f32], frames: usize, nf: usize, hop: usize) -> Vec<f32> {
     let bins = nf / 2 + 1;
     let w = hann(nf);

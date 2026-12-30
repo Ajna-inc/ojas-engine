@@ -1,7 +1,7 @@
-//! The T2I-Adapter of ComfyUI's `comfy/t2i_adapter/adapter.py` (`Adapter`, the SDXL and SD 1.5 layout with residual blocks): a
+//! The T2I-Adapter of the reference pipeline's the reference implementation (`Adapter`, the SDXL and SD 1.5 layout with residual blocks): a
 //! picture hint is pixel-unshuffled, passed through a convolution and four stages of residual blocks, and each stage's feature
-//! goes to the UNet's matching input block. Weights are read under ComfyUI's names (`conv_in`, `body.N.*`) or diffusers'
-//! (`adapter.conv_in`, `adapter.body.I.resnets.J.*`; not run against a released diffusers file here).
+//! goes to the UNet's matching input block. Weights are read under the reference pipeline's names (`conv_in`, `body.N.*`) or the reference library's
+//! (`adapter.conv_in`, `adapter.body.I.resnets.J.*`; not run against a released the reference library file here).
 //! The light variant (`Adapter_light`) is not read.
 
 use anyhow::{bail, ensure, Context, Result};
@@ -107,7 +107,7 @@ impl Adapter {
         self.unshuffle
     }
 
-    /// The features of a picture hint `[3][height][width]` in `[0, 1]`... as ComfyUI hands it (the sides multiples of the unshuffle).
+    /// The features of a picture hint `[3][height][width]` in `[0, 1]`... as the reference pipeline hands it (the sides multiples of the unshuffle).
     pub fn features(&self, hint: &[f32], channels: usize, height: usize, width: usize) -> Result<Features> {
         let r = self.unshuffle;
         ensure!(height % r == 0 && width % r == 0 && hint.len() == channels * height * width, "a hint of {} values is not {channels}x{height}x{width} with sides of {r}s", hint.len());

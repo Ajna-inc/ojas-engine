@@ -101,10 +101,10 @@ pub enum Op {
     /// ONNX ReduceSum / ReduceMax / ReduceMean over `axes` (sorted, unique).
     Reduce { kind: ReduceOp, axes: Vec<usize>, keepdims: bool },
     /// inputs [x (N,C,H,W), grid (N,Ho,Wo,2)] → (N,C,Ho,Wo). Bilinear,
-    /// zeros padding, align_corners = false: PyTorch's `grid_sampler_2d` as
+    /// zeros padding, align_corners = false: the reference framework's `grid_sampler_2d` as
     /// DETR deformable attention uses it (grid in [-1, 1], x then y).
     GridSample,
-    /// ONNX `DeformConv` / torchvision `deform_conv2d`: inputs [x (N,C,H,W), w (Co,C/group,kh,kw), offset
+    /// ONNX `DeformConv` / the reference vision library `deform_conv2d`: inputs [x (N,C,H,W), w (Co,C/group,kh,kw), offset
     /// (N, offset_groups*2*kh*kw, Ho, Wo) as (dy, dx) per kernel point, bias (Co), mask (N, offset_groups*kh*kw, Ho, Wo)
     /// (optional)]. Bilinear samples at the kernel's points moved by the offsets, zero outside the image, each
     /// scaled by its mask value, then the weights.

@@ -1,4 +1,4 @@
-//! An encoder's weight file, as ComfyUI ships it: matrices in BF16/F16, or int8 with a
+//! An encoder's weight file, as the reference pipeline ships it: matrices in BF16/F16, or int8 with a
 //! scale per output row and a Hadamard rotation of the input.
 
 use anyhow::{ensure, Context, Result};
@@ -167,7 +167,7 @@ impl Weights {
             ensure!(table[0] == 32 && q[0] % table[1] == 0, "a relative bias of {table:?}");
             (table[1], table[1], q[0] / table[1])
         } else if gemma == Some(Gemma::Two) {
-            // ComfyUI's Gemma-2 configuration: heads of 256
+            // The reference pipeline's Gemma-2 configuration: heads of 256
             ensure!(q[0] % 256 == 0 && k[0] % 256 == 0, "projections of {} and {} rows with heads 256 wide", q[0], k[0]);
             (q[0] / 256, k[0] / 256, 256)
         } else {

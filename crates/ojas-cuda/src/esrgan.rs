@@ -203,7 +203,7 @@ mod tests {
     }
 
     /// `OJAS_ESR_TINY` holds the folders `f1`, `f2`, `f4` of `scripts/esrgan_reference.py`: the device
-    /// against PyTorch's picture (f16 storage: well under 1e-2).
+    /// against the reference framework's picture (f16 storage: well under 1e-2).
     #[test]
     #[ignore = "needs a card and the fixtures"]
     fn the_device_matches_pytorch() {

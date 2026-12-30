@@ -1,6 +1,6 @@
 # Rumik-OSS-1 text to speech
 
-`ojas tts-llm` and `ojas serve` speak with Rumik-OSS-1 straight from its Hugging Face folder: the
+`ojas tts-llm` and `ojas serve` speak with Rumik-OSS-1 straight from its published folder: the
 bf16 safetensors are read as they are and quantised while loading. There is no conversion step.
 
 Licence: the model weights are CC BY-NC 4.0 with an acceptable-use addendum (research and non-commercial use, evaluation here).
@@ -100,11 +100,11 @@ recogniser on the corpus), which was not finished; its int4 logits error (0.2) i
 ## Speech-quality gate (`tools/speech_quality.sh --model rumik`)
 
 Whisper-turbo on the card as the judge, 93 clips per setting (every other sentence of the English, Hindi and Hinglish
-sets, three seeds), against the PyTorch pipeline's clips (same prompts, its own random stream, so the comparison is
+sets, three seeds), against the reference pipeline's clips (same prompts, its own random stream, so the comparison is
 statistical). Run on a shared card (another job on it). Error is the word error (English) or character error (Hindi,
 Hinglish) of the recogniser in percent.
 
-| group | PyTorch reference | bf16 | int8 | int4 |
+| group | reference reference | bf16 | int8 | int4 |
 |---|---|---|---|---|
 | English (45 clips) | 7.4 | 7.0 | 7.0 | 8.5 |
 | Hindi (33) | 8.4 | 8.6 | 9.3 | 9.4 |

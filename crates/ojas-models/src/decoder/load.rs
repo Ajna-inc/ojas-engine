@@ -2526,7 +2526,7 @@ fn ffn_pair_native(types: &HashMap<String, u32>, name: &str) -> bool {
 // Not built yet, for a live gpt-oss decode:
 //   * uploading these buffers into a `DecoderGpu` and building its kernel
 //     pipelines, which belongs in `decoder/mod.rs`
-//   * HF→ojas tensor-name remap and the gpt-oss MoE graph (biased router, biased
+//   * published→ojas tensor-name remap and the gpt-oss MoE graph (biased router, biased
 //     experts, no shared expert, SwiGLU-OAI clamp) + attention sinks; the GGUF
 //     `arch == "gpt-oss"` branch above shows the tensor set the graph expects
 //   * FP8 / NVFP4 scale decode (kept as `Raw` here) for the FP8 checkpoints
@@ -2576,7 +2576,7 @@ pub struct SafeCheckpoint {
 /// Detect the `(rows, k)` of an MXFP4 `*.blocks` tensor and its `*.scales`
 /// sibling, validating the group geometry. `rows` is the product of the scales'
 /// leading dims (all but the last), `k = scales.last() * GROUP`. `blocks` and
-/// `scales` need not share a rank: real HF gpt-oss ships `*_blocks` as rank-4
+/// `scales` need not share a rank: real published gpt-oss ships `*_blocks` as rank-4
 /// `[E, 2*inter, K/32, 16]` (u8) paired with rank-3 `*_scales` `[E, 2*inter,
 /// K/32]`. Both are treated as flat buffers, so only the element counts must
 /// agree: `blocks.numel() == rows*(k/2)`, `scales.numel() == rows*(k/32)`.
@@ -2613,7 +2613,7 @@ fn mxfp4_geometry(
     Some((rows, k))
 }
 
-/// The `*.scales` name paired with a `*.blocks` name, matching the HF gpt-oss
+/// The `*.scales` name paired with a `*.blocks` name, matching the published gpt-oss
 /// convention (`..._blocks` / `..._scales`).
 #[allow(dead_code)]
 fn scales_name_for(blocks_name: &str) -> Option<String> {
@@ -2806,7 +2806,7 @@ mod safetensors_load_tests {
         assert!(!ck.weights.contains_key("model.layers.0.mlp.experts.gate_up_proj_scales"));
 
         // MXFP4 weight: native blocks, byte-identical to a direct repack, and
-        // decodes to the same f32 as the reference HF dequant.
+        // decodes to the same f32 as the reference published dequant.
         match ck.weights.get("model.layers.0.mlp.experts.gate_up_proj_blocks").unwrap() {
             SafeWeight::Mxfp4 { blocks: packed, rows: r, k: kk, orig_shape } => {
                 assert_eq!((*r, *kk), (rows, k));
@@ -2830,7 +2830,7 @@ mod safetensors_load_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The real HF gpt-oss layout: `*_blocks` is rank-4 `[E, 2*inter, K/32, 16]` (u8)
+    /// The real published gpt-oss layout: `*_blocks` is rank-4 `[E, 2*inter, K/32, 16]` (u8)
     /// paired with rank-3 `*_scales` `[E, 2*inter, K/32]`. The ranks differ, so an
     /// equal-rank check drops real experts to undecoded `Raw`: geometry must be derived
     /// from the scales and validated by element count, and the repack (flat buffers) stays

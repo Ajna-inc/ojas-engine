@@ -179,7 +179,7 @@ by primitive. It carries DETR-family training: the D-FINE decoder and hybrid enc
 criterion, augmentation policies and AdamW parameter groups, each with a parity example that checks
 one training step against the reference implementation.
 
-`training/` holds the PyTorch recipes and pipeline scripts used to produce detector
+`training/` holds the training recipes and pipeline scripts used to produce detector
 checkpoints, and `scripts/` the evaluation and export tooling. Both expect datasets and
 checkpoints at local paths you supply; nothing here downloads them.
 

@@ -1,4 +1,4 @@
-//! The tiny LTX-2.3-shaped transformer of `tools/ltx/tiny23.py` (feed-forward biases) on the GPU, against ComfyUI's
+//! The tiny LTX-2.3-shaped transformer of `tools/ltx/tiny23.py` (feed-forward biases) on the GPU, against the reference pipeline's
 //! output stored with it. `cargo test -p ojas-cuda --release --test ltx23_gpu -- --ignored --nocapture`
 //! with `OJAS_LTX23_GOLDEN=<dir>` holding the files `tools/ltx/tiny23.py` writes (run under the card's lock).
 

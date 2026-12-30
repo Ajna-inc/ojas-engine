@@ -183,7 +183,7 @@ pub struct SplitLayer {
 }
 
 /// Geometry of a decision head read at marker tokens: the encoder's last `blocks`
-/// blocks are PyTorch `nn.TransformerEncoderLayer` blocks (pre-norm, ReLU, biased,
+/// blocks are the reference framework `nn.TransformerEncoderLayer` blocks (pre-norm, ReLU, biased,
 /// no RoPE) over the encoder output plus a per-question-type embedding
 /// (`token_types`), followed by a scorer (`cls.*`).
 #[derive(Clone, Debug)]

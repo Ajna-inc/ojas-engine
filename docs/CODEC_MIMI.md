@@ -2,7 +2,7 @@
 
 The decoder half of Kyutai's Mimi neural audio codec (CC BY 4.0), on the host (`ojas_cpu::mimi`) and on the
 card (`ojas_cuda::mimi`). It turns residual-quantiser codes at 12.5 Hz into 24 kHz audio. It reads the
-Hugging Face `MimiModel` safetensors as they are: `codec/model.safetensors` and `config.json` of a checkpoint
+published `MimiModel` safetensors as they are: `codec/model.safetensors` and `config.json` of a checkpoint
 that bundles the codec, or the `kyutai/mimi` folder. No conversion step.
 
 ## What it computes

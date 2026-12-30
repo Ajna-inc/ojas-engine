@@ -297,7 +297,7 @@ fn probe_gpus() -> Result<Vec<GpuInfo>> {
 }
 
 /// Bind a model's input dim_params: dim 0 → batch, dim 1 → 3 channels, dim 2 → `height`
-/// and dim 3 → `width` when given (HF exports leave all four symbolic). Errors early on
+/// and dim 3 → `width` when given (published exports leave all four symbolic). Errors early on
 /// anything still symbolic.
 fn bind_input_dims(model: &OnnxModel, batch: usize, width: Option<usize>, height: Option<usize>) -> Result<HashMap<String, usize>> {
     let mut binds = HashMap::new();

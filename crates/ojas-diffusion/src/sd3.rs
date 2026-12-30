@@ -1,15 +1,15 @@
 //! Stable Diffusion 3 and 3.5 (Medium, Large, Large Turbo): the MMDiT with a text stream and
 //! a picture stream per block, one joint attention over the text rows and then the picture
 //! rows, and no rotary tables (the picture's places are a learned table, cropped to the
-//! picture). A CPU reference of the whole pass after ComfyUI's
-//! `comfy/ldm/modules/diffusionmodules/mmdit.py`; the device pass is `ojas_cuda::sd3`.
+//! picture). A CPU reference of the whole pass after the reference implementation's
+//! the reference implementation; the device pass is `ojas_cuda::sd3`.
 //!
 //! Heads are 64 wide and a model's width is 64 times its depth. 3.5 Medium's picture stream
 //! has a second, picture-only attention in its first blocks ("dual attention"); in every
 //! model the last text block only makes keys and values.
 //!
 //! Latents are `[channels][height][width]`; a token is a 2x2 patch in, and a 2x2 patch out
-//! with the channels last (the two orders ComfyUI's patch embedding and `unpatchify` use).
+//! with the channels last (the two orders the reference pipeline's patch embedding and `unpatchify` use).
 
 use anyhow::{ensure, Context, Result};
 
@@ -146,10 +146,10 @@ pub fn reference_controlled(f: &Named, x: &Step, controls: &[Vec<f32>]) -> Resul
     run(f, x, controls, None)?.0.context("the model's output")
 }
 
-/// ComfyUI's `cldm.mmdit.ControlNet` (SD3's own ControlNet class: the main model's blocks, a hint embedder `pos_embed_input` and a
+/// The reference implementation (SD3's own ControlNet class: the main model's blocks, a hint embedder `pos_embed_input` and a
 /// linear after each block, no final layer; the pooled vector is zeroed): the outputs for the main model's blocks. `hint` is a
 /// latent `[channels][height][width]` of the picture's size. Each block's output is repeated `main depth / blocks` times (one less
-/// for the last block), as ComfyUI does.
+/// for the last block), as the reference pipeline does.
 pub fn control_outputs(f: &Named, x: &Step, hint: &[f32]) -> Result<Vec<Vec<f32>>> {
     let (_, taps) = run(f, x, &[], Some(hint))?;
     let c = Config::read(f)?;
@@ -168,11 +168,11 @@ pub fn control_outputs(f: &Named, x: &Step, hint: &[f32]) -> Result<Vec<Vec<f32>
     Ok(out)
 }
 
-/// ComfyUI's `ControlNetEmbedder` (`comfy/cldm/dit_embedder.py`, the SD3.5 Large ControlNets of Stability): a stack of picture-only
+/// The reference implementation the reference implementation, the SD3.5 Large ControlNets of Stability): a stack of picture-only
 /// blocks (adaLN, self attention, feed-forward) over the picture's tokens plus the hint's, the conditioning vector from the timestep
 /// and the pooled text (through a second vector embedder in the files with `orig_y_embedder`, whose blocks then all read the first
 /// tokens), and a linear after each block. Returns each block's output repeated `ceil(main_double / blocks)` times, not yet scaled
-/// by a strength: ComfyUI's `block_out`. `hint` is a latent `[hint channels][height][width]` of the picture's size.
+/// by a strength: the reference implementation. `hint` is a latent `[hint channels][height][width]` of the picture's size.
 pub fn embedder_outputs(f: &Named, x: &Step, hint: &[f32], main_double: usize) -> Result<Vec<Vec<f32>>> {
     let shape = f.shape("x_embedder.proj.weight").context("not a ControlNetEmbedder")?;
     ensure!(shape.len() == 4 && shape[2] == PATCH && shape[3] == PATCH, "x_embedder.proj is {shape:?}");
@@ -227,7 +227,7 @@ pub fn embedder_outputs(f: &Named, x: &Step, hint: &[f32], main_double: usize) -
     Ok(out)
 }
 
-/// ComfyUI's `get_2d_sincos_pos_embed_torch` of a `w x h` grid of patches: the width's half first, then the height's, each half sines
+/// The reference implementation of a `w x h` grid of patches: the width's half first, then the height's, each half sines
 /// then cosines, over a grid that runs from `center - magnitude` to `center + magnitude` (scaled by the grid's aspect on the longer side).
 fn sincos_positions(dim: usize, w: usize, h: usize) -> Vec<f32> {
     let small = h.min(w) as f64;

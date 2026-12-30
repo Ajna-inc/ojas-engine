@@ -907,7 +907,7 @@ fn lower_node(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
         "HardSigmoid" => {
             let alpha = attr_f(n, "alpha", 0.2)?;
             let beta = attr_f(n, "beta", 0.5)?;
-            // Only the torch/PP-OCR parameterization is implemented.
+            // Only the PP-OCR parameterization is implemented.
             ensure!((alpha - 1.0 / 6.0).abs() < 1e-4 && (beta - 0.5).abs() < 1e-6,
                 "HardSigmoid: only alpha=1/6, beta=0.5 supported (got {alpha}, {beta})");
             let x = ctx.tensor(&n.inputs[0])?;
@@ -1504,7 +1504,7 @@ fn tile_data(x: &[f32], xs: &[usize], out: &[usize]) -> Vec<f32> {
 }
 
 
-/// The `[out, inp]` matrix of one axis of a linear resize, as PyTorch's `interpolate(mode="bilinear")`
+/// The `[out, inp]` matrix of one axis of a linear resize, as the reference framework's `interpolate(mode="bilinear")`
 /// (and with `antialias`, its triangle filter widened by the shrink factor): `y = M x`.
 /// `half_pixel` is `align_corners = False`; `align_corners` maps the end points onto each other;
 /// `asymmetric` is `src = dst / scale`.
@@ -1539,7 +1539,7 @@ pub fn resize_matrix(inp: usize, out: usize, coord: &str, antialias: bool) -> Ve
         let src = match coord {
             "align_corners" => o as f64 * scale,
             "asymmetric" => o as f64 * scale,
-            _ => ((o as f64 + 0.5) * scale - 0.5).max(0.0), // half_pixel, PyTorch clamps below zero
+            _ => ((o as f64 + 0.5) * scale - 0.5).max(0.0), // half_pixel, the reference framework clamps below zero
         };
         let i0 = (src.floor() as usize).min(inp - 1);
         let i1 = (i0 + 1).min(inp - 1);

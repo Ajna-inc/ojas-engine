@@ -1,9 +1,9 @@
 //! ControlNet of the SD family (SD 1.5, SD 2, SDXL): the UNet's way down with a hint added after its first
 //! convolution, and a 1 x 1 convolution on each feature it hands on, the last one on the middle block's.
 //! The files come in latent-diffusion's names (`input_hint_block`, `zero_convs`, `middle_block_out`, under
-//! `control_model.` or none) or in diffusers' (`controlnet_cond_embedding`, `controlnet_down_blocks`).
+//! `control_model.` or none) or in the reference library's (`controlnet_cond_embedding`, `controlnet_down_blocks`).
 //!
-//! What the network gives is what ComfyUI's ControlNet class gives to the UNet: one residual for each
+//! What the network gives is what the reference pipeline's ControlNet class gives to the UNet: one residual for each
 //! input block and one for the middle block, before they are scaled by the strength.
 
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ impl<B: Backend> UNet<B> {
 
     /// The residuals for a batch of latents: a feature for each input block and the middle block's, each
     /// `[batch][channels][height][width]`, with their channels and sides. `hint` is `[batch][3][h][w]` of eight
-    /// times the latent's sides, in 0..1 as ComfyUI hands it.
+    /// times the latent's sides, in 0..1 as the reference pipeline hands it.
     pub fn control_residuals(&self, b: &B, x: &Input, hint: &[f32]) -> Result<Vec<(Vec<f32>, [usize; 3])>> {
         let guide = self.control_guide(b, x.batch, x.height, x.width, hint)?;
         let tensors = self.control_tensors(b, x, &guide)?;
@@ -129,7 +129,7 @@ impl<B: Backend> UNet<B> {
     }
 }
 
-/// The inverse of diffusers' names for the UNet's layers: where latent-diffusion's name for a tensor is.
+/// The inverse of the reference library's names for the UNet's layers: where latent-diffusion's name for a tensor is.
 fn ldm_of(name: &str, per: usize) -> Option<String> {
     let whole = match name {
         "conv_in.weight" => "input_blocks.0.0.weight",

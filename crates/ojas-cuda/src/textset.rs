@@ -122,7 +122,7 @@ mod tests {
     use super::*;
     use crate::CudaGpu;
 
-    /// The sets on the card against ComfyUI's `FluxClipModel`, `SD3ClipModel`, `SDXLClipModel` and `SD1ClipModel`, on the
+    /// The sets on the card against the reference implementation, `SD3ClipModel`, `SDXLClipModel` and `SD1ClipModel`, on the
     /// files `scripts/textenc_set_reference.py` writes (`OJAS_TE_SET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_TE_SET_REF"]

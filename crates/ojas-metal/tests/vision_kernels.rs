@@ -370,7 +370,7 @@ fn gelu_input(i: usize, n: usize) -> f32 {
 }
 
 /// Every activation code against its CPU oracle: 1 is the ViT's tanh GELU, 3 the exact
-/// erf GELU (ModernBERT, PyTorch `nn.GELU()`), 4 ReLU. The erf oracle is f64
+/// erf GELU (ModernBERT, the reference framework `nn.GELU()`), 4 ReLU. The erf oracle is f64
 /// (`cpu_math::erf`), independent of the kernel's Abramowitz-Stegun approximation.
 #[test]
 fn act_m_matches_cpu_oracle() {

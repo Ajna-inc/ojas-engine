@@ -1,5 +1,5 @@
 //! The FLUX.1 transformer (dev and schnell) and the CPU reference of one denoising step. The
-//! device pass is `ojas_cuda::flux1`; ComfyUI's `flux/model.py` and `flux/layers.py` are the
+//! device pass is `ojas_cuda::flux1`; the reference implementation and `flux/layers.py` are the
 //! reference for both.
 //!
 //! What differs from FLUX.2 (`crate::flux2`): every block has its own modulation, the
@@ -108,7 +108,7 @@ pub fn picture_positions(rows: usize, cols: usize) -> Vec<[u32; 3]> {
     (0..rows * cols).map(|i| [0, (i / cols) as u32, (i % cols) as u32]).collect()
 }
 
-/// The places of a reference picture's tokens as ComfyUI's FLUX network gives them: `at` is
+/// The places of a reference picture's tokens as the reference pipeline's FLUX network gives them: `at` is
 /// (picture index, row, column) with the offsets in latent pixels, rounded to patches.
 pub fn reference_positions(r: &Reference) -> Vec<[u32; 3]> {
     let half = (PATCH / 2) as u32;
@@ -283,7 +283,7 @@ impl Model {
         match (&self.guidance, guidance) {
             (Some(l), Some(g)) => vec.iter_mut().zip(mlp(l, &timestep_embedding(g * 1000.0, TIME))).for_each(|(v, g)| *v += g),
             (Some(_), None) => anyhow::bail!("this is a guidance-distilled model (dev): it needs a guidance scale"),
-            // schnell was not trained with one; ComfyUI ignores it as well
+            // schnell was not trained with one; the reference pipeline ignores it as well
             (None, _) => {}
         }
         vec.iter_mut().zip(mlp(&self.vector, pooled)).for_each(|(v, p)| *v += p);
@@ -410,7 +410,7 @@ impl Model {
     }
 }
 
-/// ComfyUI's `ControlNetFlux` with a latent hint (the union ControlNets, InstantX's, Shakker's): the model's own double and single
+/// The reference implementation with a latent hint (the union ControlNets, InstantX's, Shakker's): the model's own double and single
 /// blocks over the picture plus the hint's tokens, one linear after each block. Its outputs go to a FLUX.1 model's [`Controls`].
 pub struct ControlNet {
     pub model: Model,
@@ -510,7 +510,7 @@ impl ControlNet {
         };
         ensure!(hint.len() == hc * height * width, "a hint of {} values is not {hc}x{height}x{width}", hint.len());
         ensure!(!context.is_empty() && context.len() % c.context == 0, "the caption is not {} wide", c.context);
-        ensure!(control_type.len() <= 1, "a union mode list of {} (ComfyUI gives the text positions one extra row)", control_type.len());
+        ensure!(control_type.len() <= 1, "a union mode list of {} (the reference pipeline gives the text positions one extra row)", control_type.len());
         let vec = m.condition(sigma, guidance, pooled)?;
         let mut img = m.img_in.apply(&patches(latent, c.channels, height, width));
         let cond = self.pos_embed.apply(&patches(hint, hc, height, width));

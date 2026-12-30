@@ -765,7 +765,7 @@ pub fn silu(x: f32) -> f32 { x / (1.0 + (-x).exp()) }
 /// `kernels/gemm_fat.rs:626` records that a more accurate variant moved a
 /// logits checksum by 0.20%. Every model whose reference uses the tanh form —
 /// CPU and Metal (`kernels/prelude.rs` `ffn_act(g, 1u)`) — must use this
-/// expression in this association order. Models trained with PyTorch's default
+/// expression in this association order. Models trained with the reference framework's default
 /// `nn.GELU()` (ModernBERT) use [`gelu_erf`] instead.
 pub fn gelu(x: f32) -> f32 {
     const SQRT_2_OVER_PI: f32 = 0.797_884_560_802_865_4;

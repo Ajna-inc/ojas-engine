@@ -82,7 +82,7 @@ impl TrainCfg {
     /// `training/deim/step3_ojas_n32.yml` (batch 48): lr 6e-4, backbone 3e-4, wd 1e-4, clip 0.1,
     /// warm-up 1333 iterations, EMA 0.99985 with 667 warm-up updates. The schedule is flat-cosine
     /// with `lr_gamma: 1.0`, inherited from DEIM's `deim_hgnetv2_n_coco.yml` — min lr = base lr,
-    /// so after the warm-up the lr is constant (the PyTorch run logs base = min for every group).
+    /// so after the warm-up the lr is constant (the reference framework run logs base = min for every group).
     pub fn deim_ojas_n32(iters_per_epoch: u64) -> Self {
         TrainCfg {
             lr: 6e-4,

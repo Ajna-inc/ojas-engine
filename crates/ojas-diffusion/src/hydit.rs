@@ -3,12 +3,12 @@
 //! the matching block before it (concatenated, normed and projected back). Queries and keys are layer-normed per head
 //! and rotated by the picture tokens' 2-D positions; a block's only modulation is a shift added after its first norm,
 //! made from the noise level's embedding plus an embedding of the pooled T5 text and the image size. A CPU reference
-//! of the whole pass after ComfyUI's `comfy/ldm/hydit` (`HunYuanDiT`); the device pass is `ojas_cuda::hydit`.
+//! of the whole pass after the reference implementation's the reference implementation (`HunYuanDiT`); the device pass is `ojas_cuda::hydit`.
 //!
-//! The model predicts noise (epsilon) and a variance ComfyUI leaves out: the first `channels` of the final layer's
+//! The model predicts noise (epsilon) and a variance the reference pipeline leaves out: the first `channels` of the final layer's
 //! `2 x channels` are the result. A noise level here is `timestep / 1000`.
 //!
-//! Text: ComfyUI's encoders (a bilingual CLIP and mT5) feed it. The interface takes the 77 CLIP rows of 1024 widened with
+//! Text: the reference pipeline's encoders (a bilingual CLIP and mT5) feed it. The interface takes the 77 CLIP rows of 1024 widened with
 //! zeros to 2048 and then the 256 T5 rows of 2048 as the caption (333 rows of 2048), and as the pooled input the six size
 //! values (height, width, target height, target width, crop top, crop left: those of pixels), then the CLIP mask (77) and the
 //! T5 mask (256) as ones and zeros.
@@ -39,7 +39,7 @@ pub struct Config {
     pub written: usize,
     pub mlp: usize,
     pub size_cond: bool,
-    /// A learned style row (`style_embedder`, one row: id 0) joins the pooled vector, as ComfyUI does for `use_style_cond`.
+    /// A learned style row (`style_embedder`, one row: id 0) joins the pooled vector, as the reference pipeline does for `use_style_cond`.
     pub style: bool,
 }
 
@@ -266,7 +266,7 @@ fn run_block(f: &Named, c: &Config, i: usize, h: &mut Vec<f32>, s: &[f32], text:
     Ok(())
 }
 
-/// ComfyUI's `HunYuanControlNet` on the CPU: the picture's latent and the hint's (`hint`, the same shape, from the hint
+/// The reference implementation on the CPU: the picture's latent and the hint's (`hint`, the same shape, from the hint
 /// picture through the VAE) are embedded by the network's own `x_embedder`, the hint through `before_proj` and added; the
 /// blocks (no skips) run and each one's output goes through its `after_proj_list.{i}`. The text path is the model's;
 /// the network takes no size values. Returns one `[tokens][dim]` output a block, not yet scaled by a strength.

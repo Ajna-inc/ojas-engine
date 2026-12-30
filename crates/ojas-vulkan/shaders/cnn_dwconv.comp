@@ -26,7 +26,7 @@ void main() {
             int hi = -p.pad_h + h * p.stride_h + y * p.dil_h;
             int wi = -p.pad_w + w * p.stride_w + z * p.dil_w;
             if ((hi >= 0) && (hi < p.in_h) && (wi >= 0) && (wi < p.in_w)) {
-                // fused like nvcc's default contraction of value += w * x (the torch reference)
+                // fused like nvcc's default contraction of value += w * x (the reference)
                 value = fma(LD(p.weight, woff + y * p.kw + z), LD(p.input_, off0 + hi * p.in_w + wi), value);
             }
         }

@@ -1,5 +1,5 @@
 //! Mimi codec decoder on the host: residual-quantiser codes at 12.5 Hz to a 24 kHz waveform,
-//! read straight from the Hugging Face `MimiModel` safetensors (no conversion).
+//! read straight from the published `MimiModel` safetensors (no conversion).
 //!
 //! Codes -> codebook lookup (one semantic, the rest acoustic, each group projected to the
 //! model width) -> depthwise 2x upsample -> an 8-layer causal transformer with a sliding window,

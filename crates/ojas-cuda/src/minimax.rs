@@ -564,7 +564,7 @@ mod tests {
         (num / b.iter().map(|y| y * y).sum::<f32>()).sqrt()
     }
 
-    /// The device pass against ComfyUI's on the tiny model (`OJAS_MINIMAX_REF`, written by
+    /// The device pass against the reference pipeline's on the tiny model (`OJAS_MINIMAX_REF`, written by
     /// `scripts/minimax_h3_reference.py`), with every block resident and with every block
     /// parked:
     /// `cargo test -p ojas-cuda --release -- --ignored minimax_step --nocapture`
@@ -616,7 +616,7 @@ mod tests {
         }
     }
 
-    /// The image checkpoint (stacked heads, no audio) on the device against ComfyUI's (`OJAS_MINIMAX_IMAGE_REF`, written by
+    /// The image checkpoint (stacked heads, no audio) on the device against the reference pipeline's (`OJAS_MINIMAX_IMAGE_REF`, written by
     /// `scripts/minimax_h3_image_reference.py`): `cargo test -p ojas-cuda --release -- --ignored minimax_image --nocapture`
     #[test]
     #[ignore]

@@ -1,4 +1,4 @@
-//! The RRDB reference against PyTorch: `scripts/esrgan_reference.py OUT [unshuffle]` writes the
+//! The RRDB reference against the reference framework: `scripts/esrgan_reference.py OUT [unshuffle]` writes the
 //! fixtures; `OJAS_ESR_TINY` names the directory that holds the folders `f1`, `f2`, `f4`.
 
 use ojas_diffusion::esrgan::Net;

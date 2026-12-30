@@ -3,7 +3,7 @@
 //! rows. [`lay`] works them out for one weight, from the bottom of the stack up; [`mix`]
 //! puts them into the weight, and is the reference for a product beside it.
 //!
-//! DoRA follows ComfyUI's `weight_decompose`: a magnitude per output row is divided by the
+//! DoRA follows the reference implementation: a magnitude per output row is divided by the
 //! norm of the rows *before* this adapter's update, a magnitude per column by the norm of the
 //! columns after it.
 

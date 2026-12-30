@@ -1,4 +1,4 @@
-//! Prompts to token ids: Qwen's byte-level BPE from the files ComfyUI ships
+//! Prompts to token ids: Qwen's byte-level BPE from the files the reference pipeline ships
 //! (`vocab.json`, `merges.txt`, `tokenizer_config.json`), and UMT5's SentencePiece
 //! model, which its weight file carries.
 
@@ -85,7 +85,7 @@ impl QwenTokenizer {
     }
 }
 
-/// ComfyUI reads `\(` and `\)` as literal parentheses in every prompt. Textual
+/// The reference pipeline reads `\(` and `\)` as literal parentheses in every prompt. Textual
 /// inversion (`embedding:name`) is not supported.
 pub(super) fn plain(text: &str) -> Result<String> {
     ensure!(
@@ -95,7 +95,7 @@ pub(super) fn plain(text: &str) -> Result<String> {
     Ok(text.replace("\\)", "\0\x01").replace("\\(", "\0\x02").replace("\0\x01", ")").replace("\0\x02", "("))
 }
 
-/// ComfyUI's `(text)` and `(text:1.3)` weighting: runs of text with their weights.
+/// The reference implementation and `(text:1.3)` weighting: runs of text with their weights.
 pub(super) fn weighted(text: &str, weight: f64, out: &mut Vec<(String, f64)>) {
     let mut groups = Vec::new();
     let (mut current, mut depth) = (String::new(), 0i32);

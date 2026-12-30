@@ -590,7 +590,7 @@ impl<'a> LtxGpu<'a> {
     }
 
     /// [`Self::wan_step_with`] of a model with more than a plain Wan model has: a reference picture's tokens in front of the clip, the
-    /// camera adapter's tokens (made by `Reference::camera_addend` or by ComfyUI's own adapter) added, VACE's blocks on a second video.
+    /// camera adapter's tokens (made by `Reference::camera_addend` or by the reference pipeline's own adapter) added, VACE's blocks on a second video.
     #[allow(clippy::too_many_arguments)]
     pub fn wan_step_extras(&self, m: &Wan, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32], extras: &host::Extras) -> Result<Vec<f32>> {
         let c = &m.config;
@@ -711,7 +711,7 @@ mod tests {
     const EXPERT_NOISE_FLOOR: f32 = 0.875;
 
     /// The limit of one case of [`released_wan_matches_comfyui`]: `each`, but where the noise is
-    /// under the floor of the experts' hand-over, no less than ComfyUI's own f16 error there.
+    /// under the floor of the experts' hand-over, no less than the reference pipeline's own f16 error there.
     fn case_limit(noise: f32, half: Option<f32>, each: f32) -> f32 {
         match half {
             Some(half) if noise < EXPERT_NOISE_FLOOR => half.max(each),
@@ -720,7 +720,7 @@ mod tests {
     }
 
     /// The numbers of the 14B high-noise expert run that failed on its case at noise 0.7
-    /// (1.27e-2 for ComfyUI's f16 at 1.68e-2, limit 1.06e-2): it passes there now, and a case in
+    /// (1.27e-2 for the reference pipeline's f16 at 1.68e-2, limit 1.06e-2): it passes there now, and a case in
     /// the range the expert serves keeps the strict limit.
     #[test]
     fn the_wide_limit_is_only_under_the_hand_over_noise() {
@@ -815,8 +815,8 @@ mod tests {
         }
     }
 
-    /// Small models on the GPU against the CPU reference and ComfyUI's outputs. Make them
-    /// with `scripts/wan_reference.py <ComfyUI> <dir>`, then
+    /// Small models on the GPU against the CPU reference and the reference pipeline's outputs. Make them
+    /// with `scripts/wan_reference.py <pipeline> <dir>`, then
     /// `OJAS_WAN_TINY=<dir> cargo test -p ojas-cuda --release -- --ignored wan_tiny --nocapture`
     #[test]
     #[ignore = "needs a CUDA device"]
@@ -842,13 +842,13 @@ mod tests {
                 (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
                 let out = g.wan_step_with(&model, &latent, frames, height, width, &sigmas, &caption, &clip).unwrap();
                 let (a, b) = (rel_l2(&out, &host_out), rel_l2(&out, &want));
-                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against ComfyUI");
+                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {a:.5} against the CPU, {b:.5} against the reference pipeline");
                 assert!(a < 0.02 && b < 0.02, "{a}, {b}");
             }
         }
     }
 
-    /// A reference picture's tokens in front, the camera adapter and VACE on the device, against ComfyUI on the tiny models of
+    /// A reference picture's tokens in front, the camera adapter and VACE on the device, against the reference pipeline on the tiny models of
     /// `scripts/wan_variants.py` (`OJAS_WAN_VARIANTS`); the runs that split the clip as well.
     #[test]
     #[ignore = "needs a CUDA device and OJAS_WAN_VARIANTS"]
@@ -876,32 +876,32 @@ mod tests {
                 (model.attn_rows, model.ffn_rows) = (attn_rows, ffn_rows);
                 let out = g.wan_step_extras(&model, &latent, frames, height, width, &sigmas, &caption, &clip, &extras).unwrap();
                 let e = rel_l2(&out, &want);
-                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {e:.5} against ComfyUI");
+                eprintln!("{tag}, attention by {attn_rows}, feed-forward by {ffn_rows}: rel-L2 {e:.5} against the reference pipeline");
                 assert!(e < 0.02, "{tag}: {e}");
             }
         }
     }
 
-    /// The released transformer against ComfyUI in float32 on the same file: `OJAS_WAN` is
+    /// The released transformer against the reference pipeline in float32 on the same file: `OJAS_WAN` is
     /// the file, `OJAS_WAN_REF` what `tools/wan/dump_step.py ... step` wrote, or one of the
-    /// files of `tools/wan/sensitivity.py ... stock`, which hold ComfyUI's f16 pass too; or
+    /// files of `tools/wan/sensitivity.py ... stock`, which hold the reference pipeline's f16 pass too; or
     /// several, with colons between them, whose cases are judged together.
     ///
     /// The limit. How far f16 arithmetic takes a velocity from the float32 one depends on the
     /// case far more than on the arithmetic: in the 14B high-noise expert one case turns a
-    /// change of 1e-4 in its latent into 1.2e-3 and the other two into 1e-4, and ComfyUI's own
+    /// change of 1e-4 in its latent into 1.2e-3 and the other two into 1e-4, and the reference pipeline's own
     /// f16 pass, what it runs on these files, is 1.7e-2 from its float32 one there and 2.3e-3
     /// and 1.7e-3 in the others. No fixed number suits both. So where the file holds that f16
     /// pass (`half<i>`), it is the measure: over all cases this may be a quarter further from
-    /// float32 than ComfyUI's f16, and no case twice as far as those are together. A single
+    /// float32 than the reference pipeline's f16, and no case twice as far as those are together. A single
     /// case varies about that much with the rounding alone. A fault in one operation shows in
     /// [`released_wan_block_by_block`], whose limit has no such spread.
     ///
     /// Cases whose noise is under `EXPERT_NOISE_FLOOR` (0.875, where the 14B pair hands over
     /// from the high-noise expert to the low-noise one) are not ones the high-noise expert
     /// ever runs on. There the file's own f16 pass is the only meaningful measure (a case at
-    /// 0.7 is 1.7e-2 from float32 in ComfyUI's f16 and 1.3e-2 here), so such a case may be as
-    /// far from float32 as ComfyUI's f16 is in that case; in the range the expert serves the
+    /// 0.7 is 1.7e-2 from float32 in the reference pipeline's f16 and 1.3e-2 here), so such a case may be as
+    /// far from float32 as the reference pipeline's f16 is in that case; in the range the expert serves the
     /// strict per-case limit stays.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the dump of tools/wan/dump_step.py"]
@@ -923,13 +923,13 @@ mod tests {
                 let out = g.wan_step(&model, &latent, shape[1], shape[2], shape[3], &sigmas, &caption).unwrap();
                 let error = rel_l2(&out, &want);
                 let half = f("half").ok().map(|half| rel_l2(&half, &want));
-                eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {error:.2e}{}", half.map_or(String::new(), |e| format!(", ComfyUI in f16 {e:.2e}")));
+                eprintln!("case {i} {shape:?} at {sigmas:?}: rel-L2 {error:.2e}{}", half.map_or(String::new(), |e| format!(", the reference pipeline in f16 {e:.2e}")));
                 ours.push(error);
                 halves.extend(half);
                 noise.push(sigmas.iter().cloned().fold(0.0f32, f32::max));
             }
             assert!(ours.len() > first, "no cases in {reference}");
-            eprintln!("this file: {:.2e}, ComfyUI in f16 {:.2e}", together(&ours[first..]), together(&halves[first_half..]));
+            eprintln!("this file: {:.2e}, the reference pipeline in f16 {:.2e}", together(&ours[first..]), together(&halves[first_half..]));
         }
         let (all, each) = if halves.len() == ours.len() { (1.25 * together(&halves), 2.0 * together(&halves)) } else { (0.01, 0.01) };
         eprintln!("together {:.2e} of {all:.2e}, a case of {each:.2e}", together(&ours));
@@ -938,11 +938,11 @@ mod tests {
         assert!(together(&ours) <= all && (0..ours.len()).all(within), "{ours:?} against {halves:?} (noise {noise:?})");
     }
 
-    /// Each block of the released transformer against ComfyUI's in float32, over the blocks file
+    /// Each block of the released transformer against the reference pipeline's in float32, over the blocks file
     /// of `tools/wan/sensitivity.py ... roundings` (`OJAS_WAN_BLOCKS`): the error carried from
     /// block to block, and that of the change one block makes to the true tokens. Rounding
     /// is not the same in every block, so a block's limit is half as much again as what
-    /// ComfyUI's network is off by in the same block of the same file with this one's roundings
+    /// The reference pipeline's network is off by in the same block of the same file with this one's roundings
     /// (`rounded`).
     ///
     /// The limit was 5e-3 for every block, from the high-noise expert alone. Block 33 of the
@@ -950,7 +950,7 @@ mod tests {
     /// 2.2e-3 without the f16 sums, where most blocks have 2e-4 to 7e-4. The new limit is
     /// the stricter one for most blocks. It says whether something is wrong beside the
     /// roundings, not whether they are acceptable: that is [`released_wan_matches_comfyui`]'s
-    /// to decide, whose limit is ComfyUI's own f16.
+    /// to decide, whose limit is the reference pipeline's own f16.
     #[test]
     #[ignore = "needs a CUDA device, the released model and the blocks file of tools/wan/sensitivity.py"]
     fn released_wan_block_by_block() {

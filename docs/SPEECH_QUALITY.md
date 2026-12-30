@@ -2,7 +2,7 @@
 
 Every speed change to the speech models (Kokoro, Veena, Svara, Whisper) has to pass `tools/speech_quality.sh`. Nobody
 listens to the audio, so the gate uses measurements that move when the speech gets worse: how well Whisper large-v3-turbo
-(Ojas's own, on the card) can read the audio back, how far the audio is from the models' own PyTorch pipelines, and a set of
+(Ojas's own, on the card) can read the audio back, how far the audio is from the models' own reference pipelines, and a set of
 artefact detectors.
 
 ```
@@ -42,7 +42,7 @@ Per clip and per group of clips (language):
 * Stochastic models (Veena, Svara) are run with 3 seeds (1 seed in `--quick`) against 4 reference seeds, and the means and
   worst cases are compared.
 
-Whisper: the engine against PyTorch (openai-whisper, fp16, greedy) on 24 synthesised sentences clean and phone-quality
+Whisper: the engine against the reference Whisper implementation (fp16, greedy) on 24 synthesised sentences clean and phone-quality
 (8 kHz, 300 to 3400 Hz band, noise at -20 dB), 26 recorded segments, silence, floor noise, white noise, pink noise and music
 (no transcript of three or more words is allowed), a 30 s and a 5 minute clip with timestamps (monotonic, inside the audio, no
 looping), and language detection on clean clips.
@@ -53,13 +53,13 @@ The limit of a metric is the larger of three standard deviations of what samplin
 documented floor. The standard deviation is measured from the reference clips: per sentence, seeds are drawn at random into
 two disjoint sets (2 against 2 for the full run, 1 against 3 for `--quick`), the group metric is taken on each, and the
 difference is collected over 40 draws. Kokoro is deterministic except for the vocoder's noise: its noise is the spread of the
-differences between two PyTorch runs. With a baseline checked in, the test is the regression from the baseline (a change
+differences between two runs of the reference. With a baseline checked in, the test is the regression from the baseline (a change
 that makes the engine worse than it was, by more than the limit); without one, the test is the excess over the reference.
 
 ## Results so far (27 Dec 2026, shared card; the card was not free for timing)
 
 New audio-token int4 kernel (lane/speech-lm 86c94755 and 114a9e09) against the old one, Veena int4, 61 sentences x 3 seeds,
-transcribed by Ojas's Whisper large-v3-turbo, spectral distance to the PyTorch bf16 reference (limits are 3 sigma of sampling
+transcribed by Ojas's Whisper large-v3-turbo, spectral distance to the bf16 reference (limits are 3 sigma of sampling
 noise or the floor): error rate en 4.4% old, 4.8% new (reference 3.3%, limit on the difference 2.5 points), hi 10.0% / 9.9%
 (reference 9.2%), Roman Hinglish 65.6% / 60.0% (reference 56.0%; the judge cannot score Roman Hinglish, only differences count);
 spectral distance 1.35 / 1.33 (en), 1.47 / 1.47 (hi), 1.42 / 1.37 (hinglish) against reference-to-reference 1.23 / 1.37 / 1.26;
@@ -88,7 +88,7 @@ agreement / KL:
 | Svara | 0.125 / 73.2% / 0.1015 | 0.045 / 89.2% / 0.0125 | 0.035 / 91.1% / 0.0071 | 0.032 / 91.7% / 0.0058 | 0.011 / 95.8% / 0.0015 |
 | Veena | 0.107 / 77.1% / 0.0917 | 0.048 / 89.1% / 0.0174 | 0.041 / 90.5% / 0.0123 | not run | not run |
 
-Gate, full corpus, 3 seeds, error rate of Ojas's Whisper on the speech (reference: the bfloat16 engine for Svara, PyTorch for
+Gate, full corpus, 3 seeds, error rate of Ojas's Whisper on the speech (reference: the bfloat16 engine for Svara, the reference framework for
 Veena); `ref` is the reference's own error rate:
 
 | model / setting | en | hi | hinglish | bn | mr | ta | te |
@@ -123,19 +123,19 @@ the shipped default of each model:
 | model | shipped default | formats run | not run |
 |---|---|---|---|
 | Kokoro | default | default | sums-f32, sums-f16, hsum-off |
-| Veena | calibrated int4 pack (`veena.int4cal.ojpk`) | int8, int4, calibrated int4, calibrated int4 + 20 units 8-bit | bf16 (it is the PyTorch comparison), int4e |
+| Veena | calibrated int4 pack (`veena.int4cal.ojpk`) | int8, int4, calibrated int4, calibrated int4 + 20 units 8-bit | bf16 (it is the reference comparison), int4e |
 | Svara | calibrated int4 pack (`svara-tts-v1.int4cal.ojpk`) | int8, int4, int4e, calibrated int4, calibrated int4 + 20 units 8-bit | bf16 (it is the reference) |
 | Rumik | int8 | see `docs/TTS_RUMIK.md` | calibration |
 | Indic-Mio | bf16 | see its baseline | |
 | Whisper turbo | packed 8-bit GGUF, default | default | f16-encoder, f16-cross |
 | Hindi recogniser (Tara) | packed 8-bit GGUF | default and code-mixed modes | |
 
-Whisper, full mode (`--model whisper`): turbo against PyTorch fp16 on 24 synthesised sentences clean and phone-quality, 26 recorded
-segments and the stress clips: word difference to PyTorch 7.4% (clean), 4.6% (phone), 0.0% (recorded), 1.9% (recorded, telephone),
+Whisper, full mode (`--model whisper`): turbo against the reference framework fp16 on 24 synthesised sentences clean and phone-quality, 26 recorded
+segments and the stress clips: word difference to the reference framework 7.4% (clean), 4.6% (phone), 0.0% (recorded), 1.9% (recorded, telephone),
 2.2% (5 minute clip); no hallucination on silence, noise or music, language detection 1.0. The Hindi recogniser (84 clips Hindi, 16
-code-mixed, 24 Roman Hinglish; clean and telephone), default mode: character error 5.80% (PyTorch 5.84%), 78 of 84 clips with the same
-tokens; code-mixed mode: Hindi 15.46% (PyTorch 15.66%), code-mixed sentences 0.0%. Roman Hinglish cannot be scored against Devanagari
-and is only compared with PyTorch.
+code-mixed, 24 Roman Hinglish; clean and telephone), default mode: character error 5.80% (the reference framework 5.84%), 78 of 84 clips with the same
+tokens; code-mixed mode: Hindi 15.46% (the reference framework 15.66%), code-mixed sentences 0.0%. Roman Hinglish cannot be scored against Devanagari
+and is only compared with the reference framework.
 
 ## Runtime of the gate
 

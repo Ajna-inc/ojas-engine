@@ -10,7 +10,7 @@ math. `ojas serve <whisper.gguf>` uses the card by default (banner: `speech mode
 
 | stage | before | now |
 |---|---|---|
-| log-mel (400-point DFT, 128 slaney mels) | CPU | card, matches the Hugging Face extractor to 3.5e-5 |
+| log-mel (400-point DFT, 128 slaney mels) | CPU | card, matches the published extractor to 3.5e-5 |
 | conv stem + positions | CPU | card (f16 tensor-core matmuls) |
 | encoder, 32 blocks | card (tanh GELU, f16 split) | card, int8 matmuls (default) or f16 (`OJAS_STT_F16=1`), exact GELU, recorded as one graph |
 | decoder step | CPU | card, one recorded graph per 4 tokens |
@@ -75,7 +75,7 @@ shared card, 30 s: 8 ms CPU per request.
 
 ## Accuracy
 
-* Mel against the Hugging Face feature extractor: max abs diff 3.5e-5.
+* Mel against the published feature extractor: max abs diff 3.5e-5.
 * Tokens equal to the CPU model (f32 weights) on whisper-small 8 of 8 clips and on the turbo
   model on the clips listed in the notes.
 * Words against the reference on 33 clips (clean and phone quality, English and Hindi): 0.00 percent

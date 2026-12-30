@@ -1,5 +1,5 @@
 //! Qwen-Image (the original, and its Edit variants): the host side of the double-stream
-//! transformer and a CPU reference of the whole pass. ComfyUI's `comfy/ldm/qwen_image/model.py`
+//! transformer and a CPU reference of the whole pass. the reference pipeline's the reference implementation
 //! is what it follows; the device pass is `ojas_cuda::qwen_image_v1`.
 //!
 //! The model: a text stream (the encoder's rows, RMS-normed and projected) and a picture
@@ -68,7 +68,7 @@ impl Named<'_> {
 
 /// A tensor as f32 whatever it is stored as. `F8_E4M3` is the fp8 value times the scale
 /// `<layer>.scale_weight` or `<layer>.weight_scale` when the file has one, else 1: the
-/// diffusion-model files ComfyUI ships for this model have fp8 in every tensor, norms and biases
+/// diffusion-model files the reference pipeline ships for this model have fp8 in every tensor, norms and biases
 /// included, with no scales.
 pub fn read_any(ix: &SafeIndex, name: &str) -> Result<Vec<f32>> {
     if ix.dtype(name)? != "F8_E4M3" {
@@ -100,7 +100,7 @@ pub struct Picture<'a> {
     pub height: usize,
     pub width: usize,
     /// A reference's place: picture index, row offset and column offset (in latent pixels, as
-    /// ComfyUI's reference methods give them). Not read for the target.
+    /// The reference pipeline's reference methods give them). Not read for the target.
     pub at: [i32; 3],
 }
 
@@ -148,7 +148,7 @@ impl Sequence {
         for (n, side) in sides.iter().enumerate() {
             let (h, w) = grid(side);
             let [index, row, column] = if n == 0 { [0; 3] } else { side.2 };
-            // ComfyUI shifts a reference by half the offset, rounded, in tokens
+            // The reference pipeline shifts a reference by half the offset, rounded, in tokens
             let (row, column) = (((row + 1) / 2) as f64, ((column + 1) / 2) as f64);
             let (ho, wo) = ((h / 2) as f64 - row, (w / 2) as f64 - column);
             positions.extend((0..h * w).map(|j| [f64::from(index), (j / w) as f64 - ho, (j % w) as f64 - wo]));
@@ -355,7 +355,7 @@ pub fn reference_controlled(f: &Named, x: &Step, controls: &[Vec<f32>]) -> Resul
 /// The main model's block count a Qwen-Image ControlNet's outputs are spread over.
 pub const MAIN_LAYERS: usize = 60;
 
-/// ComfyUI's `QwenImageControlNetModel` (InstantX's union ControlNet): one linear after each of its blocks, each output repeated to
+/// The reference implementation (InstantX's union ControlNet): one linear after each of its blocks, each output repeated to
 /// cover the main model's 60. `control` is its own file, `x` the target with no references and `hint` a latent of the same shape.
 pub fn control_outputs(control: &Named, x: &Step, hint: &[f32]) -> Result<Vec<Vec<f32>>> {
     let c = Config::read(control)?;
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(s.positions[9], [1.0, -0.0, -0.0]);
     }
 
-    /// The CPU pass against ComfyUI's, on a tiny model with random weights: the directory
+    /// The CPU pass against the reference pipeline's, on a tiny model with random weights: the directory
     /// `tools/qwen_image/reference.py` writes, as `OJAS_QWEN_IMAGE1_REF`.
     #[test]
     fn reference_matches_comfyui() {

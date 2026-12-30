@@ -171,7 +171,7 @@ mod tests {
     use super::*;
     use crate::CudaGpu;
 
-    /// The tiny towers of `tools/unet/reference.py` against PyTorch (`OJAS_UNET_REF`).
+    /// The tiny towers of `tools/unet/reference.py` against the reference framework (`OJAS_UNET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn the_towers_match_the_reference() {

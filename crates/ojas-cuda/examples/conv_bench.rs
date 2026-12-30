@@ -1,4 +1,4 @@
-//! Per-layer fp16 convolution: ojas `cnn` kernels vs cuDNN (autotuned).
+//! Per-layer fp16 convolution: ojas `cnn` kernels vs the vendor convolution library (autotuned).
 //!
 //! 1. survey the model's conv layers → `target/baseline/yolo11n_conv_layers.json`
 //! 2. `scripts/release/cudnn_conv_layers.py <layers> > target/baseline/cudnn_layers.out`
@@ -128,7 +128,7 @@ fn main() -> anyhow::Result<()> {
     for &n in &batches {
         let (mut ours_total, mut cudnn_total) = (0.0f64, 0.0f64);
         println!("\n== fp16 batch {n}");
-        println!("{:>4} {:>4} {:>4}x{:<4} k{} s{} g{:<3} {:>9} {:>9} {:>6} {:>9}", "cin", "cout", "h", "w", "", "", "", "ours ms", "cuDNN ms", "ratio", "check");
+        println!("{:>4} {:>4} {:>4}x{:<4} k{} s{} g{:<3} {:>9} {:>9} {:>6} {:>9}", "cin", "cout", "h", "w", "", "", "", "ours ms", "the vendor convolution library ms", "ratio", "check");
         for (li, &l) in layers.iter().enumerate() {
             let j = (l.cin / l.g) * l.k * l.k;
             let x = tvec(n * l.cin * l.h * l.w, li as u64 + 1, 1.0);
@@ -165,7 +165,7 @@ fn main() -> anyhow::Result<()> {
             cudnn_total += cd * l.count as f64;
             println!("{:>4} {:>4} {:>4}x{:<4} k{} s{} g{:<3} {:>9.3} {:>9.3} {:>6.2} {:>9}", l.cin, l.cout, l.h, l.w, l.k, l.s, l.g, ours, cd, ours / cd, check);
         }
-        println!("TOTAL (count-weighted) batch {n}: ours {ours_total:.2} ms  cuDNN {cudnn_total:.2} ms  ratio {:.2}", ours_total / cudnn_total);
+        println!("TOTAL (count-weighted) batch {n}: ours {ours_total:.2} ms  the vendor convolution library {cudnn_total:.2} ms  ratio {:.2}", ours_total / cudnn_total);
     }
     Ok(())
 }

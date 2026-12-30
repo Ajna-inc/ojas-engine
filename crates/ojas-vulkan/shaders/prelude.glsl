@@ -33,7 +33,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Buf { float 
 // trusted for it (measured on the 3060 driver 580, RADV and llvmpipe, Mesa
 // 23.2): NVIDIA and llvmpipe fold float(float16_t(x)) and
 // unpackHalf2x16(packHalf2x16(x)) back to x, and RADV's packHalf2x16
-// rounds toward zero. The reference (torch, CUDA __float2half) rounds to
+// rounds toward zero. The reference (the framework, CUDA __float2half) rounds to
 // nearest even at every store. Stores go through it, so the final
 // conversion only ever sees values it represents exactly.
 float rnd_f16(float x) {

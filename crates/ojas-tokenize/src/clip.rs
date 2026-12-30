@@ -1,4 +1,4 @@
-//! CLIP's tokenizer (OpenAI's `simple_tokenizer`, MIT, as Hugging Face's `CLIPTokenizer` runs
+//! CLIP's tokenizer (OpenAI's `simple_tokenizer`, MIT, as published's `CLIPTokenizer` runs
 //! it): lower case, byte-level pairs with the end of a word marked by `</w>`. The vocabulary
 //! follows from the list of merges: the 256 bytes, the same with the mark, the merges in order,
 //! then the start and end tokens.
@@ -275,7 +275,7 @@ mod tests {
         assert!(runs("").is_empty());
     }
 
-    /// The weighted windows `tools/unet/clip_tokens.py` writes if it is given ComfyUI.
+    /// The weighted windows `tools/unet/clip_tokens.py` writes if it is given the reference pipeline.
     #[test]
     #[ignore = "needs the folder tools/unet/clip_tokens.py writes (OJAS_CLIP_REF)"]
     fn weighted_windows_match_the_reference() {

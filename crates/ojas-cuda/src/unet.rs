@@ -74,7 +74,7 @@ impl<'a> CudaVae<'a> {
 
     /// Over a device others use too, whose families `cnn`, `vae`, `unet` and `attn_bidir` are
     /// compiled. The large products sum in f16 (`Tile::Half`), the tensor cores' full rate:
-    /// SDXL's released weights stay as near PyTorch as the published half-precision run.
+    /// SDXL's released weights stay as near the reference framework as the published half-precision run.
     /// `OJAS_UNET_SUMS=f32` or `narrow` sums in f32.
     pub(crate) fn for_unet(gpu: &'a CudaGpu) -> Result<Self> {
         CudaVae::shared(gpu, Tile::asked("OJAS_UNET_SUMS", Tile::Half)?)
@@ -321,7 +321,7 @@ mod tests {
         eprintln!("worst {worst:.2e}");
     }
 
-    /// The tiny networks of `tools/unet/reference.py` against PyTorch (`OJAS_UNET_REF`).
+    /// The tiny networks of `tools/unet/reference.py` against the reference framework (`OJAS_UNET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn the_networks_match_the_reference() {
@@ -360,7 +360,7 @@ mod tests {
         }
     }
 
-    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against ComfyUI's `cldm`.
+    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against the reference implementation.
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn controlnets_match_the_published_module() {
@@ -451,7 +451,7 @@ mod tests {
         let r = SafeTensors::open(&format!("{dir}/unet_sdxl.ref.safetensors")).unwrap();
         let open = || Source::under(file.clone(), "model.diffusion_model.").unwrap();
         let mut w = open();
-        // kohya's spelling of diffusers' names, latent-diffusion's, and a convolution
+        // the flat spelling of the reference library's names, latent-diffusion's, and a convolution
         let (mut tensors, rank) = (Vec::new(), 4);
         for (i, (name, layer)) in [
             ("lora_unet_down_blocks_1_attentions_0_transformer_blocks_0_attn1_to_q", "input_blocks.4.1.transformer_blocks.0.attn1.to_q"),

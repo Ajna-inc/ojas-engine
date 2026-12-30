@@ -1,5 +1,5 @@
 //! Seconds a step of a picture or video transformer takes through the public `Dit` path (what
-//! the ComfyUI nodes call), with a random latent and caption.
+//! the reference pipeline nodes call), with a random latent and caption.
 //!
 //! ```sh
 //! dit_bench <zimage|flux2|krea2|qwen_image21|wan> <file> <latent height> <latent width> [--frames N]

@@ -535,7 +535,7 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against ComfyUI on the tiny models of `tools/flux1/reference.py`
+    /// The device against the reference pipeline on the tiny models of `tools/flux1/reference.py`
     /// (`OJAS_FLUX1_GOLDEN`): bf16 and E4M3 weights, dev and schnell.
     #[test]
     #[ignore = "needs a CUDA device and OJAS_FLUX1_GOLDEN"]
@@ -564,7 +564,7 @@ mod tests {
     }
 
     /// Kontext's reference pictures, Fill's 96 input channels and a longer caption (Redux) on the device against
-    /// ComfyUI on the tiny models of `tools/flux1/variants.py` (`OJAS_FLUX1_VARIANTS`).
+    /// The reference pipeline on the tiny models of `tools/flux1/variants.py` (`OJAS_FLUX1_VARIANTS`).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_FLUX1_VARIANTS"]
     fn flux1_variants_match_comfyui() {
@@ -599,7 +599,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The ControlNet on the device against ComfyUI's `ControlNetFlux` on the tiny files of `tools/flux1/reference_control.py`
+    /// The ControlNet on the device against the reference implementation on the tiny files of `tools/flux1/reference_control.py`
     /// (`OJAS_FLUX_CONTROL_REF`): the model with the network's outputs added at strength 0.8 (union with a mode, plain, XLabs' picture hint).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_FLUX_CONTROL_REF"]
@@ -624,7 +624,7 @@ mod tests {
             let e = rel_l2(&y, &f("out"));
             let none = ltx.flux1_step(&model, &f("latent"), h, w, sigma, g, &f("pooled"), &text).unwrap();
             let moved = rel_l2(&none, &f("out"));
-            eprintln!("flux control case {case} (net {which}, mode {mode}): rel-L2 {e:.2e} against ComfyUI (without control {moved:.2e})");
+            eprintln!("flux control case {case} (net {which}, mode {mode}): rel-L2 {e:.2e} against the reference pipeline (without control {moved:.2e})");
             if !(e < 5e-3 && moved > 5.0 * e) {
                 wrong.push(format!("case {case}: {e} (without {moved})"));
             }

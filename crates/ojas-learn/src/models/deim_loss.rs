@@ -262,7 +262,7 @@ impl DeimCriterion {
             wq[qi] * tt * tt * share / (num_pos + num_neg)
         };
         // KL(p ‖ q) = Σ p·(log p − log q), p = softmax(teacher/T) (constant); the difference is
-        // taken per element, as PyTorch does — the KL is ~1e-4 per row, far below either sum
+        // taken per element, as the reference framework does — the KL is ~1e-4 per row, far below either sum
         let (mut wmat, mut logp) = (vec![0.0f32; rows * bins], vec![0.0f32; rows * bins]);
         for r in 0..rows {
             let z = &tc[r * bins..(r + 1) * bins];
@@ -319,7 +319,7 @@ impl DeimCriterion {
             .collect()
     }
 
-    /// Total loss of a training forward, and every weighted term by its PyTorch name.
+    /// Total loss of a training forward, and every weighted term by its the reference framework name.
     pub fn forward<B: Backend>(&self, t: &mut Tape<B>, out: &DfineOutputs, targets: &[Target], dn: Option<&DnGroup>) -> Result<(Var, Vec<(String, Var)>)> {
         let num_boxes = (targets.iter().map(|x| x.labels.len()).sum::<usize>() as f32).max(1.0);
         let layers = Self::layer_sets(&out.main);

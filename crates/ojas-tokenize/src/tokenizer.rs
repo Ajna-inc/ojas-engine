@@ -77,7 +77,7 @@ pub struct Bpe {
     scores: Vec<f32>,               // SPM: per-token score (higher merges first)
     spm: bool,                      // true = SentencePiece score-BPE (model="llama", gemma3)
     g4: bool,                       // gemma-4: SPM-style BPE (▁ spaces, merge-by-rank, <0xXX> fallback)
-    /// SPM-style BPE options, as Hugging Face's `Metaspace` pre-tokenizer spells them:
+    /// SPM-style BPE options, as published's `Metaspace` pre-tokenizer spells them:
     /// prepend `▁` to each text segment that does not start with one
     /// (`tokenizer.ggml.add_space_prefix`), and split into words before every `▁` so
     /// merges never cross a word (`tokenizer.ggml.pre = "metaspace"`). Both are off for

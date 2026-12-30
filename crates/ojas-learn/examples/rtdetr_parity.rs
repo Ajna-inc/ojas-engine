@@ -1,4 +1,4 @@
-//! RT-DETRv2 on the tape vs the official PyTorch forward (eval mode):
+//! RT-DETRv2 on the tape vs the official the reference framework forward (eval mode):
 //! `rtdetr_parity model.pth <prefix> input.f32 <ref dir>/<name>`.
 //! Compares the backbone and encoder feature maps and the final logits / boxes
 //! against `<ref>.{backbone,encoder}{0,1,2}.f32`, `<ref>.{logits,boxes}.f32`.
@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
         cmp("boxes", &t.value(o.boxes[0]), &read(&format!("{}.boxes.f32", a[4])));
         let dets = logits.chunks(15).filter(|r| r.iter().any(|&v| 1.0 / (1.0 + (-v).exp()) > 0.5)).count();
         let want = read(&format!("{}.logits.f32", a[4])).chunks(15).filter(|r| r.iter().any(|&v| 1.0 / (1.0 + (-v).exp()) > 0.5)).count();
-        println!("  detections > 0.5: ours {dets}, PyTorch {want}");
+        println!("  detections > 0.5: ours {dets}, the reference framework {want}");
         let _ = be.len(t.buf(xv));
     }
     Ok(())

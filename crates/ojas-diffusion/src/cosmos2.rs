@@ -2,8 +2,8 @@
 //! self-attention under a 3-axis rotary turn, a cross-attention over the text rows and a GELU
 //! feed-forward, every one modulated (shift, scale, gate) from one embedding of the noise level through a
 //! small low-rank network of the block's own plus a vector the noise level's embedding makes for all
-//! of them (adaLN-LoRA). A CPU reference of the whole pass after ComfyUI's `comfy/ldm/cosmos/predict2.py`
-//! (`MiniTrainDIT`) and `comfy/ldm/anima/model.py`; the device pass is `ojas_cuda::cosmos2`.
+//! of them (adaLN-LoRA). A CPU reference of the whole pass after the reference implementation's the reference implementation
+//! (`MiniTrainDIT`) and the reference implementation; the device pass is `ojas_cuda::cosmos2`.
 //!
 //! Anima is that model with an "LLM adapter" in front of the cross-attention: six blocks of width 1024
 //! that turn the hidden states of Qwen3-0.6B and the T5 token ids of the same prompt into the 1024-wide

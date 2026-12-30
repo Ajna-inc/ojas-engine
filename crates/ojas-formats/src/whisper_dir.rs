@@ -1,4 +1,4 @@
-//! A Hugging Face Whisper checkpoint folder (`config.json`, `model.safetensors`,
+//! A published Whisper checkpoint folder (`config.json`, `model.safetensors`,
 //! `tokenizer.json`, `preprocessor_config.json`) described the way the speech loaders read a
 //! converted file: tensor names, the `whisper.*` metadata, the vocabulary with its special and
 //! placeholder ids, and the mel filter bank computed from the extractor's settings. No file

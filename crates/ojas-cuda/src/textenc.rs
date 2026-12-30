@@ -547,7 +547,7 @@ impl LtxGpu<'_> {
             }
         }
         if taps.contains(&s.layers) {
-            // UMT5's output is normalized, and the Qwen targets' that read the last layer as ComfyUI's `last`
+            // UMT5's output is normalized, and the Qwen targets' that read the last layer as the reference implementation
             let last = if e.weights.umt5 {
                 let w = self.f32(&e.weights.floats("encoder.final_layer_norm.weight")?)?;
                 self.te_rms(&x, &w, d, rows)?
@@ -846,7 +846,7 @@ mod tests {
         (n / d.max(1e-30)).sqrt()
     }
 
-    /// Device against ComfyUI on the files of `tools/gemma/reference.py` (`OJAS_GEMMA_REF`), streamed
+    /// Device against the reference pipeline on the files of `tools/gemma/reference.py` (`OJAS_GEMMA_REF`), streamed
     /// and with the layers held: Gemma-2 in bf16 and int8, Gemma 3 with local layers, and Gemma 3
     /// read at every layer with its prompt padded on the left.
     #[test]
@@ -888,7 +888,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Device against ComfyUI on the files of `scripts/textenc_reference.py`
+    /// Device against the reference pipeline on the files of `scripts/textenc_reference.py`
     /// (`OJAS_TE_REF`, `OJAS_TE_TOKENIZER`), streamed and with the layers held.
     #[test]
     #[ignore = "needs a CUDA device, OJAS_TE_REF and OJAS_TE_TOKENIZER"]
@@ -933,9 +933,9 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// Device against ComfyUI for Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit; text only), on
-    /// the files of `scripts/textenc_reference_qwen.py` (`OJAS_TE_REF_QWEN`; `OJAS_TE_COMFY_ENCODERS` is ComfyUI's
-    /// `comfy/text_encoders`), streamed and with the layers held.
+    /// Device against the reference pipeline for Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit; text only), on
+    /// the files of `scripts/textenc_reference_qwen.py` (`OJAS_TE_REF_QWEN`; `OJAS_TE_COMFY_ENCODERS` is the reference pipeline's
+    /// the reference implementation, streamed and with the layers held.
     #[test]
     #[ignore = "needs a CUDA device, OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
     fn qwen_family_matches_comfyui() {
@@ -970,7 +970,7 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
-    /// The Qwen2.5-VL vision tower and the encoder with pictures on the device against ComfyUI's, on the files of
+    /// The Qwen2.5-VL vision tower and the encoder with pictures on the device against the reference pipeline's, on the files of
     /// `scripts/textenc_reference_qwen.py` (`qwen-image-vl.*`).
     #[test]
     #[ignore = "needs a CUDA device, OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
@@ -1016,7 +1016,7 @@ mod tests {
         }
     }
 
-    /// The released UMT5 file against ComfyUI's output on it (`tools/wan/dump_umt5.py`):
+    /// The released UMT5 file against the reference pipeline's output on it (`tools/wan/dump_umt5.py`):
     /// `OJAS_TE_FILE` is the encoder file, `OJAS_TE_REF` the script's output directory.
     #[test]
     #[ignore = "needs a CUDA device, the released UMT5 file and the dump of tools/wan/dump_umt5.py"]
@@ -1046,7 +1046,7 @@ mod tests {
             let clock = std::time::Instant::now();
             let (got, width) = ltx.encode_prompt(&e, Target::Wan, &p).unwrap();
             let took = clock.elapsed();
-            // ComfyUI keeps the rows of the padding that exist; the target says how many
+            // The reference pipeline keeps the rows of the padding that exist; the target says how many
             let rows = want.len() / width;
             let err = rel_l2(&got[..want.len().min(got.len())], &want);
             eprintln!("prompt {i}: {} tokens, {rows} rows ({} ours), rel-L2 {err:.2e}, {took:.2?}", p.ids.len(), got.len() / width);

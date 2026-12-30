@@ -1,6 +1,6 @@
 //! OmniGen2 (text to image): a Lumina-style transformer of width 2520 (21 heads of 120 over 7 key/value heads, rotary
 //! 40/40/40), 2 refiner blocks for the text (no modulation) and 2 for the picture (modulated), then 32 blocks over the
-//! text rows followed by the picture's. A CPU reference of the whole pass after ComfyUI's `comfy/ldm/omnigen/omnigen2.py`
+//! text rows followed by the picture's. A CPU reference of the whole pass after the reference implementation's the reference implementation
 //! without reference pictures; the device pass is `ojas_cuda::omnigen2`.
 //!
 //! A block's attention and feed-forward results are normed before they are added (RMS norms with weights), the
@@ -20,7 +20,7 @@ pub const AXES: [usize; 3] = [40, 40, 40];
 pub const THETA: f64 = 10000.0;
 pub const EPS: f32 = 1e-5;
 pub const TIME: usize = 256;
-/// ComfyUI's detection fixes these for the released model.
+/// The reference pipeline's detection fixes these for the released model.
 pub const TIME_SCALE: f32 = 1000.0;
 pub const HEADS: usize = 21;
 pub const KV_HEADS: usize = 7;
@@ -61,7 +61,7 @@ pub struct Step<'a> {
     pub sigma: f32,
     /// Caption rows `[tokens][context]`.
     pub context: &'a [f32],
-    /// Reference pictures (at most 5), clean latents of the model's channels; `at` is not read: they are placed as ComfyUI does,
+    /// Reference pictures (at most 5), clean latents of the model's channels; `at` is not read: they are placed as the reference pipeline does,
     /// each after the caption and the pictures before it, by the longer side of its grid of tokens.
     pub references: &'a [Reference<'a>],
 }

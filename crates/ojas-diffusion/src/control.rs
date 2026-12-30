@@ -5,7 +5,7 @@
 //! Both are the same construction: a second, shorter stack of copies of the model's own blocks,
 //! run on a stream that starts from the control picture's latents and the main stream. The
 //! output of each control block, scaled, is added to the main stream after one main block.
-//! The formats were read from the published files' headers; the behaviour is that of ComfyUI's
+//! The formats were read from the published files' headers; the behaviour is that of the reference pipeline's
 //! `ZImage_Control` and `QwenImage21FunControl`, described here in our own words.
 
 use anyhow::{bail, ensure, Context, Result};

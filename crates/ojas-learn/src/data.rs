@@ -1,7 +1,7 @@
 //! Detection data: COCO-format annotations, image decoding, the RT-DETR train
 //! augmentations and a threaded batch loader.
 //!
-//! Augmentations follow the RT-DETRv2 / UVH-26 recipe (torchvision v2):
+//! Augmentations follow the RT-DETRv2 / UVH-26 recipe (the reference vision library v2):
 //! RandomPhotometricDistort (p 0.5), RandomZoomOut (fill 0, side 1..4, p 0.5),
 //! RandomIoUCrop (p 0.8), SanitizeBoundingBoxes (min 1 px), RandomHorizontalFlip,
 //! Resize 640×640. The geometric ops compose into one source window, so the
@@ -174,7 +174,7 @@ fn box_iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i)
 }
 
-/// torchvision RandomIoUCrop: a crop window (x, y, w, h) in canvas coords, or None.
+/// the reference vision library RandomIoUCrop: a crop window (x, y, w, h) in canvas coords, or None.
 fn iou_crop(rng: &mut Rng, cw: f32, ch: f32, boxes: &[[f32; 4]]) -> Option<[f32; 4]> {
     let opts = [0.0f32, 0.1, 0.3, 0.5, 0.7, 0.9, 2.0]; // 2.0 = no crop
     loop {
@@ -382,7 +382,7 @@ fn mosaic(samples: &[Sample], first: usize, size: usize, rng: &mut Rng) -> Resul
     let mut parts = vec![];
     for &i in &picks {
         let img = decode(&samples[i].path)?;
-        // torchvision Resize(size): the short side to `size`, the long side truncated
+        // the reference vision library Resize(size): the short side to `size`, the long side truncated
         let (nw, nh) = if img.w <= img.h { (size, size * img.h / img.w) } else { (size * img.w / img.h, size) };
         let chw = resample(&img, [0.0, 0.0, img.w as f64, img.h as f64], nw, nh, false);
         let (sx, sy) = (nw as f32 / img.w as f32, nh as f32 / img.h as f32);

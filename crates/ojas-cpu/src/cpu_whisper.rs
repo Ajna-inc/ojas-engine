@@ -307,7 +307,7 @@ impl CpuWhisper {
         let n_freq = N_FFT / 2 + 1;
         let mut samples = pcm.to_vec();
         samples.resize(CHUNK_FRAMES * HOP + N_FFT, 0.0); // whisper pads to 30 s
-        // the windowed frames (reflect-padded at the start like torch.stft center=True)
+        // the windowed frames (reflect-padded at the start like the reference framework's stft center=True)
         let mut frames = vec![0f32; CHUNK_FRAMES * N_FFT];
         let fp = frames.as_mut_ptr() as usize;
         let hann = &self.hann;

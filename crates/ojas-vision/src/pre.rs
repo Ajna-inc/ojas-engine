@@ -107,7 +107,7 @@ pub fn resize_bilinear_rgb8(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usi
 }
 
 /// NV12 (Y plane `pitch` bytes/row, then the interleaved UV plane at
-/// `uv_off`) to interleaved RGB8 with OpenCV's `COLOR_YUV2RGB_NV12` fixed
+/// `uv_off`) to interleaved RGB8 with the common imaging library's NV12 conversion, fixed
 /// point (BT.601 limited range, 20-bit coefficients) — checked byte-exact
 /// against cv2 5.0. Decoder output (NVDEC) enters the pipeline through this.
 pub fn nv12_to_rgb8(nv12: &[u8], w: usize, h: usize, pitch: usize, uv_off: usize) -> Vec<u8> {

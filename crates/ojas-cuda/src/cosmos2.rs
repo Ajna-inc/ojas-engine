@@ -293,7 +293,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against ComfyUI's on the models `tools/cosmos2/reference.py` writes (`OJAS_COSMOS2_REF`):
+    /// The device pass against the reference pipeline's on the models `tools/cosmos2/reference.py` writes (`OJAS_COSMOS2_REF`):
     /// `cargo test -p ojas-cuda --release -- --ignored cosmos2_step --nocapture`
     #[test]
     #[ignore]
@@ -311,7 +311,7 @@ mod tests {
                 let ids = if name == "anima" { get("ids") } else { vec![] };
                 let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("t")[0], context: &context, ids: &ids };
                 let e = ojas_diffusion::rel_l2(&ltx.cosmos2_step(&model, &step).unwrap(), &get("out"));
-                eprintln!("{name} case {case}: rel-L2 {e:.2e} against ComfyUI");
+                eprintln!("{name} case {case}: rel-L2 {e:.2e} against the reference pipeline");
                 assert!(e < 2e-2, "{name} {case}: {e}");
             }
         }

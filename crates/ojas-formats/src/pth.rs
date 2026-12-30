@@ -1,11 +1,11 @@
-//! PyTorch checkpoints (`torch.save`, the zip format): the tensors of a state
+//! The reference framework checkpoints (the reference framework's `save`, the zip format): the tensors of a state
 //! dict, by dotted name, as f32 — without Python.
 //!
 //! A `.pth` is an uncompressed zip: `<root>/data.pkl` (a pickle whose tensors
 //! are persistent references to storages) and `<root>/data/<key>` (each
 //! storage's raw little-endian bytes). This reads the zip central directory,
 //! runs the subset of the pickle VM that state dicts use (protocol 2: dicts,
-//! OrderedDict, tuples, lists, scalars, `torch._utils._rebuild_tensor_v2` and
+//! OrderedDict, tuples, lists, scalars, `the reference framework's _utils._rebuild_tensor_v2` and
 //! `rebuild_parameter`), and returns every tensor found in the nested dicts.
 
 use std::collections::HashMap;
@@ -54,7 +54,7 @@ fn zip_entries(z: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
     let u16_at = |o: usize| u16::from_le_bytes([z[o], z[o + 1]]) as usize;
     let u32_at = |o: usize| u32::from_le_bytes([z[o], z[o + 1], z[o + 2], z[o + 3]]) as usize;
     let u64_at = |o: usize| u64::from_le_bytes(z[o..o + 8].try_into().unwrap()) as usize;
-    // end of central directory (no comment in torch files, but scan back anyway)
+    // end of central directory (no comment in the reference framework files, but scan back anyway)
     let eocd = (0..z.len().saturating_sub(21)).rev().find(|&o| z[o..o + 4] == [0x50, 0x4b, 0x05, 0x06]).ok_or_else(|| anyhow!("not a zip file"))?;
     let (mut n, mut cd) = (u16_at(eocd + 10), u32_at(eocd + 16));
     if cd == 0xffff_ffff || n == 0xffff {
@@ -86,7 +86,7 @@ fn zip_entries(z: &[u8]) -> Result<HashMap<String, (usize, usize)>> {
             }
             e += 4 + len;
         }
-        ensure!(method == 0 && csize == size, "zip entry {name} is compressed (method {method}); torch.save writes stored entries");
+        ensure!(method == 0 && csize == size, "zip entry {name} is compressed (method {method}); the writer stores its entries");
         let data = local + 30 + u16_at(local + 26) + u16_at(local + 28);
         out.insert(name, (data, size));
         o += 46 + nl + el + cl;

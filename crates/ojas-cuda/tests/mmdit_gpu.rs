@@ -1,5 +1,5 @@
-//! The FLUX.2 and Krea-2 transformers on the GPU. The tiny models and their ComfyUI outputs
-//! come from `tools/mmdit/reference.py tiny <ComfyUI> <dir>`:
+//! The FLUX.2 and Krea-2 transformers on the GPU. The tiny models and their the reference pipeline outputs
+//! come from `tools/mmdit/reference.py tiny <pipeline> <dir>`:
 //! `OJAS_MMDIT_GOLDEN=<dir> cargo test -p ojas-cuda --release --test mmdit_gpu -- --ignored --nocapture --test-threads=1`
 //! A released checkpoint is checked the same way against `reference.py real ...`'s dump:
 //! `OJAS_FLUX2_MODEL` / `OJAS_KREA2_MODEL` name the safetensors file and `OJAS_MMDIT_DUMP`
@@ -100,7 +100,7 @@ fn flux2_tiny() {
 }
 
 /// Blocks streamed from the file (int8 rows kept in host memory, uploaded for each step) give the very steps resident ones do, and
-/// both are within int8's distance of ComfyUI's.
+/// both are within int8's distance of the reference pipeline's.
 #[test]
 #[ignore]
 fn flux2_tiny_streamed_blocks_equal_resident_ones() {
@@ -126,7 +126,7 @@ fn flux2_tiny_streamed_blocks_equal_resident_ones() {
         let a = dit.flux2_step(&f, &latent, size[0] as usize, size[1] as usize, sigma, &text).unwrap();
         let b = dit.flux2_step(&f, &latent, size[0] as usize, size[1] as usize, sigma, &text).unwrap();
         let e = rel_l2(&a, &expected);
-        eprintln!("{keep:?}: rel-L2 {e:.2e} against ComfyUI, the second step differs by {:.1e}", rel_l2(&b, &a));
+        eprintln!("{keep:?}: rel-L2 {e:.2e} against the reference pipeline, the second step differs by {:.1e}", rel_l2(&b, &a));
         assert!(e < 0.05, "{keep:?}: {e}");
         assert_eq!(a, b, "{keep:?}: the second step");
         match &first {

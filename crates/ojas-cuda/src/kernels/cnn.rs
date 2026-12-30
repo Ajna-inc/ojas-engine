@@ -1,6 +1,6 @@
-//! CNN inference kernels, ported from PyTorch 2.8.0 ATen (BSD-3-Clause,
+//! CNN inference kernels, ported from the reference framework 2.8.0 ATen (BSD-3-Clause,
 //! `ba56102387ef21a3b04b357e5b183d48f0afefc7`; notice in
-//! `third_party/pytorch-LICENSE`). PyTorch is the bit-exact reference: every entry
+//! `third_party/pytorch-LICENSE`). the reference framework is the bit-exact reference: every entry
 //! reproduces the per-element arithmetic of the named upstream kernel, including the
 //! fp16 "compute in float, round once" rule (`opmath_type<half>` /
 //! `acc_type<half, true>` are `float`). The launch layout is local to this crate and
@@ -124,7 +124,7 @@ extern "C" __global__ void cnn_dwconv_nhwc@S@(const @T@* x, const @T@* weight, @
 // i*img + ((y + pad)*wp + x + pad)*C + c. One thread per output element.
 
 // Max pool on padded NHWC; window bounds are the logical image (pads from the
-// op, not the storage), torch rule: strictly greater wins, NaN always wins.
+// op, not the storage), the reference framework rule: strictly greater wins, NaN always wins.
 extern "C" __global__ void cnn_maxpool_nhwc@S@(const @T@* x, @T@* y, int n, int ch, int h,
                                              int w, int ipad, int iwp, int iimg, int oh,
                                              int ow, int opad, int owp, int oimg, int kh,
@@ -524,7 +524,7 @@ extern "C" __global__ void cnn_grid_sample@S@(const @T@* x, const @T@* grid, @T@
     }
 }
 
-// Deformable convolution (torchvision `deform_conv2d`, ONNX `DeformConv`, group 1), one thread an output value:
+// Deformable convolution (the reference vision library `deform_conv2d`, ONNX `DeformConv`, group 1), one thread an output value:
 // for every kernel point the bilinear sample of the input at the point moved by its (dy, dx) offset (zero outside
 // the image, a corner outside it counts zero), times its mask value, times the weight; summed in float over the
 // offset groups' channels and the kernel's points, plus the bias. x (N,C,H,W), off (N,G*2*K,Ho,Wo), mask (N,G*K,Ho,Wo)
@@ -1786,7 +1786,7 @@ extern "C" __global__ void cnn_zero_pad_f16(__half* y, const int* tab) {
 // cnn_conv_f16 scatters the accumulators from registers and ignores bias/act (the
 // executor then runs cnn_bias_act_nhwc); cnn_conv_fused_f16 applies them as
 // y = act(f16(acc) + bias), parking its 16 x 64 tile in shared memory as f16 first
-// (the rounding cuDNN and torch apply before the bias add) so lanes walk output
+// (the rounding the vendor convolution library and the reference framework apply before the bias add) so lanes walk output
 // channels with contiguous NHWC writes. Running the epilogue from the accumulator
 // registers makes the compiler spill them: +35%, against ~5% via shared memory.
 

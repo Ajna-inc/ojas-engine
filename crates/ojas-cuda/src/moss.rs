@@ -300,7 +300,7 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against ComfyUI on the tiny models of `tools/moss/reference.py` (`OJAS_MOSS_GOLDEN`).
+    /// The device against the reference pipeline on the tiny models of `tools/moss/reference.py` (`OJAS_MOSS_GOLDEN`).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_MOSS_GOLDEN"]
     fn moss_matches_comfyui() {

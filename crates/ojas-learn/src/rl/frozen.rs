@@ -49,7 +49,7 @@ pub struct FrozenMlp {
 }
 
 impl FrozenMlp {
-    /// From PyTorch-layout layers: (weight [out, in] row-major, bias [out]).
+    /// From the reference framework-layout layers: (weight [out, in] row-major, bias [out]).
     pub fn from_layers(layers: &[(Vec<f32>, Vec<f32>)], act: Act) -> Result<Self> {
         ensure!(!layers.is_empty(), "an MLP needs a layer");
         let mut data = Vec::new();

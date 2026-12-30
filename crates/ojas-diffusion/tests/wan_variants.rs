@@ -1,4 +1,4 @@
-//! The CPU reference of the Wan variants (a reference picture's tokens in front, the camera adapter, VACE's extra blocks) against ComfyUI's
+//! The CPU reference of the Wan variants (a reference picture's tokens in front, the camera adapter, VACE's extra blocks) against the reference pipeline's
 //! `WanModel`, `CameraWanModel` and `VaceWanModel` on tiny models from `scripts/wan_variants.py`:
 //! `OJAS_WAN_VARIANTS=<dir> cargo test -p ojas-diffusion --release --test wan_variants -- --nocapture`
 //! Without the variable the test passes without running.
@@ -35,7 +35,7 @@ fn wan_variants_match_comfyui() {
         let e = rel_l2(&out, &want);
         eprintln!("{tag}: rel-L2 {e:.2e}");
         assert!(e < 5e-3, "{tag}: {e}");
-        // each extra changes the answer: without it the output is not ComfyUI's (a VACE model cannot run without its video)
+        // each extra changes the answer: without it the output is not the reference pipeline's (a VACE model cannot run without its video)
         if tag != "vace" {
             let bare = model.forward_extras(&latent, frames, height, width, &sigmas, &caption, &clip, &Extras::default()).unwrap();
             assert!(rel_l2(&bare, &want) > 20.0 * e, "{tag}: the extra changed nothing");

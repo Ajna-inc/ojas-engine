@@ -1,4 +1,4 @@
-//! SD3.5's `ControlNetEmbedder` (`comfy.cldm.dit_embedder`) against ComfyUI on tiny random weights (`tools/sd3/reference_embedder.py`),
+//! SD3.5's `ControlNetEmbedder` the reference implementation against the reference pipeline on tiny random weights (`tools/sd3/reference_embedder.py`),
 //! in both layouts. `OJAS_SD3_EMBEDDER_REF=<dir> cargo test -p ojas-diffusion --release --test sd3_embedder -- --nocapture`
 
 use ojas_diffusion::qwen_image_v1::Named;

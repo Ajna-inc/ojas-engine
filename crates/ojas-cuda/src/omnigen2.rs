@@ -328,7 +328,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against ComfyUI's on the model `tools/omnigen2/reference.py` writes (`OJAS_OMNI_REF`):
+    /// The device pass against the reference pipeline's on the model `tools/omnigen2/reference.py` writes (`OJAS_OMNI_REF`):
     /// `cargo test -p ojas-cuda --release -- --ignored omnigen2_step --nocapture`
     #[test]
     #[ignore]
@@ -346,7 +346,7 @@ mod tests {
             let refs: Vec<ojas_diffusion::mmdit::Reference> = data.iter().map(|(l, s)| ojas_diffusion::mmdit::Reference { latent: l, height: s[1], width: s[2], at: [0; 3] }).collect();
             let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("t")[0], context: &context, references: &refs };
             let e = ojas_diffusion::rel_l2(&ltx.omnigen2_step(&model, &step).unwrap(), &get("out"));
-            eprintln!("omnigen2 case {case}: rel-L2 {e:.2e} against ComfyUI");
+            eprintln!("omnigen2 case {case}: rel-L2 {e:.2e} against the reference pipeline");
             assert!(e < 2e-2, "{case}: {e}");
         }
     }

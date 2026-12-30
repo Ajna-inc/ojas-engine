@@ -144,7 +144,7 @@ impl SafeTensors {
     }
 }
 
-/// Load a (possibly sharded) HF checkpoint directory: every tensor whose name
+/// Load a (possibly sharded) published checkpoint directory: every tensor whose name
 /// passes `want` → (shape, f32 data). Shards are opened one at a time so peak
 /// memory is one shard + the harvested tensors. Falls back to a single
 /// `model.safetensors` when there is no index.json.
@@ -177,7 +177,7 @@ pub fn load_dir_f32(
 }
 
 // ============================================================================
-// Multi-shard reader for HF checkpoints (`model.safetensors.index.json`)
+// Multi-shard reader for published checkpoints (`model.safetensors.index.json`)
 // ============================================================================
 //
 // The helper above reads one file fully into RAM and only widens floats. Modern
@@ -431,7 +431,7 @@ impl SafeIndex {
         })
     }
 
-    /// Parse `config.json` from the checkpoint dir (the HF sidecar).
+    /// Parse `config.json` from the checkpoint dir (the published sidecar).
     pub fn config(&self) -> Result<serde_json::Value> {
         let bytes = std::fs::read(self.dir.join("config.json"))
             .map_err(|e| anyhow!("config.json: {e}"))?;
@@ -445,7 +445,7 @@ impl SafeIndex {
     }
 }
 
-/// A handful of common HF `config.json` fields, parsed once for arch detection.
+/// A handful of common published `config.json` fields, parsed once for arch detection.
 /// Zero for anything the file does not carry — callers check what they need.
 #[derive(Clone, Debug, Default)]
 pub struct HfConfig {
@@ -551,7 +551,7 @@ pub fn serialize(tensors: &[(&str, &str, Vec<usize>, Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-/// Write f32 tensors as a safetensors file (loadable by `safetensors.torch.load_file`).
+/// Write f32 tensors as a safetensors file (readable by any safetensors loader).
 pub fn write_f32(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<()> {
     let mut header = serde_json::Map::new();
     let mut off = 0usize;

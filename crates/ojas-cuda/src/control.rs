@@ -210,14 +210,14 @@ mod tests {
     use ojas_diffusion::rel_l2;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// What the reference script writes: `python scripts/control_reference.py <ComfyUI> <dir>`.
+    /// What the reference script writes: `python scripts/control_reference.py <pipeline> <dir>`.
     fn folder() -> Option<String> {
         std::env::var("OJAS_CONTROL_REF").ok()
     }
 
     const BAR: f64 = 2e-2;
 
-    /// Z-Image: ComfyUI's own control patch against ours, for the three kinds of file, two
+    /// Z-Image: the reference pipeline's own control patch against ours, for the three kinds of file, two
     /// sizes (one whose tokens do not fill a multiple of 32), both strengths, and none.
     /// `cargo test -p ojas-cuda --release -- --ignored z_image_control --nocapture`
     #[test]
@@ -247,7 +247,7 @@ mod tests {
                 let moved = rel_l2(&run(1.0), &plain);
                 for (strength, key) in [(1.0, "s1.0"), (0.6, "s0.6")] {
                     let error = rel_l2(&run(strength), &get(key));
-                    eprintln!("z-image {kind} {case} ({h}x{w}) strength {strength}: rel-L2 {error:.5} against ComfyUI (no control {base:.5}; control moves the step by {moved:.2})");
+                    eprintln!("z-image {kind} {case} ({h}x{w}) strength {strength}: rel-L2 {error:.5} against the reference pipeline (no control {base:.5}; control moves the step by {moved:.2})");
                     assert!(error < BAR, "{kind} {case} {strength}: {error}");
                 }
             }
@@ -292,7 +292,7 @@ mod tests {
                 let moved = rel_l2(&run(1.0), &plain);
                 for (strength, key) in [(1.0, "s1.0"), (0.6, "s0.6")] {
                     let error = rel_l2(&run(strength), &get(key));
-                    eprintln!("qwen-image {kind} {case} strength {strength}: rel-L2 {error:.5} against ComfyUI (no control {base:.5}; control moves the step by {moved:.2})");
+                    eprintln!("qwen-image {kind} {case} strength {strength}: rel-L2 {error:.5} against the reference pipeline (no control {base:.5}; control moves the step by {moved:.2})");
                     assert!(error < BAR, "{kind} {case} {strength}: {error}");
                 }
             }

@@ -1121,7 +1121,7 @@ impl<'a> Trainer<'a> {
     }
 }
 
-/// HF tensor name → trainer weight key (None = skip, e.g. vision tower).
+/// Published tensor name → trainer weight key (None = skip, e.g. vision tower).
 fn map_name(n: &str) -> Option<String> {
     if n == "lm_head.weight" { return Some("lm_head".into()); }
     let n = n.strip_prefix("model.")?;

@@ -1,6 +1,6 @@
 //! MiniMax-H3's video-and-audio transformer: its host side (the packed sequence, rotary
 //! tables, noise levels and modulations) and a CPU reference of the whole forward pass. The
-//! device pass is `ojas_cuda::minimax`; ComfyUI's `minimax/model.py` is what both follow.
+//! device pass is `ojas_cuda::minimax`; the reference implementation is what both follow.
 //!
 //! One sequence holds `[text | keyframes | references | audio | video]`. A video latent is
 //! `[24][frames][height][width]` with 2x2 pixels a token; an audio latent is
@@ -60,7 +60,7 @@ impl Config {
         let (_, out) = shape(g, "final_layer.video_out")?;
         ensure!(out % VIDEO_TOKEN == 0 && out > 0, "final_layer.video_out has {out} rows, not a multiple of {VIDEO_TOKEN}");
         let pdd_steps = out / VIDEO_TOKEN;
-        // the heads are stacked in a checkpoint that declares them in its config; a stack is only read where ComfyUI's
+        // the heads are stacked in a checkpoint that declares them in its config; a stack is only read where the reference pipeline's
         // reference is (the image model, which has no audio stream)
         ensure!(pdd_steps == 1 || !audio, "stacked output heads on a model with an audio stream are not supported");
         ensure!(!audio || g.tensors.contains_key("final_layer.audio_out.weight"), "an audio stream without final_layer.audio_out");
@@ -279,7 +279,7 @@ pub struct Step<'a> {
     pub visual_aug: f32,
     pub audio_aug: f32,
     /// The sampler's whole noise schedule, which a model with stacked output heads reads to know which grid
-    /// intervals a step spans (ComfyUI's `sample_sigmas`); empty where the heads are not stacked.
+    /// intervals a step spans (the reference implementation); empty where the heads are not stacked.
     pub schedule: &'a [f32],
 }
 
@@ -306,7 +306,7 @@ fn nearest(grid: &[f32], sigma: f32) -> usize {
 }
 
 /// The intervals `start..stop` of the grid a step from `sigma` spans: the schedule's entry nearest `sigma` and the
-/// next one, each moved to the grid's nearest point (ComfyUI's `FinalLayer.forward`).
+/// next one, each moved to the grid's nearest point (the reference implementation).
 pub fn pdd_span(grid: &[f32], schedule: &[f32], sigma: f32) -> Result<(usize, usize)> {
     ensure!(!schedule.is_empty(), "the stacked output heads need the sampler's sigma schedule");
     let n = grid.len() - 1;
@@ -679,7 +679,7 @@ mod tests {
         (num / b.iter().map(|y| y * y).sum::<f32>()).sqrt()
     }
 
-    /// The CPU pass against ComfyUI's, on a tiny model with random weights: the directory
+    /// The CPU pass against the reference pipeline's, on a tiny model with random weights: the directory
     /// `scripts/minimax_h3_reference.py` writes, as `OJAS_MINIMAX_REF`.
     #[test]
     fn reference_matches_comfyui() {
@@ -719,7 +719,7 @@ mod tests {
             let (v, a) = reference(&mut g, &step).unwrap();
             let (ev, ea) = (rel_l2(&v, &get("out_video")), rel_l2(&a, &get("out_audio")));
             eprintln!("{case}: rel-L2 text {refined:.6}, video {ev:.6}, audio {ea:.6}");
-            // with int8 weights ComfyUI moves this much against itself for inputs moved by
+            // with int8 weights the reference pipeline moves this much against itself for inputs moved by
             // 3e-7; a `float` dump agrees to 1e-6
             assert!(refined < 2e-3 && ev < 2e-2 && ea < 2e-2, "{case}");
         }
@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(pdd_span(&grid, &[1.0, 0.75, 0.25, 0.0], 0.0).unwrap(), (2, 3));
     }
 
-    /// The image checkpoint's pass against ComfyUI's `MiniMaxH3ImageModel` (`scripts/minimax_h3_image_reference.py`,
+    /// The image checkpoint's pass against the reference implementation (`scripts/minimax_h3_image_reference.py`,
     /// as `OJAS_MINIMAX_IMAGE_REF`): six stacked heads, no audio stream, a reference picture.
     #[test]
     fn image_reference_matches_comfyui() {

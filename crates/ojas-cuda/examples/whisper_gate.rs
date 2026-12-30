@@ -11,7 +11,7 @@
 //! CPU model with f32 weights as the oracle and reports whether the tokens are the same;
 //! `--mel` compares the card's log-mel with the host's.
 //! `--mixed` adds the model's code-mixed marker after the language token. `<whisper.gguf>` may also be a
-//! Hugging Face Whisper checkpoint folder, which is read as it is.
+//! published Whisper checkpoint folder, which is read as it is.
 
 use anyhow::{ensure, Context, Result};
 use ojas_cpu::whisper_decode::{transcribe_on, DecodeOpts, SpeechModel};

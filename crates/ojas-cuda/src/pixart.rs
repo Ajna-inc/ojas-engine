@@ -252,7 +252,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against ComfyUI's on the models `tools/pixart/reference.py` writes
+    /// The device pass against the reference pipeline's on the models `tools/pixart/reference.py` writes
     /// (`OJAS_PIXART_REF`): `cargo test -p ojas-cuda --release -- --ignored pixart_step --nocapture`
     #[test]
     #[ignore]
@@ -269,7 +269,7 @@ mod tests {
                 let (x, context) = (get("x"), get("context"));
                 let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("t")[0] / 1000.0, context: &context, size: &[] };
                 let e = ojas_diffusion::rel_l2(&ltx.pixart_step(&model, &step).unwrap(), &get("out"));
-                eprintln!("{name} case {case}: rel-L2 {e:.2e} against ComfyUI");
+                eprintln!("{name} case {case}: rel-L2 {e:.2e} against the reference pipeline");
                 assert!(e < 2e-2, "{name} {case}: {e}");
             }
         }

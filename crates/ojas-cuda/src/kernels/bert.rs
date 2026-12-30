@@ -15,7 +15,7 @@
 //! | `act_m`                   | x, out, n, act                                                    | `[ceil(n/256), 1, 1]`     | 256   |
 //! | `ple_gather`              | table([*, hd]), rows(i32 [n]), emb([n, hd]), hd, n                | `[ceil(n*hd/256), 1, 1]`  | 256   |
 //!
-//! `act`: 1 tanh-GELU, 3 erf-GELU (ModernBERT, PyTorch `nn.GELU()`), 4 ReLU, else SiLU — the
+//! `act`: 1 tanh-GELU, 3 erf-GELU (ModernBERT, the reference framework `nn.GELU()`), 4 ReLU, else SiLU — the
 //! codes of Metal's `ffn_act`.
 //!
 //! `attention_m_bidir_span` is `attention_m_bidir` (`attn_bidir.rs`) with a per-row key

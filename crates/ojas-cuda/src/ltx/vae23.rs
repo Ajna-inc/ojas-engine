@@ -1,5 +1,5 @@
 //! The LTX 2.3 convolutional video autoencoder on the card: the host module's network
-//! (`ojas_diffusion::ltx::vae23`, which this is checked against, and that against ComfyUI's `VideoVAE`) with its
+//! (`ojas_diffusion::ltx::vae23`, which this is checked against, and that against the reference implementation) with its
 //! convolutions as gathers of taps and one f16 product, in runs of tokens.
 //!
 //! A clip is held whole on the card, channel-last: the released decoder's widest tensor is the last stage's

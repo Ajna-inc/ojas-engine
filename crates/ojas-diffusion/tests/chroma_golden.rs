@@ -1,4 +1,4 @@
-//! The CPU reference against ComfyUI's own `Chroma` on the tiny model of `tools/chroma/reference.py`
+//! The CPU reference against the reference pipeline's own `Chroma` on the tiny model of `tools/chroma/reference.py`
 //! (`OJAS_CHROMA_GOLDEN` is the directory it wrote). Skipped without it.
 use ojas_diffusion::chroma::Model;
 use ojas_diffusion::rel_l2;

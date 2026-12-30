@@ -602,7 +602,7 @@ pub unsafe extern "C" fn ojas_sd_encode(p: *const OjasSd, ids: *const u32, weigh
 }
 
 /// [`ojas_sd_encode`] reading the text encoders' state `skip` layers short of their last (the
-/// model's own if `skip` is negative): ComfyUI's `CLIP Set Last Layer` of -2 is 1 here.
+/// model's own if `skip` is negative): the reference implementation of -2 is 1 here.
 ///
 /// # Safety
 /// As [`ojas_sd_encode`].

@@ -2,9 +2,9 @@
 //! second needs a CUDA device and the small models that these write (on the CPU):
 //!
 //! ```text
-//! python -I tools/mmdit/reference.py tiny <ComfyUI> <dir>/mmdit
-//! python -I scripts/wan_reference.py <ComfyUI> <dir>/wan
-//! python scripts/qwen_image21_reference.py <ComfyUI> <dir>/qwen
+//! python -I tools/mmdit/reference.py tiny <pipeline> <dir>/mmdit
+//! python -I scripts/wan_reference.py <pipeline> <dir>/wan
+//! python scripts/qwen_image21_reference.py <pipeline> <dir>/qwen
 //! python -I tools/lora/tiny_dit.py <dir>/mmdit/*_model.safetensors <dir>/wan/wan_{f16,fp8}.safetensors <dir>/qwen/weights.safetensors
 //! OJAS_DIT_TINY=<dir> cargo test -p ojas-ffi -- --ignored dit --test-threads=1 --nocapture
 //! ```
@@ -199,7 +199,7 @@ fn wan_files_with_more_inputs_open_and_say_what_they_take() {
     assert!(last_error().contains("no VACE blocks"), "{}", last_error());
     assert_eq!(unsafe { ojas_dit_set_wan(plain.0, none, 0, none, 0, std::ptr::null(), 0) }, 0, "{}", last_error());
 
-    // the reference convolution and the camera adapter, by the names of ComfyUI's classes
+    // the reference convolution and the camera adapter, by the names of the reference pipeline's classes
     let m = Open::new(&wan_variant_header(&dir, "ref", &[("ref_conv.weight", &[128, 8, 2, 2]), ("ref_conv.bias", &[128])]));
     let (_, i) = m.info();
     assert_eq!((i.wan_reference_channels, i.wan_camera, i.wan_vace_channels), (8, 0, 0));
@@ -316,7 +316,7 @@ struct Inputs {
     wan: (Vec<f32>, Vec<f32>, Vec<(Vec<f32>, f32)>),
 }
 
-/// The first case ComfyUI's outputs were written for.
+/// The first case the reference pipeline's outputs were written for.
 fn golden(file: &str) -> Inputs {
     let r = SafeTensors::open(file).unwrap();
     let f = |n: &str| r.f32(n).unwrap();
@@ -325,7 +325,7 @@ fn golden(file: &str) -> Inputs {
         // a model with a picture encoder is given the CLIP vision features as its pooled vector
         let extra = r.shape("clip").is_ok().then(|| (f("clip"), None));
         let reference = if r.shape("reference").is_ok() { f("reference") } else { vec![] };
-        // the camera adapter's tokens, made here on the host as the nodes make them (with ComfyUI's adapter) for a clip
+        // the camera adapter's tokens, made here on the host as the nodes make them (with the reference pipeline's adapter) for a clip
         let addend = if r.shape("camera").is_ok() {
             let model = ojas_diffusion::wan::Reference::open(&file.replace(".ref.", ".")).unwrap();
             model.camera_addend(&f("camera"), s[1], s[2], s[3]).unwrap()
@@ -362,7 +362,7 @@ fn golden(file: &str) -> Inputs {
         Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: f("0.t"), caption: f("0.context"), out: f("0.out"), extra: None, wan: Default::default() }
     } else if file.contains("/pixart/") {
         let s = r.shape("0.x").unwrap();
-        // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which ComfyUI fills in from the latent when no conditioning names them
+        // Alpha is given the picture's size and aspect ratio as a "pooled" vector, which the reference pipeline fills in from the latent when no conditioning names them
         let extra = file.contains("alpha").then(|| (vec![(s[1] * 8) as f32, (s[2] * 8) as f32, s[1] as f32 / s[2] as f32], None));
         Inputs { latent: f("0.x"), shape: [1, s[1], s[2]], sigmas: vec![f("0.t")[0] / 1000.0], caption: f("0.context"), out: f("0.out"), extra, wan: Default::default() }
     } else if file.contains("/qwen/") {
@@ -381,7 +381,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
     (num / b.iter().map(|y| f64::from(*y).powi(2)).sum::<f64>()).sqrt() as f32
 }
 
-/// Model, ComfyUI's outputs, and the largest relative error allowed.
+/// Model, the reference pipeline's outputs, and the largest relative error allowed.
 const TINY: [(&str, &str, f32); 32] = [
     ("moss/moss", "moss/moss_golden", 0.02),
     ("moss/moss_fused", "moss/moss_fused_golden", 0.02),
@@ -426,7 +426,7 @@ fn tiny() -> Option<String> {
     std::env::var("OJAS_DIT_TINY").ok()
 }
 
-/// Steps against ComfyUI's, twice with the model given back and loaded again between.
+/// Steps against the reference pipeline's, twice with the model given back and loaded again between.
 #[test]
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
 fn dit_steps_match_comfyui() {
@@ -499,12 +499,12 @@ fn dit_loras_do_what_merged_weights_do() {
         eprintln!("{model}: the adapter changes the output by {size:.2}; error of the change {e:.3}");
         assert!(size > 0.05 && e < 0.05, "{model}: {e}");
 
-        // the names of the diffusers layout (FLUX.1), which split the joined weights, give the same
+        // the names of the reference library layout (FLUX.1), which split the joined weights, give the same
         let diffusers = format!("{at}.lora_diffusers.safetensors");
         if std::path::Path::new(&diffusers).exists() {
             assert_eq!(m.loras(&[(&diffusers, 1.0)]), 0, "{}", last_error());
             let split = rel_l2(&m.step(&x), &with);
-            eprintln!("{model}: diffusers names against the file's own: {split:.2e}");
+            eprintln!("{model}: the reference layout names against the file's own: {split:.2e}");
             assert!(split < 1e-3, "{model}: {split}");
             assert_eq!(m.loras(&[(&lora, 1.0)]), 0);
         }
@@ -542,7 +542,7 @@ fn dit_loras_do_what_merged_weights_do() {
     }
 }
 
-/// Two experts that take turns on the device, each with its adapter, under ComfyUI's sampling of
+/// Two experts that take turns on the device, each with its adapter, under the reference pipeline's sampling of
 /// the pair (`wan_pair.ref` of `scripts/wan_reference.py`).
 #[test]
 #[ignore = "needs a CUDA device and OJAS_DIT_TINY"]
@@ -687,10 +687,10 @@ impl Drop for OpenControl {
     }
 }
 
-/// The step through the C functions with a control file against ComfyUI's: a tiny Z-Image of
+/// The step through the C functions with a control file against the reference pipeline's: a tiny Z-Image of
 /// 30 layers with the three kinds of file, a tiny Qwen-Image 2.1 with both feed-forwards; the
 /// control given and taken away, a strength of zero, a wrong size.
-/// `python scripts/control_reference.py <ComfyUI> <dir>`, then
+/// `python scripts/control_reference.py <pipeline> <dir>`, then
 /// `OJAS_CONTROL_REF=<dir> cargo test -p ojas-ffi --lib -- --ignored dit_controls --test-threads=1 --nocapture`
 #[test]
 #[ignore = "needs a CUDA device and OJAS_CONTROL_REF"]
@@ -726,7 +726,7 @@ fn dit_controls_match_comfyui() {
                 let mut out = vec![0.0; latent.len()];
                 assert_eq!(step(&mut out), 0, "{}", last_error());
                 let e = rel_l2(&out, &f(key));
-                eprintln!("{family}/{kind} strength {strength}: rel-L2 {e:.2e} against ComfyUI; control moves the step by {:.2}", rel_l2(&out, &plain));
+                eprintln!("{family}/{kind} strength {strength}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
                 assert!(e < 0.02, "{family}/{kind} {strength}: {e}");
             }
             // zero is no control, and is not run; a control given up is no control
@@ -751,7 +751,7 @@ fn dit_controls_match_comfyui() {
     }
 }
 
-/// FLUX.1 ControlNet files through the C functions against ComfyUI's `ControlNetFlux` on the tiny files of
+/// FLUX.1 ControlNet files through the C functions against the reference implementation on the tiny files of
 /// `tools/flux1/reference_control.py` (union with a mode, plain, XLabs' picture hint; strength 0.8; zero and none are the plain step).
 /// `OJAS_FLUX_CONTROL_REF=<dir> cargo test -p ojas-ffi --lib -- --ignored flux1_controls --test-threads=1 --nocapture`
 #[test]
@@ -782,7 +782,7 @@ fn flux1_controls_match_comfyui() {
         let mut out = vec![0.0; latent.len()];
         assert_eq!(step(&mut out), 0, "{}", last_error());
         let e = rel_l2(&out, &f("out"));
-        eprintln!("flux control through C, case {case}: rel-L2 {e:.2e} against ComfyUI; control moves the step by {:.2}", rel_l2(&out, &plain));
+        eprintln!("flux control through C, case {case}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
         assert!(e < 5e-3, "case {case}: {e}");
         assert_eq!(set(0.0), 0);
         assert_eq!(step(&mut out), 0);
@@ -802,7 +802,7 @@ fn flux1_controls_match_comfyui() {
     assert!(last_error().contains("mode 2 of 0"), "{}", last_error());
 }
 
-/// Qwen-Image's, SD3's and Hunyuan-DiT's ControlNets through the C functions against ComfyUI's outputs on tiny weights
+/// Qwen-Image's, SD3's and Hunyuan-DiT's ControlNets through the C functions against the reference pipeline's outputs on tiny weights
 /// (`OJAS_QWEN_CONTROL_REF`, `OJAS_SD3_CONTROL_REF`, `OJAS_HYDIT_REF`; each is skipped when unset):
 /// `cargo test -p ojas-ffi --release -- --ignored other_controls --nocapture`
 #[test]
@@ -839,7 +839,7 @@ fn other_controls_match_comfyui() {
             let mut out = vec![0.0; latent.len()];
             assert_eq!(step(&mut out), 0, "{}", last_error());
             let e = rel_l2(&out, &f("out"));
-            eprintln!("{var} through C, case {case}: rel-L2 {e:.2e} against ComfyUI; control moves the step by {:.2}", rel_l2(&out, &plain));
+            eprintln!("{var} through C, case {case}: rel-L2 {e:.2e} against the reference pipeline; control moves the step by {:.2}", rel_l2(&out, &plain));
             assert!(e < 5e-3, "{var} case {case}: {e}");
             let zero = OjasDitControl { strength: 0.0, ..item };
             assert_eq!(unsafe { ojas_dit_set_controls(model.0, &zero, 1) }, 0);
@@ -872,7 +872,7 @@ fn omnigen2_references_match_comfyui() {
         let mut out = vec![0.0; f("x").len()];
         assert_eq!(model.raw_step_beside(&f("x"), [1, s[1], s[2]], &f("t"), id, &references, &mut out), 0, "{}", last_error());
         let e = rel_l2(&out, &f("out"));
-        eprintln!("omnigen2 through C, case {case} ({} references): rel-L2 {e:.2e} against ComfyUI", references.len());
+        eprintln!("omnigen2 through C, case {case} ({} references): rel-L2 {e:.2e} against the reference pipeline", references.len());
         assert!(e < 5e-3, "case {case}: {e}");
         // a reference that is not whole patches is refused with its size
         if let Some(first) = references.first() {

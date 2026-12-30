@@ -1,7 +1,7 @@
 //! Qwen-Image 2.1's transformer: its host side (the order of text, reference pictures and the
 //! target picture in one sequence, which rows each row attends to, and the rotary tables) and a
 //! CPU reference of the whole forward pass. The device pass is `ojas_cuda::qwen_image`;
-//! ComfyUI's `qwen_image21/model.py` is what both follow.
+//! The reference implementation is what both follow.
 //!
 //! Latents are `[channels][height][width]`, one token a latent pixel.
 
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(latent(&tokens(&x, 3), 3), x);
     }
 
-    /// The CPU pass against ComfyUI's, on a tiny model with random weights: the directory
+    /// The CPU pass against the reference pipeline's, on a tiny model with random weights: the directory
     /// `scripts/qwen_image21_reference.py` writes, as `OJAS_QWEN_IMAGE_REF`.
     #[test]
     fn reference_matches_comfyui() {

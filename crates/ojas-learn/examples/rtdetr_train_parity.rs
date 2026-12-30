@@ -1,7 +1,7 @@
-//! One RT-DETRv2 training step (train-mode BN, no denoising) vs PyTorch: every
+//! One RT-DETRv2 training step (train-mode BN, no denoising) vs the reference framework: every
 //! loss term and every parameter's gradient norm (printed when off by > 2%, or
 //! all with ALL=1). `rtdetr_train_parity model.pth prefix input.f32 ref.json`
-//! The reference must come from PyTorch on CUDA: PyTorch 2.8's CPU BatchNorm
+//! The reference must come from the reference framework on CUDA: the reference framework 2.8's CPU BatchNorm
 //! backward returns wrong bias / weight gradients when the incoming gradient is
 //! non-contiguous (here: after the decoder's flatten + permute).
 use ojas_learn::backend::Backend;
@@ -40,9 +40,9 @@ fn main() -> anyhow::Result<()> {
             let ours = t.value(*v)[0] as f64;
             let want = rf["losses"][name].as_f64().unwrap_or(f64::NAN);
             worst = worst.max(rel(ours, want));
-            println!("  {name:18} ours {ours:.6}  torch {want:.6}");
+            println!("  {name:18} ours {ours:.6}  reference {want:.6}");
         }
-        println!("  total {tv:.6} torch {:.6}   worst loss-term relative error {worst:.2e}", rf["total"].as_f64().unwrap());
+        println!("  total {tv:.6} reference {:.6}   worst loss-term relative error {worst:.2e}", rf["total"].as_f64().unwrap());
         let mut all = 0.0f64;
         for (name, p) in &st.params {
             if let Some(g) = t.param_var(p).and_then(|v| t.grad_vec(v)) {
@@ -51,12 +51,12 @@ fn main() -> anyhow::Result<()> {
                 if let Some(w) = rf["grad_norm"][name].as_f64() {
                     let e = rel(n.sqrt(), w);
                     if e > 2e-2 || std::env::var("ALL").is_ok() {
-                        println!("  |grad| {name:62} ours {:.5}  torch {w:.5}  ({:.1e})", n.sqrt(), e);
+                        println!("  |grad| {name:62} ours {:.5}  reference {w:.5}  ({:.1e})", n.sqrt(), e);
                     }
                 }
             }
         }
-        println!("  |grad| all ours {:.4} torch {:.4}", all.sqrt(), rf["grad_norm_all"].as_f64().unwrap());
+        println!("  |grad| all ours {:.4} reference {:.4}", all.sqrt(), rf["grad_norm_all"].as_f64().unwrap());
         let _ = be.len(t.buf(xv));
     }
     Ok(())

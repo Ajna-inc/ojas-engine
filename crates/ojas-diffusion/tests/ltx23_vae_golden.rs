@@ -1,4 +1,4 @@
-//! The LTX 2.3 video autoencoder on the host against ComfyUI's `VideoVAE` (tiny weights, `tools/ltx/vae23_reference.py`).
+//! The LTX 2.3 video autoencoder on the host against the reference implementation (tiny weights, `tools/ltx/vae23_reference.py`).
 //! `OJAS_LTX23_VAE=<dir of the script's output> cargo test -p ojas-diffusion --release --test ltx23_vae_golden -- --nocapture`
 //! Without the variable the tests pass without running.
 

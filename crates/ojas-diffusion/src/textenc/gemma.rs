@@ -1,10 +1,10 @@
-//! Gemma stacks as ComfyUI runs them for text conditioning: Gemma-2 2B (Lumina-Image 2) and
+//! Gemma stacks as the reference pipeline runs them for text conditioning: Gemma-2 2B (Lumina-Image 2) and
 //! Gemma 3 (4B, 12B). This is the part that is not the forward pass: the SentencePiece
-//! tokenizer with ComfyUI's own handling of special tokens and weights, which rows attention
+//! tokenizer with the reference pipeline's own handling of special tokens and weights, which rows attention
 //! reads, the rotary tables and the layer plan. [`super::reference::gemma`] is the forward
 //! pass on the CPU.
 //!
-//! What ComfyUI's configuration gives (no soft caps, which the released Gemma-2 has):
+//! What the reference pipeline's configuration gives (no soft caps, which the released Gemma-2 has):
 //!
 //! * Gemma-2: attention over the whole prefix in every layer, rotary base 1e4, heads of 256,
 //!   no norms on queries and keys.
@@ -20,7 +20,7 @@ use ojas_tokenize::SpmBpe;
 use super::tokens::{plain, weighted};
 use super::{Prompt, Target, MAX_TOKENS};
 
-/// The start-of-sequence token; also what ComfyUI's empty prompt starts with.
+/// The start-of-sequence token; also what the reference pipeline's empty prompt starts with.
 pub const BOS: u32 = 2;
 /// The padding token.
 pub const PAD: u32 = 0;
@@ -67,7 +67,7 @@ pub fn rotary(rows: usize, hd: usize, theta: f64, scale: f64) -> (Vec<f32>, Vec<
     (0..rows).flat_map(|p| freq.iter().map(move |f| (p as f32 * f).sin_cos())).map(|(s, c)| (c, s)).unzip()
 }
 
-/// ComfyUI's SentencePiece wrapper and the Gemma tokenizers around it.
+/// The reference pipeline's SentencePiece wrapper and the Gemma tokenizers around it.
 pub struct GemmaTokenizer {
     spm: SpmBpe,
 }
@@ -82,7 +82,7 @@ impl GemmaTokenizer {
         Ok(GemmaTokenizer::new(SpmBpe::from_spm(bytes).ok_or_else(|| anyhow::anyhow!("spiece_model is not a SentencePiece model of the BPE kind"))?))
     }
 
-    /// The strings ComfyUI replaces by an id before SentencePiece sees the text.
+    /// The strings the reference pipeline replaces by an id before SentencePiece sees the text.
     fn specials(target: Target) -> &'static [(&'static str, u32)] {
         match target {
             Target::Lumina2 => &[("<end_of_turn>", 107)],
@@ -117,7 +117,7 @@ impl GemmaTokenizer {
         ids
     }
 
-    /// What ComfyUI's `SDTokenizer` makes of `text` for a Gemma encoder: each weighted run is
+    /// What the reference implementation makes of `text` for a Gemma encoder: each weighted run is
     /// tokenized on its own and loses its first token (the start token, or, when the run holds a
     /// special string, whatever came first), and one start token leads them all.
     pub fn prompt(&self, target: Target, text: &str) -> Result<Prompt> {
@@ -148,7 +148,7 @@ impl GemmaTokenizer {
             weights.splice(0..0, std::iter::repeat_n(1.0, start));
         }
         ensure!(ids.len() <= MAX_TOKENS, "a prompt of {} tokens is longer than {MAX_TOKENS}", ids.len());
-        // attention reads everything up to the first padding token after the text: ComfyUI
+        // attention reads everything up to the first padding token after the text: the reference pipeline
         // treats it as the end of the prompt and masks it and what follows
         let real = ids.iter().enumerate().skip(start).find(|&(i, &t)| t == PAD && i >= start).map_or(ids.len(), |(i, _)| i);
         let weighted = weights.iter().any(|&w| w != 1.0);
@@ -183,7 +183,7 @@ mod tests {
     use crate::textenc::{arrange, reference, Tokenizer};
     use ojas_formats::safetensors::SafeTensors;
 
-    /// What ComfyUI made of prompts on the files of `tools/gemma/reference.py` (`OJAS_GEMMA_REF`):
+    /// What the reference pipeline made of prompts on the files of `tools/gemma/reference.py` (`OJAS_GEMMA_REF`):
     /// its token ids, and its hidden states against this reference on the CPU.
     #[test]
     fn host_reference_matches_comfyui() {

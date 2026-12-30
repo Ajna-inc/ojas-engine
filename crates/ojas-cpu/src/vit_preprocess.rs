@@ -19,7 +19,7 @@
 //!    with 22 fractional bits and a `clip8` per output pixel; the per-pass
 //!    rounding and the [0,255] clamp are part of the algorithm, so resampling
 //!    in f32 and quantizing afterwards gives different bytes. Bicubic here is
-//!    Pillow's a = -0.5, not the a = -0.75 that PyTorch and OpenCV use.
+//!    the reference preprocessor's a = -0.5, not the a = -0.75 that other imaging code uses.
 //! 3. Qwen3-VL resizes with `PAD_CEIL`, not a stretch. `image_resize_pad`
 //!    defaults to `PAD_CEIL` (clip-model.h:67) and the qwen3vl branch
 //!    never overrides it: the image is scaled by
@@ -172,7 +172,7 @@ const PRECISION_BITS: i32 = 32 - 8 - 2;
 
 /// Filter weight at distance `x` from a pixel centre.
 ///
-/// Bicubic uses Pillow's a = -0.5; PyTorch and OpenCV use a = -0.75 and produce
+/// Bicubic uses the reference preprocessor's a = -0.5; other imaging code uses a = -0.75 and produce
 /// visibly different bytes. All arithmetic is `f64`, as in the reference.
 #[inline]
 fn resample_filter(x: f64, algo: ResizeAlgo) -> f64 {

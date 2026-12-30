@@ -1,4 +1,4 @@
-//! LTX 2.3's text path on the CPU against ComfyUI's own classes (`tools/ltx/text23_reference.py`, tiny random weights): the
+//! LTX 2.3's text path on the CPU against the reference pipeline's own classes (`tools/ltx/text23_reference.py`, tiny random weights): the
 //! Gemma 3 stack read at every layer, the dual linear feature extractor over the attended rows, and the two embeddings
 //! connectors. `OJAS_LTX23_TEXT_REF` is the folder that script wrote, `OJAS_GEMMA_REF` the one `tools/gemma/reference.py` wrote.
 //! Without them the test passes without running.

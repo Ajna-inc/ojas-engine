@@ -240,7 +240,7 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
         let words = text(prompt_text)?;
         let h = handle(p)?;
         if h.is_set() {
-            // one prompt for every part, as ComfyUI's CLIPTextEncode gives it
+            // one prompt for every part, as the reference pipeline's CLIPTextEncode gives it
             return h.encode_parts(Prompts::same(&words), rows, width, attended, None);
         }
         let (features, shape) = h.call(move |ltx, l| {
@@ -256,7 +256,7 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
             let attended = made.real.saturating_sub(made.from.max(made.start)).min(made.rows);
             if let (Target::Gemma3All, Some(projection)) = (l.target, &l.projection) {
                 // LTX 2.3: the feature extractor over the rows the attention mask lets through (the trailing ones), as
-                // ComfyUI's LTXAVTEModel keeps them; the padding rows are not read further
+                // The reference pipeline's LTXAVTEModel keeps them; the padding rows are not read further
                 let d = l.encoder.shape().d;
                 ensure!(width % d == 0 && attended > 0, "{} values a row, {attended} rows attended", width);
                 let tail = &features[(made.rows - attended) * width..];
@@ -273,7 +273,7 @@ pub unsafe extern "C" fn ojas_text_encode(p: *mut OjasText, prompt_text: *const 
 
 /// Gives a `gemma3-all` encoder LTX 2.3's two feature projections, read from `path` (the one-file checkpoint, or a text
 /// encoder file that holds `text_embedding_projection.*`): ojas_text_encode then returns the attended rows only,
-/// `[rows][video + audio]` (4096 + 2048 for the released model), what ComfyUI's text encoder hands the connectors.
+/// `[rows][video + audio]` (4096 + 2048 for the released model), what the reference pipeline's text encoder hands the connectors.
 ///
 /// # Safety
 /// `p` is an open handle, `path` a NUL-terminated string.
@@ -434,7 +434,7 @@ mod tests {
         ojas_diffusion::rel_l2(got, want)
     }
 
-    /// Flux.1's, SD3's, SDXL's and the single CLIP encoders through the C interface against ComfyUI's own encode path,
+    /// Flux.1's, SD3's, SDXL's and the single CLIP encoders through the C interface against the reference pipeline's own encode path,
     /// on the files `scripts/textenc_set_reference.py` writes (`OJAS_TE_SET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_TE_SET_REF"]

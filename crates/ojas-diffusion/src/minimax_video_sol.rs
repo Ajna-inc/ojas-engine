@@ -314,7 +314,7 @@ mod tests {
         Video { shape: [s[1], s[2], s[3], s[4]], data: io.read_f32(name).unwrap() }
     }
 
-    /// `python tools/minimax/sol_decoder_reference.py <ComfyUI> <dir>`, then `OJAS_MINIMAX_SOL_REF=<dir>`.
+    /// `python tools/minimax/sol_decoder_reference.py <pipeline> <dir>`, then `OJAS_MINIMAX_SOL_REF=<dir>`.
     #[test]
     fn a_clip_matches_comfyui() {
         let Some((vae, io)) = reference() else { return };
@@ -322,7 +322,7 @@ mod tests {
         let want = io.read_f32("clip").unwrap();
         assert_eq!(got.data.len(), want.len(), "{:?}", got.shape);
         let err = rel_l2(&got.data, &want);
-        println!("MiniMax Sol decoder, a clip of {:?}, against ComfyUI: rel-L2 {err:.2e}", got.shape);
+        println!("MiniMax Sol decoder, a clip of {:?}, against the reference pipeline: rel-L2 {err:.2e}", got.shape);
         assert!(err < 1e-4, "{err}");
     }
 
@@ -333,7 +333,7 @@ mod tests {
         let want = io.read_f32("still").unwrap();
         assert_eq!(got.data.len(), want.len());
         let err = rel_l2(&got.data, &want);
-        println!("MiniMax Sol decoder, a still, against ComfyUI: rel-L2 {err:.2e}");
+        println!("MiniMax Sol decoder, a still, against the reference pipeline: rel-L2 {err:.2e}");
         assert!(err < 1e-4, "{err}");
     }
 

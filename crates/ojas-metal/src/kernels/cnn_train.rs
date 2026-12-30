@@ -518,7 +518,7 @@ kernel void learn_bcast_scalar(device const float* dy [[buffer(0)]], device floa
     if (i < n) learn_store(dx, i, scale * dy[0], accum);
 }
 
-// AdamW (decoupled weight decay, PyTorch order).
+// AdamW (decoupled weight decay, the reference framework order).
 kernel void learn_adamw(device float* p [[buffer(0)]], device const float* g [[buffer(1)]], device float* m [[buffer(2)]], device float* v [[buffer(3)]],
                           constant uint& n [[buffer(4)]], constant float& lr [[buffer(5)]], constant float& b1 [[buffer(6)]],
                           constant float& b2 [[buffer(7)]], constant float& eps [[buffer(8)]], constant float& wd [[buffer(9)]],
@@ -813,7 +813,7 @@ kernel void learn_upsample_bwd(device const float* dy [[buffer(0)]], device floa
     learn_store(dx, i, acc, accum);
 }
 
-// GridSample, bilinear, zeros padding, align_corners = false (PyTorch grid_sampler_2d).
+// GridSample, bilinear, zeros padding, align_corners = false (the reference framework grid_sampler_2d).
 kernel void learn_grid_sample(device const float* x [[buffer(0)]], device const float* grid [[buffer(1)]], device float* y [[buffer(2)]],
                                 constant uint& N [[buffer(3)]], constant uint& C [[buffer(4)]], constant uint& H [[buffer(5)]], constant uint& W [[buffer(6)]],
                                 constant uint& Ho [[buffer(7)]], constant uint& Wo [[buffer(8)]],

@@ -1,7 +1,7 @@
 //! HiDream-I1 (Full, Dev, Fast): 16 joint blocks and 32 single blocks of width 2560 (20 heads of 128),
 //! the picture's feed-forward a mixture of experts (4 of them, 2 chosen for each row by a softmax gate,
-//! plus one every row passes through) in every block. A CPU reference of the whole pass after ComfyUI's
-//! `comfy/ldm/hidream/model.py`; the device pass is `ojas_cuda::hidream`.
+//! plus one every row passes through) in every block. A CPU reference of the whole pass after the reference implementation's
+//! the reference implementation; the device pass is `ojas_cuda::hidream`.
 //!
 //! Text enters in three parts: the T5-XXL states, the Llama-3.1-8B states of 32 layers, and a pooled vector
 //! of the two CLIP encoders (2048 values). Every block reads one Llama layer of its own through a product of

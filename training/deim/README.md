@@ -1,6 +1,6 @@
 # DEIM training (official trainer, checked out under `data/train/DEIM`)
 
-Two local patches were needed on this box (torch 2.8 / torchvision 0.23):
+Two local patches were needed on this box (framework 2.8 and its vision library 0.23):
 
 1. `engine/data/transforms/_transforms.py` — torchvision ≥ 0.18 renamed `Transform._transform`
    to `transform`; the checkout predates that, so the three custom transforms are aliased at the

@@ -1,5 +1,5 @@
-//! SeedVR2's video autoencoder, on the CPU, whole clips at a time: a reference after ComfyUI's
-//! `comfy/ldm/seedvr/vae.py` (`VideoAutoencoderKLWrapper`) with its memory slicing left out (the caches that carry the
+//! SeedVR2's video autoencoder, on the CPU, whole clips at a time: a reference after the reference implementation's
+//! the reference implementation (`VideoAutoencoderKLWrapper`) with its memory slicing left out (the caches that carry the
 //! causal convolutions' tails between slices change no value).
 //!
 //! Tensors are `[channels][frames][height][width]`. Every convolution is causal in time: the first frame is repeated
@@ -287,7 +287,7 @@ pub fn decode(f: &Named, lat: &Video) -> Result<Video> {
     same_conv(&x, &conv_of(f, "decoder.conv_out")?).context("the decoder's last convolution")
 }
 
-/// Spatial tiling as ComfyUI's `tiled_vae` does it (the temporal slicing there only bounds memory): tiles of `tile` (rows, columns) with
+/// Spatial tiling as the reference implementation does it (the temporal slicing there only bounds memory): tiles of `tile` (rows, columns) with
 /// `overlap`, in pixels for an encode and in pixels of the picture for a decode (a latent's tiles are an eighth of them), each run through
 /// `run` (a whole-clip encode giving the mean channels, or a decode) and blended with cosine ramps over the overlaps.
 pub fn tiled(x: &Video, encode: bool, tile: (usize, usize), overlap: (usize, usize), run: &dyn Fn(&Video) -> Result<Video>) -> Result<Video> {
@@ -429,7 +429,7 @@ mod tests {
         }
     }
 
-    /// ComfyUI's `tiled_vae` over the same tiny model: the directory also holds `tiled_io.safetensors` (`pix`, `enc`, `lat`, `dec`).
+    /// The reference implementation over the same tiny model: the directory also holds `tiled_io.safetensors` (`pix`, `enc`, `lat`, `dec`).
     #[test]
     fn tiling_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_SEEDVR_VAE_REF") else { return };

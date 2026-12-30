@@ -1,4 +1,4 @@
-//! The T2I-Adapter against ComfyUI's `Adapter` on tiny random weights (`tools/t2i_adapter/reference.py`).
+//! The T2I-Adapter against the reference implementation on tiny random weights (`tools/t2i_adapter/reference.py`).
 //! `OJAS_T2I_REF=<dir> cargo test -p ojas-diffusion --release --test t2i_adapter -- --nocapture`
 
 use ojas_diffusion::t2i_adapter::Adapter;

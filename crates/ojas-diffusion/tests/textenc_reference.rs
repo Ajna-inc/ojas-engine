@@ -1,7 +1,7 @@
-//! The host side of the text encoders against ComfyUI's, on the files
+//! The host side of the text encoders against the reference pipeline's, on the files
 //! `scripts/textenc_reference.py` writes: token ids, then what each model is given.
 //!
-//! `OJAS_TE_REF` is that script's output directory and `OJAS_TE_TOKENIZER` ComfyUI's
+//! `OJAS_TE_REF` is that script's output directory and `OJAS_TE_TOKENIZER` the reference pipeline's
 //! `qwen25_tokenizer` directory. The forward passes are slow: build with `--release`.
 
 use ojas_diffusion::textenc::weights::Weights;
@@ -37,14 +37,14 @@ fn matches_comfyui() {
             let text = case["prompt"].as_str().unwrap();
             let p = prompt(target, &tokenizer, text).unwrap();
             let want: Vec<u32> = case["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
-            // ComfyUI's UMT5 list carries the padding
+            // The reference pipeline's UMT5 list carries the padding
             let ids_match = if weights.umt5 {
                 want.len() == p.rows && want[..p.real] == p.ids[..] && want[p.real..].iter().all(|&i| i == 0)
             } else {
                 want == p.ids
             };
             if !ids_match {
-                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, ComfyUI {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
+                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference pipeline {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
                 continue;
             }
             if weights.umt5 {
@@ -56,7 +56,7 @@ fn matches_comfyui() {
             let Ok(want) = outputs.f32(&format!("out{i}")) else { continue };
             let got = reference::encode(&weights, target, &p).unwrap();
             if got.len() != want.len() {
-                wrong.push(format!("{name} prompt {i}: {} values, ComfyUI {}", got.len(), want.len()));
+                wrong.push(format!("{name} prompt {i}: {} values, the reference pipeline {}", got.len(), want.len()));
                 continue;
             }
             let e = rel_l2(&got, &want);
@@ -69,9 +69,9 @@ fn matches_comfyui() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit, text only) against ComfyUI's classes, on the
-/// files `scripts/textenc_reference_qwen.py` writes (`OJAS_TE_REF_QWEN`); `OJAS_TE_COMFY_ENCODERS` is ComfyUI's
-/// `comfy/text_encoders` directory, which holds the two vocabularies.
+/// Qwen3.5 (MOSS-Image) and Qwen2.5-VL (Qwen-Image, Qwen-Image-Edit, text only) against the reference pipeline's classes, on the
+/// files `scripts/textenc_reference_qwen.py` writes (`OJAS_TE_REF_QWEN`); `OJAS_TE_COMFY_ENCODERS` is the reference pipeline's
+/// the reference implementation directory, which holds the two vocabularies.
 #[test]
 #[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
 fn qwen_family_matches_comfyui() {
@@ -89,13 +89,13 @@ fn qwen_family_matches_comfyui() {
             let p = prompt(target, &Tokenizer::Qwen(&tokenizer), text).unwrap();
             let want: Vec<u32> = case["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
             if want != p.ids {
-                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, ComfyUI {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
+                wrong.push(format!("{name} prompt {i} {text:?}: ids {:?}, the reference pipeline {:?}", &p.ids[..p.ids.len().min(60)], &want[..want.len().min(60)]));
                 continue;
             }
             let want = outputs.f32(&format!("out{i}")).unwrap();
             let got = reference::encode(&weights, target, &p).unwrap();
             if got.len() != want.len() {
-                wrong.push(format!("{name} prompt {i}: {} values, ComfyUI {}", got.len(), want.len()));
+                wrong.push(format!("{name} prompt {i}: {} values, the reference pipeline {}", got.len(), want.len()));
                 continue;
             }
             let e = rel_l2(&got, &want);
@@ -108,7 +108,7 @@ fn qwen_family_matches_comfyui() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Qwen-Image-Edit's pictures: the Qwen2.5-VL vision tower against ComfyUI's, then the encoder with the pictures spliced
+/// Qwen-Image-Edit's pictures: the Qwen2.5-VL vision tower against the reference pipeline's, then the encoder with the pictures spliced
 /// into its prompt, in both layouts (`scripts/textenc_reference_qwen.py`: `qwen-image-vl.*`).
 #[test]
 #[ignore = "needs OJAS_TE_REF_QWEN and OJAS_TE_COMFY_ENCODERS"]
@@ -139,7 +139,7 @@ fn qwen_pictures_match_comfyui() {
         let d = weights.shape.d;
         let sizes: Vec<usize> = which.iter().map(|&j| towers[j].0.len() / d).collect();
         let (p, places) = prompt_with_pictures(target, &tokenizer, case["text"].as_str().unwrap(), &sizes).unwrap();
-        // the ids around the pictures are ComfyUI's
+        // the ids around the pictures are the reference pipeline's
         let want: Vec<i64> = case["ids"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap()).collect();
         let mut got = Vec::new();
         let mut at = 0;
