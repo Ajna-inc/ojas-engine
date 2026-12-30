@@ -2,7 +2,7 @@
 //!
 //! Each model's detections are de-duplicated (class-agnostic suppression at IoU 0.7, top score
 //! kept), then the two sets are matched greedily by IoU (highest score first, IoU ≥ 0.5 — the rule
-//! of `training/field/agreement.py`). Every non-agreement — same box with different classes, or a
+//! of the agreement review). Every non-agreement — same box with different classes, or a
 //! box only one model found — is cropped with context, outlined and tiled row-major onto numbered
 //! sheets. `manifest.json` maps sheet/cell → frame, box and each model's class and score.
 //!

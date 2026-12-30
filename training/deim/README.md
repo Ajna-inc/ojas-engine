@@ -10,7 +10,7 @@ Two local patches were needed on this box (framework 2.8 and its vision library 
    switches to SiLU, and the mismatch yields invalid boxes at iteration 0 (an assertion in the
    matcher, not a NaN).
 
-The pipeline is resumable exactly like `training/rtdetrv2/`: rerun `step2_pipeline.sh` after any
+The pipeline is resumable exactly like the other recipes: rerun `step2_pipeline.sh` after any
 interruption. It exports `PYTHONUNBUFFERED=1` because the trainer's progress lines are otherwise
 held in a block buffer when redirected to a file.
 

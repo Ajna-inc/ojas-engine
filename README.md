@@ -167,7 +167,7 @@ Which quantization formats and operations are available varies by backend.
 set, CUDA, or Vulkan. The CPU executor is the numerical oracle: device backends are checked
 against it per node. Detector families (YOLO, RT-DETR, D-FINE) and a two-stage plate reader
 (detector, then CTC recognizer) run through one `Model` entry point. Model provenance, hashes
-and licences are recorded in [models/MANIFEST.md](models/MANIFEST.md) — note that some listed
+and licences are recorded in each model's card — note that some listed
 weights are AGPL-3.0 and need a permissive swap before production use.
 
 ## Training

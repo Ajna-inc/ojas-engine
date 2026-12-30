@@ -155,7 +155,7 @@ pub fn load_dets_with(path: &str, min_score: f32, contain: bool) -> anyhow::Resu
 }
 
 /// Greedy one-to-one matching of one frame's boxes (A in score order, each taking the unused B box
-/// of highest IoU ≥ 0.5, the rule of `training/field/agreement.py`): each A box's B match, and
+/// of highest IoU ≥ 0.5, the rule of the agreement review): each A box's B match, and
 /// the indices of the B boxes left unmatched.
 pub fn pair(la: &[Det], lb: &[Det]) -> (Vec<Option<usize>>, Vec<usize>) {
     let mut used_b = vec![false; lb.len()];

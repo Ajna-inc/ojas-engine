@@ -207,7 +207,7 @@ impl WanConfig {
         };
         if let Some(name) = ix.names().filter(|n| !has_place(n)).min() {
             match variant_of(name) {
-                Some(kind) => anyhow::bail!("{name}: this is {kind}, which has parts beyond a Wan transformer's (see docs/COMFYUI_STATUS.md, \"Wan family\"); only text-to-video, image-to-video (a picture or a control video as channels, or CLIP vision features) and first-last-frame files are supported"),
+                Some(kind) => anyhow::bail!("{name}: this is {kind}, which has parts beyond a Wan transformer's (see docs/IMAGE_VIDEO_MODELS.md); only text-to-video, image-to-video (a picture or a control video as channels, or CLIP vision features) and first-last-frame files are supported"),
                 None => anyhow::bail!("{name} has no place in a Wan transformer of {layers} blocks: this is another kind of Wan model"),
             }
         }

@@ -176,7 +176,7 @@ pub fn letterbox_rgb8_into(rgb: &[u8], w: usize, h: usize, target: usize, out: &
 /// standard PaddleOCR pipeline feeds `(x/255 − 0.5)/0.5`, but some exports
 /// fold mean/std into the stem conv/BN and want raw `x/255` — feeding the
 /// signed form to those double-normalizes and drives the net into its noise
-/// attractor. Recorded per model in models/MANIFEST.md.
+/// attractor. Recorded per model in its model card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OcrNorm {
     /// `(x/255 − 0.5)/0.5`, pad −1 — the standard PaddleOCR contract.

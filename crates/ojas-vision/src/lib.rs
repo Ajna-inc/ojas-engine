@@ -619,7 +619,7 @@ pub struct OcrCfg {
     pub height: usize,
     pub width: usize,
     /// Which normalization this export expects — see `pre::OcrNorm` and the
-    /// per-model line in models/MANIFEST.md. The wrong choice produces confident
+    /// per-model line in the model card. The wrong choice produces confident
     /// garbage rather than an error.
     pub norm: pre::OcrNorm,
     /// Feed planes in BGR order (Paddle-native exports trained on cv2 BGR).

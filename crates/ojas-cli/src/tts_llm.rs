@@ -1,7 +1,7 @@
 //! `ojas tts-llm` — text to speech with the audio-token language models (Veena, Svara-TTS): the
 //! model writes the speech as codec tokens, the SNAC decoder turns them into a 24 kHz WAV, in
 //! pieces as they are written so the first audio comes early. The prompt and token layout of each
-//! model is described in `docs/TTS_INDIC.md`.
+//! model is described in `docs/TTS_INDIC_MIO.md`.
 
 use crate::flags::RunOpts;
 use crate::speech_dev::{load_lm, quant_named, Dev, MimiDev, SnacDev};

@@ -1,6 +1,6 @@
 //! CPU executor parity gate against a reference runtime's golden dumps.
 //!
-//! 1. `scripts/release/onnx_reference.py dump model.onnx --out golden/dir`
+//! 1. dump the reference runtime's outputs for the model into `golden/dir`
 //! 2. `cargo run -p ojas-vision --release --example cnn_gate -- model.onnx golden/dir`
 //!
 //! The gate feeds the same input the reference used (read back from the dump),
@@ -98,7 +98,7 @@ fn main() -> Result<()> {
     for &id in &g.inputs {
         let name = &g.tensors[id].name;
         let f = golden.join(format!("{}.f32", sanitize(name)));
-        let data = read_f32(&f).with_context(|| format!("input {name} — run onnx_reference.py dump first"))?;
+        let data = read_f32(&f).with_context(|| format!("input {name} — dump the reference outputs first"))?;
         ensure!(data.len() == g.tensors[id].numel(), "input {name}: {} vs expected {}", data.len(), g.tensors[id].numel());
         inputs.push(data);
     }
