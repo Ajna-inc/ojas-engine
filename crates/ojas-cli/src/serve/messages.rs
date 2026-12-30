@@ -1,4 +1,4 @@
-//! The Anthropic Messages API (`POST /v1/messages`) over the same engine.
+//! The Messages API (`POST /v1/messages`) over the same engine.
 //!
 //! A request becomes a prompt in the ChatML tool format Qwen-family templates use
 //! (tools declared in the system turn, calls as `<tool_call><function=…>`, results

@@ -465,14 +465,14 @@ impl CudaDenseK {
             lins.push(&l.wo);
             if let Ffn::Dense { wd, .. } = &l.ffn { lins.push(wd); }
         }
-        let mut todo: Vec<(&CuBuf, usize, usize)> = Vec::new();
+        let mut pending: Vec<(&CuBuf, usize, usize)> = Vec::new();
         for w in lins {
             if let Repr::Q6K(b) = &w.w {
-                if w.k % 256 == 0 && w.k % 64 == 0 { todo.push((b, w.n, w.k)); }
+                if w.k % 256 == 0 && w.k % 64 == 0 { pending.push((b, w.n, w.k)); }
             }
         }
         let mut made = Vec::new();
-        for (b, n, k) in todo {
+        for (b, n, k) in pending {
             let key = self.gpu.device_ptr(b);
             if self.planes.contains_key(&key) || made.iter().any(|(kk, _)| *kk == key) { continue; }
             let out = self.gpu.alloc_bytes(n * k / 256 * 210).context("Q6_K planes: needs memory")?;
