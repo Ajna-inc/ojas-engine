@@ -113,6 +113,11 @@ impl LtxGpu<'_> {
 
     /// One window of tokens through the tower.
     pub fn encode_clip(&self, t: &ClipText, w: &Source, ids: &[u32], tap: Tap) -> Result<Encoded> {
+        self.encode_clip_with(t, w, ids, tap, true)
+    }
+
+    /// [`Self::encode_clip`] with the choice of the projection of the pooled state (`host::encode_with`).
+    pub fn encode_clip_with(&self, t: &ClipText, w: &Source, ids: &[u32], tap: Tap, project: bool) -> Result<Encoded> {
         let s = t.shape;
         ensure!(tap.skip < s.layers, "{} layers left out of {}", tap.skip, s.layers);
         let (rows, d, heads) = (ids.len(), s.d, s.d / HEAD);
@@ -147,7 +152,7 @@ impl LtxGpu<'_> {
         }
         let last = self.clip_normed(&x, &t.last, d, rows)?;
         let pooled = self.download(&last, rows * d)?[host::end_row(ids) * d..][..d].to_vec();
-        let pooled = match &t.projection {
+        let pooled = match t.projection.as_ref().filter(|_| project) {
             Some(p) => self.download(&self.clip_mm(&self.f32(&pooled)?, p, 1)?, p.w.n)?,
             None => pooled,
         };
@@ -166,7 +171,7 @@ mod tests {
     use super::*;
     use crate::CudaGpu;
 
-    /// The tiny towers of `tools/unet/reference.py` against the reference framework (`OJAS_UNET_REF`).
+    /// The tiny towers of `tools/unet/reference.py` against PyTorch (`OJAS_UNET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn the_towers_match_the_reference() {

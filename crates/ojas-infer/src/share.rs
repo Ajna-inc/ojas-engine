@@ -21,6 +21,25 @@ pub(crate) struct Share {
     since: u32,
 }
 
+/// How often a request's drafts were right lately, against the chances their confidences gave them.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Luck { right: f64, meant: f64 }
+
+impl Luck {
+    /// Drafts imagined to have gone as they were meant to.
+    const PRIOR: f64 = 4.0;
+
+    fn times(&self) -> f64 { (self.right + Self::PRIOR) / (self.meant + Self::PRIOR) }
+
+    /// Of its verified drafts `right` were right. Those after the first wrong one say nothing.
+    pub fn note(&mut self, share: &Share, drafts: &[f32], right: usize) {
+        for (j, &p) in drafts.iter().enumerate().take(right + 1) {
+            self.right = 0.95 * self.right + (j < right) as u32 as f64;
+            self.meant = 0.95 * self.meant + share.chance(p);
+        }
+    }
+}
+
 impl Default for Share {
     fn default() -> Share {
         Share { seen: Default::default(), step: [[0.0; 2]; ROWS + 1], scale: [2.0, 2.0], draft: [[0.0; 2]; ROWS + 1], made: [[0.0; 2]; ROWS + 1], since: 0 }
@@ -57,6 +76,16 @@ impl Share {
         let [n, t] = self.draft[users.min(ROWS)];
         let assumed = 1.8 * users.div_ceil(4) as f64;
         (t + 2e-3 * assumed * self.scale[1] / self.scale[0]) / (n + 2.0)
+    }
+
+    /// The time of a step of `rows` rows for `users` sequences, with the drafts before it.
+    pub fn expects(&self, users: usize, rows: usize, drafted: bool) -> Duration {
+        Duration::from_secs_f64(1.1 * (self.step_s(rows) + if drafted { self.draft_s(users) } else { 0.0 }))
+    }
+
+    /// The most rows, of `from` to `most`, whose step takes no longer than `time`.
+    pub fn rows_in(&self, time: Duration, from: usize, most: usize) -> usize {
+        (from + 1..=most).rev().find(|&n| self.expects(0, n, false) <= time).unwrap_or(from)
     }
 
     /// Rows of a sequence's block, its own token's included: the more there are, the shorter, so that
@@ -102,6 +131,27 @@ impl Share {
         take
     }
 
+    /// The same by a bar instead of by rates: a sequence's drafts are taken while the chance that all of them up
+    /// to there are right is above half of what the sequences' own rows are of the step's. Too many for it, and the likeliest stay.
+    pub fn above(&self, drafts: &[Vec<f32>], luck: &[&Luck], room: usize) -> Vec<usize> {
+        let users = drafts.len();
+        let bar = 0.5 * users as f64 / room.max(1) as f64;
+        let mut all: Vec<(f64, usize)> = Vec::new();
+        for (u, d) in drafts.iter().enumerate() {
+            let mut joint = 1.0;
+            for &p in d {
+                joint *= (self.chance(p) * luck[u].times()).min(0.995);
+                if joint <= bar { break; }
+                all.push((joint, u));
+            }
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.truncate(room.saturating_sub(users));
+        let mut take = vec![0; users];
+        for (_, u) in all { take[u] += 1; }
+        take
+    }
+
     /// A sequence's verified drafts by their confidences, and how many of them were right.
     pub fn verified(&mut self, drafts: &[f32], right: usize) {
         for (j, &p) in drafts.iter().enumerate().take(right + 1) {
@@ -128,7 +178,7 @@ impl Share {
 fn put(a: &mut [f64; 2], v: [f64; 2]) { *a = [0.95 * a[0] + v[0], 0.95 * a[1] + v[1]]; }
 
 /// What the steps of a batch did and where their time went.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct Counts {
     /// Decode steps, those with drafts among them, the rows of all, and the tokens kept.
     pub steps: u64,
@@ -149,6 +199,30 @@ pub struct Counts {
     /// Requests admitted, and the time they waited for a slot.
     pub admitted: u64,
     pub queued: Duration,
+    /// Turns with prompt rows beside a decode step, by their length in 5 ms, and the longest.
+    pub turns: [u32; 80],
+    pub longest: Duration,
+}
+
+impl Default for Counts {
+    fn default() -> Counts {
+        let (d, n) = (Duration::ZERO, 0);
+        Counts { steps: n, drafted: n, rows: n, tokens: n, drafts: n, right: n, prompt: d, draft: d, step: d, between: d, held: d, admitted: n, queued: d, turns: [0; 80], longest: d }
+    }
+}
+
+impl Counts {
+    /// A decode step ended `t` after the last one, with prompt rows between them.
+    pub(crate) fn turn(&mut self, t: Duration) {
+        self.turns[(t.as_millis() as usize / 5).min(79)] += 1;
+        self.longest = self.longest.max(t);
+    }
+
+    /// The length that this share of those turns stays under, to 5 ms.
+    fn turns_under(&self, share: f64) -> usize {
+        let (all, mut n) = (self.turns.iter().sum::<u32>() as f64, 0.0);
+        5 * self.turns.iter().position(|&c| { n += c as f64; n >= share * all }).map_or(0, |i| i + 1)
+    }
 }
 
 impl std::fmt::Display for Counts {
@@ -156,7 +230,10 @@ impl std::fmt::Display for Counts {
         let n = self.steps.max(1) as f64;
         write!(f, "{} steps ({} drafted): {:.2} rows and {:.2} tokens each, {} of {} drafts right; {:.3} s in prompts ({:.3} s of it with others ready), {:.3} s in drafts, {:.3} s in steps, {:.3} s between; {} requests queued {:.3} s",
             self.steps, self.drafted, self.rows as f64 / n, self.tokens as f64 / n, self.right, self.drafts, self.prompt.as_secs_f64(), self.held.as_secs_f64(),
-            self.draft.as_secs_f64(), self.step.as_secs_f64(), self.between.as_secs_f64(), self.admitted, self.queued.as_secs_f64())
+            self.draft.as_secs_f64(), self.step.as_secs_f64(), self.between.as_secs_f64(), self.admitted, self.queued.as_secs_f64())?;
+        let turns: u32 = self.turns.iter().sum();
+        if turns == 0 { return Ok(()); }
+        write!(f, "; {turns} turns with prompt rows: half under {} ms, 95% under {} ms, longest {:.0} ms", self.turns_under(0.5), self.turns_under(0.95), 1e3 * self.longest.as_secs_f64())
     }
 }
 
@@ -199,6 +276,30 @@ mod tests {
         for _ in 0..100 { s.stepped(16, Duration::from_millis(60)); s.stepped(8, Duration::from_millis(13)); }
         for r in 9..16 { for _ in 0..100 { s.stepped(r, Duration::from_millis(60)); } }
         assert!(s.choose(&vec![vec![0.995; 3]; 4], 16).iter().sum::<usize>() <= 4);
+    }
+
+    #[test]
+    fn a_step_begun_late_has_fewer_rows() {
+        let s = Share::default();
+        let ms = Duration::from_millis;
+        assert_eq!(s.rows_in(ms(1000), 4, 16), 16);
+        assert_eq!(s.rows_in(Duration::ZERO, 4, 16), 4);
+        let some = s.rows_in(s.expects(0, 9, false), 4, 16);
+        assert!((9..16).contains(&some), "{some}");
+    }
+
+    #[test]
+    fn drafts_above_the_bar_are_taken_by_each_ones_luck() {
+        let s = Share::default();
+        let (usual, mut bad) = (Luck::default(), Luck::default());
+        for _ in 0..30 { bad.note(&s, &[0.995], 0); }
+        // eight of sixteen rows are the sequences' own: the bar is a quarter
+        assert_eq!(s.above(&vec![vec![0.995; 3]; 4], &[&usual; 4], 16), [3; 4]);
+        assert_eq!(s.above(&vec![vec![0.6; 3]; 8], &[&usual; 8], 16), [1; 8], "a half is above it and a quarter is not");
+        assert_eq!(s.above(&vec![vec![0.995; 3]; 2], &[&usual, &bad], 16), [3, 1]);
+        // eight rows for sixteen likely drafts
+        assert_eq!(s.above(&vec![vec![0.97; 2]; 8], &[&usual; 8], 16).iter().sum::<usize>(), 8);
+        assert_eq!(s.above(&vec![vec![0.995; 3]; 8], &[&usual; 8], 8), [0; 8]);
     }
 
     #[test]

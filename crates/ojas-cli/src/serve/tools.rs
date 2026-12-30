@@ -1,12 +1,12 @@
 //! OpenAI tool calls on `/v1/chat/completions`: `tools` in, `tool_calls` out.
 //!
 //! The request is rewritten into the Messages API's form and rendered by the same
-//! prompt builder (`messages::convert`), so both routes declare tools and read
+//! prompt builder (`anthropic::convert`), so both routes declare tools and read
 //! calls back one way. Text before a call streams as it is generated; the calls
 //! themselves go out whole once generation ends, since a call is only known to be
 //! one when it is complete.
 
-use super::messages::{self, Parsed, Shape};
+use super::anthropic::{self, Parsed, Shape};
 use serde_json::{json, Map, Value};
 
 /// What opens a call in the generated text.
@@ -131,7 +131,7 @@ pub(crate) fn convert(body: &Value, arch: &str, default_system: &str) -> Result<
     }
     let mut request = json!({"messages": turns, "tools": if offered { tools } else { Vec::new() }});
     if !system.is_empty() { request["system"] = json!(system.join("\n\n")); }
-    let rendered = messages::convert(&request, default_system)?;
+    let rendered = anthropic::convert(&request, default_system)?;
 
     let mut internal: Map<String, Value> = body.as_object().cloned().unwrap_or_default();
     for k in ["messages", "tools", "tool_choice", "parallel_tool_calls"] { internal.remove(k); }

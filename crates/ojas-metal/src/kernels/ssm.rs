@@ -174,7 +174,7 @@ kernel void deltanet_fused(device float* state [[buffer(0)]], device const float
     // Value head -> key head. Both layouts occur in the wild.
     //
     // HF stores V heads grouped by key head: [G0_v0..v{r-1}, G1_v0..v{r-1}, ...], i.e.
-    // h / (H_v/H_k). The the reference engine converter's _LinearAttentionVReorderBase permutes
+    // h / (H_v/H_k). The GGUF converter's _LinearAttentionVReorderBase permutes
     // them to tiled order [G0_v0, G1_v0, ..., G0_v1, ...] so ggml_repeat can broadcast
     // instead of doing an interleaved repeat, and tiled is h % H_k.
     // Qwen3.5 (and so Ornith) inherits that reorder; Qwen3Next does not. That is why

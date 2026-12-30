@@ -1,4 +1,4 @@
-//! ONNX graphs exported from the reference framework modules (random weights) run by the vision IR against the reference framework's own
+//! ONNX graphs exported from PyTorch modules (random weights) run by the vision IR against PyTorch's own
 //! output: `OJAS_GRAPH_GOLDEN=<dir>` holds `cases.json` (`[{"name", "tol_host", "tol_card"}]`) and per case
 //! `<name>.onnx`, `<name>.in` (f32, the graph's single input) and `<name>.out` (f32, the first output).
 //! Written by `scripts/graph_reference.py`. The card runs with `--features cuda -- --include-ignored` and
@@ -23,6 +23,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f64 {
 fn run(card: bool) {
     let Some(dir) = std::env::var_os("OJAS_GRAPH_GOLDEN").map(PathBuf::from) else { return };
     let cases: Vec<serde_json::Value> = serde_json::from_slice(&std::fs::read(dir.join("cases.json")).unwrap()).unwrap();
+    let mut failed = vec![];
     for c in cases {
         let name = c["name"].as_str().unwrap();
         let model = ojas_formats::onnx::parse(&std::fs::read(dir.join(format!("{name}.onnx"))).unwrap()).unwrap();
@@ -44,19 +45,30 @@ fn run(card: bool) {
         };
         let e = rel_l2(&got, &want);
         println!("{name} on the {who}: rel-L2 {e:.3e} (limit {tol:.0e})");
-        assert!(e < tol, "{name}: {e}");
+        if let Some(parts) = c["segments"].as_array() {
+            let mut at = 0;
+            for (i, len) in parts.iter().enumerate() {
+                let len = len.as_u64().unwrap() as usize;
+                println!("  part {i}: rel-L2 {:.3e}", rel_l2(&got[at..at + len], &want[at..at + len]));
+                at += len;
+            }
+        }
+        if e >= tol {
+            failed.push(format!("{name}: {e:.3e}"));
+        }
     }
+    assert!(failed.is_empty(), "over the limit: {failed:?}");
 }
 
 #[test]
-fn host_matches_reference() {
+fn host_matches_pytorch() {
     run(false);
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs the card"]
-fn card_matches_reference() {
+fn card_matches_pytorch() {
     if std::env::var_os("OJAS_GRAPH_GPU").is_some() {
         run(true);
     }

@@ -205,7 +205,7 @@ pub fn resize_position_embeddings(
 /// Vision M-RoPE, in place on one head vector of `head_dim` values.
 ///
 /// Transcribed from `ggml_mrope_cache_init` + `rotate_pairs` (ggml-cpu/ops.cpp)
-/// for `mode == GGML_ROPE_TYPE_VISION`, which the reference engine reaches with
+/// for `mode == GGML_ROPE_TYPE_VISION`, which llama.cpp reaches with
 /// `n_dims = head_dim/2`, `sections = {head_dim/4} × 4`, `freq_scale = 1`,
 /// `ext_factor = 0`, `attn_factor = 1` — no YaRN, no freq_factors.
 ///
@@ -288,7 +288,7 @@ pub fn vision_rope(v: &mut [f32], head_dim: usize, pos: [i32; 4], base: f32) {
 /// (`kernels/attn_core.rs:262`) and `attention_m_mma` are online-softmax kernels
 /// that finish with `o/gl`. `cpu_whisper.rs`'s encoder attention matches too.
 ///
-/// The reference engine is not internally consistent here. `ggml_flash_attn_ext` — what
+/// The reference is not internally consistent here. `ggml_flash_attn_ext` — what
 /// clip.cpp actually runs, since `build_attn` enables it whenever the backend
 /// supports it — is accumulate-then-divide and agrees with this file.
 /// `ggml_compute_forward_soft_max_f32` (the CPU fallback) scales the probability
@@ -343,7 +343,7 @@ struct Block {
 }
 
 /// Intermediate activations, for stage-by-stage parity against
-/// the reference run's `mtmd_get_output_embd`, so a projector, permute-order or
+/// `reference_probe` / `mtmd_get_output_embd`, so a projector, permute-order or
 /// M-RoPE bug localizes instead of surfacing as subtly wrong text.
 pub struct VitTrace {
     /// Patch grid actually used, `(patches_x, patches_y)`.
@@ -569,9 +569,9 @@ impl CpuVit {
 
     /// [`CpuVit::forward_trace`] with a tap fired at every point the reference
     /// `clip_graph::cb()` fires, so a per-layer dump pairs with a
-    /// reference vision trace file-for-file.
+    /// `reference_probe` vision trace file-for-file.
     ///
-    /// `tap(name, layer, values)` uses the reference engine's own tensor names
+    /// `tap(name, layer, values)` uses the reference's own tensor names
     /// (`models/qwen3vl.cpp`, `clip.cpp build_norm/build_attn/build_ffn`):
     /// `patch_bias`, `inp_pos_emb`, then per layer `ln1`, `Qcur`, `Kcur`,
     /// `Vcur`, `Qcur_rope`, `Kcur_rope`, `kqv_out`, `attn_out`, `ffn_inp`,

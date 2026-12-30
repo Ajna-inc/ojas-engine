@@ -1,5 +1,5 @@
-//! The FLUX.2 and Krea-2 transformers on the GPU. The tiny models and their the reference implementation outputs
-//! come from `tools/mmdit/reference.py tiny <the reference implementation> <dir>`:
+//! The FLUX.2 and Krea-2 transformers on the GPU. The tiny models and their ComfyUI outputs
+//! come from `tools/mmdit/reference.py tiny <ComfyUI> <dir>`:
 //! `OJAS_MMDIT_GOLDEN=<dir> cargo test -p ojas-cuda --release --test mmdit_gpu -- --ignored --nocapture --test-threads=1`
 //! A released checkpoint is checked the same way against `reference.py real ...`'s dump:
 //! `OJAS_FLUX2_MODEL` / `OJAS_KREA2_MODEL` name the safetensors file and `OJAS_MMDIT_DUMP`
@@ -97,6 +97,44 @@ fn zimage_tiny() {
 fn flux2_tiny() {
     let Ok(dir) = std::env::var("OJAS_MMDIT_GOLDEN") else { return };
     flux2(&format!("{dir}/flux2_model.safetensors"), &format!("{dir}/flux2_golden.safetensors"));
+}
+
+/// Blocks streamed from the file (int8 rows kept in host memory, uploaded for each step) give the very steps resident ones do, and
+/// both are within int8's distance of ComfyUI's.
+#[test]
+#[ignore]
+fn flux2_tiny_streamed_blocks_equal_resident_ones() {
+    use ojas_cuda::flux2::{block_bytes, Keep};
+    let Ok(dir) = std::env::var("OJAS_MMDIT_GOLDEN") else { return };
+    let model = format!("{dir}/flux2_model.safetensors");
+    let golden = SafeTensors::open(&format!("{dir}/flux2_golden.safetensors")).unwrap();
+    let mut gpu = CudaGpu::new(0).unwrap();
+    let dit = LtxGpu::new(&mut gpu).unwrap();
+    ojas_cuda::ltx::set_int8_at_load(true);
+    let config = ojas_diffusion::flux2::Config::from_weights(&weights(&model)).unwrap();
+    let (double, single) = block_bytes(&config);
+    eprintln!("{} double and {} single blocks, {double} and {single} bytes each as int8", config.double, config.single);
+    // all, none, one double block and some singles, and every double with one single
+    let cases = [Keep::All, Keep::Bytes(0), Keep::Bytes(double + single), Keep::Bytes(config.double as u64 * double + single)];
+    let mut first: Option<Vec<f32>> = None;
+    for keep in cases {
+        let f = dit.load_flux2_keeping(&mut weights(&model), &model, "model.diffusion_model.", keep).unwrap();
+        let f_ = |n: &str| golden.f32(&format!("0.{n}")).unwrap();
+        let (latent, context, size, sigma, expected) = (f_("latent"), f_("context"), f_("size"), f_("sigma")[0], f_("out"));
+        let text = dit.flux2_text(&f, &context).unwrap();
+        // twice: the second step uses the host copies made by the first
+        let a = dit.flux2_step(&f, &latent, size[0] as usize, size[1] as usize, sigma, &text).unwrap();
+        let b = dit.flux2_step(&f, &latent, size[0] as usize, size[1] as usize, sigma, &text).unwrap();
+        let e = rel_l2(&a, &expected);
+        eprintln!("{keep:?}: rel-L2 {e:.2e} against ComfyUI, the second step differs by {:.1e}", rel_l2(&b, &a));
+        assert!(e < 0.05, "{keep:?}: {e}");
+        assert_eq!(a, b, "{keep:?}: the second step");
+        match &first {
+            None => first = Some(a),
+            Some(first) => assert_eq!(&a, first, "{keep:?}: streamed blocks differ from resident ones"),
+        }
+    }
+    ojas_cuda::ltx::set_int8_at_load(false);
 }
 
 #[test]

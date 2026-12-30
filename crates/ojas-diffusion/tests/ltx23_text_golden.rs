@@ -1,4 +1,4 @@
-//! LTX 2.3's text path on the CPU against the reference implementation's own classes (`tools/ltx/text23_reference.py`, tiny random weights): the
+//! LTX 2.3's text path on the CPU against ComfyUI's own classes (`tools/ltx/text23_reference.py`, tiny random weights): the
 //! Gemma 3 stack read at every layer, the dual linear feature extractor over the attended rows, and the two embeddings
 //! connectors. `OJAS_LTX23_TEXT_REF` is the folder that script wrote, `OJAS_GEMMA_REF` the one `tools/gemma/reference.py` wrote.
 //! Without them the test passes without running.
@@ -15,7 +15,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn ltx23_text_path_matches_reference() {
+fn ltx23_text_path_matches_comfyui() {
     let (Ok(dir), Ok(gemma)) = (std::env::var("OJAS_LTX23_TEXT_REF"), std::env::var("OJAS_GEMMA_REF")) else { return };
     let w = Weights::open(&format!("{gemma}/gemma3-all.safetensors")).unwrap();
     let tokenizer = w.gemma_spiece().unwrap();

@@ -586,10 +586,10 @@ mod tests {
     }
 
     /// `OJAS_LTX23_AUDIO` is the output folder of `tools/ltx/audio23_reference.py golden`: a tiny audio autoencoder and
-    /// vocoders with the released layout (names as in the one-file 2.3 checkpoint), from the reference implementation's `AudioVAE`.
+    /// vocoders with the released layout (names as in the one-file 2.3 checkpoint), from ComfyUI's `AudioVAE`.
     #[test]
     #[ignore]
-    fn ltx23_audio_matches_reference() {
+    fn ltx23_audio_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_LTX23_AUDIO") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
@@ -624,7 +624,7 @@ mod tests {
     /// `OJAS_MINIMAX_AUDIO_REF` is the folder `tools/minimax/audio_reference.py` wrote.
     #[test]
     #[ignore]
-    fn minimax_audio_decoder_matches_reference() {
+    fn minimax_audio_decoder_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_AUDIO_REF") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
@@ -636,14 +636,14 @@ mod tests {
         let want = r.f32("decoded").unwrap();
         assert_eq!(got.len(), want.len());
         let err = rel_l2(&got, &want);
-        eprintln!("MiniMax audio decoder on the card against the reference implementation: rel-L2 {err:.2e}");
+        eprintln!("MiniMax audio decoder on the card against ComfyUI: rel-L2 {err:.2e}");
         // the convolutions run as f32 products on the card; the host is within 1.3e-5 of the reference
         assert!(err < 5e-3, "{err}");
     }
 
     #[test]
     #[ignore]
-    fn minimax_audio_encoder_matches_reference() {
+    fn minimax_audio_encoder_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_AUDIO_REF") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();
@@ -657,7 +657,7 @@ mod tests {
         let want = r.f32("encoded").unwrap();
         assert_eq!(got.len(), want.len());
         let err = rel_l2(&got, &want);
-        eprintln!("MiniMax audio encoder on the card against the reference implementation: rel-L2 {err:.2e}");
+        eprintln!("MiniMax audio encoder on the card against ComfyUI: rel-L2 {err:.2e}");
         assert!(err < 5e-3, "{err}");
     }
 }

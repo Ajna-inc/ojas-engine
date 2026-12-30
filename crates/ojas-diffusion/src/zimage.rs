@@ -1,6 +1,6 @@
 //! Z-Image's host side: the latent as tokens and back, the rotary tables over the caption and
 //! the picture's grid, and the padding to whole runs of tokens. The blocks run on the device
-//! (`ojas_cuda::zimage`); the reference implementation's `lumina/model.py` is the reference.
+//! (`ojas_cuda::zimage`); ComfyUI's `lumina/model.py` is the reference.
 
 /// Latent channels, and the side of the square of latent pixels in one token.
 pub const CHANNELS: usize = 16;
@@ -14,7 +14,7 @@ pub fn padded(tokens: usize) -> usize {
     tokens.div_ceil(MULTIPLE) * MULTIPLE
 }
 
-/// What differs between the models of this transformer (the reference implementation's `NextDiT`): Z-Image has heads
+/// What differs between the models of this transformer (ComfyUI's `NextDiT`): Z-Image has heads
 /// of 128, one key/value head to a query head, padding of both streams to whole runs of 32, a
 /// noise level scaled by 1000 and a modulation made straight from its embedding; Lumina-Image 2
 /// has heads of 96 with three query heads to a key/value head, no padding, the noise level as it

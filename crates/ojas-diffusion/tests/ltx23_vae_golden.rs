@@ -1,4 +1,4 @@
-//! The LTX 2.3 video autoencoder on the host against the reference implementation's `VideoVAE` (tiny weights, `tools/ltx/vae23_reference.py`).
+//! The LTX 2.3 video autoencoder on the host against ComfyUI's `VideoVAE` (tiny weights, `tools/ltx/vae23_reference.py`).
 //! `OJAS_LTX23_VAE=<dir of the script's output> cargo test -p ojas-diffusion --release --test ltx23_vae_golden -- --nocapture`
 //! Without the variable the tests pass without running.
 
@@ -18,7 +18,7 @@ fn clip(io: &SafeTensors, name: &str) -> Clip {
 }
 
 #[test]
-fn decoder_and_encoder_match_reference() {
+fn decoder_and_encoder_match_comfyui() {
     let Ok(dir) = std::env::var("OJAS_LTX23_VAE") else { return };
     let vae = Vae::open(&format!("{dir}/vae23.safetensors")).unwrap();
     let io = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();

@@ -3,7 +3,7 @@
 //! The symptom it was written for: with a 48 GiB pooled expert cache the Flash
 //! decoder emits different (coherent) tokens than the same build with a 16 or
 //! 32 GiB cache, or with pooling off entirely; the scratch path agrees with
-//! the reference engine at every size, pooled-direct at 48 GiB does not. Output that is
+//! a reference engine at every size, pooled-direct at 48 GiB does not. Output that is
 //! coherent but different means slightly wrong expert bytes rather than a wild
 //! pointer, so this checks:
 //!

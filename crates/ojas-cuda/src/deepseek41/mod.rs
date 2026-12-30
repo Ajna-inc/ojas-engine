@@ -8,3 +8,7 @@ pub mod load;
 
 pub use load::{convert_bf16, Bf16Conversion, Bf16Report, Bf16Weights, RangePolicy, Ds41Layout, ExpertTensor, TensorLoc};
 pub mod attn;
+pub mod engram;
+pub mod experts;
+pub mod model;
+pub mod runner;

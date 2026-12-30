@@ -41,7 +41,7 @@ fn variant_source(src: &str, activation: bool, table: bool, split: bool, id: usi
         );
         body = body.replace("iq3s_grid[i1]", "grid[i1]");
         body = body.replace("iq3s_grid[i2]", "grid[i2]");
-        // Match the reference engine's Metal path: after staging uint32 entries, address
+        // Match the reference technique: after staging uint32 entries, address
         // their four bytes directly. Merely staging the table while retaining
         // eight shifts/masks per pair does not test it.
         body = body.replace(

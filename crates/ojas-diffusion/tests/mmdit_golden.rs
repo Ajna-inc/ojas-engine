@@ -1,4 +1,4 @@
-//! The CPU references of the FLUX.2 and Krea-2 transformers against the reference implementation's modules, on the
+//! The CPU references of the FLUX.2 and Krea-2 transformers against ComfyUI's modules, on the
 //! tiny random models `tools/mmdit/reference.py tiny` writes:
 //! `OJAS_MMDIT_GOLDEN=<dir> cargo test -p ojas-diffusion --release --test mmdit_golden -- --nocapture`
 //! Without the variable both tests pass without running.
@@ -20,7 +20,7 @@ fn open(dir: &str, name: &str) -> (Gguf, SafeTensors) {
 }
 
 #[test]
-fn flux2_matches_reference() {
+fn flux2_matches_comfyui() {
     let Ok(dir) = std::env::var("OJAS_MMDIT_GOLDEN") else { return };
     let (mut g, golden) = open(&dir, "flux2");
     let model = flux2::Model::load(&mut g).unwrap();
@@ -35,9 +35,9 @@ fn flux2_matches_reference() {
 }
 
 #[test]
-fn krea2_matches_reference() {
+fn krea2_matches_comfyui() {
     let Ok(dir) = std::env::var("OJAS_MMDIT_GOLDEN") else { return };
-    // the int8 model's activations are quantised here and not in the reference implementation's float32 run
+    // the int8 model's activations are quantised here and not in ComfyUI's float32 run
     for (name, text_limit, limit) in [("krea2", 1e-4, 1e-4), ("krea2_int8", 1e-4, 0.05)] {
         let (mut g, golden) = open(&dir, name);
         let model = krea2::Model::load(&mut g).unwrap();

@@ -5,18 +5,13 @@
 <h1 align="center">Ojas Engine</h1>
 
 <p align="center">
-  A Rust inference engine for GGUF language models, speech models and ONNX vision models,<br>
+  A Rust inference engine for GGUF language models and ONNX vision models,<br>
   built on its own Metal, CPU, CUDA and Vulkan kernels.
 </p>
 
 It runs dense, mixture-of-experts and recurrent decoder graphs with speculative decoding and
 disk-streamed experts, executes detector and OCR models through a shared vision IR, and includes
-a define-by-run training tape for the detectors it serves. Image and video diffusion models
-(LTX, Wan, Z-Image, FLUX, Qwen-Image, SDXL and others) run through a C library on CUDA, with CPU
-reference implementations beside them; [docs/IMAGE_VIDEO_MODELS.md](docs/IMAGE_VIDEO_MODELS.md)
-says which are checked against released weights and which only on small test models. Text to speech
-(Kokoro, Veena, Svara, Indic-Mio, Rumik) and speech to text (Whisper) run on the card or on the CPU alone;
-see [Speech](#speech).
+a define-by-run training tape for the detectors it serves.
 
 ## Build
 
@@ -63,15 +58,6 @@ ojas detect <model.onnx> <image|dir>  object detection
 ojas plate  <det.onnx> <rec.onnx> <dict.txt> <image|dir>   detect and read plates
 ojas vision-serve <model.onnx>        HTTP detector
 ojas vbench <model.onnx>              vision forward-pass timing
-
-ojas transcribe <model> <clip.wav>    speech to text for one clip (--lang, --device)
-ojas tts    <model dir> <text>        text to speech, 24 kHz WAV (--voice --out --tts-device)
-ojas tts-llm <model dir> <text>       audio-token text to speech (Veena, Svara, Rumik, Indic-Mio)
-ojas pack-model <kokoro|snac|whisper|tts-llm> <model> <out>   write a speech model as one flat file the card loads fast
-
-ojas video  <model folder> <prompt>   LTX audio-video (CUDA; --image --enhance --size --frames --out)
-ojas video-serve <model folder>       the same over HTTP, models kept loaded
-ojas decide <model.gguf>              typed decisions from a decision model
 ```
 
 `run`, `chat`, `serve`, `bench`, `tokenize` and `info` work on every platform: they select Metal
@@ -97,14 +83,14 @@ ojas plate plate-v9t-384.onnx rec.onnx dict.txt frames/
 ```
 
 Engine flags may appear anywhere on the command line and are removed before a subcommand reads
-its positionals. They use the names common to GGUF tools where one exists.
+its positionals. They use llama.cpp's names where one exists.
 
 ### Loading
 
 | flag | effect |
 |---|---|
 | `-c`, `--ctx-size N` | context positions to allocate |
-| `-b`, `--batch-size N` / `-ub`, `--ubatch-size N` | prefill batch and micro-batch |
+| `-b`, `--batch-size N` / `-ub`, `--ubatch-size N` | prefill batch and micro-batch (CUDA Qwen3.5/3.8: 1024, or 2048 on Blackwell, less when the card is short of memory) |
 | `-cram`, `--cache-ram GB` | KV cache budget |
 | `--mmap` / `--no-mmap` | memory-map weights, or read them |
 | `--mlock` / `--no-mlock` | lock the resident skeleton |
@@ -138,14 +124,8 @@ auth), `-r`/`--reps` (bench repetitions), `--conf`, `--iou`, `--json`, `--ocr-no
 `--vision-device`.
 
 `ojas serve` exposes `/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health` and
-`/props`, plus bare `/completion` and `/completions`, a Messages API at `/v1/messages` (with
-tool calls and token counting), `/ready` and `/metrics`. Token log-probabilities, tool calls and
-image inputs (`image_url` parts through the vision projector) are accepted on the completion
-routes. When the loaded file is not a language model the same server answers for it instead:
-`/v1/embeddings`, `/v1/rerank`, `/v1/classify`, `/v1/translate`, `/v1/audio/transcriptions`,
-`/v1/audio/speech`, `/v1/ocr` or `/v1/systemone`, depending on the kind of model. A listener bound beyond loopback
-requires a bearer token, and can speak TLS when given a certificate and key. `ojas vision-serve`
-exposes `/v1/detect`, `/v1/models` and `/v1/health`.
+`/props`, plus bare `/completion` and `/completions`. `ojas vision-serve` exposes `/v1/detect`,
+`/v1/models` and `/v1/health`.
 
 ### Models on disk
 
@@ -190,42 +170,6 @@ against it per node. Detector families (YOLO, RT-DETR, D-FINE) and a two-stage p
 and licences are recorded in [models/MANIFEST.md](models/MANIFEST.md) — note that some listed
 weights are AGPL-3.0 and need a permissive swap before production use.
 
-## Speech
-
-| task | models | how |
-|---|---|---|
-| text to speech | Kokoro-82M | `ojas tts <dir> "text"` ([docs/TTS_KOKORO.md](docs/TTS_KOKORO.md)) |
-| text to speech with an audio-token language model | Veena, Svara-TTS, Indic-Mio, Rumik-OSS-1 | `ojas tts-llm <dir> "text"` ([Indic-Mio](docs/TTS_INDIC_MIO.md), [Rumik](docs/TTS_RUMIK.md), [calibrated 4-bit weights](docs/TTS_CALIBRATED_INT4.md)) |
-| speech to text | Whisper (small, large-v3-turbo) and fine-tunes of its shape, such as Tara | `ojas transcribe <model.gguf> clip.wav` ([docs/STT_GPU.md](docs/STT_GPU.md), [docs/WHISPER_DIRECT.md](docs/WHISPER_DIRECT.md)) |
-
-The language-model voices take 8-bit or 4-bit weights; the 4-bit ones come either from a plain rounding or from a
-calibrated file. `ojas pack-model` writes a model as one flat file that loads quickly. A server started with
-`--voice-stt` and `--voice-tts` also answers `GET /v1/voice`, a WebSocket in which the caller's speech goes in and the
-reply comes out, and a caller who speaks over a reply stops it ([docs/VOICE_ROUTE.md](docs/VOICE_ROUTE.md)). On the CPU
-alone the same models run through integer kernels ([docs/SPEECH_CPU.md](docs/SPEECH_CPU.md)); with a card and no CUDA
-toolkit see [docs/SPEECH_NO_CUDA.md](docs/SPEECH_NO_CUDA.md).
-
-A quality gate compares the output with the models' own reference pipelines and records where a model falls short
-([docs/SPEECH_QUALITY.md](docs/SPEECH_QUALITY.md)).
-Model files have their own terms and are not included: Rumik-OSS-1 is licensed for non-commercial use only.
-
-## Image and video models
-
-`ojas-diffusion` holds host (CPU) implementations of the transformers, text encoders and autoencoders of
-the supported image and video models; they are the numerical oracle. `ojas-cuda` runs the same networks on
-the card, and `ojas-ffi` exposes both as a C library (`crates/ojas-ffi/include/ojas.h`, built as a shared
-library with `cargo build --release -p ojas-ffi`). The header carries an interface number,
-`ojas_abi_version()`, raised on every change; a caller built against another number must not use the
-library. A file can be identified from its header alone (`ojas_probe`), and adapters (LoRA, LoKr, LoHa) apply
-beside the weights.
-
-The device paths need an NVIDIA card; which user-space libraries they load is in
-[What the machine needs](#what-the-machine-needs). The CPU
-implementations are references: they check the device paths and are far too slow to generate with.
-Released-weight checks and measured speed and memory against a reference pipeline are in
-[docs/IMAGE_VIDEO_MODELS.md](docs/IMAGE_VIDEO_MODELS.md); models whose released files were never run
-are marked there.
-
 ## Training
 
 `ojas-learn` is a define-by-run tape over a small primitive set. The CPU backend is the
@@ -255,8 +199,9 @@ failure instead of a skip. Missing baselines fail; recording one requires an exp
 `OJAS_REGOLD=1`, which must stay out of verification jobs. The default tests do not cover every
 GPU kernel.
 
-[scripts/release/README.md](scripts/release/README.md) lists the release and comparison tools, which
-record full-vocabulary logits and tokenizer agreement against recorded references.
+[scripts/release/README.md](scripts/release/README.md) documents the independent comparison
+tools, which record full-vocabulary logits and tokenizer agreement against a separately
+installed llama.cpp.
 
 ## Layout
 
@@ -271,20 +216,9 @@ record full-vocabulary logits and tokenizer agreement against recorded reference
 | `ojas-models` | Decoder graphs, state, expert streaming |
 | `ojas-infer` | Generation, sampling, speculative decoding |
 | `ojas-vision` | ONNX import, vision IR and execution |
-| `ojas-decision` | Typed decision models and their request handling |
-| `ojas-grammar` | Grammar and JSON-schema constrained output |
-| `ojas-diffusion` | Image and video model references on the CPU (transformers, text encoders, autoencoders) |
-| `ojas-ffi` | C library over the image, video, text-encoder and vision paths |
-| `ojas-video` | H.264 and H.265 parsing for hardware decode |
-| `ojas-gpu-rm` | A userspace NVIDIA compute driver over the resource-manager interface, selected with `OJAS_CUDA_DRIVER=own` |
 | `ojas-learn` | Training tape and DETR-family training |
 | `ojas-cli` | The `ojas` binary |
 | `ojas-train`, `ojas-swarm` | Distributed execution experiments |
-
-## Releases
-
-There are no prebuilt binaries or installers yet: the engine is built from source as described above. The
-text-model path runs on the CPU without a GPU; the image and video models need an NVIDIA GPU to be usable.
 
 ## Licence
 

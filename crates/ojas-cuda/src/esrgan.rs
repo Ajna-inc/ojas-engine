@@ -203,10 +203,10 @@ mod tests {
     }
 
     /// `OJAS_ESR_TINY` holds the folders `f1`, `f2`, `f4` of `scripts/esrgan_reference.py`: the device
-    /// against the reference framework's picture (f16 storage: well under 1e-2).
+    /// against PyTorch's picture (f16 storage: well under 1e-2).
     #[test]
     #[ignore = "needs a card and the fixtures"]
-    fn the_device_matches_reference() {
+    fn the_device_matches_pytorch() {
         let Ok(root) = std::env::var("OJAS_ESR_TINY") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         for (dir, file) in [("f1", "new"), ("f1", "old"), ("f2", "new"), ("f4", "new")] {

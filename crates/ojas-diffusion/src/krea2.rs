@@ -1,5 +1,5 @@
 //! The Krea-2 transformer: the latent as tokens, the positions, and the CPU reference of the
-//! text adapter and of one denoising step. The device pass is `ojas_cuda::krea2`; the reference implementation's
+//! text adapter and of one denoising step. The device pass is `ojas_cuda::krea2`; ComfyUI's
 //! `krea2/model.py` is the reference for both.
 
 use anyhow::{ensure, Context, Result};

@@ -61,7 +61,7 @@ int ojas_ltx_step_with(OjasLtx *model, const OjasStep *step, const OjasStepLayou
                        float *video_velocity, float *audio_velocity);
 
 /* The image and video autoencoders: ae, FLUX.2, Wan 2.1 (also Qwen-Image), Wan 2.2 and
- * Qwen-Image 2.1, from their the reference implementation files. Arrays are channel-major, [channels, frames,
+ * Qwen-Image 2.1, from their ComfyUI files. Arrays are channel-major, [channels, frames,
  * height, width]; latents are those after the model's latent format, pixels are -1..1.
  * decode gives [colours, 1 + time_scale (frames - 1), height scale, width scale]; encode takes
  * 1 + time_scale n frames. encode's noise (as long as out) samples ae's and FLUX.2's latent,
@@ -75,9 +75,9 @@ int ojas_vae_decode(OjasVae *vae, const float *latent, size_t frames, size_t hei
 int ojas_vae_encode(OjasVae *vae, const float *pixels, size_t frames, size_t height, size_t width, const float *noise, float *out, size_t out_len);
 /* The RRDB super-resolution upscalers (ESRGAN, Real-ESRGAN x4plus / x2plus / anime, UltraSharp and
  * the other 4x-style models), from a safetensors file in either tensor-name scheme. Pictures are
- * [height][width][3], 0..1 (the reference implementation's IMAGE layout), the result [height scale][width scale][3] not
+ * [height][width][3], 0..1 (ComfyUI's IMAGE layout), the result [height scale][width scale][3] not
  * clamped. tile (0: 512) and overlap bound the device memory: the picture is cut into tiles blended
- * as the reference implementation's tiled upscale does. cuda_device -1 runs the host reference (slow). */
+ * as ComfyUI's tiled upscale does. cuda_device -1 runs the host reference (slow). */
 typedef struct OjasUpscaler OjasUpscaler;
 
 OjasUpscaler *ojas_upscaler_open(const char *path, int cuda_device); /* NULL on failure */
@@ -115,7 +115,7 @@ int64_t ojas_segmenter_mask(OjasSegmenter *seg, size_t index, int32_t *geometry,
  * "krea2", "qwen-image-2.1", "wan", "minimax-h3", "flux1", "moss-image" (Qwen3.5), "qwen-image" and
  * "qwen-image-edit" (Qwen2.5-VL, text only), and for Gemma stacks "lumina2" (Gemma-2 2B), "gemma3"
  * and "gemma3-all" (every layer's state, the prompt left-padded to 1024 rows); tokenizer_dir holds
- * vocab.json, merges.txt and tokenizer_config.json for the Qwen encoders (the reference implementation's qwen35_tokenizer
+ * vocab.json, merges.txt and tokenizer_config.json for the Qwen encoders (ComfyUI's qwen35_tokenizer
  * folder for "moss-image") and is NULL for Wan (UMT5) and the Gemma stacks, whose files carry their
  * own SentencePiece model. The file must be the stack the target's model is trained on. */
 typedef struct OjasText OjasText;
@@ -126,7 +126,7 @@ void ojas_text_close(OjasText *encoder);
 /* Keep the layers that fit in bytes of device memory between prompts; 0 gives them back. */
 int64_t ojas_text_hold(OjasText *encoder, uint64_t bytes);
 /* Returns the number of values (rows * width), then ojas_text_take copies them out. attended
- * is the leading rows that are not padding (the reference implementation's attention_mask); for "gemma3-all", whose
+ * is the leading rows that are not padding (ComfyUI's attention_mask); for "gemma3-all", whose
  * padding is on the left, it is the trailing rows. */
 int64_t ojas_text_encode(OjasText *encoder, const char *prompt, size_t *rows, size_t *width,
                          size_t *attended);
@@ -136,15 +136,32 @@ int ojas_text_take(OjasText *encoder, float *out, size_t len);
  * LTX 2.3 checkpoint, or a text-encoder file that carries them. After it ojas_text_encode returns only the attended
  * rows and their projections, [rows][video + audio] (4096 + 2048 for the released model; width is that sum, attended is
  * rows): each state to unit RMS, the states of a channel side by side, each projection's input scaled by sqrt(out /
- * hidden width). The conditioning the reference implementation's LTX text encoder makes (unprocessed_ltxav_embeds); the transformer's own
+ * hidden width). The conditioning ComfyUI's LTX text encoder makes (unprocessed_ltxav_embeds); the transformer's own
  * connectors do the rest. Returns 0, or -1 (not a gemma3-all encoder, no projections in the file). */
 int ojas_text_set_projection(OjasText *encoder, const char *path);
 /* ojas_text_encode for "qwen-image" and "qwen-image-edit" with pictures: patches holds the count pictures'
- * flattened patches one after the other (the reference implementation's process_qwen2vl_images: t*h*w rows of 1176 values each) and
+ * flattened patches one after the other (ComfyUI's process_qwen2vl_images: t*h*w rows of 1176 values each) and
  * grids their [t, h, w], three sizes a picture. The picture's rows come from the vision tower in the encoder
  * file. "qwen-image" reads the first picture only. */
 int64_t ojas_text_encode_pictures(OjasText *encoder, const char *prompt, size_t count, const float *patches,
                                   const size_t *grids, size_t *rows, size_t *width, size_t *attended);
+
+/* A text encoder made of several files, the way ComfyUI's DualCLIPLoader, TripleCLIPLoader and CLIPLoader put them
+ * together. recipe: "flux1" (CLIP-L + T5-XXL: the T5 rows, CLIP-L's pooled vector, 768), "sd3" (any of CLIP-L,
+ * CLIP-bigG and T5-XXL: CLIP's rows padded to 4096 followed by the T5 rows, pooled = CLIP-L's 768 then bigG's 1280,
+ * zeros for a missing one), "sdxl" (CLIP-L + bigG: [rows][768 + 1280], bigG's pooled 1280). The files may come in any
+ * order. tokenizer_dir lists, separated by ':', the directories or files that hold CLIP's merges.txt and, for a T5
+ * file with no SentencePiece model, spiece.model. A single CLIP file opens with ojas_text_open and the target
+ * "clip-l" (SD 1.5's CLIP-L) or "clip-g" (bigG); ojas_text_open with "flux1" or "sd3" on a checkpoint that carries its
+ * encoders (text_encoders.* tensors) opens the set inside it, and the tokenizer_dir is a ':' list as above. NULL on failure. */
+OjasText *ojas_text_open_set(const char *const *paths, size_t count, const char *tokenizer_dir, const char *recipe,
+                             int cuda_device);
+/* A prompt for each part (NULL is the empty prompt; ojas_text_encode gives one prompt to all). Returns the number of
+ * values (rows * width), for ojas_text_take; pooled_width is the length of the pooled vector, for
+ * ojas_text_take_pooled. attended is rows. */
+int64_t ojas_text_encode_set(OjasText *encoder, const char *clip_l, const char *clip_g, const char *t5xxl, size_t *rows,
+                             size_t *width, size_t *attended, size_t *pooled_width);
+int ojas_text_take_pooled(OjasText *encoder, float *out, size_t len);
 
 /* The Z-Image transformer. It holds its weights on the device until closed. A step writes the
  * velocity of latent [16, height, width] (even sizes) at noise level sigma in [0, 1], for the
@@ -157,14 +174,14 @@ int ojas_zimage_step(OjasZImage *model, const float *latent, size_t height, size
                      float sigma, const float *context, size_t context_len, float *velocity);
 
 /* The picture and video transformers behind one interface: Z-Image, FLUX.2 klein, Krea-2,
- * Qwen-Image 2.1 and Wan 2.x, from their the reference implementation safetensors files. open reads the header
+ * Qwen-Image 2.1 and Wan 2.x, from their ComfyUI safetensors files. open reads the header
  * only; the weights go to the device with the first step or load, and leave it with unload
  * (the bytes freed; 0 when nothing was loaded). Calls on one handle may come from any
  * thread; steps wait for each other. close must be the only call left. */
 typedef struct OjasDit OjasDit;
 
 typedef struct {
-    char architecture[32];         /* "zimage", "lumina2", "flux1", "chroma", "moss", "flux2", "krea2", "qwen_image21", "qwen_image", "sd3", "pixart", "auraflow", "hidream", "kandinsky5" or "wan" */
+    char architecture[32];         /* "zimage", "lumina2", "flux1", "chroma", "moss", "flux2", "krea2", "qwen_image21", "qwen_image", "sd3", "pixart", "auraflow", "hidream", "kandinsky5", "omnigen2", "cosmos2", "hydit" or "wan" */
     size_t channels, out_channels; /* of the latent and of the velocity */
     size_t patch;                  /* a latent's height and width are multiples of it */
     size_t context_width;          /* values in a row of conditioning */
@@ -173,6 +190,9 @@ typedef struct {
     uint64_t weight_bytes;         /* the file's size, about what the weights take there */
     size_t pooled_width;           /* values of ojas_dit_set_extra's pooled vector: 768 for "flux1", else 0 */
     int guided;                    /* takes a guidance scale in ojas_dit_set_extra ("flux1" dev) */
+    size_t wan_reference_channels; /* "wan" with a reference convolution (MagRef, Fun reference): channels of the reference latent, else 0 */
+    int wan_camera;                /* "wan" with a camera adapter (Fun camera): takes camera tokens in ojas_dit_set_wan */
+    size_t wan_vace_channels;      /* "wan" with VACE blocks: channels of a second video (96 for the released ones), else 0 */
 } OjasDitInfo;
 
 /* One denoising step. latent is [channels, frames, height, width] (frames is 1 for a picture)
@@ -217,6 +237,21 @@ int ojas_dit_step(const OjasDit *model, const OjasDitStep *step);
  * the others); has_guidance is 1 for dev and 0 for schnell. A dev step without guidance, or a
  * schnell one with, is an error. */
 int ojas_dit_set_extra(const OjasDit *model, const float *pooled, size_t pooled_len, float guidance, int has_guidance);
+/* A second video of a VACE file: [wan_vace_channels, frames, height, width] (the control video's and the reference pictures' latents,
+ * then the mask, as ComfyUI's WanVaceToVideo makes them), and how much of what the extra blocks make goes into the main ones. */
+typedef struct {
+    const float *video;
+    size_t len;
+    float strength;
+} OjasWanVace;
+/* "wan" files with more than a plain Wan model has take these beside the latent and the caption; they stay in force for every
+ * following ojas_dit_step until set again (a call with all lengths 0 clears them), and are checked against the latent's size by the
+ * step. reference: [wan_reference_channels, height, width], one picture at the clip's size, its tokens put in front of the clip's.
+ * addend: the camera adapter's tokens [frames * (height / 2) * (width / 2), model width], what the control adapter makes of the
+ * camera-pose video (made once for a clip by the caller; a file with a camera adapter and no addend runs without the camera).
+ * vace: a VACE file needs at least one (zeros for none). Others than the file takes are an error. */
+int ojas_dit_set_wan(const OjasDit *model, const float *reference, size_t reference_len, const float *addend, size_t addend_len,
+                     const OjasWanVace *vace, size_t vace_count);
 /* A picture the model sees beside the one it makes ("reference picture"): latent is
  * [channels, height, width] after the model's latent format, with no noise. FLUX.2 and Krea-2
  * place its tokens at (picture index, row, column) = at, counted in tokens, the picture being
@@ -249,7 +284,8 @@ int ojas_dit_progress(const OjasDit *model, size_t *done, size_t *total);
 int64_t ojas_dit_check_lora(const OjasDit *model, const char *path);
 int ojas_dit_set_loras(const OjasDit *model, const char *const *paths, const float *strengths, size_t count);
 
-/* Control files ("union" ControlNets) beside the weights of a "zimage" or "qwen_image21" model:
+/* Control files ("union" ControlNets) beside the weights of a "zimage" or "qwen_image21" model (and the ControlNets
+ * of "flux1", "qwen_image", "sd3" and "hydit" models, which add their own network's outputs to the main blocks or skips):
  * a second, shorter stack of the model's own blocks, run on a stream that starts from the control
  * picture's latent and adds, scaled by strength, to the main stream after one main block each
  * (Z-Image: every 5th, 2nd or 10th of its 30 layers, by the file's 6, 15 or 3 blocks, and
@@ -282,9 +318,10 @@ typedef struct {
     const float *latent;
     size_t latent_len;
     float strength;
+    int mode; /* FLUX.1 union ControlNets: the file's control type; -1 for none (and for every other control) */
 } OjasDitControl;
-/* What a file is a control for, from its header and with no model: writes "zimage" or "qwen_image21"
- * into out (cap bytes) and returns its length, or -1 with the reason (the same refusals as open). */
+/* What a file is a control for, from its header and with no model: writes "zimage", "qwen_image21", "flux1",
+ * "qwen_image", "sd3" or "hydit" into out (cap bytes) and returns its length, or -1 with the reason (the same refusals as open). */
 int ojas_control_probe(const char *path, char *out, size_t cap);
 OjasControl *ojas_dit_control_open(const OjasDit *model, const char *path); /* NULL on failure */
 void ojas_dit_control_close(OjasControl *control);
@@ -334,7 +371,7 @@ int ojas_sd_info(const OjasSd *model, OjasSdInfo *out);
 int ojas_sd_load(const OjasSd *model, int part);
 int64_t ojas_sd_unload(const OjasSd *model, int part);
 int ojas_sd_step(const OjasSd *model, const OjasSdStep *step);
-/* As ojas_sd_step with what a ControlNet or a T2I-adapter adds, as the reference implementation applies it: count
+/* As ojas_sd_step with what a ControlNet or a T2I-adapter adds, as ComfyUI applies it: count
  * residuals, the first `inputs` after the input blocks, then one after the middle block, then
  * one to the skip each output block joins. Each is [batch, channels, h, w] of the feature it
  * joins; a length of 0 (pointer may be NULL) leaves that place alone. */
@@ -381,7 +418,7 @@ int ojas_sd_step_control_device(const OjasSd *model, const OjasSdStep *step, siz
 int ojas_sd_control_release(const OjasSd *model, int64_t set);
 
 /* As ojas_sd_encode reading the state `skip` layers short of the text encoders' last ("clip skip":
- * The reference implementation's CLIP Set Last Layer of -2 is 1); a negative skip is the model's own. */
+ * ComfyUI's CLIP Set Last Layer of -2 is 1); a negative skip is the model's own. */
 int64_t ojas_sd_encode_layer(const OjasSd *model, const uint32_t *ids, const float *weights, size_t len, int64_t skip, size_t *tokens);
 int ojas_sd_take_text(const OjasSd *model, float *rows, size_t len, float *pooled, size_t pooled_len);
 
@@ -459,7 +496,7 @@ int64_t ojas_mm_dit_text(OjasMmStage *stage, const float *states, size_t len);
 int64_t ojas_mm_dit_step(OjasMmStage *stage, const float *video, size_t t, size_t h, size_t w, const float *audio,
                          size_t audio_tokens, float sigma, float shift_video, float shift_audio, const float *text,
                          size_t text_rows, const uint8_t *tags);
-/* The sampler's noise schedule, n sigmas decreasing (the reference implementation's sample_sigmas); n 0 clears it. Needed before the steps
+/* The sampler's noise schedule, n sigmas decreasing (ComfyUI's sample_sigmas); n 0 clears it. Needed before the steps
  * of a model with stacked output heads, ignored by the others. Returns 0, or -1. */
 int ojas_mm_dit_set_schedule(OjasMmStage *stage, const float *sigmas, size_t n);
 
@@ -469,7 +506,9 @@ const char *ojas_version(void);
 
 /* The interface number of this header: one integer, raised by one on any change to it (a call
  * added or removed, arguments or structures changed). A caller compiled or bound against another
- * number must refuse to use the library. */
+ * number must refuse to use the library. Number 11 is the current one: it holds ojas_dit_set_wan,
+ * ojas_text_open_set, ojas_text_encode_set, ojas_text_take_pooled and the mode field of
+ * OjasDitControl. */
 int ojas_abi_version(void);
 
 /* Number of CUDA devices (0 without a driver), or -1. Free and total memory of a device in

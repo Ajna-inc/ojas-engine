@@ -1,5 +1,5 @@
 //! Qwen-Image (the original, and its Edit variants): the host side of the double-stream
-//! transformer and a CPU reference of the whole pass. the reference implementation's `ldm/qwen_image/model.py`
+//! transformer and a CPU reference of the whole pass. ComfyUI's `comfy/ldm/qwen_image/model.py`
 //! is what it follows; the device pass is `ojas_cuda::qwen_image_v1`.
 //!
 //! The model: a text stream (the encoder's rows, RMS-normed and projected) and a picture
@@ -50,7 +50,7 @@ impl Named<'_> {
     /// The prefix in front of the names of a file ("model.diffusion_model." in whole
     /// checkpoints, none in the diffusion-model files).
     pub fn prefix_of(ix: &SafeIndex) -> &'static str {
-        ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("")
+        ["model.diffusion_model.net.", "diffusion_model.net.", "net.", "model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("")
     }
     pub fn name(&self, n: &str) -> String {
         format!("{}{n}", self.prefix)
@@ -68,7 +68,7 @@ impl Named<'_> {
 
 /// A tensor as f32 whatever it is stored as. `F8_E4M3` is the fp8 value times the scale
 /// `<layer>.scale_weight` or `<layer>.weight_scale` when the file has one, else 1: the
-/// diffusion-model files the reference implementation ships for this model have fp8 in every tensor, norms and biases
+/// diffusion-model files ComfyUI ships for this model have fp8 in every tensor, norms and biases
 /// included, with no scales.
 pub fn read_any(ix: &SafeIndex, name: &str) -> Result<Vec<f32>> {
     if ix.dtype(name)? != "F8_E4M3" {
@@ -100,7 +100,7 @@ pub struct Picture<'a> {
     pub height: usize,
     pub width: usize,
     /// A reference's place: picture index, row offset and column offset (in latent pixels, as
-    /// The reference implementation's reference methods give them). Not read for the target.
+    /// ComfyUI's reference methods give them). Not read for the target.
     pub at: [i32; 3],
 }
 
@@ -148,7 +148,7 @@ impl Sequence {
         for (n, side) in sides.iter().enumerate() {
             let (h, w) = grid(side);
             let [index, row, column] = if n == 0 { [0; 3] } else { side.2 };
-            // The reference implementation shifts a reference by half the offset, rounded, in tokens
+            // ComfyUI shifts a reference by half the offset, rounded, in tokens
             let (row, column) = (((row + 1) / 2) as f64, ((column + 1) / 2) as f64);
             let (ho, wo) = ((h / 2) as f64 - row, (w / 2) as f64 - column);
             positions.extend((0..h * w).map(|j| [f64::from(index), (j / w) as f64 - ho, (j % w) as f64 - wo]));
@@ -235,6 +235,13 @@ fn norm_weight(f: &Named, name: &str) -> Result<Vec<f32>> {
 
 /// The velocity of the target latent, on the CPU, one tensor loaded at a time.
 pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
+    run(f, x, &[], None, None).map(|o| o.expect("the model's output"))
+}
+
+/// The main blocks of the model, with a ControlNet's addends (`controls[i]`, `[tokens][dim]`, added to the target's rows after
+/// block `i`), or as a ControlNet when `hint` is given (`[channels][height][width]`: its `controlnet_x_embedder` rows join the
+/// picture's, and each block's picture rows go to `taps`; no output is made).
+fn run(f: &Named, x: &Step, controls: &[Vec<f32>], hint: Option<&[f32]>, mut taps: Option<&mut Vec<Vec<f32>>>) -> Result<Option<Vec<f32>>> {
     let c = Config::read(f)?;
     check(&c, x)?;
     let d = c.dim;
@@ -248,6 +255,11 @@ pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
     let mut image = Vec::with_capacity((seq.rows - seq.text) * d);
     for p in [&x.target].into_iter().chain(x.references) {
         image.extend(lin(f, "img_in", &patches(p.latent, c.channels, p.height, p.width))?);
+    }
+    if let Some(hint) = hint {
+        ensure!(x.references.is_empty() && hint.len() == x.target.latent.len(), "a hint of {} values for a latent of {}", hint.len(), x.target.latent.len());
+        let add = lin(f, "controlnet_x_embedder", &patches(hint, c.channels, x.target.height, x.target.width))?;
+        image.iter_mut().zip(add).for_each(|(a, b)| *a += b);
     }
 
     let temb = time_embedding(f, x.sigma)?;
@@ -316,13 +328,42 @@ pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
         let y = ff("txt", &txt_n)?;
         add_gated(&mut text, &y, &part(&txt_mod, 5));
         let _ = n_images;
+        if let Some(add) = controls.get(i) {
+            ensure!(add.len() <= n_target * d, "a control of {} values for {} picture rows", add.len(), n_target);
+            image.iter_mut().zip(add).for_each(|(a, b)| *a += b);
+        }
+        if let Some(t) = taps.as_deref_mut() {
+            t.push(image[..n_target * d].to_vec());
+        }
+    }
+    if hint.is_some() {
+        return Ok(None);
     }
 
     let emb = lin(f, "norm_out.linear", &cond)?;
     let (scale, shift) = emb.split_at(d);
     let normed = layer_norm_mod(&image[..n_target * d], scale, shift, EPS);
     let out = lin(f, "proj_out", &normed)?;
-    Ok(unpatch(&out, c.channels, x.target.height, x.target.width))
+    Ok(Some(unpatch(&out, c.channels, x.target.height, x.target.width)))
+}
+
+/// [`reference`] with a ControlNet's addends (scaled by its strength).
+pub fn reference_controlled(f: &Named, x: &Step, controls: &[Vec<f32>]) -> Result<Vec<f32>> {
+    run(f, x, controls, None, None).map(|o| o.expect("the model's output"))
+}
+
+/// The main model's block count a Qwen-Image ControlNet's outputs are spread over.
+pub const MAIN_LAYERS: usize = 60;
+
+/// ComfyUI's `QwenImageControlNetModel` (InstantX's union ControlNet): one linear after each of its blocks, each output repeated to
+/// cover the main model's 60. `control` is its own file, `x` the target with no references and `hint` a latent of the same shape.
+pub fn control_outputs(control: &Named, x: &Step, hint: &[f32]) -> Result<Vec<Vec<f32>>> {
+    let c = Config::read(control)?;
+    let mut taps = Vec::new();
+    run(control, x, &[], Some(hint), Some(&mut taps))?;
+    let outs = taps.iter().enumerate().map(|(i, t)| lin(control, &format!("controlnet_blocks.{i}"), t)).collect::<Result<Vec<_>>>()?;
+    let repeat = MAIN_LAYERS.div_ceil(c.layers);
+    Ok(outs.into_iter().flat_map(|o| std::iter::repeat(o).take(repeat)).take(MAIN_LAYERS).collect())
 }
 
 #[cfg(test)]
@@ -347,10 +388,10 @@ mod tests {
         assert_eq!(s.positions[9], [1.0, -0.0, -0.0]);
     }
 
-    /// The CPU pass against the reference implementation's, on a tiny model with random weights: the directory
+    /// The CPU pass against ComfyUI's, on a tiny model with random weights: the directory
     /// `tools/qwen_image/reference.py` writes, as `OJAS_QWEN_IMAGE1_REF`.
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_QWEN_IMAGE1_REF") else { return };
         let ix = SafeIndex::open_file(format!("{dir}/weights.safetensors")).unwrap();
         let f = Named { ix: &ix, prefix: "" };

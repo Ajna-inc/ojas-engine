@@ -28,3 +28,9 @@
 __pycache__/
 *.py[cod]
 
+
+# Harness raw runs
+/bench/results/*
+!/bench/results/.gitkeep
+/bench/.hashes
+__pycache__/

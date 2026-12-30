@@ -5,11 +5,11 @@ The IQ codebooks in `crates/ojas-formats/src/iq_tables.rs` match the ten tables 
 To verify or reproduce the tables from a separately obtained checkout:
 
 ```sh
-python3 scripts/gen_iq_tables.py /path/to/ggml/src/ggml-common.h --check
-python3 scripts/gen_iq_tables.py /path/to/ggml/src/ggml-common.h
+python3 scripts/gen_iq_tables.py /path/to/llama.cpp/ggml/src/ggml-common.h --check
+python3 scripts/gen_iq_tables.py /path/to/llama.cpp/ggml/src/ggml-common.h
 ```
 
-The checkout is not bundled and is not a runtime dependency.
+The checkout is not bundled or a runtime dependency. `scripts/release/reference_probe.cpp` is a test helper that links to a separately installed llama.cpp. Record that installation's version with comparison results.
 
 The PLE causal-convolution semantics were checked against `src/models/qwen4exp.cpp` in the same local reference revision: kernel-major GGUF weights, dilation equal to n-gram size, zero-initialized history, and per-channel convolution followed by SiLU. This identifies the implementation used for comparison; it does not imply that every architecture matches an original model publisher's implementation.
 

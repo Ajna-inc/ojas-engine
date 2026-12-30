@@ -111,7 +111,10 @@ impl CudaSsm {
             let rec = self.gpu.capture(&mut |_| launch(true))?.context("CUDA graph capture produced no graph")?;
             made.insert(key, rec);
         }
-        self.gpu.replay(&made[&key])
+        // not waited for: the reads and launches that follow are behind it on the stream, and the host is on its way to launching them
+        // (`OJAS_STEP_WAIT=1` waits for each, to compare)
+        static WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *WAIT.get_or_init(|| std::env::var("OJAS_STEP_WAIT").is_ok_and(|v| v == "1")) { self.gpu.replay(&made[&key]) } else { self.gpu.replay_nowait(&made[&key]) }
     }
 
     /// A verify of `m` rows from `base` on. A recorded one splits the keys of all rows alike, so
@@ -124,14 +127,31 @@ impl CudaSsm {
     /// In a recording: read the first MBs of the weight that is next into the L2 beside the small
     /// kernels launched before its matmul. Block-quantised weights gain from it in one-row steps
     /// only, NVFP4 ones in verifies as well.
-    pub(super) fn read_ahead(&self, w: &Lin, gap: Gap, m: usize) -> Result<()> {
+    pub(super) fn read_ahead(&self, w: &Lin, gap: Gap, m: usize) -> Result<()> { self.read_ahead_as(w, gap, m, false) }
+
+    /// [`read_ahead`](Self::read_ahead) for the output projection of layer `ly`. The kernels before it take longer than the
+    /// reads of NVFP4 weights do, so the start of the feed-forward's first weight is read after them.
+    pub(super) fn read_ahead_out(&self, ly: &Layer, w: &Lin, gap: Gap, m: usize) -> Result<()> {
+        let (Some(steps), Repr::Nv4(out), Repr::Nv4(next)) = (&self.steps, &w.w, &ly.gate_up.w) else { return self.read_ahead(w, gap, m) };
+        // measured on a 512-bit GDDR7 card, 8 and 16 rows
+        let start = if matches!(gap, Gap::Attention) { 12_000_000 } else { 20_000_000 };
+        let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
+        self.gpu.beside(&mut || {
+            crate::nv4::fetch(out, 24_000_000, false, &steps.sink, &launch)?;
+            crate::nv4::fetch(next, start, self.gated(ly, m), &steps.sink, &launch)
+        })?;
+        Ok(())
+    }
+
+    /// `gated`: the weight goes into a gated product.
+    pub(super) fn read_ahead_as(&self, w: &Lin, gap: Gap, m: usize, gated: bool) -> Result<()> {
         let Some(steps) = &self.steps else { return Ok(()) };
         let launch = |name: &str, bufs: &[(&CuBuf, u64)], consts: &[u32], grid: [u32; 3], block: [u32; 3]| self.k(name, bufs, consts, grid, block);
         match &w.w {
             Repr::Pq(g) if m == 1 => self.gpu.beside(&mut || crate::pq::fetch(g, gap.bytes(), &steps.sink, &launch))?,
             Repr::Nv4(w) => {
                 let bytes = if matches!(gap, Gap::One) { gap.bytes() } else { 24_000_000 };
-                self.gpu.beside(&mut || crate::nv4::fetch(w, bytes, &steps.sink, &launch))?
+                self.gpu.beside(&mut || crate::nv4::fetch(w, bytes, gated, &steps.sink, &launch))?
             }
             _ => false,
         };
@@ -191,11 +211,13 @@ impl CudaSsm {
     /// whether the taps are still in the state's place. `verify`: some of the rows may be taken back.
     pub(super) fn feed(&self, st: &mut State, pos: usize, m: usize, verify: bool) -> Result<[u32; 8]> {
         self.settle_slot(st, 0, pos)?;
+        self.grow_in(st, 0, pos + m)?;
         let mut ctl = [pos as u32, (pos + m) as u32, 0, 0, 0, 0, 1, 0];
         if !self.keeps(m) {
             self.settle_in(st, pos)?;
             return Ok(ctl);
         }
+        self.lone_rows(st)?;
         let had = self.kept.get();
         let (base, count) = had.map_or((pos, 0), |k| (k.base, pos.saturating_sub(k.base).min(k.rows)));
         // eight kept rows cost a step less to take in than a write of the state does, many more do not
@@ -652,13 +674,13 @@ impl Mtp {
 
     /// The block `blk.{n_layers}.*` when the file carries it (`nextn_predict_layers >= 1`).
     pub(super) fn load(gpu: &CudaGpu, g: &mut Gguf, n_layers: usize, context: usize, d: usize, vocab: usize,
-                       n_kv: usize, hd: usize, kv_elem: usize) -> Result<Option<Mtp>> {
+                       key_row: usize) -> Result<Option<Mtp>> {
         let p = |s: &str| format!("blk.{n_layers}.{s}");
         if !g.tensors.contains_key(&p("nextn.eh_proj.weight")) {
             return Ok(None);
         }
         let f32buf = |g: &mut Gguf, n: &str| -> Result<CuBuf> { gpu.upload_bytes(&f32_bytes(&read_f32_tensor(g, n)?)) };
-        let kvb = context * n_kv * hd * kv_elem;
+        let kvb = context * key_row;
         let hist = gpu.alloc_bytes((context + 1) * d * 4)?;
         gpu.zero_bytes(&hist, 0, (context + 1) * d * 4)?;
         Ok(Some(Mtp {
@@ -699,7 +721,7 @@ impl CudaSsm {
         let asked = std::env::var("OJAS_MTP").ok().map(|v| v != "0");
         if !asked.unwrap_or(MTP_DEFAULT && self.opts.slots == 1 && self.opts.gemm != GemmMode::Exact) { return Ok(None); }
         let o = &self.opts;
-        let block = Mtp::load(&self.gpu, g, n_layers, o.context, self.d, self.vocab, self.n_kv, self.hd, self.kv_elem())
+        let block = Mtp::load(&self.gpu, g, n_layers, o.context, self.d, self.vocab, self.key_row())
             .and_then(|b| { if b.is_some() { self.ensure_snaps()?; } self.gpu.sync()?; Ok(b) });
         if asked == Some(true) { return block; }
         let why = match block {
@@ -792,7 +814,7 @@ impl CudaSsm {
         };
         let [s0, s1, s2, s3] = self.mrope_sections;
         let warps = m * (self.n_head + 2 * self.n_kv);
-        self.k(if self.kv_elem() == 2 { "q35_qk_prep_h" } else { "q35_qk_prep" },
+        self.k(self.prep_kernel(),
                &[qf, kin, vin, (&mt.q_norm, 0), (&mt.k_norm, 0), at.mpos,
                  (&st.comb, st.at.q), (&mt.kc, 0), (&mt.vc, 0), at.ctl],
                &[self.hd as u32, self.n_head as u32, self.n_kv as u32, self.n_rot as u32, m as u32,

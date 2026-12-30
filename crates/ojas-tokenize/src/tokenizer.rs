@@ -100,8 +100,8 @@ pub struct Bpe {
     /// rather than gpt2 byte-encoded, so it must not be mapped back through `dec`:
     /// a real 0x20 in the text has no `dec` entry (space is `\u{0120}` there) and is
     /// dropped. One shipped vocab has 71 such tokens, where `<div data-bbox="`
-    /// (id 1168) came out as `<divdata-bbox="`. The reference engine's `token_to_piece` copies
-    /// USER_DEFINED text raw for the same reason.
+    /// (id 1168) came out as `<divdata-bbox="`. The GGUF convention is
+    /// to copy USER_DEFINED text raw for the same reason.
     literal: std::collections::HashSet<usize>,
     /// Ids of CONTROL(3) and UNUSED(5) tokens: markers such as `<|im_end|>` that
     /// are never text, which constrained decoding must not produce.

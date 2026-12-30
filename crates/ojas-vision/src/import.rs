@@ -270,7 +270,7 @@ fn try_const_eval(ctx: &mut Ctx, n: &OnnxNode) -> Result<bool> {
         }
         // Pure data ops: fold only when every input is already constant.
         "Gather" | "Cast" | "Concat" | "Unsqueeze" | "Squeeze" | "Reshape" | "Slice" | "Add" | "Sub" | "Mul"
-        | "Div" | "Range" | "ConstantOfShape" | "Expand" | "Identity" | "Floor" | "Ceil" | "Equal" | "Where" | "Mod"
+        | "Div" | "Range" | "ConstantOfShape" | "Expand" | "Identity" | "Floor" | "Ceil" | "Equal" | "Where" | "Mod" | "Transpose"
             if all_static(ctx, &n.inputs) && !n.inputs.is_empty() =>
         {
             const_eval_data(ctx, n)?;
@@ -302,6 +302,34 @@ fn const_eval_data(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
             let shape = if sa.iter().product::<usize>() >= sb.iter().product::<usize>() { sa } else { sb };
             let v = zip_ints(a.as_i64()?, b.as_i64()?, None, |x, y, _| i64::from(x == y))?;
             ctx.bind_const(&out, shape, SVal::I(v));
+        }
+        "Transpose" => {
+            let (shape, v) = get(ctx, 0)?;
+            let rank = shape.len();
+            let perm: Vec<usize> = match attr_is(n, "perm")? {
+                Some(p) => p.iter().map(|&a| norm_axis(a, rank)).collect::<Result<_>>()?,
+                None => (0..rank).rev().collect(),
+            };
+            let out_shape: Vec<usize> = perm.iter().map(|&p| shape[p]).collect();
+            let strides: Vec<usize> = (0..rank).map(|i| shape[i + 1..].iter().product()).collect();
+            let total: usize = shape.iter().product();
+            let src: Vec<usize> = (0..total)
+                .map(|flat| {
+                    let mut rem = flat;
+                    let mut at = 0;
+                    for i in 0..rank {
+                        let inner: usize = out_shape[i + 1..].iter().product();
+                        at += (rem / inner.max(1)) * strides[perm[i]];
+                        rem %= inner.max(1);
+                    }
+                    at
+                })
+                .collect();
+            let sval = match v {
+                SVal::I(x) => SVal::I(src.iter().map(|&i| x[i]).collect()),
+                SVal::F(x) => SVal::F(src.iter().map(|&i| x[i]).collect()),
+            };
+            ctx.bind_const(&out, out_shape, sval);
         }
         "Mod" => {
             let ((sa, a), (sb, b)) = (get(ctx, 0)?, get(ctx, 1)?);
@@ -397,18 +425,56 @@ fn const_eval_data(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
         }
         "Slice" => {
             let (shape, v) = get(ctx, 0)?;
-            ensure!(shape.len() == 1, "const Slice: only 1-D supported");
+            let rank = shape.len();
             let starts = ctx.ints(&n.inputs[1])?;
             let ends = ctx.ints(&n.inputs[2])?;
-            let d = shape[0] as i64;
-            let clamp = |x: i64| -> usize { (if x < 0 { x + d } else { x }).clamp(0, d) as usize };
-            let (s, e) = (clamp(starts[0]), clamp(ends[0]));
-            ensure!(s <= e, "const Slice: start {s} > end {e}");
-            let sval = match v {
-                SVal::I(x) => SVal::I(x[s..e].to_vec()),
-                SVal::F(x) => SVal::F(x[s..e].to_vec()),
+            let axes: Vec<usize> = if n.inputs.len() > 3 && !n.inputs[3].is_empty() {
+                ctx.ints(&n.inputs[3])?.iter().map(|&a| norm_axis(a, rank)).collect::<Result<_>>()?
+            } else {
+                (0..starts.len()).collect()
             };
-            ctx.bind_const(&out, vec![e - s], sval);
+            let steps: Vec<i64> = if n.inputs.len() > 4 && !n.inputs[4].is_empty() { ctx.ints(&n.inputs[4])? } else { vec![1; starts.len()] };
+            let mut idxs: Vec<Vec<usize>> = shape.iter().map(|&d| (0..d).collect()).collect();
+            for (k, &a) in axes.iter().enumerate() {
+                let d = shape[a] as i64;
+                ensure!(steps[k] != 0, "const Slice: step 0");
+                let norm = |x: i64| if x < 0 { x.saturating_add(d) } else { x };
+                let (st, en) = (norm(starts[k]), norm(ends[k]));
+                let mut list = Vec::new();
+                if steps[k] > 0 {
+                    let (mut i, e) = (st.clamp(0, d), en.clamp(0, d));
+                    while i < e {
+                        list.push(i as usize);
+                        i += steps[k];
+                    }
+                } else {
+                    let (mut i, e) = (st.clamp(-1, d - 1), en.clamp(-1, d - 1));
+                    while i > e {
+                        list.push(i as usize);
+                        i += steps[k];
+                    }
+                }
+                idxs[a] = list;
+            }
+            let out_shape: Vec<usize> = idxs.iter().map(Vec::len).collect();
+            let strides: Vec<usize> = (0..rank).map(|i| shape[i + 1..].iter().product()).collect();
+            let total: usize = out_shape.iter().product();
+            let mut src = Vec::with_capacity(total);
+            for flat in 0..total {
+                let (mut rem, mut at) = (flat, 0);
+                for i in 0..rank {
+                    let inner: usize = out_shape[i + 1..].iter().product();
+                    let idx = rem / inner.max(1);
+                    rem %= inner.max(1);
+                    at += idxs[i][idx] * strides[i];
+                }
+                src.push(at);
+            }
+            let sval = match v {
+                SVal::I(x) => SVal::I(src.iter().map(|&i| x[i]).collect()),
+                SVal::F(x) => SVal::F(src.iter().map(|&i| x[i]).collect()),
+            };
+            ctx.bind_const(&out, out_shape, sval);
         }
         "Add" | "Sub" | "Mul" | "Div" => {
             let (ashape, a) = get(ctx, 0)?;
@@ -1181,7 +1247,19 @@ fn lower_node(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
                 xs.iter().enumerate().filter(|(i, _)| !axes.contains(i)).map(|(_, &d)| d).collect()
             };
             let kind = if n.op_type == "ReduceSum" { ReduceOp::Sum } else { ReduceOp::Max };
-            emit(ctx, Op::Reduce { kind, axes, keepdims }, vec![x], vec![out_shape], &n.outputs);
+            let rank = xs.len();
+            if axes.len() == 1 && axes[0] + 1 < rank && !keepdims {
+                // one inner axis: move it last first (the card reduces trailing axes only)
+                let a = axes[0];
+                let mut perm: Vec<usize> = (0..rank).filter(|&i| i != a).collect();
+                perm.push(a);
+                let moved: Vec<usize> = perm.iter().map(|&p| xs[p]).collect();
+                let t = ctx.value_out(&format!("{}/red_t", n.outputs[0]), moved);
+                ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/t"), op: Op::Transpose { perm }, inputs: vec![x], outputs: vec![t] });
+                emit(ctx, Op::Reduce { kind, axes: vec![rank - 1], keepdims }, vec![t], vec![out_shape], &n.outputs);
+            } else {
+                emit(ctx, Op::Reduce { kind, axes, keepdims }, vec![x], vec![out_shape], &n.outputs);
+            }
         }
         "GridSample" => {
             ensure!(attr_s(n, "mode", "bilinear")? == "bilinear", "GridSample: only bilinear");
@@ -1191,6 +1269,40 @@ fn lower_node(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
             let (xs, gs) = (ctx.g.shape(x).to_vec(), ctx.g.shape(grid).to_vec());
             ensure!(xs.len() == 4 && gs.len() == 4 && gs[3] == 2 && gs[0] == xs[0], "GridSample: x {xs:?} / grid {gs:?} (4-D, grid (N,H,W,2))");
             emit(ctx, Op::GridSample, vec![x, grid], vec![vec![xs[0], xs[1], gs[1], gs[2]]], &n.outputs);
+        }
+        "DeformConv" => {
+            ensure!(n.inputs.len() >= 3, "DeformConv: x, w, offset");
+            let (x, w, off) = (ctx.tensor(&n.inputs[0])?, ctx.tensor(&n.inputs[1])?, ctx.tensor(&n.inputs[2])?);
+            let (xs, ws, os) = (ctx.g.shape(x).to_vec(), ctx.g.shape(w).to_vec(), ctx.g.shape(off).to_vec());
+            ensure!(xs.len() == 4 && ws.len() == 4 && os.len() == 4, "DeformConv: only 2-D (x {xs:?}, w {ws:?}, offset {os:?})");
+            let pair = |name: &str, d: i64| -> Result<[usize; 2]> {
+                let v = attr_is(n, name)?.unwrap_or_default();
+                Ok(match v.len() { 0 => [d as usize; 2], 2 => [v[0] as usize, v[1] as usize], _ => bail!("DeformConv: {name} {v:?}") })
+            };
+            let pads = attr_is(n, "pads")?.unwrap_or_default();
+            ensure!(pads.is_empty() || (pads.len() == 4 && pads[0] == pads[2] && pads[1] == pads[3]), "DeformConv: only symmetric pads {pads:?}");
+            let (strides, dilations) = (pair("strides", 1)?, pair("dilations", 1)?);
+            let pad = if pads.is_empty() { [0, 0] } else { [pads[0] as usize, pads[1] as usize] };
+            let (group, offset_group) = (attr_i(n, "group", 1)? as usize, attr_i(n, "offset_group", 1)? as usize);
+            ensure!(group == 1 && ws[1] == xs[1], "DeformConv: only group 1 (w {ws:?}, x {xs:?})");
+            ensure!(os[1] == offset_group * 2 * ws[2] * ws[3] && xs[1] % offset_group == 0, "DeformConv: offset {os:?} for kernel {:?} and {offset_group} offset groups", &ws[2..]);
+            let ho = (xs[2] + 2 * pad[0] - dilations[0] * (ws[2] - 1) - 1) / strides[0] + 1;
+            let wo = (xs[3] + 2 * pad[1] - dilations[1] * (ws[3] - 1) - 1) / strides[1] + 1;
+            ensure!(os[2] == ho && os[3] == wo, "DeformConv: offset {os:?} for an output of {ho}x{wo}");
+            // bias (optional, may be empty) and mask (optional)
+            let mut inputs = vec![x, w, off];
+            let bias = n.inputs.get(3).filter(|s| !s.is_empty());
+            let bias_id = match bias {
+                Some(b) => ctx.tensor(b)?,
+                None => ctx.g.add_weight(&format!("{}.zero_bias", n.outputs[0]), vec![ws[0]], vec![0.0; ws[0]]),
+            };
+            inputs.push(bias_id);
+            if let Some(m) = n.inputs.get(4).filter(|s| !s.is_empty()) {
+                let m = ctx.tensor(m)?;
+                ensure!(ctx.g.shape(m) == [xs[0], offset_group * ws[2] * ws[3], ho, wo], "DeformConv: mask {:?}", ctx.g.shape(m));
+                inputs.push(m);
+            }
+            emit(ctx, Op::DeformConv { strides, pads: pad, dilations, group, offset_group }, inputs, vec![vec![xs[0], ws[0], ho, wo]], &n.outputs);
         }
         "TopK" => {
             let x = ctx.tensor(&n.inputs[0])?;
@@ -1223,7 +1335,11 @@ fn lower_node(ctx: &mut Ctx, n: &OnnxNode) -> Result<()> {
             emit(ctx, Op::TopKGather { k }, vec![scores, d], vec![is], &n.outputs);
         }
         "Pad" => {
-            ensure!(attr_s(n, "mode", "constant")? == "constant", "Pad: only constant mode");
+            let mode = attr_s(n, "mode", "constant")?;
+            if mode == "edge" || mode == "reflect" {
+                return lower_pad_index(ctx, n, &mode, &node_name);
+            }
+            ensure!(mode == "constant", "Pad: mode {mode:?} unsupported (constant, edge, reflect)");
             let x = ctx.tensor(&n.inputs[0])?;
             let xs = ctx.g.shape(x).to_vec();
             ensure!(xs.len() == 4, "Pad: rank 4 only");
@@ -1388,7 +1504,7 @@ fn tile_data(x: &[f32], xs: &[usize], out: &[usize]) -> Vec<f32> {
 }
 
 
-/// The `[out, inp]` matrix of one axis of a linear resize, as the reference framework's `interpolate(mode="bilinear")`
+/// The `[out, inp]` matrix of one axis of a linear resize, as PyTorch's `interpolate(mode="bilinear")`
 /// (and with `antialias`, its triangle filter widened by the shrink factor): `y = M x`.
 /// `half_pixel` is `align_corners = False`; `align_corners` maps the end points onto each other;
 /// `asymmetric` is `src = dst / scale`.
@@ -1423,7 +1539,7 @@ pub fn resize_matrix(inp: usize, out: usize, coord: &str, antialias: bool) -> Ve
         let src = match coord {
             "align_corners" => o as f64 * scale,
             "asymmetric" => o as f64 * scale,
-            _ => ((o as f64 + 0.5) * scale - 0.5).max(0.0), // half_pixel, the reference framework clamps below zero
+            _ => ((o as f64 + 0.5) * scale - 0.5).max(0.0), // half_pixel, PyTorch clamps below zero
         };
         let i0 = (src.floor() as usize).min(inp - 1);
         let i1 = (i0 + 1).min(inp - 1);
@@ -1478,6 +1594,49 @@ fn lower_resize_linear(ctx: &mut Ctx, n: &OnnxNode, x: TensorId, xs: &[usize], c
     ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/t1"), op: Op::Transpose { perm: vec![0, 1, 3, 2] }, inputs: vec![t1], outputs: vec![t2] });
     let t3 = ctx.value_out(&format!("{out}/rs_h"), vec![b, c, ow, oh]);
     ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/h"), op: Op::MatMul, inputs: vec![t2, rh], outputs: vec![t3] });
+    let y = ctx.value_out(out, vec![b, c, oh, ow]);
+    ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/t2"), op: Op::Transpose { perm: vec![0, 1, 3, 2] }, inputs: vec![t3], outputs: vec![y] });
+    Ok(())
+}
+
+/// `Pad` in `edge` (replicate) or `reflect` mode on the spatial axes as two constant selection-matrix
+/// products, like `lower_resize_linear`: every output column / row copies one input column / row.
+fn lower_pad_index(ctx: &mut Ctx, n: &OnnxNode, mode: &str, node_name: &str) -> Result<()> {
+    let x = ctx.tensor(&n.inputs[0])?;
+    let xs = ctx.g.shape(x).to_vec();
+    ensure!(xs.len() == 4, "Pad: rank 4 only");
+    let p = if n.inputs.len() > 1 && !n.inputs[1].is_empty() { ctx.ints(&n.inputs[1])? } else { attr_is(n, "pads")?.unwrap_or_default() };
+    ensure!(p.len() == 8 && p.iter().all(|&v| v >= 0), "Pad: pads {p:?} (8 non-negative)");
+    ensure!(p[0] == 0 && p[1] == 0 && p[4] == 0 && p[5] == 0, "Pad: only the spatial axes ({p:?})");
+    let (top, left, bottom, right) = (p[2] as usize, p[3] as usize, p[6] as usize, p[7] as usize);
+    let (b, c, h, w) = (xs[0], xs[1], xs[2], xs[3]);
+    // [inp, inp + lo + hi]: column j of the output reads input source(j)
+    let select = |inp: usize, lo: usize, hi: usize| -> Vec<f32> {
+        let out = inp + lo + hi;
+        let mut m = vec![0.0f32; inp * out];
+        for j in 0..out {
+            let i = j as i64 - lo as i64;
+            let src = if mode == "edge" {
+                i.clamp(0, inp as i64 - 1)
+            } else {
+                let period = 2 * (inp as i64 - 1).max(1);
+                let k = i.rem_euclid(period);
+                if k < inp as i64 { k } else { period - k }
+            };
+            m[src as usize * out + j] = 1.0;
+        }
+        m
+    };
+    let (ow, oh) = (w + left + right, h + top + bottom);
+    let sw = ctx.g.add_weight(format!("{node_name}/pw"), vec![w, ow], select(w, left, right));
+    let sh = ctx.g.add_weight(format!("{node_name}/ph"), vec![h, oh], select(h, top, bottom));
+    let out = &n.outputs[0];
+    let t1 = ctx.value_out(&format!("{out}/pad_w"), vec![b, c, h, ow]);
+    ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/w"), op: Op::MatMul, inputs: vec![x, sw], outputs: vec![t1] });
+    let t2 = ctx.value_out(&format!("{out}/pad_t1"), vec![b, c, ow, h]);
+    ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/t1"), op: Op::Transpose { perm: vec![0, 1, 3, 2] }, inputs: vec![t1], outputs: vec![t2] });
+    let t3 = ctx.value_out(&format!("{out}/pad_h"), vec![b, c, ow, oh]);
+    ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/h"), op: Op::MatMul, inputs: vec![t2, sh], outputs: vec![t3] });
     let y = ctx.value_out(out, vec![b, c, oh, ow]);
     ctx.g.nodes.push(crate::ir::Node { name: format!("{node_name}/t2"), op: Op::Transpose { perm: vec![0, 1, 3, 2] }, inputs: vec![t3], outputs: vec![y] });
     Ok(())

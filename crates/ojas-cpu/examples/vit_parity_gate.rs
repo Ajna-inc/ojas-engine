@@ -1,11 +1,11 @@
-//! Stage-by-stage parity check of the CPU ViT against the reference engine.
+//! Stage-by-stage parity check of the CPU ViT against a reference engine.
 //!
 //! `cpu_vit.rs` is the numerical oracle the Metal ViT is validated against, so
 //! its unit tests are not sufficient alone: they can all pass against a
 //! transcription that is internally consistent and externally wrong. This gate
 //! runs the same image through `VitPreproc` + `CpuVit::forward_tapped`, dumping
 //! at exactly the points `clip_graph::cb()` fires, and compares against a
-//! reference `OJAS_REFERENCE_VISION_TRACE` directory.
+//! `reference_probe` `OJAS_REFERENCE_VISION_TRACE` directory.
 //!
 //! Run the reference with GPU offload. `ggml_flash_attn_ext` (Metal)
 //! accumulates-then-divides and shares this file's softmax convention;
@@ -15,7 +15,7 @@
 //!
 //! Files are written as `0-<tensor>.f32` / `.i32`, headerless little-endian, in
 //! the reference's own layout (`[n_pos][row]`, ggml `ne = [row, n_pos]`), so
-//! `scripts/release/compare_logits.py` compares the two
+//! `scripts/release/parity.py` and `compare_logits.py` compare the two
 //! directories untouched. The verdict below uses the same thresholds.
 //!
 //! Four reference checkpoints are never emitted: `ffn_up-<il>` /
@@ -31,9 +31,9 @@
 //! as `<out-dir>.mmproj.f32` and compares against it when given.
 //!
 //! Check the oracle's revision before reading any number here.
-//! `vit_preprocess.rs` targets the reference engine `434ddbbc0`, where Qwen3-VL sets
+//! `vit_preprocess.rs` targets reference revision `434ddbbc0`, where Qwen3-VL sets
 //! `image_resize_algo = RESIZE_ALGO_BICUBIC` and every algo routes through
-//! `resize_pillow`. The reference engine 0.2.0 is built from `bb4caa754`, where Qwen3-VL
+//! `resize_pillow`. Its release 0.2.0 is built from `bb4caa754`, where Qwen3-VL
 //! sets `RESIZE_ALGO_BILINEAR`, which dispatches to the naive align-corners
 //! `resize_bilinear` — a different image, by up to 8/255 on a text page. Any
 //! image whose target size differs from its source size therefore fails at
@@ -167,7 +167,7 @@ fn main() -> Result<()> {
     // `mtmd_debug_encode_image` takes pre-processed planes, so the ViT can be
     // checked independently of resize/normalize. Substituting the reference's
     // own `inp_raw` dump gives the same separation here: geometry still comes
-    // from VitPreproc, pixels do not. Use it when the oracle's the reference engine
+    // from VitPreproc, pixels do not. Use it when the oracle's
     // revision preprocesses differently from the revision vit_preprocess.rs
     // targets, otherwise a preprocessing mismatch masks every ViT number
     // downstream.

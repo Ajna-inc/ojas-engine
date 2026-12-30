@@ -17,6 +17,7 @@ use ojas_diffusion::qwen_image_v1 as qv1;
 use ojas_diffusion::auraflow::{self, Step as AuraStep};
 use ojas_diffusion::hidream::{self, Step as HiDreamStep};
 use ojas_diffusion::kandinsky5::{self, Step as KandinskyStep};
+use ojas_diffusion::omnigen2::{self, Step as OmniStep};
 use ojas_diffusion::pixart::{self, Step as PixArtStep};
 use ojas_diffusion::sd3::{self, Step as Sd3Step};
 use ojas_diffusion::wan::WanConfig;
@@ -37,6 +38,11 @@ use crate::qwen_image::QwenImage;
 use crate::auraflow::AuraFlow;
 use crate::hidream::HiDream;
 use crate::kandinsky5::Kandinsky5;
+use crate::omnigen2::OmniGen2;
+use crate::cosmos2::Cosmos2;
+use crate::hydit::HunyuanDit;
+use ojas_diffusion::hydit::{self, Step as HyStep};
+use ojas_diffusion::cosmos2::{self, Step as CosmosStep};
 use crate::pixart::PixArt;
 use crate::sd3::Sd3;
 use crate::qwen_image_v1::QwenImage1;
@@ -147,11 +153,17 @@ pub enum Kind {
     HiDream,
     /// Kandinsky 5 Image Lite: a velocity, Qwen2.5-VL text states, the pooled CLIP-L vector.
     Kandinsky5,
+    /// OmniGen2 (text to image): a negated velocity, Qwen2.5-VL text states.
+    OmniGen2,
+    /// Cosmos-Predict2 and Anima: a velocity, text rows of 1024 (Anima: Qwen3 states, with the T5 token ids as the pooled input), 16 latent channels.
+    Cosmos2,
+    /// Hunyuan-DiT: noise prediction, CLIP and T5 rows packed as one caption (333 rows of 2048), the size values and masks as the pooled input.
+    HunyuanDit,
     Wan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 15] = [Kind::ZImage, Kind::Lumina2, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::PixArt, Kind::AuraFlow, Kind::HiDream, Kind::Kandinsky5, Kind::Wan];
+    pub const ALL: [Kind; 18] = [Kind::ZImage, Kind::Lumina2, Kind::Flux1, Kind::Chroma, Kind::Moss, Kind::Flux2, Kind::Krea2, Kind::QwenImage21, Kind::QwenImage, Kind::Sd3, Kind::PixArt, Kind::AuraFlow, Kind::HiDream, Kind::Kandinsky5, Kind::OmniGen2, Kind::Cosmos2, Kind::HunyuanDit, Kind::Wan];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -169,6 +181,9 @@ impl Kind {
             Kind::AuraFlow => "auraflow",
             Kind::HiDream => "hidream",
             Kind::Kandinsky5 => "kandinsky5",
+            Kind::OmniGen2 => "omnigen2",
+            Kind::Cosmos2 => "cosmos2",
+            Kind::HunyuanDit => "hydit",
             Kind::Wan => "wan",
         }
     }
@@ -185,7 +200,7 @@ impl Kind {
             Kind::Krea2 => placing::krea2_names(sites),
             Kind::QwenImage21 => placing::qwen_image_names(sites),
             Kind::Flux1 | Kind::Chroma => placing::flux1_names(sites),
-            Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5 | Kind::Wan | Kind::Moss => vec![],
+            Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5 | Kind::OmniGen2 | Kind::Cosmos2 | Kind::HunyuanDit | Kind::Wan | Kind::Moss => vec![],
         }
     }
 }
@@ -206,12 +221,17 @@ pub struct Info {
     pub context: usize,
     /// Width of the pooled caption vector a step takes beside the caption (FLUX.1), else 0.
     pub pooled: usize,
+    /// Takes the prompt's token ids as the pooled input, as many as the prompt has (Anima).
+    pub ids: bool,
     /// Takes a guidance scale (FLUX.1 dev).
     pub guided: bool,
     /// Takes clips, and a noise level for every latent frame.
     pub video: bool,
     /// Takes reference pictures.
     pub references: bool,
+    /// A Wan file's extra inputs: the channels of the reference picture's latent, whether it has a camera adapter (24 channels at 8
+    /// times the latent's sides), the channels of VACE's second video, the width of the model; 0 for what the file does not take.
+    pub wan_inputs: [usize; 4],
     /// Width of the model, and its blocks of the stack that control files are added to (Z-Image's
     /// main layers, Qwen-Image's blocks); zero for a model that takes no control files.
     pub dim: usize,
@@ -230,9 +250,10 @@ impl Info {
         std::io::Read::read_exact(&mut std::fs::File::open(path)?, &mut magic)?;
         ensure!(&magic != b"GGUF", "a GGUF file: {} models are read from safetensors files only", kind.name());
         let ix = if kind == Kind::Wan { ojas_diffusion::wan::open(path)? } else { SafeIndex::open_file(path)? };
-        let prefix = ["model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("");
+        let prefix = ["model.diffusion_model.net.", "diffusion_model.net.", "net.", "model.diffusion_model.", "diffusion_model."].into_iter().find(|p| ix.names().any(|n| n.starts_with(p))).unwrap_or("");
         let g = || Gguf::open_safetensors(path, prefix);
-        let (mut pooled, mut guided) = (0, false);
+        let (mut pooled, mut guided, mut ids) = (0, false, false);
+        let mut wan_inputs = [0; 4];
         let (channels, out_channels, patch, context) = match kind {
             Kind::ZImage | Kind::Lumina2 => {
                 let (context, _) = ojas_diffusion::convrot::shape(&g()?, "cap_embedder.1")?;
@@ -241,7 +262,7 @@ impl Info {
             Kind::Flux1 => {
                 let c = flux1::Config::read(&ix)?;
                 (pooled, guided) = (c.pooled, c.guidance);
-                (c.channels, c.channels, flux1::PATCH, c.context)
+                (c.channels, c.out_channels, flux1::PATCH, c.context)
             }
             Kind::Chroma => {
                 let c = chroma_host::Config::read(&ix)?;
@@ -277,6 +298,20 @@ impl Info {
                 pooled = if c.micro { 3 } else { 0 };
                 (c.channels, c.channels, pixart::PATCH, c.context)
             }
+            Kind::OmniGen2 => {
+                let c = omnigen2::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.channels, c.channels, omnigen2::PATCH, c.context)
+            }
+            Kind::HunyuanDit => {
+                let c = hydit::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                pooled = hydit::POOLED;
+                (c.channels, c.channels, hydit::PATCH, hydit::T5_WIDTH)
+            }
+            Kind::Cosmos2 => {
+                let c = cosmos2::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                ids = c.adapter > 0;
+                (c.channels, c.channels, cosmos2::PATCH, c.context)
+            }
             Kind::Kandinsky5 => {
                 let c = kandinsky5::Config::read(&qv1::Named { ix: &ix, prefix })?;
                 pooled = c.pooled;
@@ -299,6 +334,7 @@ impl Info {
             Kind::Wan => {
                 ensure!(prefix.is_empty(), "a Wan file whose tensors are named {prefix}... (a whole checkpoint) is not supported: use the transformer's own file");
                 let c = WanConfig::read(&ix)?;
+                wan_inputs = [c.ref_in, usize::from(c.camera_in > 0), c.vace_in, c.dim];
                 // a picture encoder takes the CLIP vision features of the start picture beside the caption, as FLUX.1 takes its pooled vector
                 pooled = c.img_tokens * ojas_diffusion::wan::CLIP_DIM;
                 (c.in_dim, c.out_dim, ojas_diffusion::wan::PATCH, c.text_dim)
@@ -307,6 +343,10 @@ impl Info {
         let mut sites = Sites::new();
         for name in ix.names() {
             let Some(weight) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".weight")) else { continue };
+            // Fun camera's control adapter is run by the caller, not by the engine: no adapter reaches it
+            if kind == Kind::Wan && weight.starts_with("control_adapter.") {
+                continue;
+            }
             let shape = ix.shape(name)?;
             if shape.len() >= 2 {
                 sites.insert(weight.to_string(), (shape[0], shape[1..].iter().product()));
@@ -321,9 +361,25 @@ impl Info {
                 let c = qwen_image::Config::read(&g()?)?;
                 (c.dim, c.layers)
             }
+            Kind::Flux1 => {
+                let c = flux1::Config::read(&ix)?;
+                (c.hidden, c.double + c.single)
+            }
+            Kind::QwenImage => {
+                let c = qv1::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.dim, c.layers)
+            }
+            Kind::Sd3 => {
+                let c = sd3::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.dim, c.depth)
+            }
+            Kind::HunyuanDit => {
+                let c = hydit::Config::read(&qv1::Named { ix: &ix, prefix })?;
+                (c.dim, c.depth)
+            }
             _ => (0, 0),
         };
-        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, pooled, guided, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21 | Kind::QwenImage), dim, layers, bytes, sites, aliases })
+        Ok(Info { kind, path: path.to_string(), prefix, channels, out_channels, patch, context, pooled, ids, guided, video: kind == Kind::Wan, references: matches!(kind, Kind::Flux1 | Kind::Flux2 | Kind::Krea2 | Kind::QwenImage21 | Kind::QwenImage | Kind::OmniGen2), wan_inputs, dim, layers, bytes, sites, aliases })
     }
 
     /// The weight `name` of the file as float32, and its bias. `open` keeps the file open.
@@ -334,7 +390,7 @@ impl Info {
             let bias = ix.contains(&bias).then(|| ix.read_f32(&bias)).transpose()?;
             return Ok(Base { values: ojas_diffusion::wan::read(&ix, &format!("{name}.weight"))?, bias });
         }
-        if matches!(self.kind, Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5) {
+        if matches!(self.kind, Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5 | Kind::OmniGen2 | Kind::Cosmos2 | Kind::HunyuanDit) {
             let ix = SafeIndex::open_file(&self.path)?;
             let f = qv1::Named { ix: &ix, prefix: self.prefix };
             let bias = f.has(&format!("{name}.bias")).then(|| f.f32(&format!("{name}.bias"))).transpose()?;
@@ -359,6 +415,8 @@ impl Info {
     pub fn pooled_fits(&self, len: usize) -> bool {
         if self.kind == Kind::HiDream {
             len > self.pooled && (len - self.pooled) % (ojas_diffusion::hidream::LLAMA_LAYERS * 4096) == 0
+        } else if self.ids {
+            len > 0
         } else {
             len == self.pooled
         }
@@ -368,6 +426,8 @@ impl Info {
     pub fn pooled_wanted(&self) -> String {
         if self.kind == Kind::HiDream {
             format!("{} CLIP values, then {} layers of Llama rows of 4096", self.pooled, ojas_diffusion::hidream::LLAMA_LAYERS)
+        } else if self.ids {
+            "the prompt's token ids".to_string()
         } else {
             self.pooled.to_string()
         }
@@ -381,8 +441,30 @@ impl Info {
         ensure!(height % self.patch == 0 && width % self.patch == 0, "{name}: the latent's sides, {width}x{height}, are not multiples of {}", self.patch);
         ensure!(self.video || frames == 1, "{name} makes pictures: {frames} frames");
         ensure!(x.sigmas.len() == 1 || self.video && x.sigmas.len() == frames, "{name}: {} noise levels for {frames} latent frames", x.sigmas.len());
-        ensure!(x.sigmas.iter().all(|s| (0.0..=1.0).contains(s)), "{name}: the noise levels {:?} are not all in 0..1", x.sigmas);
+        // Cosmos-Predict2's network is given the sampler's own sigma (up to 80), not a level in 0..1
+        let top = if self.kind == Kind::Cosmos2 { 100.0 } else { 1.0 };
+        ensure!(x.sigmas.iter().all(|s| (0.0..=top).contains(s)), "{name}: the noise levels {:?} are not all in 0..{top}", x.sigmas);
         ensure!(self.references || x.references.is_empty(), "{name} takes no reference pictures");
+        let wan = &x.wan;
+        ensure!(self.kind == Kind::Wan || (wan.reference.is_none() && wan.addend.is_none() && wan.vace.is_empty()), "{name} takes no Wan inputs");
+        if self.kind == Kind::Wan {
+            let [ref_in, camera, vace_in, wan_dim] = self.wan_inputs;
+            if let Some(r) = wan.reference {
+                ensure!(ref_in > 0, "{name}: this file has no reference convolution");
+                ensure!(r.len() == ref_in * height * width, "{name}: a reference of {} values is not {ref_in}x{height}x{width}", r.len());
+                ensure!(x.sigmas.len() == 1, "{name}: a reference picture with {} noise levels", x.sigmas.len());
+            }
+            if let Some(a) = wan.addend {
+                ensure!(camera > 0, "{name}: this file has no camera adapter");
+                ensure!(a.len() == frames * (height / self.patch) * (width / self.patch) * wan_dim, "{name}: {} camera values are not {frames} frames of tokens", a.len());
+                ensure!(wan.reference.is_none(), "{name}: a reference picture with a camera adapter");
+            }
+            ensure!(vace_in > 0 || wan.vace.is_empty(), "{name}: this file has no VACE blocks");
+            ensure!(vace_in == 0 || !wan.vace.is_empty(), "{name}: a VACE file needs a second video (zeros for none)");
+            for (i, (v, s)) in wan.vace.iter().enumerate() {
+                ensure!(v.len() == vace_in * frames * height * width && s.is_finite(), "{name}: VACE video {i} has {} values, not {vace_in}x{frames}x{height}x{width} (strength {s})", v.len());
+            }
+        }
         ensure!(self.pooled_fits(x.pooled.len()), "{name}: {} values of pooled text, {} wanted", x.pooled.len(), self.pooled_wanted());
         ensure!(self.guided || x.guidance.is_none(), "{name} has no guidance embedding: it takes no guidance scale");
         // Chroma takes a guidance scale too but is trained with none: 0 when it is not given
@@ -396,11 +478,18 @@ impl Info {
             let family = match self.kind {
                 Kind::ZImage => Family::ZImage,
                 Kind::QwenImage21 => Family::QwenImage21,
+                Kind::Flux1 => Family::Flux1,
+                Kind::QwenImage => Family::QwenImage,
+                Kind::Sd3 => Family::Sd3,
+                Kind::HunyuanDit => Family::HunyuanDit,
                 _ => anyhow::bail!("{name} takes no control files"),
             };
             c.info.check_for(family, self.dim, self.layers)?;
             ensure!(c.strength.is_finite(), "{name}: control {i} has a strength of {}", c.strength);
-            ensure!(c.strength == 0.0 || c.latent.len() == c.info.channels * height * width, "{name}: control {i} has {} values, not {}x{height}x{width}", c.latent.len(), c.info.channels);
+            // FLUX.1 files of XLabs take a picture eight times the latent's sides in 3 channels
+            let want = if c.info.picture_hint { 3 * 64 * height * width } else { c.info.channels * height * width };
+            ensure!(c.strength == 0.0 || c.latent.len() == want, "{name}: control {i} has {} values, not {want} ({}x{height}x{width} latent{})", c.latent.len(), c.info.channels, if c.info.picture_hint { " or a picture of 3 channels at 8 times the size" } else { "" });
+            ensure!(c.mode < 0 || (c.mode as usize) < c.info.modes, "{name}: control {i} asks for mode {} of {}", c.mode, c.info.modes);
         }
         let slots: Vec<usize> = x.references.iter().map(|r| r.words_before).collect();
         ensure!(self.kind != Kind::QwenImage21 || slots.is_sorted() && slots.iter().all(|&s| s <= x.caption.len() / self.context), "{name}: the references do not follow each other in the caption");
@@ -437,6 +526,19 @@ pub struct StepIn<'a> {
     /// FLUX.2 and Krea-2: modulate the references as at noise level zero. Qwen-Image always
     /// does.
     pub clean: bool,
+    /// Wan models with more than a plain Wan model has: what they are given besides the latent and the caption.
+    pub wan: WanIn<'a>,
+}
+
+/// What a step of a Wan file with a reference convolution, a camera adapter or VACE blocks is given (see `ojas_dit_set_wan`).
+#[derive(Clone, Copy, Default)]
+pub struct WanIn<'a> {
+    /// The reference picture's latent `[ref_in][height][width]`.
+    pub reference: Option<&'a [f32]>,
+    /// The camera adapter's tokens `[frames * grid][dim]`.
+    pub addend: Option<&'a [f32]>,
+    /// VACE's second videos `[vace_in][frames][height][width]`, each with its strength.
+    pub vace: &'a [(&'a [f32], f32)],
 }
 
 /// A control file and what it is given for one step.
@@ -445,6 +547,8 @@ pub struct ControlIn<'a> {
     pub info: &'a ControlInfo,
     pub latent: &'a [f32],
     pub strength: f32,
+    /// FLUX.1 union ControlNets: the control type (`-1`: none).
+    pub mode: i32,
 }
 
 /// A reference picture and its place: FLUX.2 and Krea-2 put its tokens at `picture.at`,
@@ -469,6 +573,9 @@ enum Model {
     AuraFlow(AuraFlow),
     HiDream(HiDream),
     Kandinsky5(Kandinsky5),
+    OmniGen2(OmniGen2),
+    Cosmos2(Cosmos2),
+    HunyuanDit(HunyuanDit),
     Wan(Wan),
 }
 
@@ -488,6 +595,9 @@ impl Model {
             Model::AuraFlow(m) => m.parts(),
             Model::HiDream(m) => m.parts(),
             Model::Kandinsky5(m) => m.parts(),
+            Model::OmniGen2(m) => m.parts(),
+            Model::Cosmos2(m) => m.parts(),
+            Model::HunyuanDit(m) => m.parts(),
             Model::Wan(m) => m.parts(),
         }
     }
@@ -504,6 +614,9 @@ impl Model {
             Model::AuraFlow(m) => m.small(),
             Model::HiDream(m) => m.small(),
             Model::Kandinsky5(m) => m.small(),
+            Model::OmniGen2(m) => m.small(),
+            Model::Cosmos2(m) => m.small(),
+            Model::HunyuanDit(m) => m.small(),
             Model::Flux1(_) | Model::Chroma(_) | Model::Moss(_) | Model::Flux2(_) | Model::Wan(_) => vec![],
         }
     }
@@ -517,6 +630,9 @@ enum Ready {
     Flux2(Flux2Text),
     Krea2(Krea2Text),
 }
+
+/// Card memory left for a FLUX.2 step's activations, the caption and the pictures when its blocks are streamed.
+const FLUX2_ACTIVATIONS: u64 = 6 << 30;
 
 /// A transformer on the device.
 pub struct Dit<'a> {
@@ -534,14 +650,34 @@ impl<'a> Dit<'a> {
         crate::read_ahead::finish(info.path.as_ref())?;
         LoraSlot::prepare(gpu)?;
         // the fp8 kernels are in the Wan family's
-        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
+        let mut g = if matches!(info.kind, Kind::Wan | Kind::Flux1 | Kind::Chroma | Kind::QwenImage | Kind::Sd3 | Kind::PixArt | Kind::AuraFlow | Kind::HiDream | Kind::Kandinsky5 | Kind::OmniGen2 | Kind::Cosmos2 | Kind::HunyuanDit) { LtxGpu::for_wan(gpu)? } else { LtxGpu::new(gpu)? };
         let file = || Gguf::open_safetensors(&info.path, info.prefix);
         let model = match info.kind {
             Kind::ZImage | Kind::Lumina2 => Model::ZImage(g.load_zimage(&mut file()?)?),
             Kind::Flux1 => Model::Flux1(g.load_flux1(&info.path)?),
             Kind::Chroma => Model::Chroma(g.load_chroma(&info.path)?),
             Kind::Moss => Model::Moss(g.load_moss(&mut file()?)?),
-            Kind::Flux2 => Model::Flux2(g.load_flux2(&mut file()?)?),
+            Kind::Flux2 => {
+                // a transformer whose weights in f16 would not fit the card is held as int8, as many blocks as fit, and the rest is
+                // streamed from the file for every step (FLUX.2 dev: 32 billion weights)
+                let mut f = file()?;
+                let c = ojas_diffusion::flux2::Config::from_weights(&f)?;
+                let (double, single) = crate::flux2::block_bytes(&c);
+                let params = c.double as u64 * double + c.single as u64 * single;
+                let free = g.gpu_free()? as u64;
+                let margin = FLUX2_ACTIVATIONS;
+                let forced = std::env::var("OJAS_FLUX2_RESIDENT_GB").ok().and_then(|v| v.parse::<f64>().ok()).map(|gb| (gb * 1e9) as u64);
+                let keep = match forced {
+                    Some(bytes) => crate::flux2::Keep::Bytes(bytes),
+                    None if 2 * params + margin <= free => crate::flux2::Keep::All,
+                    None => crate::flux2::Keep::Bytes(free.saturating_sub(margin)),
+                };
+                let int8 = keep != crate::flux2::Keep::All || forced.is_some();
+                crate::ltx::set_int8_at_load(int8);
+                let loaded = g.load_flux2_keeping(&mut f, &info.path, info.prefix, keep);
+                crate::ltx::set_int8_at_load(false);
+                Model::Flux2(loaded?)
+            }
             Kind::Krea2 => Model::Krea2(g.load_krea2(&mut file()?)?),
             Kind::QwenImage21 => Model::QwenImage21(g.load_qwen_image(&mut file()?)?),
             Kind::QwenImage => Model::QwenImage(g.load_qwen_image_v1(&info.path)?),
@@ -550,6 +686,9 @@ impl<'a> Dit<'a> {
             Kind::AuraFlow => Model::AuraFlow(g.load_auraflow(&info.path)?),
             Kind::HiDream => Model::HiDream(g.load_hidream(&info.path)?),
             Kind::Kandinsky5 => Model::Kandinsky5(g.load_kandinsky5(&info.path)?),
+            Kind::OmniGen2 => Model::OmniGen2(g.load_omnigen2(&info.path)?),
+            Kind::Cosmos2 => Model::Cosmos2(g.load_cosmos2(&info.path)?),
+            Kind::HunyuanDit => Model::HunyuanDit(g.load_hydit(&info.path)?),
             Kind::Wan => Model::Wan(g.load_wan(&info.path)?),
         };
         g.watch = watch;
@@ -636,7 +775,17 @@ impl<'a> Dit<'a> {
                 }).collect();
                 g.zimage_step_with(m, x.latent, h, w, sigma, x.caption, &runs)
             }
-            (Model::Flux1(m), Some(Ready::Flux1(text))) => g.flux1_step(m, x.latent, h, w, sigma, x.guidance, x.pooled, text),
+            (Model::Flux1(m), Some(Ready::Flux1(text))) => {
+                let mut outs = Vec::new();
+                for c in x.controls.iter().filter(|c| c.strength != 0.0) {
+                    if let Some(Control::Flux(net)) = loaded(c) {
+                        let types: Vec<usize> = if c.mode >= 0 { vec![c.mode as usize] } else { vec![] };
+                        outs.push((g.flux1_control_outputs(net, x.latent, h, w, c.latent, sigma, x.guidance, x.pooled, x.caption, &types)?, c.strength));
+                    }
+                }
+                let controls: Vec<(&crate::flux1::Flux1ControlOut, f32)> = outs.iter().map(|(o, s)| (o, *s)).collect();
+                g.flux1_step_controlled(m, x.latent, h, w, sigma, x.guidance, x.pooled, text, &beside, &controls)
+            }
             (Model::Chroma(m), Some(Ready::Chroma(text))) => g.chroma_step(m, x.latent, h, w, sigma, x.guidance.unwrap_or(0.0), text),
             (Model::Moss(m), Some(Ready::Moss(text))) => g.moss_step(m, x.latent, h, w, sigma, text),
             (Model::Flux2(m), Some(Ready::Flux2(text))) => g.flux2_step_guided(m, x.latent, h, w, sigma, x.guidance, text, &beside, x.clean),
@@ -655,14 +804,55 @@ impl<'a> Dit<'a> {
             (Model::QwenImage(m), _) => {
                 let target = qv1::Picture { latent: x.latent, height: h, width: w, at: [0; 3] };
                 let references: Vec<qv1::Picture> = x.references.iter().map(|r| qv1::Picture { latent: r.picture.latent, height: r.picture.height, width: r.picture.width, at: r.picture.at.map(|v| v as i32) }).collect();
-                g.qwen_image_v1_step(m, &qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean })
+                let step = qv1::Step { target, sigma, context: x.caption, references: &references, zero_references: x.clean };
+                let mut outs = Vec::new();
+                for c in x.controls.iter().filter(|c| c.strength != 0.0) {
+                    if let Some(Control::QwenV1(net)) = loaded(c) {
+                        outs.push((g.qwen_image_v1_control_outputs(net, &qv1::Step { target, sigma, context: x.caption, references: &[], zero_references: false }, c.latent)?, c.strength));
+                    }
+                }
+                let controls: Vec<(&crate::qwen_image_v1::QwenImage1ControlOut, f32)> = outs.iter().map(|(o, s)| (o, *s)).collect();
+                g.qwen_image_v1_step_controlled(m, &step, &controls)
             }
+            (Model::HunyuanDit(m), _) => {
+                let mut step = HyStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled, controls: &[] };
+                // each ControlNet's outputs scaled by its strength, summed
+                let mut summed: Vec<Vec<f32>> = Vec::new();
+                for c in x.controls.iter().filter(|c| c.strength != 0.0) {
+                    if let Some(Control::Hydit(net)) = loaded(c) {
+                        for (i, o) in g.hydit_control_outputs(net, &step, c.latent)?.into_iter().enumerate() {
+                            if summed.len() <= i {
+                                summed.push(vec![0.0; o.len()]);
+                            }
+                            summed[i].iter_mut().zip(&o).for_each(|(a, b)| *a += b * c.strength);
+                        }
+                    }
+                }
+                step.controls = &summed;
+                g.hydit_step(m, &step)
+            }
+            (Model::Cosmos2(m), _) => g.cosmos2_step(m, &CosmosStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, ids: x.pooled }),
+            (Model::OmniGen2(m), _) => g.omnigen2_step(m, &OmniStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, references: &beside }),
             (Model::Kandinsky5(m), _) => g.kandinsky5_step(m, &KandinskyStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
             (Model::HiDream(m), _) => g.hidream_step(m, &HiDreamStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
             (Model::AuraFlow(m), _) => g.auraflow_step(m, &AuraStep { latent: x.latent, height: h, width: w, sigma, context: x.caption }),
             (Model::PixArt(m), _) => g.pixart_step(m, &PixArtStep { latent: x.latent, height: h, width: w, sigma, context: x.caption, size: x.pooled }),
-            (Model::Sd3(m), _) => g.sd3_step(m, &Sd3Step { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled }),
-            (Model::Wan(m), _) => g.wan_step_with(m, x.latent, x.frames, h, w, x.sigmas, x.caption, x.pooled),
+            (Model::Sd3(m), _) => {
+                let step = Sd3Step { latent: x.latent, height: h, width: w, sigma, context: x.caption, pooled: x.pooled };
+                let mut outs = Vec::new();
+                for c in x.controls.iter().filter(|c| c.strength != 0.0) {
+                    if let Some(Control::Sd3(net)) = loaded(c) {
+                        outs.push((g.sd3_control_outputs(net, &step, c.latent)?, c.strength));
+                    }
+                }
+                let controls: Vec<(&crate::sd3::Sd3ControlOut, f32)> = outs.iter().map(|(o, s)| (o, *s)).collect();
+                g.sd3_step_controlled(m, &step, &controls)
+            }
+            (Model::Wan(m), _) => {
+                let vace: Vec<ojas_diffusion::wan::Vace> = x.wan.vace.iter().map(|(context, strength)| ojas_diffusion::wan::Vace { context, strength: *strength }).collect();
+                let extras = ojas_diffusion::wan::Extras { reference: x.wan.reference, addend: x.wan.addend, vace: &vace };
+                g.wan_step_extras(m, x.latent, x.frames, h, w, x.sigmas, x.caption, x.pooled, &extras)
+            }
             _ => anyhow::bail!("a caption made for another model"),
         }
     }

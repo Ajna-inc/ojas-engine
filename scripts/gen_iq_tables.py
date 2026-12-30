@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Reproduce IQ codebooks from a supplied ggml-common.h; no network access.
-Usage: python3 scripts/gen_iq_tables.py /path/to/ggml/src/ggml-common.h [--check]
+Usage: python3 scripts/gen_iq_tables.py path/to/ggml/src/ggml-common.h [--check]
 """
 import argparse
 import re

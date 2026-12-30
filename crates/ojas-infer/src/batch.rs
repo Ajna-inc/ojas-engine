@@ -21,11 +21,18 @@
 //! restore furthest goes next; one that has waited `max_wait` goes first instead,
 //! oldest first, so none starves.
 //!
+//! Three rules may be turned on ([`Rules`]). `fill`: a turn is a decode step and as much of the prompts, in
+//! the order they came, as keeps it within a time, instead of a chunk's part of three steps' length.
+//! `first`: a prompt that has just come and fits a chunk is read next, a short one even while another's
+//! long chunk waits. `drafts`: a request verifies its drafts as long as the chance that all of them count is above half
+//! of the busy requests' share of a step's rows. None of them changes what a request answers: chunks are cut into parts by the
+//! model's layers, never into other rows.
+//!
 //! A request marked `background` yields to the others: none is admitted while a
 //! foreground request waits, and with several slots the last free one is kept for
 //! foreground work, so bulk requests never fill the model.
 
-use crate::share::Share;
+use crate::share::{Luck, Share};
 pub use crate::share::Counts;
 use crate::{FinishReason, Generation, LogitProcessor, Picker, SampleOpts};
 use ojas_core::Model;
@@ -97,7 +104,37 @@ struct Running {
     cached_tokens: usize,
     prompt_cache: Option<ojas_core::PrefixRestore>,
     drafts: Drafts,
+    /// Its place among the requests admitted, and whether a chunk of its prompt was begun.
+    came: u64,
+    begun: bool,
+    /// How often its drafts were right against what their confidences said.
+    luck: Luck,
 }
+
+/// How prompts and drafts share the steps of several requests.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Rules {
+    /// The time that a turn with prompt rows in it may take, a decode step included.
+    pub fill: Option<Duration>,
+    pub drafts: bool,
+    /// The time as for `fill`, of a turn with a part of a short prompt read beside a chunk that waits.
+    pub first: Option<Duration>,
+}
+
+impl Rules {
+    /// `OJAS_SCHED_FILL=1`, `OJAS_SCHED_DRAFTS=1`, `OJAS_SCHED_FIRST=1`; `OJAS_SCHED_MS`, 100 unless set.
+    pub fn from_env() -> Rules {
+        let on = |name: &str| std::env::var(name).is_ok_and(|v| v == "1");
+        let time = Duration::from_millis(std::env::var("OJAS_SCHED_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(100));
+        Rules { fill: on("OJAS_SCHED_FILL").then_some(time), drafts: on("OJAS_SCHED_DRAFTS"), first: on("OJAS_SCHED_FIRST").then_some(time) }
+    }
+}
+
+/// The shortest part of a prompt worth beginning in what is left of a turn.
+const PART: Duration = Duration::from_millis(5);
+
+/// Rows that a drafted step writes at most.
+const DRAFTED_ROWS: usize = 32;
 
 /// Whether drafted steps of a request pay: their count, the tokens they gave, and the plain
 /// steps since the last of them.
@@ -157,6 +194,14 @@ pub struct Batch<'m, M: Model + ?Sized> {
     prompt_turn: usize,
     /// The slots whose chunks wait inside the model, and where each one's ends.
     paused: Vec<(usize, usize)>,
+    /// The same of a short prompt read beside it (`Model::prefill_aside`).
+    aside: Option<(usize, usize)>,
+    rules: Rules,
+    came: u64,
+    /// What the last decode steps without drafts took, and the last with drafts.
+    took: [VecDeque<Duration>; 2],
+    /// When a turn with prompt rows in it is to end.
+    ends: Option<Instant>,
     share: Share,
     counts: Counts,
     /// When the last step ended, if it left requests.
@@ -167,9 +212,12 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     pub fn new(model: &'m M, max_wait: Duration) -> Self {
         Batch {
             model, slots: (0..model.max_slots()).map(|_| None).collect(), waiting: VecDeque::new(), max_wait,
-            prompt_turn: 0, paused: Vec::new(), share: Share::default(), counts: Counts::default(), left: None,
+            prompt_turn: 0, paused: Vec::new(), aside: None, rules: Rules::from_env(), came: 0, took: Default::default(), ends: None, share: Share::default(), counts: Counts::default(), left: None,
         }
     }
+
+    /// Go by these rules, not by those of the environment.
+    pub fn with_rules(self, rules: Rules) -> Self { Batch { rules, ..self } }
 
     pub fn submit(&mut self, id: u64, req: Request) {
         self.waiting.push_back(Waiting { id, req, arrived: Instant::now() });
@@ -193,16 +241,28 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
     /// Admit, process one prompt chunk, and decode one token for every generating
     /// slot.
     pub fn step(&mut self, sink: &mut Sink<'_>) {
-        if let Some(t) = self.left.take() { self.counts.between += t.elapsed(); }
+        // a turn is what passes between the ends of two decode steps
+        let turn = self.left.take();
+        if let Some(t) = turn { self.counts.between += t.elapsed(); }
         self.admit(sink);
         let t0 = Instant::now();
+        let mut read = false;
         let ready = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
         if self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Prompt(_))) {
-            self.prompt_step(sink);
+            self.prompt_turn(ready, turn.unwrap_or(t0), sink);
+            read = ready;
             self.counts.prompt += t0.elapsed();
             if ready { self.counts.held += t0.elapsed(); }
         }
+        let (t0, drafted) = (Instant::now(), self.counts.drafted);
         self.decode_step(sink);
+        self.ends = None;
+        if ready {
+            let took = &mut self.took[usize::from(self.counts.drafted > drafted)];
+            took.push_back(t0.elapsed());
+            if took.len() > 8 { took.pop_front(); }
+        }
+        if let Some(t) = turn.filter(|_| read) { self.counts.turn(t.elapsed()); }
         self.left = (!self.is_idle()).then(Instant::now);
     }
 
@@ -211,8 +271,19 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             let Some(i) = self.next_waiting() else { return };
             let free = self.slots.iter().filter(|s| s.is_none()).count();
             if self.waiting[i].req.background && self.slots.len() > 1 && free == 1 { return; }
+            // a request that would run out of memory in the middle of its answer waits for others to end
+            let (w, capacity) = (&self.waiting[i], self.model.context_capacity());
+            let rows = w.req.prompt.len().saturating_add(w.req.max_tokens).min(capacity);
+            let fits = w.req.prompt.len() > capacity || self.model.hold_slot(slot, rows);
+            if !fits && self.slots.iter().any(Option::is_some) { return; }
             let w = self.waiting.remove(i).unwrap();
+            if !fits {
+                self.counts.admitted += 1;
+                sink(w.id, Event::Done(Generation { tokens: Vec::new(), finish: FinishReason::Refused, cached_tokens: 0, prompt_cache: None }));
+                continue;
+            }
             self.start(slot, w, sink);
+            if self.slots[slot].is_none() { self.model.release_slot(slot); }
         }
     }
 
@@ -259,8 +330,9 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             id, picker: Picker::new(&req.prompt, req.opts.as_ref()),
             phase: if start < total { Phase::Prompt(start) } else { Phase::Decode },
             cur: *req.prompt.last().unwrap(), pos: total, out: Vec::new(),
-            cached_tokens: prompt_cache.map_or(start, |r| r.reused_tokens), prompt_cache, drafts: Drafts::default(), req,
+            cached_tokens: prompt_cache.map_or(start, |r| r.reused_tokens), prompt_cache, drafts: Drafts::default(), came: self.came, begun: false, luck: Luck::default(), req,
         };
+        self.came += 1;
         self.slots[slot] = Some(running);
         if !addressed {
             self.finish(slot, FinishReason::Refused, sink);
@@ -269,11 +341,101 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         }
     }
 
+    /// Prompts' part of the turn that began at `turn`, while others may be `decoding`.
+    fn prompt_turn(&mut self, decoding: bool, turn: Instant, sink: &mut Sink<'_>) {
+        let model = self.model;
+        let step = self.next_step();
+        let until = |time: Duration| (turn + time.saturating_sub(step)).saturating_duration_since(Instant::now());
+        if let Some(time) = self.rules.first.filter(|_| decoding) {
+            if self.aside_step(until(time).max(PART), sink) {
+                self.ends = Some(turn + time);
+                return;
+            }
+        }
+        let Some(time) = self.rules.fill.filter(|_| decoding) else { return self.prompt_step(sink) };
+        let timed = model.prefill_within(until(time).max(PART), true);
+        let prompts = |b: &Self| b.slots.iter().flatten().filter(|r| matches!(r.phase, Phase::Prompt(_))).count();
+        let all = prompts(self);
+        loop {
+            self.prompt_step(sink);
+            // a prompt that is done has its first token next
+            let left = until(time);
+            if !timed || left < PART || prompts(self) < all || model.prefill_paused() { break; }
+            model.prefill_within(left, false);
+        }
+        model.prefill_within(Duration::ZERO, true);
+        self.ends = Some(turn + time);
+    }
+
+    /// How long the decode step to come may take: as long as the middle one of the last of its kind, or what
+    /// the record of steps says where there was none. A step begun late has fewer drafts (`Self::ends`).
+    fn next_step(&self) -> Duration {
+        let users = self.slots.iter().flatten().filter(|r| matches!(r.phase, Phase::Decode)).count();
+        let room = self.model.verify_rows_for(users);
+        let each = users.min(room).max(1);
+        let drafted = room >= 2 && !crate::spec_disabled() && (users < room || users > self.model.decode_slots_most()) && self.share.pays_in(users, each);
+        let mut known: Vec<Duration> = self.took[usize::from(drafted)].iter().copied().collect();
+        known.sort();
+        known.get(known.len() / 2).copied().unwrap_or_else(|| self.share.expects(users, if drafted { room } else { each }, drafted))
+    }
+
+    /// Read on, or begin to, a short prompt beside a chunk that waits; false when there is none.
+    fn aside_step(&mut self, time: Duration, sink: &mut Sink<'_>) -> bool {
+        let model = self.model;
+        if self.aside.is_none() && self.paused.is_empty() { return false; }
+        let new = match self.aside {
+            Some(_) => None,
+            None => {
+                let rows = model.prefill_aside_rows();
+                // a chunk no longer than that is done soon, and then the short ones are read together
+                let waits: usize = self.paused.iter().map(|&(s, end)| match self.slots[s].as_ref().map(|r| &r.phase) { Some(&Phase::Prompt(done)) => end - done, _ => 0 }).sum();
+                if waits <= rows { return false; }
+                let new = (0..self.slots.len()).filter(|&s| self.slots[s].as_ref().is_some_and(|r| !r.begun && r.req.images.is_none()
+                    && matches!(r.phase, Phase::Prompt(done) if r.req.prompt.len() - 1 - done <= rows))).min_by_key(|&s| self.slots[s].as_ref().unwrap().came);
+                let Some(slot) = new else { return false };
+                Some(slot)
+            }
+        };
+        if !model.prefill_aside(true) { return false; }
+        model.prefill_within(time, true);
+        model.pause_prefill(true);
+        let mut taken = true;
+        let (slot, end) = match (new, self.aside) {
+            (Some(slot), _) => {
+                let r = self.slots[slot].as_mut().unwrap();
+                r.begun = true;
+                let Phase::Prompt(done) = r.phase else { unreachable!() };
+                let end = r.req.prompt.len() - 1;
+                taken = model.grow_slot(slot, end);
+                let chunk = &r.req.prompt[done..end];
+                if taken { model.with_slot(slot, &mut || taken = crate::image::prefill_chunk(model, None, chunk, done)); }
+                (slot, end)
+            }
+            (None, at) => { model.resume_prefill(); at.unwrap() }
+        };
+        model.pause_prefill(false);
+        let waits = taken && model.prefill_paused();
+        model.prefill_within(Duration::ZERO, true);
+        model.prefill_aside(false);
+        self.aside = waits.then_some((slot, end));
+        if !waits { self.chunk_done(slot, end, taken, sink); }
+        true
+    }
+
     /// Process the next chunk of one prompt still in progress.
     fn prompt_step(&mut self, sink: &mut Sink<'_>) {
         let n = self.slots.len();
         let model = self.model;
         let decoding = self.slots.iter().flatten().any(|r| matches!(r.phase, Phase::Decode));
+        // with nothing to decode it need not wait any longer
+        if let Some((slot, end)) = self.aside.filter(|_| !decoding) {
+            model.prefill_aside(true);
+            model.resume_prefill();
+            model.prefill_aside(false);
+            self.aside = None;
+            self.chunk_done(slot, end, true, sink);
+            return;
+        }
         if !self.paused.is_empty() {
             model.pause_prefill(decoding);
             model.resume_prefill();
@@ -283,7 +445,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         }
         // rows done and left of the prompt in a slot
         let left = |s: usize| match self.slots[s].as_ref() {
-            Some(r) => match r.phase { Phase::Prompt(done) => Some((done, r.req.prompt.len() - 1 - done)), _ => None },
+            Some(r) => match r.phase { Phase::Prompt(done) if self.aside.is_none_or(|a| a.0 != s) => Some((done, r.req.prompt.len() - 1 - done)), _ => None },
             None => None,
         };
         let Some(mut slot) = (0..n).map(|k| (self.prompt_turn + k) % n).find(|&s| left(s).is_some()) else { return };
@@ -292,10 +454,18 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         if let Some((0, rows)) = left(slot).filter(|l| l.1 > step) {
             if let Some(begun) = (0..n).filter(|&s| left(s).is_some_and(|l| l.0 > 0 && l.1 <= rows)).min_by_key(|&s| left(s)) { slot = begun; }
         }
+        // by the rules the first to come goes first, before it a new one that one chunk brings to its first token;
+        // a longer one would only hold up those before it
+        let came = |s: &usize| self.slots[*s].as_ref().map(|r| r.came);
+        let mut order: Vec<usize> = (0..n).map(|k| (slot + k) % n).collect();
+        if self.rules.fill.is_some() { order.sort_by_key(came); }
+        if self.rules.first.is_some() { order.sort_by_key(|&s| (self.slots[s].as_ref().is_none_or(|r| r.begun) || left(s).is_none_or(|l| l.1 > step), self.rules.fill.and(came(&s)))); }
+        if let Some(&s) = order.iter().find(|&&s| left(s).is_some()) { slot = s; }
         self.prompt_turn = (slot + 1) % n;
         let next = |s: usize| {
             let r = self.slots[s].as_ref()?;
             let Phase::Prompt(done) = r.phase else { return None };
+            if self.aside.is_some_and(|a| a.0 == s) { return None; }
             Some((s, done, (done + step).min(r.req.prompt.len() - 1)))
         };
         let mut chunks = vec![next(slot).unwrap()];
@@ -303,11 +473,17 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         let plain = |s: usize| self.slots[s].as_ref().is_some_and(|r| r.req.images.is_none());
         if plain(slot) {
             let mut rows = vec![chunks[0].2 - chunks[0].1];
-            for c in (1..n).filter_map(|k| next((slot + k) % n)).filter(|c| plain(c.0)) {
+            for c in order.iter().filter(|&&s| s != slot).filter_map(|&s| next(s)).filter(|c| plain(c.0)) {
                 rows.push(c.2 - c.1);
                 if model.prefill_shares(&rows) { chunks.push(c); } else { rows.pop(); }
             }
         }
+        // another program may have taken what was kept: that ends one request, not all
+        let lost: Vec<usize> = chunks.iter().filter(|c| !model.grow_slot(c.0, c.2)).map(|c| c.0).collect();
+        chunks.retain(|c| !lost.contains(&c.0));
+        for slot in lost { self.finish(slot, FinishReason::Refused, sink); }
+        if chunks.is_empty() { return; }
+        for c in &chunks { self.slots[c.0].as_mut().unwrap().begun = true; }
         let mut taken = true;
         model.pause_prefill(decoding);
         if let [(slot, done, end)] = chunks[..] {
@@ -340,9 +516,14 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
 
     /// Decode one token for every slot past its prompt, in one pass.
     fn decode_step(&mut self, sink: &mut Sink<'_>) {
-        let slots: Vec<usize> = (0..self.slots.len())
+        let mut slots: Vec<usize> = (0..self.slots.len())
             .filter(|&s| matches!(self.slots[s].as_ref().map(|r| &r.phase), Some(Phase::Decode)))
             .collect();
+        slots.retain(|&s| {
+            let fits = self.model.grow_slot(s, self.slots[s].as_ref().unwrap().pos + DRAFTED_ROWS);
+            if !fits { self.finish(s, FinishReason::Refused, sink); }
+            fits
+        });
         if slots.is_empty() { return; }
         if self.drafted_step(sink) || self.shared_drafts(&slots, sink) { return; }
         for part in even(&slots, self.model.decode_slots_most()) { self.plain_step(part, sink); }
@@ -432,6 +613,9 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
             self.share.plain();
             return false;
         }
+        // what is left of a turn's time may have room for fewer rows, or for no drafts
+        let left = |ends: Option<Instant>| ends.map(|e| e.saturating_duration_since(Instant::now()));
+        if left(self.ends).is_some_and(|t| self.share.expects(seqs.len(), each + 1, true) > t) { return false; }
         let t0 = Instant::now();
         let Some(made) = model.draft_slots(&seqs, block - 1) else { return false };
         let draft = t0.elapsed();
@@ -441,7 +625,11 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
         for part in parts {
             let drafts: Vec<&[(u32, f32)]> = part.iter().map(|s| seqs.iter().position(|q| q.0 == *s).map_or(&[][..], |i| &made[i][..])).collect();
             let sure: Vec<Vec<f32>> = drafts.iter().map(|d| d.iter().map(|t| t.1).collect()).collect();
-            let take = self.share.choose(&sure, room);
+            let room = left(self.ends).map_or(room, |t| self.share.rows_in(t, part.len(), room));
+            let take = if self.rules.drafts {
+                let luck: Vec<&Luck> = part.iter().map(|&s| &self.slots[s].as_ref().unwrap().luck).collect();
+                self.share.above(&sure, &luck, room)
+            } else { self.share.choose(&sure, room) };
             let runs: Vec<(usize, Vec<u32>, usize)> = part.iter().zip(&drafts).zip(&take).map(|((&s, d), &n)| {
                 let r = self.slots[s].as_ref().unwrap();
                 (s, std::iter::once(r.cur).chain(d[..n].iter().map(|t| t.0)).collect(), r.pos)
@@ -471,6 +659,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
                     }
                     if !going || self.slots[*slot].is_none() { break; }
                 }
+                if let Some(r) = self.slots[*slot].as_mut() { r.luck.note(&self.share, &sure[i][..fed.len() - 1], right); }
                 self.share.verified(&sure[i][..fed.len() - 1], right);
                 self.counts.drafts += fed.len() as u64 - 1;
                 self.counts.right += right as u64;
@@ -519,6 +708,7 @@ impl<'m, M: Model + ?Sized> Batch<'m, M> {
 
     fn finish(&mut self, slot: usize, finish: FinishReason, sink: &mut Sink<'_>) {
         let r = self.slots[slot].take().unwrap();
+        self.model.release_slot(slot);
         sink(r.id, Event::Done(Generation {
             tokens: r.out, finish, cached_tokens: r.cached_tokens, prompt_cache: r.prompt_cache,
         }));
@@ -564,6 +754,12 @@ mod tests {
         parts: usize,
         pause: Cell<bool>,
         left: Cell<usize>,
+        /// Rows of its second pass, whether that is on, what waits in the other, and milliseconds of a part; 0 = not timed.
+        aside: usize,
+        beside: Cell<bool>,
+        other: Cell<usize>,
+        part: u64,
+        within: Cell<Duration>,
     }
 
     impl Mock {
@@ -571,7 +767,7 @@ mod tests {
             Mock { slots, step: 256, cur: Cell::new(0), state: RefCell::new(vec![0; slots]), cached: HashMap::new(),
                    calls: RefCell::new(Vec::new()), last: RefCell::new(Vec::new()), drafts: 0, verify: 0, share: 0,
                    sampled: false, every: Default::default(), open: Default::default(), most: usize::MAX,
-                   parts: 0, pause: Cell::new(false), left: Cell::new(0) }
+                   parts: 0, pause: Cell::new(false), left: Cell::new(0), aside: 0, beside: Cell::new(false), other: Cell::new(0), part: 0, within: Default::default() }
         }
         fn next(state: u64) -> u32 { (state * 7 % 61) as u32 }
         fn settle(&self, s: usize, pos: usize) {
@@ -597,9 +793,19 @@ mod tests {
         fn prefill_between(&self) -> usize { if self.parts > 0 { self.step } else { self.step.min(256) } }
         fn pause_prefill(&self, on: bool) { self.pause.set(on); }
         fn prefill_paused(&self) -> bool { self.left.get() > 0 }
+        fn prefill_within(&self, time: Duration, _: bool) -> bool { self.within.set(time); self.part > 0 }
+        fn prefill_aside_rows(&self) -> usize { self.aside }
+        fn prefill_aside(&self, on: bool) -> bool {
+            assert_ne!(self.beside.replace(on), on);
+            self.left.swap(&self.other);
+            self.calls.borrow_mut().push(if on { "aside" } else { "back" }.into());
+            true
+        }
         fn resume_prefill(&self) {
             self.calls.borrow_mut().push("resume".into());
-            self.left.set(if self.pause.get() { self.left.get() - 1 } else { 0 });
+            let parts = (self.within.get().as_millis() as usize).checked_div(self.part as usize).unwrap_or(1).max(1);
+            std::thread::sleep(Duration::from_millis(self.part * parts as u64));
+            self.left.set(if self.pause.get() { self.left.get().saturating_sub(parts) } else { 0 });
         }
         fn forward_id(&self, _: u32, _: usize) -> u32 { unreachable!("batched requests decode through slots") }
         fn max_slots(&self) -> usize { self.slots }
@@ -612,7 +818,7 @@ mod tests {
         fn reuse_prefix_len(&self, _: &[u32]) -> usize { 0 }
         fn cached_prefix_len(&self, tokens: &[u32]) -> usize { self.cached.get(&tokens.len()).copied().unwrap_or(0) }
         fn decode_slots(&self, steps: &[(usize, u32, usize)]) -> Option<Vec<u32>> {
-            assert!(steps.len() <= self.most);
+            assert!(steps.len() <= self.most && !self.beside.get());
             for s in steps { self.settle(s.0, s.2); }
             self.calls.borrow_mut().push(format!("decode {}", steps.len()));
             let mut state = self.state.borrow_mut();
@@ -738,7 +944,7 @@ mod tests {
     }
 
     /// Run `reqs` to completion and return each one's generation by id.
-    fn run(model: &Mock, reqs: Vec<Request>) -> HashMap<u64, Generation> {
+    fn run(model: &dyn Model, reqs: Vec<Request>) -> HashMap<u64, Generation> {
         let mut batch = Batch::new(model, Duration::from_secs(3600));
         for (id, r) in reqs.into_iter().enumerate() { batch.submit(id as u64, r); }
         let mut done = HashMap::new();
@@ -885,6 +1091,38 @@ mod tests {
         assert!(calls.iter().filter(|c| *c == "resume").count() >= 3);
     }
 
+    /// By the rules prompts are read in the order they came, as many parts a turn as fit its time, and a short one
+    /// that comes later beside the chunk that waits; every request answers as before.
+    #[test]
+    fn turns_are_filled_and_a_short_prompt_goes_beside_a_long_one() {
+        let ms = Duration::from_millis;
+        let reqs = || vec![request(vec![1, 2], 60), request((0..3000).map(|i| i % 9 + 1).collect(), 5), request(vec![4; 2000], 5), request(vec![3; 40], 9)].into_iter().map(|r| Request { stop: Vec::new(), ..r }).collect::<Vec<_>>();
+        let whole = run(&Mock::new(4), reqs());
+        for (fill, first, drafts) in [(true, false, false), (false, true, false), (false, false, true), (true, true, true)] {
+            let model = Mock { step: 512, parts: 20, part: 3, aside: 64, verify: 16, ..Mock::new(4) };
+            let rules = Rules { fill: fill.then_some(ms(30)), drafts, first: first.then_some(ms(30)) };
+            let mut batch = Batch::new(&model, Duration::from_secs(3600)).with_rules(rules);
+            let mut late = reqs();
+            let last = late.pop().unwrap();
+            for (id, r) in late.into_iter().enumerate() { batch.submit(id as u64, r); }
+            let (mut done, mut turn, mut last) = (HashMap::new(), 0, Some(last));
+            while !batch.is_idle() {
+                turn += 1;
+                if turn == 4 { batch.submit(3, last.take().unwrap()); model.calls.borrow_mut().push("comes".into()); }
+                batch.step(&mut |id, e| { if let Event::Done(g) = e { done.insert(id, g); } true });
+            }
+            for id in 0..4 { assert_eq!(done[&id].tokens, whole[&id].tokens, "request {id}, {rules:?}"); }
+            let calls = model.calls.borrow();
+            let after = &calls[calls.iter().position(|c| c == "comes").unwrap() + 1..];
+            if first { assert_eq!(after[..3], ["aside", "prefill 3 0+39", "back"], "{after:?}"); } else { assert!(!calls.iter().any(|c| c == "aside")); }
+            // a chunk of twenty parts takes a few turns, not twenty, and the second long prompt comes after the first
+            let (from, to) = (calls.iter().position(|c| c == "prefill 1 0+512").unwrap(), calls.iter().position(|c| c == "prefill 1 512+512").unwrap());
+            assert_eq!(calls[from..to].iter().filter(|c| *c == "resume").count() <= 12, fill, "{calls:?}");
+            let at = |c: &str| calls.iter().position(|d| d == c).unwrap();
+            if fill { assert!(first || at("prefill 1 2560+439") < at("prefill 2 0+512"), "{calls:?}"); }
+        }
+    }
+
     #[test]
     fn a_prompt_takes_the_models_own_step_while_nothing_decodes() {
         let long = || request((0..1000).map(|i| i % 9 + 1).collect(), 2);
@@ -999,5 +1237,41 @@ mod tests {
         let gens = run(&model, vec![req, request(vec![9], 4)]);
         assert!(gens[&0].tokens.len() == 3 && gens[&0].tokens.iter().all(|t| t % 2 == 1), "{:?}", gens[&0].tokens);
         assert_eq!(gens[&0].finish, FinishReason::Complete);
+    }
+
+    #[test]
+    fn a_request_without_memory_waits_for_another_to_end() {
+        /// Memory for twenty rows.
+        struct Small { of: Mock, held: RefCell<HashMap<usize, usize>>, most: Cell<usize> }
+        impl Model for Small {
+            fn context_capacity(&self) -> usize { self.of.context_capacity() }
+            fn n_layers(&self) -> usize { self.of.n_layers() }
+            fn hidden_dim(&self) -> usize { self.of.hidden_dim() }
+            fn prefill(&self, t: &[u32], p: usize) { self.of.prefill(t, p) }
+            fn forward_id(&self, t: u32, p: usize) -> u32 { self.of.forward_id(t, p) }
+            fn max_slots(&self) -> usize { self.of.max_slots() }
+            fn decode_slots(&self, steps: &[(usize, u32, usize)]) -> Option<Vec<u32>> {
+                assert!(steps.iter().all(|s| self.held.borrow().get(&s.0).is_some_and(|&n| s.2 < n)), "a step past what was kept");
+                self.of.decode_slots(steps)
+            }
+            fn reset_slot(&self, s: usize) { self.of.reset_slot(s) }
+            fn prefill_slot(&self, s: usize, t: &[u32], p: usize) -> bool { self.of.prefill_slot(s, t, p) }
+            fn with_slot(&self, s: usize, f: &mut dyn FnMut()) -> bool { self.of.with_slot(s, f) }
+            fn hold_slot(&self, s: usize, rows: usize) -> bool {
+                let mut h = self.held.borrow_mut();
+                let all = h.values().sum::<usize>() + rows;
+                if all > 20 { return false; }
+                assert!(h.insert(s, rows).is_none(), "slot {s} was not released");
+                self.most.set(self.most.get().max(h.len()));
+                true
+            }
+            fn release_slot(&self, s: usize) { self.held.borrow_mut().remove(&s); }
+        }
+        let small = Small { of: Mock::new(4), held: Default::default(), most: Cell::new(0) };
+        let ask = || vec![request(vec![1, 2, 3], 5), request(vec![9], 30), request(vec![4, 5], 6), request(vec![7, 7, 7, 7], 4), request(vec![8], 7)];
+        let (got, want) = (run(&small, ask()), run(&Mock::new(4), ask()));
+        assert_eq!((got[&1].finish, got[&1].tokens.len()), (FinishReason::Refused, 0));
+        for i in [0, 2, 3, 4] { assert_eq!((&got[&i].tokens, got[&i].finish), (&want[&i].tokens, want[&i].finish), "request {i}"); }
+        assert_eq!((small.most.get(), small.held.borrow().len()), (2, 0));
     }
 }

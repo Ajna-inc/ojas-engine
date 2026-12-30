@@ -16,7 +16,7 @@ pub enum Act {
     Tanh,
 }
 
-/// The reference framework `nn.Linear`: weight [out, in], bias [out].
+/// PyTorch `nn.Linear`: weight [out, in], bias [out].
 pub struct Linear<B: Backend> {
     pub w: Param<B>,
     pub b: Param<B>,

@@ -1,5 +1,5 @@
 //! Seconds a step of a picture or video transformer takes through the public `Dit` path (what
-//! the the reference implementation nodes call), with a random latent and caption.
+//! the ComfyUI nodes call), with a random latent and caption.
 //!
 //! ```sh
 //! dit_bench <zimage|flux2|krea2|qwen_image21|wan> <file> <latent height> <latent width> [--frames N]
@@ -50,7 +50,7 @@ fn main() -> Result<()> {
         // a different noise level at each step, as a sampler has it
         let s = [sigma * (1.0 - 0.05 * i as f32)];
         let t = Instant::now();
-        last = dit.step(&StepIn { latent: &latent, frames, height, width, sigmas: &s, caption: &caption, id: 1, pooled: &[], guidance: None, references: &[], controls: &[], clean: false })?;
+        last = dit.step(&StepIn { latent: &latent, frames, height, width, sigmas: &s, caption: &caption, id: 1, pooled: &[], guidance: None, references: &[], controls: &[], clean: false, wan: Default::default() })?;
         let d = t.elapsed().as_secs_f64();
         eprintln!("step {i}: {d:.3} s");
         times.push(d);

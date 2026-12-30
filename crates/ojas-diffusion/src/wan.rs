@@ -1,6 +1,6 @@
 //! Wan 2.x video transformers: the file's shape, the latent as tokens and back, the rotary
 //! tables, the noise level's modulations, and a CPU reference of the whole forward pass. The
-//! blocks run on the device (`ojas_cuda::wan`); the reference implementation's `wan/model.py` is the reference.
+//! blocks run on the device (`ojas_cuda::wan`); ComfyUI's `wan/model.py` is the reference.
 //!
 //! Weights are F16, or `F8_E4M3` with one scale a tensor (`<layer>.scale_weight`): the weight
 //! is the fp8 value times the scale. The `scale_input` such files also carry is for hardware
@@ -49,13 +49,20 @@ pub struct WanConfig {
     /// Wan 2.1 image-to-video and first-last-frame models, Fun camera 1.1: tokens of CLIP vision features the model takes
     /// (257 of one picture, or what `img_emb.emb_pos` holds), 0 for a model without a picture encoder.
     pub img_tokens: usize,
+    /// Channels of the reference picture's latent that `ref_conv` takes (MagRef, Fun reference), 0 without one.
+    pub ref_in: usize,
+    /// VACE: the extra blocks (`vace_blocks`) and the channels of the second video they embed, 0 without them.
+    pub vace_layers: usize,
+    pub vace_in: usize,
+    /// Fun camera: the channels of a camera-pose video the control adapter takes (24), 0 without one.
+    pub camera_in: usize,
 }
 
 /// Width of a CLIP vision feature (ViT-H).
 pub const CLIP_DIM: usize = 1280;
 /// Tokens of the features of one picture: a class token and 16 x 16 patches.
 pub const CLIP_TOKENS: usize = 257;
-/// Epsilon of the picture encoder's layer norms (the reference framework's default).
+/// Epsilon of the picture encoder's layer norms (PyTorch's default).
 const LAYER_NORM_EPS: f32 = 1e-5;
 
 /// Noise levels of `steps` flow steps, evenly spaced and then moved towards noise by
@@ -70,8 +77,8 @@ pub fn flow_sigmas(steps: usize, shift: f32) -> Vec<f32> {
 }
 
 /// What a file may hold for a matrix beside its weight and bias: the scales of fp8, and
-/// The reference implementation's note of the format.
-const BESIDE: [&str; 4] = ["scale_weight", "weight_scale", "scale_input", "reference_quant"];
+/// ComfyUI's note of the format.
+const BESIDE: [&str; 4] = ["scale_weight", "weight_scale", "scale_input", "comfy_quant"];
 
 impl WanConfig {
     /// Every tensor of a transformer of this shape.
@@ -107,6 +114,36 @@ impl WanConfig {
                 lin(format!("blocks.{i}.cross_attn.v_img"), vec![dim, dim]);
             }
         }
+        let mut later = Vec::new();
+        if self.ref_in > 0 {
+            lin("ref_conv".into(), vec![dim, self.ref_in, PATCH, PATCH]);
+        }
+        if self.vace_layers > 0 {
+            lin("vace_patch_embedding".into(), vec![dim, self.vace_in, 1, PATCH, PATCH]);
+            for i in 0..self.vace_layers {
+                for part in ["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o", "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o"] {
+                    lin(format!("vace_blocks.{i}.{part}"), vec![dim, dim]);
+                }
+                lin(format!("vace_blocks.{i}.ffn.0"), vec![self.ffn, dim]);
+                lin(format!("vace_blocks.{i}.ffn.2"), vec![dim, self.ffn]);
+                lin(format!("vace_blocks.{i}.after_proj"), vec![dim, dim]);
+                if i == 0 {
+                    lin("vace_blocks.0.before_proj".into(), vec![dim, dim]);
+                }
+                for norm in ["self_attn.norm_q", "self_attn.norm_k", "cross_attn.norm_q", "cross_attn.norm_k", "norm3"] {
+                    later.push((format!("vace_blocks.{i}.{norm}.weight"), vec![dim]));
+                }
+                later.push((format!("vace_blocks.{i}.norm3.bias"), vec![dim]));
+                later.push((format!("vace_blocks.{i}.modulation"), vec![1, 6, dim]));
+            }
+        }
+        if self.camera_in > 0 {
+            lin("control_adapter.conv".into(), vec![dim, self.camera_in * 64, PATCH, PATCH]);
+            for conv in ["conv1", "conv2"] {
+                lin(format!("control_adapter.residual_blocks.0.{conv}"), vec![dim, dim, 3, 3]);
+            }
+        }
+        out.extend(later);
         let norms: &[&str] = if self.img_tokens > 0 { &["cross_attn.norm_k_img"] } else { &[] };
         for i in 0..self.layers {
             for norm in ["self_attn.norm_q", "self_attn.norm_k", "cross_attn.norm_q", "cross_attn.norm_k"].iter().chain(norms) {
@@ -158,6 +195,10 @@ impl WanConfig {
             text_dim: dims("text_embedding.0.weight", 2)?[1],
             freq_dim: dims("time_embedding.0.weight", 2)?[1],
             img_tokens,
+            ref_in: if ix.contains("ref_conv.weight") { dims("ref_conv.weight", 4)?[1] } else { 0 },
+            vace_layers: (0..).take_while(|i| ix.contains(&format!("vace_blocks.{i}.modulation"))).count(),
+            vace_in: if ix.contains("vace_patch_embedding.weight") { dims("vace_patch_embedding.weight", 5)?[1] } else { 0 },
+            camera_in: if ix.contains("control_adapter.conv.weight") { dims("control_adapter.conv.weight", 4)?[1] / 64 } else { 0 },
         };
         let known = config.tensors();
         let has_place = |name: &str| {
@@ -166,7 +207,7 @@ impl WanConfig {
         };
         if let Some(name) = ix.names().filter(|n| !has_place(n)).min() {
             match variant_of(name) {
-                Some(kind) => anyhow::bail!("{name}: this is {kind}, which has parts beyond a Wan transformer's (see docs/IMAGE_VIDEO_MODELS.md, \"Wan family\"); only text-to-video, image-to-video (a picture or a control video as channels, or CLIP vision features) and first-last-frame files are supported"),
+                Some(kind) => anyhow::bail!("{name}: this is {kind}, which has parts beyond a Wan transformer's (see docs/COMFYUI_STATUS.md, \"Wan family\"); only text-to-video, image-to-video (a picture or a control video as channels, or CLIP vision features) and first-last-frame files are supported"),
                 None => anyhow::bail!("{name} has no place in a Wan transformer of {layers} blocks: this is another kind of Wan model"),
             }
         }
@@ -174,7 +215,7 @@ impl WanConfig {
     }
 }
 
-/// A Wan transformer's file: the names as the reference implementation's network has them, whether the file's carry `model.diffusion_model.` (the
+/// A Wan transformer's file: the names as ComfyUI's network has them, whether the file's carry `model.diffusion_model.` (the
 /// repackaged Wan 2.1 files do) or `diffusion_model.` or not.
 pub fn open(path: &str) -> Result<SafeIndex> {
     let ix = SafeIndex::open_file(path)?;
@@ -185,7 +226,7 @@ pub fn open(path: &str) -> Result<SafeIndex> {
     })
 }
 
-/// The kind of Wan model a tensor that has no place in a plain one belongs to, by the reference implementation's own way of telling them apart.
+/// The kind of Wan model a tensor that has no place in a plain one belongs to, by ComfyUI's own way of telling them apart.
 pub fn variant_of(name: &str) -> Option<&'static str> {
     const KINDS: [(&str, &str); 11] = [
         ("vace_", "Wan VACE (extra blocks on a second video input)"),
@@ -456,16 +497,84 @@ impl Reference {
     /// [`Self::forward`] of a model with a picture encoder, given the CLIP vision features of the picture(s), `[tokens][1280]`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with(&self, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32]) -> Result<Vec<f32>> {
+        self.forward_extras(latent, frames, height, width, sigmas, caption, clip, &Extras::default())
+    }
+
+    /// One block's work on `x` (`[tokens][dim]`) from the file's tensors named `p.*`.
+    #[allow(clippy::too_many_arguments)]
+    fn block(&self, p: &str, x: &mut [f32], e0: &[f32], context: &[f32], pe: &(Vec<f32>, Vec<f32>), picture: Option<&[f32]>, per_level: usize) -> Result<()> {
+        let dim = self.config.dim;
+        let own = read(&self.ix, &format!("{p}.modulation"))?;
+        let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = tables::<6>(&own, e0, dim, false);
+        let at = |t: &[f32], r: usize, i: usize| t[r / per_level * dim + i];
+        let add = |x: &mut [f32], y: &[f32], gate: &[f32]| {
+            for (g, (a, b)) in x.iter_mut().zip(y).enumerate() {
+                *a += b * at(gate, g / dim, g % dim);
+            }
+        };
+
+        let h = norm_modulate(x, |r, i| 1.0 + at(&scale, r, i), |r, i| at(&shift, r, i), dim);
+        add(x, &self.attend(&format!("{p}.self_attn"), &h, None, Some(pe), None)?, &gate);
+
+        let (w, b) = (read(&self.ix, &format!("{p}.norm3.weight"))?, read(&self.ix, &format!("{p}.norm3.bias"))?);
+        let h = norm_modulate(x, |_, i| w[i], |_, i| b[i], dim);
+        let y = self.attend(&format!("{p}.cross_attn"), &h, Some(context), None, picture)?;
+        x.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
+
+        let h = norm_modulate(x, |r, i| 1.0 + at(&ff_scale, r, i), |r, i| at(&ff_shift, r, i), dim);
+        let mut up = self.apply(&format!("{p}.ffn.0"), &h)?;
+        up.iter_mut().for_each(|v| *v = gelu_tanh(*v));
+        add(x, &self.apply(&format!("{p}.ffn.2"), &up)?, &ff_gate);
+        Ok(())
+    }
+
+    /// The camera adapter's tokens `[tokens][dim]` for a camera-pose video `[camera_in][frames][8 * height][8 * width]`: what ComfyUI's
+    /// `WanCamAdapter` adds to the tokens after the patch embedding. It depends on the camera only, so it is made once for a clip.
+    pub fn camera_addend(&self, camera: &[f32], frames: usize, height: usize, width: usize) -> Result<Vec<f32>> {
+        let c = &self.config;
+        ensure!(c.camera_in > 0, "this file has no camera adapter");
+        let (ph, pw) = (height * 8, width * 8);
+        ensure!(camera.len() == c.camera_in * frames * ph * pw, "a camera video of {} values is not {}x{frames}x{ph}x{pw}", camera.len(), c.camera_in);
+        let (gh, gw, dim) = (height / PATCH, width / PATCH, c.dim);
+        let conv = self.lin("control_adapter.conv")?;
+        let (c1, c2) = (self.lin("control_adapter.residual_blocks.0.conv1")?, self.lin("control_adapter.residual_blocks.0.conv2")?);
+        let mut out = Vec::with_capacity(frames * gh * gw * dim);
+        for f in 0..frames {
+            // pixel unshuffle by 8 (channel c * 64 + row * 8 + column), then the 2x2 convolution as a product over patches
+            let mut row = vec![0.0; gh * gw * c.camera_in * 64 * PATCH * PATCH];
+            for ch in 0..c.camera_in {
+                for y in 0..ph {
+                    for x in 0..pw {
+                        let (uc, uy, ux) = (ch * 64 + (y % 8) * 8 + x % 8, y / 8, x / 8);
+                        let (token, inside) = ((uy / PATCH) * gw + ux / PATCH, (uy % PATCH) * PATCH + ux % PATCH);
+                        row[token * (c.camera_in * 64 * 4) + uc * 4 + inside] = camera[((ch * frames + f) * ph + y) * pw + x];
+                    }
+                }
+            }
+            let x = conv.apply(&row);
+            let h: Vec<f32> = threeby3(&c1, &x, gh, gw, dim)?.into_iter().map(|v| v.max(0.0)).collect();
+            let y = threeby3(&c2, &h, gh, gw, dim)?;
+            out.extend(x.iter().zip(&y).map(|(a, b)| a + b));
+        }
+        Ok(out)
+    }
+
+    /// The step of a model with more than a plain Wan model has: a reference picture's tokens in front of the clip, a camera adapter's
+    /// tokens added, VACE's blocks on a second video.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_extras(&self, latent: &[f32], frames: usize, height: usize, width: usize, sigmas: &[f32], caption: &[f32], clip: &[f32], extras: &Extras) -> Result<Vec<f32>> {
         let c = &self.config;
         check(c, latent, frames, height, width, sigmas, caption)?;
         ensure!(clip.len() == c.img_tokens * CLIP_DIM, "{} CLIP vision values; this model takes {} tokens of {CLIP_DIM}", clip.len(), c.img_tokens);
+        check_extras(c, extras, frames, height, width, sigmas.len())?;
         let picture = if clip.is_empty() { None } else { Some(self.picture(clip)?) };
         let dim = c.dim;
         let (gh, gw) = (height / PATCH, width / PATCH);
-        let tokens = frames * gh * gw;
-        let per_level = tokens / sigmas.len();
 
         let mut x = self.apply("patch_embedding", &patchify(latent, c.in_dim, frames, height, width, c.in_dim * PATCH * PATCH))?;
+        if let Some(addend) = extras.addend {
+            x.iter_mut().zip(addend).for_each(|(a, b)| *a += b);
+        }
         let mut hidden = self.apply("text_embedding.0", caption)?;
         hidden.iter_mut().for_each(|v| *v = gelu_tanh(*v));
         let context = self.apply("text_embedding.2", &hidden)?;
@@ -476,38 +585,114 @@ impl Reference {
         let mut h = e.clone();
         silu(&mut h);
         let e0 = self.apply("time_projection.1", &h)?;
-        let pe = rope(frames, gh, gw);
+
+        // the reference picture's tokens go in front, as one more frame of the grid
+        let ahead = if extras.reference.is_some() { gh * gw } else { 0 };
+        if let Some(r) = extras.reference {
+            let mut tokens = self.apply("ref_conv", &patchify(r, c.ref_in, 1, height, width, c.ref_in * PATCH * PATCH))?;
+            tokens.extend(x);
+            x = tokens;
+        }
+        let tokens = x.len() / dim;
+        let per_level = tokens / sigmas.len();
+        let pe = rope(frames + usize::from(ahead > 0), gh, gw);
+
+        // VACE: one stream of tokens a second video, through its own blocks that feed the main ones
+        let x_orig = x.clone();
+        let mut streams: Vec<Vec<f32>> = extras
+            .vace
+            .iter()
+            .map(|v| self.apply("vace_patch_embedding", &patchify(v.context, c.vace_in, frames, height, width, c.vace_in * PATCH * PATCH)))
+            .collect::<Result<_>>()?;
+        let every = if c.vace_layers > 0 { c.layers / c.vace_layers } else { 0 };
 
         for i in 0..c.layers {
-            let p = format!("blocks.{i}");
-            let own = read(&self.ix, &format!("{p}.modulation"))?;
-            let [shift, scale, gate, ff_shift, ff_scale, ff_gate] = tables::<6>(&own, &e0, dim, false);
-            let at = |t: &[f32], r: usize, i: usize| t[r / per_level * dim + i];
-            let add = |x: &mut [f32], y: &[f32], gate: &[f32]| {
-                for (g, (a, b)) in x.iter_mut().zip(y).enumerate() {
-                    *a += b * at(gate, g / dim, g % dim);
+            self.block(&format!("blocks.{i}"), &mut x, &e0, &context, &pe, picture.as_deref(), per_level)?;
+            if every > 0 && i % every == 0 && i / every < c.vace_layers {
+                let ii = i / every;
+                for (stream, v) in streams.iter_mut().zip(extras.vace) {
+                    if ii == 0 {
+                        let before = self.apply("vace_blocks.0.before_proj", stream)?;
+                        *stream = before.iter().zip(&x_orig).map(|(a, b)| a + b).collect();
+                    }
+                    self.block(&format!("vace_blocks.{ii}"), stream, &e0, &context, &pe, None, per_level)?;
+                    let skip = self.apply(&format!("vace_blocks.{ii}.after_proj"), stream)?;
+                    x.iter_mut().zip(&skip).for_each(|(a, b)| *a += b * v.strength);
                 }
-            };
-
-            let h = norm_modulate(&x, |r, i| 1.0 + at(&scale, r, i), |r, i| at(&shift, r, i), dim);
-            add(&mut x, &self.attend(&format!("{p}.self_attn"), &h, None, Some(&pe), None)?, &gate);
-
-            let (w, b) = (read(&self.ix, &format!("{p}.norm3.weight"))?, read(&self.ix, &format!("{p}.norm3.bias"))?);
-            let h = norm_modulate(&x, |_, i| w[i], |_, i| b[i], dim);
-            let y = self.attend(&format!("{p}.cross_attn"), &h, Some(&context), None, picture.as_deref())?;
-            x.iter_mut().zip(&y).for_each(|(a, b)| *a += b);
-
-            let h = norm_modulate(&x, |r, i| 1.0 + at(&ff_scale, r, i), |r, i| at(&ff_shift, r, i), dim);
-            let mut up = self.apply(&format!("{p}.ffn.0"), &h)?;
-            up.iter_mut().for_each(|v| *v = gelu_tanh(*v));
-            add(&mut x, &self.apply(&format!("{p}.ffn.2"), &up)?, &ff_gate);
+            }
         }
 
         let [shift, scale] = tables::<2>(&read(&self.ix, "head.modulation")?, &e, dim, true);
-        let h = norm_modulate(&x, |r, i| 1.0 + scale[r / per_level * dim + i], |r, i| shift[r / per_level * dim + i], dim);
+        let h = norm_modulate(&x[ahead * dim..], |r, i| 1.0 + scale[r / per_level * dim + i], |r, i| shift[r / per_level * dim + i], dim);
         let out = self.apply("head.head", &h)?;
         Ok(unpatchify(&out, c.out_dim, frames, height, width))
     }
+}
+
+/// What a step of the models beyond plain Wan is given besides the latent and the caption.
+#[derive(Default, Clone, Copy)]
+pub struct Extras<'a> {
+    /// The reference picture's latent `[ref_in][height][width]` (one frame, the clip's size): its tokens go in front of the clip's, in the
+    /// place of one more frame, and give nothing back.
+    pub reference: Option<&'a [f32]>,
+    /// Tokens `[frames * grid][dim]` added to the clip's after the patch embedding: the camera adapter's, from `camera_addend`.
+    pub addend: Option<&'a [f32]>,
+    /// VACE: the second videos, each with its strength.
+    pub vace: &'a [Vace<'a>],
+}
+
+/// A VACE input: the control video, its mask and the reference pictures, `[vace_in][frames][height][width]`, and how much of what the
+/// extra blocks make goes into the main ones.
+#[derive(Clone, Copy)]
+pub struct Vace<'a> {
+    pub context: &'a [f32],
+    pub strength: f32,
+}
+
+/// That the extras are what the model takes.
+pub fn check_extras(c: &WanConfig, e: &Extras, frames: usize, height: usize, width: usize, levels: usize) -> Result<()> {
+    if let Some(r) = e.reference {
+        ensure!(c.ref_in > 0, "this model has no reference convolution");
+        ensure!(r.len() == c.ref_in * height * width, "a reference of {} values is not {}x{height}x{width}", r.len(), c.ref_in);
+        ensure!(levels == 1, "a reference picture with {levels} noise levels");
+    }
+    if let Some(a) = e.addend {
+        ensure!(c.camera_in > 0, "this model has no camera adapter");
+        ensure!(a.len() == frames * (height / PATCH) * (width / PATCH) * c.dim, "{} camera values are not {frames} frames of tokens", a.len());
+        ensure!(e.reference.is_none(), "a reference picture with a camera adapter");
+    }
+    ensure!(c.vace_layers == 0 || !e.vace.is_empty(), "a VACE model needs a second video (zeros for none)");
+    ensure!(e.vace.is_empty() || c.vace_layers > 0, "this model has no VACE blocks");
+    ensure!(c.vace_layers == 0 || c.img_tokens == 0, "VACE with a picture encoder is not supported");
+    for v in e.vace {
+        ensure!(v.context.len() == c.vace_in * frames * height * width && v.strength.is_finite(), "a VACE video of {} values is not {}x{frames}x{height}x{width}", v.context.len(), c.vace_in);
+    }
+    Ok(())
+}
+
+/// A 3x3 convolution of padding 1 over a grid of tokens `[gh * gw][dim]` as a product over their neighbourhoods
+/// (the weight `[dim][dim][3][3]`, flattened `[dim][dim * 9]`, channel then row then column).
+fn threeby3(l: &Lin, x: &[f32], gh: usize, gw: usize, dim: usize) -> Result<Vec<f32>> {
+    ensure!(l.k == dim * 9 && l.n == dim, "a 3x3 convolution of {}x{}", l.n, l.k);
+    let mut rows = vec![0.0; gh * gw * dim * 9];
+    for y in 0..gh {
+        for xx in 0..gw {
+            let out = &mut rows[(y * gw + xx) * dim * 9..(y * gw + xx + 1) * dim * 9];
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    let (sy, sx) = (y as isize + dy as isize - 1, xx as isize + dx as isize - 1);
+                    if sy < 0 || sx < 0 || sy >= gh as isize || sx >= gw as isize {
+                        continue;
+                    }
+                    let src = &x[(sy as usize * gw + sx as usize) * dim..][..dim];
+                    for (ch, v) in src.iter().enumerate() {
+                        out[ch * 9 + dy * 3 + dx] = *v;
+                    }
+                }
+            }
+        }
+    }
+    Ok(l.apply(&rows))
 }
 
 /// What the picture encoder (`img_emb`) makes of CLIP vision features `[tokens][1280]`: layer norm, a linear layer, GELU, a linear layer to
@@ -578,7 +763,7 @@ mod tests {
     }
 
     fn file(name: &str, more: &[(&str, &str, usize)]) -> std::path::PathBuf {
-        let c = WanConfig { dim: 128, heads: 1, layers: 1, ffn: 256, in_dim: 16, out_dim: 16, text_dim: 64, freq_dim: 32, img_tokens: 0 };
+        let c = WanConfig { dim: 128, heads: 1, layers: 1, ffn: 256, in_dim: 16, out_dim: 16, text_dim: 64, freq_dim: 32, img_tokens: 0, ref_in: 0, vace_layers: 0, vace_in: 0, camera_in: 0 };
         let mut tensors: Vec<(String, &str, Vec<usize>, Vec<u8>)> = c.tensors().into_iter().map(|(n, s)| (n, "F16", s.clone(), vec![0; 2 * s.iter().product::<usize>()])).collect();
         tensors.extend(more.iter().map(|&(n, t, len)| (n.to_string(), t, vec![len], vec![0; len * ojas_formats::safetensors::dtype_size(t).unwrap()])));
         let borrowed: Vec<_> = tensors.iter().map(|(n, t, s, d)| (n.as_str(), *t, s.clone(), d.clone())).collect();
@@ -686,11 +871,11 @@ mod tests {
         assert!((cos[64] - 1.0f32.cos()).abs() < 1e-7 && cos[64 + 22..].iter().all(|&c| c == 1.0));
     }
 
-    /// The CPU reference against the reference implementation's own outputs on tiny models: make them with
-    /// `scripts/wan_reference.py <the reference implementation> <dir>`, then
+    /// The CPU reference against ComfyUI's own outputs on tiny models: make them with
+    /// `scripts/wan_reference.py <ComfyUI> <dir>`, then
     /// `OJAS_WAN_TINY=<dir> cargo test -p ojas-diffusion --release -- wan --nocapture`
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         use ojas_formats::safetensors::SafeTensors;
         let Ok(dir) = std::env::var("OJAS_WAN_TINY") else { return };
         for tag in ["f16", "fp8"] {
@@ -703,7 +888,7 @@ mod tests {
             assert_eq!(out.len(), want.len());
             let num: f32 = out.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum();
             let error = (num / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
-            eprintln!("{tag}: rel-L2 {error:.6} against the reference implementation");
+            eprintln!("{tag}: rel-L2 {error:.6} against ComfyUI");
             assert!(error < 1e-3, "{tag}: {error}");
         }
     }
@@ -749,10 +934,10 @@ mod tests {
         ojas_formats::safetensors::write_f32(to, &tensors).unwrap();
     }
 
-    /// The two experts by turns, without and with their adapters, against the reference implementation's sampler:
-    /// files and command as in `reference_matches_reference`.
+    /// The two experts by turns, without and with their adapters, against ComfyUI's sampler:
+    /// files and command as in `reference_matches_comfyui`.
     #[test]
-    fn two_experts_match_reference() {
+    fn two_experts_match_comfyui() {
         use ojas_formats::safetensors::SafeTensors;
         let Ok(dir) = std::env::var("OJAS_WAN_TINY") else { return };
         let r = SafeTensors::open(&format!("{dir}/wan_pair.ref.safetensors")).unwrap();
@@ -782,7 +967,7 @@ mod tests {
             }
             let want = f(if adapted { "adapted" } else { "out" });
             let error = (x.iter().zip(&want).map(|(a, b)| (a - b) * (a - b)).sum::<f32>() / want.iter().map(|v| v * v).sum::<f32>()).sqrt();
-            eprintln!("two experts, adapters {adapted}: rel-L2 {error:.6} against the reference implementation");
+            eprintln!("two experts, adapters {adapted}: rel-L2 {error:.6} against ComfyUI");
             assert!(error < 1e-3, "{error}");
         }
     }

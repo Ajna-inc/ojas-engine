@@ -385,7 +385,7 @@ mod tests {
     use crate::CudaGpu;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against the reference implementation's on the model `tools/hidream/reference.py` writes (`OJAS_HIDREAM_REF`):
+    /// The device pass against ComfyUI's on the model `tools/hidream/reference.py` writes (`OJAS_HIDREAM_REF`):
     /// `cargo test -p ojas-cuda --release -- --ignored hidream_step --nocapture`
     #[test]
     #[ignore]
@@ -401,7 +401,7 @@ mod tests {
             let (x, context, pooled) = (get("x"), get("context"), get("pooled"));
             let step = Step { latent: &x, height: s[1], width: s[2], sigma: get("t")[0] / 1000.0, context: &context, pooled: &pooled };
             let e = ojas_diffusion::rel_l2(&ltx.hidream_step(&model, &step).unwrap(), &get("out"));
-            eprintln!("hidream case {case}: rel-L2 {e:.2e} against the reference implementation");
+            eprintln!("hidream case {case}: rel-L2 {e:.2e} against ComfyUI");
             assert!(e < 2e-2, "{case}: {e}");
         }
     }

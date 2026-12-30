@@ -1,4 +1,4 @@
-//! The CPU reference of the MOSS-Image transformer against the reference implementation's module on the tiny models
+//! The CPU reference of the MOSS-Image transformer against ComfyUI's module on the tiny models
 //! `tools/moss/reference.py` writes (`OJAS_MOSS_GOLDEN` is its output directory). Skipped without it.
 use ojas_diffusion::moss::Model;
 use ojas_diffusion::rel_l2;
@@ -6,7 +6,7 @@ use ojas_formats::gguf::Gguf;
 use ojas_formats::safetensors::SafeTensors;
 
 #[test]
-fn moss_matches_reference() {
+fn moss_matches_comfyui() {
     let Ok(dir) = std::env::var("OJAS_MOSS_GOLDEN") else { return };
     for name in ["moss", "moss_fused", "moss_int8"] {
         let model = Model::load(&mut Gguf::open_safetensors(&format!("{dir}/{name}.safetensors"), "").unwrap()).unwrap();

@@ -451,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn pictures_in_a_prompt_match_reference() {
+    fn pictures_in_a_prompt_match_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MINIMAX_VISION_REF") else { return };
         let w = Weights::open(&format!("{dir}/weights.safetensors")).unwrap();
         let io = SafeIndex::open_file(format!("{dir}/io.safetensors")).unwrap();

@@ -1,5 +1,5 @@
 //! The LTX 2.3 convolutional video autoencoder on the card: the host module's network
-//! (`ojas_diffusion::ltx::vae23`, which this is checked against, and that against the reference implementation's `VideoVAE`) with its
+//! (`ojas_diffusion::ltx::vae23`, which this is checked against, and that against ComfyUI's `VideoVAE`) with its
 //! convolutions as gathers of taps and one f16 product, in runs of tokens.
 //!
 //! A clip is held whole on the card, channel-last: the released decoder's widest tensor is the last stage's
@@ -159,6 +159,70 @@ impl LtxGpu<'_> {
         Ok(unpatchify(&out, v.config.patch))
     }
 
+    /// [`Self::decode_video23`] in spatial tiles of `tile` latent cells (height, width) that overlap by `overlap` cells, the overlaps
+    /// blended with linear ramps in pixels, so that the card holds one tile's activations at a time and not the whole clip's. A tile
+    /// that is the whole latent is decoded as it is. The decoder's receptive field reaches past a tile's border, so the border cells
+    /// differ from a whole decode; the overlap hides most of that.
+    pub fn decode_video23_tiled(&self, v: &VideoVae23, z: &Clip, tile: [usize; 2], overlap: usize) -> Result<Clip> {
+        let (th, tw) = (tile[0].max(1), tile[1].max(1));
+        if th >= z.h && tw >= z.w {
+            return self.decode_video23(v, z);
+        }
+        ensure!(overlap * 2 < th.min(tw) || (th >= z.h && overlap * 2 < tw) || (tw >= z.w && overlap * 2 < th), "an overlap of {overlap} cells in tiles of {th}x{tw}");
+        const SCALE: usize = 32;
+        let starts = |len: usize, size: usize| -> Vec<usize> {
+            if size >= len {
+                return vec![0];
+            }
+            let step = size - overlap;
+            let mut out: Vec<usize> = (0..).map(|i| i * step).take_while(|s| s + size < len).collect();
+            out.push(len - size);
+            out
+        };
+        let (ys, xs) = (starts(z.h, th.min(z.h)), starts(z.w, tw.min(z.w)));
+        let (frames, ph, pw) = (1 + (z.f - 1) * 8, z.h * SCALE, z.w * SCALE);
+        let mut sum = vec![0.0f32; 3 * frames * ph * pw];
+        let mut weight = vec![0.0f32; ph * pw];
+        let ramp = |i: usize, len: usize, first: bool, last: bool| -> f32 {
+            let o = overlap * SCALE;
+            let (a, b) = (if first || o == 0 { 1.0 } else { ((i + 1) as f32 / (o + 1) as f32).min(1.0) }, if last || o == 0 { 1.0 } else { ((len - i) as f32 / (o + 1) as f32).min(1.0) });
+            a.min(b)
+        };
+        for &y0 in &ys {
+            for &x0 in &xs {
+                let (h, w) = (th.min(z.h), tw.min(z.w));
+                let mut sub = Vec::with_capacity(z.c * z.f * h * w);
+                for c in 0..z.c {
+                    for f in 0..z.f {
+                        for y in 0..h {
+                            let row = ((c * z.f + f) * z.h + y0 + y) * z.w + x0;
+                            sub.extend_from_slice(&z.data[row..row + w]);
+                        }
+                    }
+                }
+                let px = self.decode_video23(v, &Clip::new(z.c, z.f, h, w, sub))?;
+                let (first_y, last_y, first_x, last_x) = (y0 == 0, y0 + h == z.h, x0 == 0, x0 + w == z.w);
+                for y in 0..h * SCALE {
+                    let wy = ramp(y, h * SCALE, first_y, last_y);
+                    for x in 0..w * SCALE {
+                        let wgt = wy * ramp(x, w * SCALE, first_x, last_x);
+                        let at = (y0 * SCALE + y) * pw + x0 * SCALE + x;
+                        weight[at] += wgt;
+                        for c in 0..3 {
+                            for f in 0..frames {
+                                sum[(c * frames + f) * ph * pw + at] += wgt * px.data[((c * frames + f) * h * SCALE + y) * w * SCALE + x];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (i, v) in sum.iter_mut().enumerate() {
+            *v /= weight[i % (ph * pw)];
+        }
+        Ok(Clip::new(3, frames, ph, pw, sum))
+    }
+
     /// Pixels `[3][frames][h][w]` to the normalised latent `[128][1 + (frames - 1) / 8][h / 32][w / 32]`.
     pub fn encode_video23(&self, v: &VideoVae23, clip: &Clip) -> Result<Clip> {
         let reflect = v.config.reflect;
@@ -241,7 +305,7 @@ mod tests {
     /// `OJAS_LTX23_VAE` is the output folder of `tools/ltx/vae23_reference.py`.
     #[test]
     #[ignore]
-    fn video_vae23_matches_reference() {
+    fn video_vae23_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_LTX23_VAE") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();

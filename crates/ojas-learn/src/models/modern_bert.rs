@@ -11,7 +11,7 @@
 //!   the local layers (`|i - j| <= window`), a gated erf-GELU MLP over one fused
 //!   `ffn_up` (first half activated), and the final LayerNorm. No biases.
 //! * the head: the question type's row of `token_types` added to every row, then
-//!   The reference framework `nn.TransformerEncoderLayer` blocks (pre-norm, biased, ReLU, no RoPE), and
+//!   PyTorch `nn.TransformerEncoderLayer` blocks (pre-norm, biased, ReLU, no RoPE), and
 //!   the scorer at the option markers: LayerNorm, `cls.weight`, erf GELU, `cls.output`.
 //!
 //! [`LearnDecision`] serves the model through `ojas_decision`, so the decision
@@ -59,7 +59,7 @@ impl<B: Backend> ModernBert<B> {
                 t => bail!("{name}: tensor type {t} did not decode to f16 or f32"),
             };
             // GGUF lists the fastest axis first; the tape is row-major, slowest first,
-            // so a [in, out] matrix becomes a the reference framework Linear weight [out, in].
+            // so a [in, out] matrix becomes a PyTorch Linear weight [out, in].
             let shape: Vec<usize> = dims.iter().rev().map(|&d| d as usize).collect();
             index.insert(name.clone(), params.len());
             params.push(Param::new(be, name, &shape, &data));

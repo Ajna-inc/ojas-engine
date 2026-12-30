@@ -1,15 +1,15 @@
 //! Stable Diffusion 3 and 3.5 (Medium, Large, Large Turbo): the MMDiT with a text stream and
 //! a picture stream per block, one joint attention over the text rows and then the picture
 //! rows, and no rotary tables (the picture's places are a learned table, cropped to the
-//! picture). A CPU reference of the whole pass after the reference implementation's
-//! `ldm/modules/diffusionmodules/mmdit.py`; the device pass is `ojas_cuda::sd3`.
+//! picture). A CPU reference of the whole pass after ComfyUI's
+//! `comfy/ldm/modules/diffusionmodules/mmdit.py`; the device pass is `ojas_cuda::sd3`.
 //!
 //! Heads are 64 wide and a model's width is 64 times its depth. 3.5 Medium's picture stream
 //! has a second, picture-only attention in its first blocks ("dual attention"); in every
 //! model the last text block only makes keys and values.
 //!
 //! Latents are `[channels][height][width]`; a token is a 2x2 patch in, and a 2x2 patch out
-//! with the channels last (the two orders the reference implementation's patch embedding and `unpatchify` use).
+//! with the channels last (the two orders ComfyUI's patch embedding and `unpatchify` use).
 
 use anyhow::{ensure, Context, Result};
 
@@ -45,13 +45,13 @@ impl Config {
         ensure!(proj.len() == 4 && proj[2] == PATCH && proj[3] == PATCH, "x_embedder.proj is {proj:?}");
         let dim = proj[0];
         let depth = (0..).take_while(|i| f.has(&format!("joint_blocks.{i}.x_block.attn.qkv.weight"))).count();
-        ensure!(depth > 0 && dim == HEAD * depth, "{depth} blocks of width {dim}: SD3's width is {HEAD} times its depth");
+        ensure!(depth > 0 && dim % HEAD == 0 && depth <= dim / HEAD, "{depth} blocks of width {dim}: SD3's width is {HEAD} times its depth (a ControlNet has fewer blocks)");
         let table = f.shape("pos_embed")?;
         let grid = (table[1] as f64).sqrt().round() as usize;
         ensure!(table.len() == 3 && grid * grid == table[1] && table[2] == dim, "pos_embed is {table:?}");
         Ok(Config {
             dim,
-            heads: depth,
+            heads: dim / HEAD,
             depth,
             channels: proj[1],
             context: f.shape("context_embedder.weight")?[1],
@@ -138,7 +138,121 @@ fn qkv(f: &Named, c: &Config, p: &str, x: &[f32]) -> Result<[Vec<f32>; 3]> {
 
 /// The velocity of the latent, on the CPU.
 pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
+    run(f, x, &[], None)?.0.context("the model's output")
+}
+
+/// [`reference`] with a ControlNet's addends (scaled by its strength), one for each of the first blocks.
+pub fn reference_controlled(f: &Named, x: &Step, controls: &[Vec<f32>]) -> Result<Vec<f32>> {
+    run(f, x, controls, None)?.0.context("the model's output")
+}
+
+/// ComfyUI's `cldm.mmdit.ControlNet` (SD3's own ControlNet class: the main model's blocks, a hint embedder `pos_embed_input` and a
+/// linear after each block, no final layer; the pooled vector is zeroed): the outputs for the main model's blocks. `hint` is a
+/// latent `[channels][height][width]` of the picture's size. Each block's output is repeated `main depth / blocks` times (one less
+/// for the last block), as ComfyUI does.
+pub fn control_outputs(f: &Named, x: &Step, hint: &[f32]) -> Result<Vec<Vec<f32>>> {
+    let (_, taps) = run(f, x, &[], Some(hint))?;
     let c = Config::read(f)?;
+    let blocks = taps.len();
+    let mut out = Vec::new();
+    for (i, t) in taps.iter().enumerate() {
+        let o = lin(f, &format!("controlnet_blocks.{i}"), t)?;
+        let mut count = (c.dim / HEAD) / blocks;
+        if i == blocks - 1 {
+            count -= 1;
+        }
+        for _ in 0..count {
+            out.push(o.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// ComfyUI's `ControlNetEmbedder` (`comfy/cldm/dit_embedder.py`, the SD3.5 Large ControlNets of Stability): a stack of picture-only
+/// blocks (adaLN, self attention, feed-forward) over the picture's tokens plus the hint's, the conditioning vector from the timestep
+/// and the pooled text (through a second vector embedder in the files with `orig_y_embedder`, whose blocks then all read the first
+/// tokens), and a linear after each block. Returns each block's output repeated `ceil(main_double / blocks)` times, not yet scaled
+/// by a strength: ComfyUI's `block_out`. `hint` is a latent `[hint channels][height][width]` of the picture's size.
+pub fn embedder_outputs(f: &Named, x: &Step, hint: &[f32], main_double: usize) -> Result<Vec<Vec<f32>>> {
+    let shape = f.shape("x_embedder.proj.weight").context("not a ControlNetEmbedder")?;
+    ensure!(shape.len() == 4 && shape[2] == PATCH && shape[3] == PATCH, "x_embedder.proj is {shape:?}");
+    let (d, channels) = (shape[0], shape[1]);
+    let blocks = (0..).take_while(|i| f.has(&format!("transformer_blocks.{i}.attn.qkv.weight"))).count();
+    ensure!(blocks > 0 && d % HEAD == 0 && f.has("controlnet_blocks.0.weight"), "{blocks} blocks of width {d}");
+    let cin = f.shape("pos_embed_input.proj.weight")?[1];
+    ensure!(x.height % PATCH == 0 && x.width % PATCH == 0 && x.latent.len() == channels * x.height * x.width, "a latent of {} values is not {channels}x{}x{}", x.latent.len(), x.height, x.width);
+    ensure!(hint.len() == cin * x.height * x.width, "a hint of {} values is not {cin}x{}x{}", hint.len(), x.height, x.width);
+    let double = f.has("orig_y_embedder.mlp.0.weight");
+    let c = Config { dim: d, heads: d / HEAD, depth: blocks, channels, context: 0, pooled: 0, grid: 0, mlp: 4 * d, qk_norm: f.has("transformer_blocks.0.attn.ln_q.weight") };
+    let (gh, gw) = (x.height / PATCH, x.width / PATCH);
+
+    let mut img = lin(f, "x_embedder.proj", &patches(x.latent, channels, x.height, x.width))?;
+    if !double {
+        img.iter_mut().zip(sincos_positions(d, gw, gh)).for_each(|(a, b)| *a += b);
+    }
+    let mut vec = lin(f, "t_embedder.mlp.0", &timestep_embedding(x.sigma * 1000.0, TIME))?;
+    silu(&mut vec);
+    let mut vec = lin(f, "t_embedder.mlp.2", &vec)?;
+    let embed = |name: &str, v: &[f32]| -> Result<Vec<f32>> {
+        let mut a = lin(f, &format!("{name}.mlp.0"), v)?;
+        silu(&mut a);
+        lin(f, &format!("{name}.mlp.2"), &a)
+    };
+    let y = if double { embed("y_embedder", &embed("orig_y_embedder", x.pooled)?)? } else { embed("y_embedder", x.pooled)? };
+    vec.iter_mut().zip(y).for_each(|(a, b)| *a += b);
+    img.iter_mut().zip(lin(f, "pos_embed_input.proj", &patches(hint, cin, x.height, x.width))?).for_each(|(a, b)| *a += b);
+    let mut cond = vec;
+    silu(&mut cond);
+
+    let repeat = main_double.div_ceil(blocks);
+    let mut out = Vec::with_capacity(blocks * repeat);
+    for i in 0..blocks {
+        let p = format!("transformer_blocks.{i}");
+        let m = lin(f, &format!("{p}.adaLN_modulation.1"), &cond)?;
+        let part = |k: usize| m[k * d..(k + 1) * d].to_vec();
+        let [q, k, v] = qkv(f, &c, &format!("{p}.attn"), &layer_norm_mod(&img, &part(1), &part(0), EPS))?;
+        let mut h = img.clone();
+        gated(&mut h, &lin(f, &format!("{p}.attn.proj"), &attention(&q, &k, &v, c.heads, c.heads, HEAD, 0))?, &part(2));
+        let mut a = lin(f, &format!("{p}.mlp.fc1"), &layer_norm_mod(&h, &part(4), &part(3), EPS))?;
+        a.iter_mut().for_each(|v| *v = gelu_tanh(*v));
+        gated(&mut h, &lin(f, &format!("{p}.mlp.fc2"), &a)?, &part(5));
+        let o = lin(f, &format!("controlnet_blocks.{i}"), &h)?;
+        if !double {
+            img = h;
+        }
+        for _ in 0..repeat {
+            out.push(o.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// ComfyUI's `get_2d_sincos_pos_embed_torch` of a `w x h` grid of patches: the width's half first, then the height's, each half sines
+/// then cosines, over a grid that runs from `center - magnitude` to `center + magnitude` (scaled by the grid's aspect on the longer side).
+fn sincos_positions(dim: usize, w: usize, h: usize) -> Vec<f32> {
+    let small = h.min(w) as f64;
+    let (val_h, val_w) = (h as f64 / small * 7.5, w as f64 / small * 7.5);
+    let line = |n: usize, val: f64| -> Vec<f64> { (0..n).map(|i| if n == 1 { -val + 7.5 } else { (-val + 7.5) + (2.0 * val) * i as f64 / (n - 1) as f64 }).collect() };
+    let (rows, cols) = (line(h, val_h), line(w, val_w));
+    let half = dim / 2;
+    let one = |pos: f64| -> Vec<f32> {
+        let n = half / 2;
+        let angle = |j: usize| pos * (1.0 / 10000f64.powf(j as f64 / n as f64));
+        (0..n).map(|j| angle(j).sin() as f32).chain((0..n).map(|j| angle(j).cos() as f32)).collect()
+    };
+    let mut out = Vec::with_capacity(h * w * dim);
+    for r in &rows {
+        for cl in &cols {
+            out.extend(one(*cl));
+            out.extend(one(*r));
+        }
+    }
+    out
+}
+
+fn run(f: &Named, x: &Step, controls: &[Vec<f32>], hint: Option<&[f32]>) -> Result<(Option<Vec<f32>>, Vec<Vec<f32>>)> {
+    let c = Config::read(f)?;
+    let mut taps: Vec<Vec<f32>> = Vec::new();
     let d = c.dim;
     ensure!(x.height % PATCH == 0 && x.width % PATCH == 0 && x.latent.len() == c.channels * x.height * x.width, "a latent of {} values is not {}x{}x{}", x.latent.len(), c.channels, x.height, x.width);
     ensure!(!x.context.is_empty() && x.context.len() % c.context == 0 && x.pooled.len() == c.pooled, "context rows of {} and a pooled vector of {}", c.context, c.pooled);
@@ -147,10 +261,18 @@ pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
 
     let mut img = lin(f, "x_embedder.proj", &patches(x.latent, c.channels, x.height, x.width))?;
     img.iter_mut().zip(positions(f, &c, gh, gw)?).for_each(|(a, b)| *a += b);
+    if let Some(hint) = hint {
+        let cin = f.shape("pos_embed_input.proj.weight")?[1];
+        ensure!(hint.len() == cin * x.height * x.width, "a hint of {} values is not {cin}x{}x{}", hint.len(), x.height, x.width);
+        let add = lin(f, "pos_embed_input.proj", &patches(hint, cin, x.height, x.width))?;
+        img.iter_mut().zip(add).for_each(|(a, b)| *a += b);
+    }
+    let zero_pooled = vec![0.0f32; c.pooled];
+    let pooled: &[f32] = if hint.is_some() { &zero_pooled } else { x.pooled };
     let mut vec = lin(f, "t_embedder.mlp.0", &timestep_embedding(x.sigma * 1000.0, TIME))?;
     silu(&mut vec);
     let mut vec = lin(f, "t_embedder.mlp.2", &vec)?;
-    let mut y = lin(f, "y_embedder.mlp.0", x.pooled)?;
+    let mut y = lin(f, "y_embedder.mlp.0", pooled)?;
     silu(&mut y);
     vec.iter_mut().zip(lin(f, "y_embedder.mlp.2", &y)?).for_each(|(a, b)| *a += b);
     let mut cond = vec.clone();
@@ -189,6 +311,13 @@ pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
         };
         let y = mlp(&xb, &layer_norm_mod(&img, &part(&img_mod, 4), &part(&img_mod, 3), EPS))?;
         gated(&mut img, &y, &part(&img_mod, 5));
+        if let Some(add) = controls.get(i) {
+            ensure!(add.len() == img.len(), "a control of {} values for {} picture values", add.len(), img.len());
+            img.iter_mut().zip(add).for_each(|(a, b)| *a += b);
+        }
+        if hint.is_some() {
+            taps.push(img.clone());
+        }
         if last {
             break;
         }
@@ -197,10 +326,13 @@ pub fn reference(f: &Named, x: &Step) -> Result<Vec<f32>> {
         gated(&mut txt, &y, &part(&txt_mod, 5));
     }
 
+    if hint.is_some() {
+        return Ok((None, taps));
+    }
     let emb = lin(f, "final_layer.adaLN_modulation.1", &cond)?;
     let (shift, scale) = emb.split_at(d);
     let out = lin(f, "final_layer.linear", &layer_norm_mod(&img, scale, shift, EPS))?;
-    Ok(unpatch(&out, c.channels, x.height, x.width))
+    Ok((Some(unpatch(&out, c.channels, x.height, x.width)), taps))
 }
 
 #[cfg(test)]
@@ -218,7 +350,7 @@ mod tests {
 
     /// `tools/sd3/reference.py` writes the directory: `OJAS_SD3_REF=<dir>`.
     #[test]
-    fn reference_matches_reference() {
+    fn reference_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_SD3_REF") else { return };
         for name in ["sd3_large", "sd3_medium"] {
             let ix = SafeIndex::open_file(format!("{dir}/{name}.safetensors")).unwrap();

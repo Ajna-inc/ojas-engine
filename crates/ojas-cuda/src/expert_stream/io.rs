@@ -48,6 +48,68 @@ impl Drop for AlignedBuf {
     }
 }
 
+/// Profile counters of `read_range_into`: time in the read call, time copying out, read count.
+pub static PREAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static COPY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PREADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct PoolJob { file: *const DirectFile, off: u64, out: *mut u8, len: usize, done: std::sync::Arc<(std::sync::Mutex<(usize, Option<String>)>, std::sync::Condvar)> }
+// SAFETY: `read_many` blocks until every job it queued has finished, so the pointers stay valid.
+unsafe impl Send for PoolJob {}
+
+struct ReadPool { q: std::sync::Mutex<std::collections::VecDeque<PoolJob>>, cv: std::sync::Condvar }
+
+/// Deepest queue the shared reader keeps in flight (`OJAS_READ_DEPTH`, default 24).
+fn read_pool() -> &'static ReadPool {
+    static POOL: std::sync::OnceLock<&'static ReadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool: &'static ReadPool = Box::leak(Box::new(ReadPool { q: Default::default(), cv: Default::default() }));
+        let depth = std::env::var("OJAS_READ_DEPTH").ok().and_then(|v| v.parse().ok()).unwrap_or(24usize).clamp(1, 128);
+        for i in 0..depth {
+            std::thread::Builder::new().name(format!("ojas-read-{i}")).spawn(move || loop {
+                let job = {
+                    let mut q = pool.q.lock().unwrap();
+                    loop {
+                        if let Some(j) = q.pop_front() { break j; }
+                        q = pool.cv.wait(q).unwrap();
+                    }
+                };
+                // SAFETY: see `PoolJob`.
+                let (file, out) = unsafe { (&*job.file, std::slice::from_raw_parts_mut(job.out, job.len)) };
+                let r = file.read_range_into(job.off, out);
+                let (m, cv) = &*job.done;
+                let mut g = m.lock().unwrap();
+                g.0 -= 1;
+                if let Err(e) = r { g.1.get_or_insert(format!("{e:#}")); }
+                cv.notify_all();
+            }).expect("reader thread");
+        }
+        pool
+    })
+}
+
+/// Reads in flight right now and the most there have been at once (profile counters).
+pub static IN_FLIGHT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read every `(file offset, destination)` of `jobs` from `file` on the shared reader threads, with
+/// all of them queued at once; returns when they are all done.
+pub fn read_many(file: &DirectFile, jobs: Vec<(u64, &mut [u8])>) -> Result<()> {
+    if jobs.is_empty() { return Ok(()); }
+    let done = std::sync::Arc::new((std::sync::Mutex::new((jobs.len(), None)), std::sync::Condvar::new()));
+    let pool = read_pool();
+    {
+        let mut q = pool.q.lock().unwrap();
+        for (off, out) in jobs {
+            q.push_back(PoolJob { file: file as *const _, off, out: out.as_mut_ptr(), len: out.len(), done: done.clone() });
+        }
+    }
+    pool.cv.notify_all();
+    let (m, cv) = &*done;
+    let mut g = m.lock().unwrap();
+    while g.0 > 0 { g = cv.wait(g).unwrap(); }
+    match g.1.take() { Some(e) => Err(anyhow!("{e}")), None => Ok(()) }
+}
+
 /// A file opened for streaming reads.
 pub struct DirectFile { file: File, direct: bool, pub size: u64 }
 
@@ -104,6 +166,32 @@ impl DirectFile {
             unsafe { libc::posix_fadvise(self.file.as_raw_fd(), off as libc::off_t, done as libc::off_t, libc::POSIX_FADV_DONTNEED) };
         }
         Ok(done)
+    }
+
+    /// Read exactly `out.len()` bytes at `off` into `out`, for any alignment, through a per-thread
+    /// aligned buffer that is reused (a fresh zeroed buffer per read costs page faults and a copy).
+    pub fn read_range_into(&self, off: u64, out: &mut [u8]) -> Result<()> {
+        thread_local! { static SCRATCH: std::cell::RefCell<Option<AlignedBuf>> = const { std::cell::RefCell::new(None) }; }
+        let len = out.len();
+        ensure!(off + len as u64 <= self.size, "read of [{off}, {}) past the end of the file ({})", off + len as u64, self.size);
+        let start = off / IO_ALIGN as u64 * IO_ALIGN as u64;
+        let end = (off + len as u64).div_ceil(IO_ALIGN as u64) * IO_ALIGN as u64;
+        let need = (end - start) as usize;
+        SCRATCH.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.as_ref().is_none_or(|b| b.len() < need) { *c = Some(AlignedBuf::new(need.max(8 << 20))); }
+            let buf = c.as_mut().unwrap();
+            let t = std::time::Instant::now();
+            let got = self.pread(start, &mut buf.as_mut_slice()[..need])?;
+            PREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            PREADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ensure!(got as u64 >= off + len as u64 - start, "short read: {got} bytes");
+            let a = (off - start) as usize;
+            let t = std::time::Instant::now();
+            out.copy_from_slice(&buf.as_slice()[a..a + len]);
+            COPY_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })
     }
 
     /// Read exactly `[off, off+len)` for any alignment: reads the covering aligned span and slices out.

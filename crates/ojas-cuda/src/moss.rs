@@ -300,10 +300,10 @@ mod tests {
         (n / d).sqrt()
     }
 
-    /// The device against the reference implementation on the tiny models of `tools/moss/reference.py` (`OJAS_MOSS_GOLDEN`).
+    /// The device against ComfyUI on the tiny models of `tools/moss/reference.py` (`OJAS_MOSS_GOLDEN`).
     #[test]
     #[ignore = "needs a CUDA device and OJAS_MOSS_GOLDEN"]
-    fn moss_matches_reference() {
+    fn moss_matches_comfyui() {
         let Ok(dir) = std::env::var("OJAS_MOSS_GOLDEN") else { return };
         let mut gpu = CudaGpu::new(0).unwrap();
         let ltx = LtxGpu::new(&mut gpu).unwrap();

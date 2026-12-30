@@ -104,6 +104,11 @@ pub enum Op {
     /// zeros padding, align_corners = false: PyTorch's `grid_sampler_2d` as
     /// DETR deformable attention uses it (grid in [-1, 1], x then y).
     GridSample,
+    /// ONNX `DeformConv` / torchvision `deform_conv2d`: inputs [x (N,C,H,W), w (Co,C/group,kh,kw), offset
+    /// (N, offset_groups*2*kh*kw, Ho, Wo) as (dy, dx) per kernel point, bias (Co), mask (N, offset_groups*kh*kw, Ho, Wo)
+    /// (optional)]. Bilinear samples at the kernel's points moved by the offsets, zero outside the image, each
+    /// scaled by its mask value, then the weights.
+    DeformConv { strides: [usize; 2], pads: [usize; 2], dilations: [usize; 2], group: usize, offset_group: usize },
     /// The k largest values along the last axis, largest first (ties: the
     /// lower index first, as ONNX TopK). Values only: indices never leave a kernel.
     TopK { k: usize },

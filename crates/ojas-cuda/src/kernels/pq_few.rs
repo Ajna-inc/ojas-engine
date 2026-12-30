@@ -20,6 +20,9 @@
 //! | `pq_few_groups_wide` | the same                            | the same             | the groups' blocks together, 512 |
 //! | `pq_line_groups`    | the same                             | the same             | the groups' blocks together, 32 or 64 |
 //!
+//! `pq_line2_` (and `_groups`): `pq_line` for two rows, the weights read once, each row with its own chains. (Three and four rows
+//! were measured slower than `pq_few`: 0.213 ms against 0.135 at four rows of 34816 x 5120, so `pq_line<F, 3>` and `<F, 4>` have no kernels.)
+//!
 //! `K % 256 == 0`; `M <= 8`, 1 for `pq_line`.
 
 /// The block decoders of `pq`, which this family shares.
@@ -189,55 +192,72 @@ __device__ __forceinline__ void pq_few(PqFewMem<F, T>& sm, const int blk, const 
 // lie in 32 / N lanes, which hand its sum along in block order: the handing costs a few shuffles
 // a step and lets every lane of the warp read the same row, so the launch runs at the memory's
 // rate with few rows on their way when it ends. `b` is the block of the launch over `w`.
-template <int F>
+template <int F, int R = 1>
 __device__ __forceinline__ void pq_line(const int b, const signed char* hi, const signed char* lo, const float2* meta,
-    const PqW& w, float* y, int K, int N, int accum) {
+    const PqW& w, float* y, int K, int N, int accum, int ldy = 0) {
     constexpr int C = PqChains<F>::N;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, turn = lane / C;
     const int n = b * (blockDim.x >> 5) + warp, nb = K >> 5;
     if (n >= N) return;
     const long long row = (long long)n * nb;
-    float acc = 0.f;
+    float acc[R];
+    #pragma unroll
+    for (int r = 0; r < R; r++) acc[r] = 0.f;
     PqB<F> cur, nxt;
     if (lane < nb) cur.fetch(w, row + lane);
     for (int at = lane; at - lane < nb; at += 32) {
         const bool on = at < nb;                       // K may end inside a step
         if (at + 32 < nb) nxt.fetch(w, row + at + 32); // the next block's bytes are on their way
-        float t = 0.f, c = 0.f;
-        float2 m = make_float2(0.f, 0.f);
+        float t[R], c[R];
+        float2 m[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) { t[r] = 0.f; c[r] = 0.f; m[r] = make_float2(0.f, 0.f); }
         if (on) {
-            unsigned o[8]; float a0, a1;
+            unsigned o[8]; float a0, a1, c0;
             cur.words(o);
-            cur.scale(a0, a1, c);
-            const uint4 h0 = __ldg((const uint4*)hi + 2 * at), h1 = __ldg((const uint4*)hi + 2 * at + 1);
-            const uint4 l0 = __ldg((const uint4*)lo + 2 * at), l1 = __ldg((const uint4*)lo + 2 * at + 1);
-            const float* f = pq_factors(meta, (long long)at);
-            m = make_float2(__ldg(f), __ldg(f + 8));
-            const unsigned xh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
-            const unsigned xl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
-            int sh[2] = {0, 0}, sl[2] = {0, 0};
+            cur.scale(a0, a1, c0);
+            // the weights are decoded once; each row of activations takes its own sum
             #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                const int p = PqB<F>::HALVES ? i >> 2 : 0;
-                sh[p] = __dp4a((int)o[i], (int)xh[i], sh[p]);
-                sl[p] = __dp4a((int)o[i], (int)xl[i], sl[p]);
+            for (int r = 0; r < R; r++) {
+                const long long cell = (long long)r * nb + at;
+                const uint4 h0 = __ldg((const uint4*)hi + 2 * cell), h1 = __ldg((const uint4*)hi + 2 * cell + 1);
+                const uint4 l0 = __ldg((const uint4*)lo + 2 * cell), l1 = __ldg((const uint4*)lo + 2 * cell + 1);
+                const float* f = pq_factors(meta, cell);
+                m[r] = make_float2(__ldg(f), __ldg(f + 8));
+                c[r] = c0;
+                const unsigned xh[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
+                const unsigned xl[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
+                int sh[2] = {0, 0}, sl[2] = {0, 0};
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    const int p = PqB<F>::HALVES ? i >> 2 : 0;
+                    sh[p] = __dp4a((int)o[i], (int)xh[i], sh[p]);
+                    sl[p] = __dp4a((int)o[i], (int)xl[i], sl[p]);
+                }
+                t[r] = a0 * (float)(sh[0] * 256 + sl[0]);
+                if (PqB<F>::HALVES) t[r] = fmaf(a1, (float)(sh[1] * 256 + sl[1]), t[r]);
             }
-            t = a0 * (float)(sh[0] * 256 + sl[0]);
-            if (PqB<F>::HALVES) t = fmaf(a1, (float)(sh[1] * 256 + sl[1]), t);
         }
         // before turn 0 lane l < C holds chain l; after the last turn it holds it again
         #pragma unroll
-        for (int r = 0; r < 32 / C; r++) {
-            float s = fmaf(m.x, t, acc);
-            if (PqB<F>::OFFSET) s = fmaf(c, m.y, s);
-            if (turn == r && on) acc = s;
-            acc = __shfl_sync(0xffffffffu, acc, lane - C);     // taken modulo 32
+        for (int q = 0; q < 32 / C; q++) {
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                float s = fmaf(m[r].x, t[r], acc[r]);
+                if (PqB<F>::OFFSET) s = fmaf(c[r], m[r].y, s);
+                if (turn == q && on) acc[r] = s;
+                acc[r] = __shfl_sync(0xffffffffu, acc[r], lane - C);     // taken modulo 32
+            }
         }
         cur = nxt;
     }
     #pragma unroll
-    for (int h = C / 2; h > 0; h >>= 1) acc += __shfl_sync(0xffffffffu, acc, lane + h);
-    if (lane == 0) y[n] = accum ? y[n] + acc : acc;
+    for (int r = 0; r < R; r++) {
+        float a = acc[r];
+        #pragma unroll
+        for (int h = C / 2; h > 0; h >>= 1) a += __shfl_sync(0xffffffffu, a, lane + h);
+        if (lane == 0) { float* o = y + (long long)r * ldy + n; *o = accum ? *o + a : a; }
+    }
 }
 
 #define PQ_FEW_ARGS const signed char* hi, const signed char* lo, const float2* meta, \
@@ -247,6 +267,12 @@ __device__ __forceinline__ void pq_line(const int b, const signed char* hi, cons
 extern "C" __global__ void __launch_bounds__(64) NAME(PQ_FEW_ARGS) { \
     const PqW w = {nib, ext, hdr, dd}; \
     pq_line<F>(blockIdx.x, hi, lo, meta, w, y, K, N, accum); \
+}
+// two rows with the structure of one: the weights are read once, each row has its own chains
+#define PQ_LINE_R(NAME, F, R) \
+extern "C" __global__ void __launch_bounds__(64) NAME(PQ_FEW_ARGS) { \
+    const PqW w = {nib, ext, hdr, dd}; \
+    pq_line<F, R>(blockIdx.x, hi, lo, meta, w, y, K, N, accum, ldy); \
 }
 #define PQ_FEW(NAME, F) \
 extern "C" __global__ void __launch_bounds__(256, 4) NAME(PQ_FEW_ARGS) { \
@@ -270,7 +296,7 @@ extern "C" __global__ void __launch_bounds__(256, 4) NAME(PQ_FEW_ARGS) { \
 PQ_FEW_AHEAD(pq_few_ahead_q4k, PQ_4K)
 PQ_FEW_AHEAD(pq_few_ahead_iq4xs, PQ_XS)
 PQ_FEW_AHEAD(pq_few_ahead_iq4nl, PQ_NL)
-#define PQ_FEW_ALL(T, F) PQ_LINE(pq_line_##T, F) PQ_FEW(pq_few_##T, F)
+#define PQ_FEW_ALL(T, F) PQ_LINE(pq_line_##T, F) PQ_LINE_R(pq_line2_##T, F, 2) PQ_FEW(pq_few_##T, F)
 PQ_FEW_ALL(q4k, PQ_4K)
 PQ_FEW_ALL(q5k, PQ_5K)
 PQ_FEW_ALL(q6k, PQ_6K)
@@ -322,10 +348,19 @@ extern "C" __global__ void __launch_bounds__(64) pq_line_groups(PQ_GROUP_ARGS) {
     PQ_GROUP_FIND(PQ_LINE_ROWS)
     PQ_EACH(PQ_LINE_GROUP)
 }
+// two rows: the same, a row of `y` every `ldy`
+#define PQ_LINE_GROUP_R(F, R) case F: pq_line<F, R>(b, hi, lo, meta, w, y, K, n, accum, ldy); break;
+#define PQ_LINE_GROUPS_R(NAME, R) \
+extern "C" __global__ void __launch_bounds__(64) NAME(PQ_GROUP_ARGS) { \
+    PQ_GROUP_FIND(PQ_LINE_ROWS) \
+    switch (f) { PQ_LINE_GROUP_R(PQ_4K, R) PQ_LINE_GROUP_R(PQ_5K, R) PQ_LINE_GROUP_R(PQ_6K, R) PQ_LINE_GROUP_R(PQ_XS, R) PQ_LINE_GROUP_R(PQ_NL, R) PQ_LINE_GROUP_R(PQ_80, R) } \
+}
+PQ_LINE_GROUPS_R(pq_line2_groups, 2)
 "#;
 
 macro_rules! names {
-    ($($t:literal),*) => { &[$(concat!("pq_line_", $t), concat!("pq_few_", $t)),*, "pq_few_groups", "pq_few_groups_wide", "pq_line_groups",
+    ($($t:literal),*) => { &[$(concat!("pq_line_", $t), concat!("pq_line2_", $t), concat!("pq_few_", $t)),*, "pq_few_groups", "pq_few_groups_wide", "pq_line_groups",
+        "pq_line2_groups",
         "pq_few_wide_q5k", "pq_few_wide_q6k", "pq_few_wide_q80", "pq_few_ahead_q4k", "pq_few_ahead_iq4xs", "pq_few_ahead_iq4nl"] };
 }
 pub const NAMES: &[&str] = names!("q4k", "q5k", "q6k", "iq4xs", "iq4nl", "q80");

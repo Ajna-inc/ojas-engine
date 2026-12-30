@@ -1,5 +1,5 @@
 //! Any single-input ONNX graph of the vision IR run as a tensor function: image-like or flat input
-//! in, every output out (f32). The route for networks exported from the reference framework modules (SAM's encoder
+//! in, every output out (f32). The route for networks exported from PyTorch modules (SAM's encoder
 //! and mask decoder, MoGe, BiRefNet ...) when no purpose-built head exists. CPU or a CUDA card.
 
 use anyhow::{ensure, Result};

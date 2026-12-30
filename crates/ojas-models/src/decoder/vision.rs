@@ -28,7 +28,7 @@
 //! past the arena's capacity and the 32-row padding cooperative `simdgroup_store`
 //! forces.
 //!
-//! Four details are transcribed from its Qwen3-VL vision code and the CPU
+//! Four details are transcribed from `tools/mtmd/models/qwen3vl.cpp` and the CPU
 //! oracle rather than derived from the config, each with a test on the oracle side:
 //!
 //! 1. The patch embed is a gather plus a matmul, not a convolution — 16x16

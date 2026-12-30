@@ -34,6 +34,9 @@ pub const IMPLEMENTED: &[&str] = &[
     "diffusion:auraflow",
     "diffusion:hidream",
     "diffusion:kandinsky5",
+    "diffusion:omnigen2",
+    "diffusion:cosmos2",
+    "diffusion:hydit",
     "diffusion:wan",
     "diffusion:sd15",
     "diffusion:sdxl",
@@ -50,7 +53,7 @@ pub const IMPLEMENTED: &[&str] = &[
     "upscaler:rrdb",
 ];
 
-const PREFIXES: &[&str] = &["model.diffusion_model.", "diffusion_model.", "first_stage_model.", "vae."];
+const PREFIXES: &[&str] = &["model.diffusion_model.net.", "diffusion_model.net.", "net.", "model.diffusion_model.", "diffusion_model.", "first_stage_model.", "vae."];
 
 struct Names<'a>(Vec<&'a str>);
 
@@ -107,6 +110,13 @@ pub fn probe_names<'a>(names: impl Iterator<Item = &'a String>) -> String {
         "diffusion:qwen_image"
     } else if n.starts("joint_blocks.") && n.has(".x_block.") && n.has(".context_block.") {
         "diffusion:sd3"
+    } else if n.starts("time_caption_embed.") && n.starts("noise_refiner.") && n.starts("context_refiner.") && n.has(".attn.to_q.") && !n.starts("double_stream_layers.") {
+        "diffusion:omnigen2"
+    } else if n.starts("x_embedder.proj.1.") && n.starts("t_embedding_norm.") && n.has(".adaln_modulation_self_attn.") {
+        // Cosmos-Predict2 and Anima (the adapter's blocks are among its names)
+        "diffusion:cosmos2"
+    } else if n.starts("pooler.positional_embedding") && n.starts("mlp_t5.") && n.has(".attn1.Wqkv.") {
+        "diffusion:hydit"
     } else if n.starts("visual_transformer_blocks.") && n.has(".cross_attention.key_norm.") && n.starts("text_transformer_blocks.") {
         "diffusion:kandinsky5"
     } else if n.starts("double_stream_blocks.") && n.has(".block.ff_i.gate.") && n.starts("caption_projection.") {
@@ -236,10 +246,11 @@ pub extern "C" fn ojas_version() -> *const c_char {
 
 /// The interface number: one integer, raised by one on any change of `ojas.h` (a call added,
 /// removed or its arguments or structures changed). A caller built against another number must
-/// not use the library. Number 1 is the interface before the the reference implementation lanes; 3 is the union of the first lanes (ControlNet's control calls,
+/// not use the library. Number 1 is the interface before the ComfyUI lanes; 3 is the union of the first lanes (ControlNet's control calls,
 /// FLUX.1's `ojas_dit_set_extra` and the larger `OjasDitInfo`); 4 adds the Real-ESRGAN upscaler and detector calls, the SD
-/// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes; 5 adds the stage interface of MiniMax-H3; 6 adds `ojas_text_encode_pictures` (reference pictures through the Qwen2.5-VL tower); 7 adds `ojas_text_set_projection` (LTX 2.3's feature extractor) and `ojas_mm_dit_set_schedule` (the stacked output heads of MiniMax-H3-Image); 8 adds `ojas_ltx_stage_shape` (the shape of an LTX 2.3 autoencoder or upscaler result), the instance segmenter calls `ojas_segmenter_*` and the ONNX graph calls `ojas_graph_*`.
-pub const ABI_VERSION: c_int = 8;
+/// ControlNet calls and clip skip, and the Qwen-Image and SD3 changes; 5 adds the stage interface of MiniMax-H3; 6 adds `ojas_text_encode_pictures` (reference pictures through the Qwen2.5-VL tower); 7 adds `ojas_text_set_projection` (LTX 2.3's feature extractor) and `ojas_mm_dit_set_schedule` (the stacked output heads of MiniMax-H3-Image); 8 adds `ojas_ltx_stage_shape` (the shape of an LTX 2.3 autoencoder or upscaler result), the instance segmenter calls `ojas_segmenter_*` and the ONNX graph calls `ojas_graph_*`; 9 is the number of the merge of the speed, family, LTX and application lanes (no call changed on top of 8); 10 adds `ojas_dit_set_wan` (a Wan file's reference picture, camera tokens and VACE videos) and three fields at the end of `OjasDitInfo`; the lane of the text sets also added `ojas_text_open_set`, `ojas_text_encode_set` and `ojas_text_take_pooled` (text encoders of several files) and the "clip-l" and "clip-g" targets of `ojas_text_open`; the lane of the FLUX.1 controls also added `mode` to `OjasDitControl` (FLUX.1 union ControlNets) and lets `ojas_dit_control_open` take FLUX.1 ControlNet files.
+/// 11 is the number of the merge of the three lanes that each raised 10 for a different addition.
+pub const ABI_VERSION: c_int = 11;
 
 #[no_mangle]
 pub extern "C" fn ojas_abi_version() -> c_int {
@@ -303,6 +314,9 @@ mod tests {
         assert_eq!(of(&["double_layers.0.attn.w1q.weight", "single_layers.0.attn.w1q.weight", "cond_seq_linear.weight", "init_x_linear.weight", "modF.1.weight"]), "diffusion:auraflow");
         assert_eq!(of(&["double_stream_blocks.0.block.ff_i.gate.weight", "caption_projection.0.linear.weight", "x_embedder.proj.weight", "p_embedder.pooled_embedder.linear_1.weight"]), "diffusion:hidream");
         assert_eq!(of(&["visual_transformer_blocks.0.cross_attention.key_norm.weight", "text_transformer_blocks.0.self_attention.to_query.weight", "visual_embeddings.in_layer.weight"]), "diffusion:kandinsky5");
+        assert_eq!(of(&["time_caption_embed.timestep_embedder.linear_1.weight", "noise_refiner.0.attn.to_q.weight", "context_refiner.0.attn.to_q.weight", "layers.0.attn.to_q.weight", "x_embedder.weight"]), "diffusion:omnigen2");
+        assert_eq!(of(&["net.x_embedder.proj.1.weight", "net.t_embedding_norm.weight", "net.blocks.0.adaln_modulation_self_attn.1.weight", "net.blocks.0.mlp.layer1.weight"]), "diffusion:cosmos2");
+        assert_eq!(of(&["pooler.positional_embedding", "mlp_t5.0.weight", "blocks.0.attn1.Wqkv.weight", "x_embedder.proj.weight"]), "diffusion:hydit");
         // the first Qwen-Image and its edit models are another architecture
         assert_eq!(of(&["transformer_blocks.0.img_mod.1.weight", "transformer_blocks.0.txt_mod.1.weight", "transformer_blocks.0.txt_mlp.net.2.weight", "img_in.weight"]), "diffusion:qwen_image");
     }
@@ -414,7 +428,7 @@ mod tests {
         assert_eq!(unsafe { ojas_probe_file(std::ptr::null(), out.as_mut_ptr(), out.len()) }, -1);
         let n = unsafe { ojas_architectures(out.as_mut_ptr(), out.len()) };
         assert_eq!(n, -1, "the list is longer than 64 bytes");
-        let mut big = [0 as c_char; 512];
+        let mut big = [0 as c_char; 1024];
         assert!(unsafe { ojas_architectures(big.as_mut_ptr(), big.len()) } > 0);
         assert_eq!(unsafe { CStr::from_ptr(ojas_version()) }.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
         assert_eq!(ojas_abi_version(), ABI_VERSION);

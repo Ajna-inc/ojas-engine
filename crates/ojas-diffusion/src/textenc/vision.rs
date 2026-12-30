@@ -1,8 +1,8 @@
-//! The vision tower of Qwen3-VL on the host, as the reference implementation runs it for pictures and video blocks: patches
+//! The vision tower of Qwen3-VL on the host, as ComfyUI runs it for pictures and video blocks: patches
 //! of 16 pixels (two frames deep), a learned position table interpolated to the grid, rotary
 //! positions on rows and columns, pre-norm blocks of full attention within a frame, the 2x2 patch
 //! merger, and the DeepStack features taken from three blocks. [`preprocess`] makes the patches of a
-//! picture the way the reference implementation does. Written from the published modules; the converted released file
+//! picture the way ComfyUI does. Written from the published modules; the converted released file
 //! is checked against it.
 
 use anyhow::{ensure, Result};
@@ -12,7 +12,7 @@ pub const PATCH: usize = 16;
 pub const TEMPORAL: usize = 2;
 pub const MERGE: usize = 2;
 const EPS: f32 = 1e-6;
-/// What a picture is resized within (pixels), as the reference implementation passes to the processor.
+/// What a picture is resized within (pixels), as ComfyUI passes to the processor.
 pub const MIN_PIXELS: usize = 3136;
 pub const MAX_PIXELS: usize = 12_845_056;
 
@@ -407,7 +407,7 @@ mod tests {
     use super::*;
     use crate::rel_l2;
 
-    /// `python tools/minimax/vision_reference.py <the reference implementation> <dir>`, then `OJAS_MINIMAX_VISION_REF=<dir>`.
+    /// `python tools/minimax/vision_reference.py <ComfyUI> <dir>`, then `OJAS_MINIMAX_VISION_REF=<dir>`.
     fn reference() -> Option<(Vision, SafeIndex, serde_json::Value)> {
         let dir = std::env::var("OJAS_MINIMAX_VISION_REF").ok()?;
         let cases = serde_json::from_str(&std::fs::read_to_string(format!("{dir}/cases.json")).unwrap()).unwrap();
@@ -415,7 +415,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tower_and_the_patches_match_reference() {
+    fn the_tower_and_the_patches_match_comfyui() {
         let Some((vision, io, cases)) = reference() else { return };
         let mut n = 0;
         for (case, v) in cases.as_object().unwrap() {

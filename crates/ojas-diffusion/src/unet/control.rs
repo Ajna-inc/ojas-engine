@@ -3,7 +3,7 @@
 //! The files come in latent-diffusion's names (`input_hint_block`, `zero_convs`, `middle_block_out`, under
 //! `control_model.` or none) or in diffusers' (`controlnet_cond_embedding`, `controlnet_down_blocks`).
 //!
-//! What the network gives is what the reference implementation's ControlNet class gives to the UNet: one residual for each
+//! What the network gives is what ComfyUI's ControlNet class gives to the UNet: one residual for each
 //! input block and one for the middle block, before they are scaled by the strength.
 
 use std::collections::HashMap;
@@ -56,7 +56,7 @@ impl<B: Backend> UNet<B> {
 
     /// The residuals for a batch of latents: a feature for each input block and the middle block's, each
     /// `[batch][channels][height][width]`, with their channels and sides. `hint` is `[batch][3][h][w]` of eight
-    /// times the latent's sides, in 0..1 as the reference implementation hands it.
+    /// times the latent's sides, in 0..1 as ComfyUI hands it.
     pub fn control_residuals(&self, b: &B, x: &Input, hint: &[f32]) -> Result<Vec<(Vec<f32>, [usize; 3])>> {
         let guide = self.control_guide(b, x.batch, x.height, x.width, hint)?;
         let tensors = self.control_tensors(b, x, &guide)?;

@@ -232,6 +232,9 @@ def export(a):
 
     if drop0 and classes == len(UVH14):
         json.dump(UVH14, open(a.out + ".classes.json", "w"))
+    elif drop0 and classes == len(UVH14) + 1:
+        # the vehicle + person models: UVH ids 1..14, person = 15
+        json.dump(UVH14 + ["person"], open(a.out + ".classes.json", "w"))
     for p in (slim_path, dyn_path):
         print(f"{sha256(p)}  {p}  ({os.path.getsize(p) / 1e6:.1f} MB)")
 

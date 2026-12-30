@@ -15,28 +15,50 @@
 //!   feed-forward's first weight and leaves the activations of its second.
 //! - `nv4_few8`, `nv4_ring8` to `nv4_ring32`: a few, up to 8, 16, 24 or 32 rows, activations in f16, weights exact in f16. A row's result has the
 //!   same bits however many run together.
+//! - `nv4_few8_glu`: the first with the rows [gate | up] of a feed-forward, eight of each a block, leaving silu(gate) * up
+//!   in f16, the bits of the plain product and `nv4_swiglu_half` after it. Its last blocks read the next weight ahead.
+/// Kernels that wait for the launch before them before they read or write anything but weights, so they may be launched
+/// with [`crate::CudaGpu::overlap_next`] where [`super::overlapping`].
+pub fn waits(name: &str) -> bool {
+    STEP_NAMES.contains(&name) || name.starts_with("nv4_ring") || name.starts_with("nv4_few8")
+        || ["plain", "norm", "swiglu", "gate", "gated_norm"].iter().any(|s| name.strip_prefix("nv4_").and_then(|n| n.strip_suffix("_half")) == Some(s))
+}
+
 /// The `step` kernels that end in a matmul's activations, leaving them as f16 for them.
 pub const STEP_NAMES: &[&str] = &["nv4_gdn_step", "nv4_gdn_step_keep", "nv4_attn_step", "nv4_gdn_step_slots", "nv4_attn_slots"];
 
-/// Their source is that of `kernels::step` with other stores.
+/// The recurrence is that of `kernels::step` with another store; the attention is its own.
 pub fn step_body() -> String {
     use super::step;
+    let find = |s: &str, what: &str| s.find(what).unwrap_or_else(|| panic!("no '{what}'"));
     let cut = |s: &str, from: &str, to: &str| {
-        let at = s.find(from).unwrap_or_else(|| panic!("no '{from}'"));
-        format!("{}{}", &s[..at], &s[at + s[at..].find(to).unwrap_or_else(|| panic!("no '{to}'"))..])
+        let at = find(s, from);
+        format!("{}{}", &s[..at], &s[at + find(&s[at..], to)..])
     };
-    let body = cut(step::BODY, "// pq_store_quad for two values a lane", "// RMSNorm of a row of d values");
-    let body = cut(&body, "// RMSNorm of a row of d values", "// Causal attention, online softmax");
-    let body = cut(&body, "// The state and the taps after the first seg[4] rows", "// A head vector's values 2")
-        .replace("pq_store_quad<2>(", "nv_store_quad(").replace("pq_store_two(", "nv_store_two(");
+    let body = &step::BODY[..find(step::BODY, "// Causal attention, online softmax")];
+    // the Qwen4 family's entries of the step kernel are `step`'s alone (entry names are global)
+    let body = &cut(body, "// The same with a sigmoid in place of the silu", "// The state and the taps after the first seg[4] rows");
+    let body = cut(body, "// The state and the taps after the first seg[4] rows", "// A head vector's values 2");
+    let body = body[..find(&body, "// pq_store_quad for two values a lane")].replace("pq_store_quad<2>(", "nv_store_quad(");
     let named = [("void __launch_bounds__(1024) gdn_step(", "void __launch_bounds__(1024) nv4_gdn_step("),
-                 ("void __launch_bounds__(1024) gdn_step_keep(", "void __launch_bounds__(1024) nv4_gdn_step_keep("),
-                 ("void __launch_bounds__(768) q35_attn_step_h(", "void __launch_bounds__(768) nv4_attn_step(")];
+                 ("void __launch_bounds__(1024) gdn_step_keep(", "void __launch_bounds__(1024) nv4_gdn_step_keep(")];
     let body = named.iter().fold(body, |b, (from, to)| { assert_eq!(b.matches(from).count(), 1, "{from}"); b.replace(from, to) });
-    // two bytes a value where the quantised rows have one in each of two planes
-    let slots = [("gdn_step_slots(", "nv4_gdn_step_slots("), ("q35_attn_slots_h(", "nv4_attn_slots("), ("hi + r * nz,", "hi + r * nz * 2,"), ("hi + r0 * qdim,", "hi + r0 * qdim * 2,")]
-        .iter().fold(super::slots::BODY.to_string(), |b, (from, to)| { assert_eq!(b.matches(from).count(), 1, "{from}"); b.replace(from, to) });
-    format!("{}\n{STORES}\n{body}\n{slots}", step::shared())
+    // a step of several sequences: the recurrence of `kernels::slots`, two bytes a value where the quantised rows have one in each of two planes
+    // up to the settle of the kept pools, which stays in `slots` alone (entry names are global)
+    let slots = &super::slots::BODY[..find(super::slots::BODY, "// The state and the taps of a slot after tab[2]")];
+    let slots = [("gdn_step_slots(", "nv4_gdn_step_slots("), ("hi + r * nz,", "hi + r * nz * 2,")]
+        .iter().fold(slots.to_string(), |b, (from, to)| { assert_eq!(b.matches(from).count(), 1, "{from}"); b.replace(from, to) });
+    // each starts by waiting for the launch before it
+    let begin = "LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(src);";
+    // `gdn_step` goes straight to the body; `gdn_step_keep` first points `kept` at its head's rows
+    let calls = |b: String| {
+        let (a, k) = (") {\n    gdn_step_body(", ") {\n    kept += (long long)blockIdx.x * GS_KEPT;");
+        assert!(b.matches(a).count() == 1 && b.matches(k).count() == 1);
+        b.replace(a, &format!(") {{\n    {begin}\n    gdn_step_body(")).replace(k, &format!(") {{\n    {begin}\n    kept += (long long)blockIdx.x * GS_KEPT;"))
+    };
+    let (body, slots) = (calls(body), slots.replace(") {\n    const long long r = blockIdx.y,", &format!(") {{\n    {begin}\n    const long long r = blockIdx.y,")));
+    assert_eq!(slots.matches(begin).count(), 1);
+    format!("{}\n{STORES}\n{body}\n{slots}\n{ATTENTION}", step::shared())
 }
 
 const STORES: &str = r#"
@@ -47,15 +69,242 @@ __device__ __forceinline__ unsigned nv_h2(float a, float b) {
 __device__ __forceinline__ void nv_store_quad(const float* v, bool in, long long b, signed char* hi, signed char*, float2*) {
     if (in) ((uint2*)(hi + b * 64))[threadIdx.x & 7] = make_uint2(nv_h2(v[0], v[1]), nv_h2(v[2], v[3]));
 }
-__device__ __forceinline__ void nv_store_two(float v0, float v1, long long b, signed char* hi, signed char*, float2*) {
-    ((unsigned*)(hi + b * 64))[threadIdx.x & 15] = nv_h2(v0, v1);
+"#;
+
+/// Keys a block of `nv4_attn_step` takes at a time, and the most splits of a cache.
+pub const ATTN_KEYS: usize = 256;
+pub const ATTN_SPLITS: usize = 32;
+
+const ATTENTION: &str = r#"
+#define NV_KEYS 256
+__device__ __forceinline__ void nv_mma16(float (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ float nv_quad_max(float v) { v = fmaxf(v, __shfl_xor_sync(~0u, v, 1)); return fmaxf(v, __shfl_xor_sync(~0u, v, 2)); }
+__device__ __forceinline__ float nv_quad_sum(float v) { v += __shfl_xor_sync(~0u, v, 1); return v + __shfl_xor_sync(~0u, v, 2); }
+// Causal attention of up to sixteen rows, with what comes before it (norm and rope of q and k, the rows' own keys and
+// values into the cache) and after it (the merge of the splits, the gate). A block has one query head and `chunk` keys, and
+// takes them 256 at a time: a warp scores 32 keys for all rows, and with the largest score of each row known
+// a warp sums 32 columns of the values over the 256 keys. Rows share the reads of keys and values. What a row does not see
+// adds zero to it, so its bits do not depend on the rows beside it. Grid [heads, splits of the whole cache], 256 threads;
+// splits past the last key do nothing. The last block of a head merges its splits; `cnt` counts them, zero between launches.
+// The partial results of a split lie `rows` rows after those of the one before.
+__device__ __forceinline__ void nv_attn_body(const float* src, const float* qw, const float* kw, const float2* rot,
+    __half* kc, __half* vc, float* po, float2* pml, const unsigned* ctl, unsigned* cnt, __half* act,
+    unsigned nh, unsigned nkv, unsigned M, unsigned rows, unsigned chunk, float eps, float scale) {
+    constexpr int HD = 256, R = 16, WP = 8;
+    __shared__ __align__(16) __half qs[R][HD], ps[R][NV_KEYS];
+    __shared__ float part[WP][R];
+    __shared__ int last;
+    const unsigned base = ctl[0], total = ctl[1], active = (total + chunk - 1u) / chunk, h = blockIdx.x, z = blockIdx.y;
+    if (z >= active) return;
+    const unsigned warp = threadIdx.x >> 5, lane = threadIdx.x & 31u, g = lane >> 2, q = lane & 3u, kvh = h / (nh / nkv);
+    const unsigned qdim = nh * HD, kvdim = nkv * HD, rs = 2u * qdim + 2u * kvdim, klo = z * chunk, khi = min(klo + chunk, total);
+    __half *ck = kc + kvh * HD, *cv = vc + kvh * HD;
+
+    #pragma unroll 1
+    for (unsigned m = warp; m < R; m += WP) {
+        if (m >= M) {
+            #pragma unroll
+            for (int i = 0; i < 4; i++) ((unsigned*)qs[m])[lane + 32 * i] = 0u;
+            continue;
+        }
+        const float* row = src + (unsigned long long)m * rs;
+        const float2 *qp = (const float2*)(row + h * 2u * HD) + lane, *kp = (const float2*)(row + 2u * qdim + kvh * HD) + lane, *vp = kp + kvdim / 2u;
+        const bool mine = base + m >= klo && base + m < khi;
+        float v[8], k[8];
+        float2 f[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float2 a = qp[32 * i], b = mine ? kp[32 * i] : make_float2(0.f, 0.f);
+            v[2 * i] = a.x; v[2 * i + 1] = a.y; k[2 * i] = b.x; k[2 * i + 1] = b.y;
+            f[i] = mine ? vp[32 * i] : make_float2(0.f, 0.f);
+        }
+        q35_norm_rope(v, qw, lane, rot + 32u * m, eps);
+        #pragma unroll
+        for (int i = 0; i < 4; i++) ((unsigned*)qs[m])[lane + 32 * i] = nv_h2(v[2 * i], v[2 * i + 1]);
+        if (!mine) continue;
+        q35_norm_rope(k, kw, lane, rot + 32u * m, eps);
+        const unsigned long long to = (unsigned long long)(base + m) * kvdim;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const __half2 a = __floats2half2_rn(k[2 * i], k[2 * i + 1]), b = __floats2half2_rn(f[i].x, f[i].y);
+            ((unsigned*)(ck + to))[lane + 32 * i] = *(const unsigned*)&a; ((unsigned*)(cv + to))[lane + 32 * i] = *(const unsigned*)&b;
+        }
+    }
+    __threadfence_block();
+    __syncthreads();
+
+    // a lane's rows are g and g + 8
+    const unsigned end[2] = {g < M ? min(khi, base + g + 1u) : 0u, g + 8u < M ? min(khi, base + g + 9u) : 0u};
+    float mrun[2] = {QA_NEG, QA_NEG}, lrun[2] = {0.f, 0.f}, acc[4][4] = {};
+    #pragma unroll 1
+    for (unsigned c0 = klo; c0 < khi; c0 += NV_KEYS) {
+        const unsigned t0 = c0 + warp * 32u;
+        float sc[4][4] = {}, top[2] = {QA_NEG, QA_NEG};
+        if (t0 < khi) {
+            // of a key, or a row, a lane has eight values in every 32
+            uint4 k[4][8];
+            #pragma unroll
+            for (int b = 0; b < 4; b++)
+                #pragma unroll
+                for (int i = 0; i < 8; i++) k[b][i] = *(const uint4*)(ck + (unsigned long long)min(t0 + 8 * b + g, khi - 1u) * kvdim + i * 32 + q * 8);
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const uint4 u = *(const uint4*)(qs[g] + i * 32 + q * 8), w = *(const uint4*)(qs[g + 8] + i * 32 + q * 8);
+                const unsigned a[2][4] = {{u.x, w.x, u.y, w.y}, {u.z, w.z, u.w, w.w}};
+                #pragma unroll
+                for (int b = 0; b < 4; b++) { nv_mma16(sc[b], a[0], k[b][i].x, k[b][i].y); nv_mma16(sc[b], a[1], k[b][i].z, k[b][i].w); }
+            }
+            #pragma unroll
+            for (int b = 0; b < 4; b++)
+                #pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    sc[b][i] = t0 + 8 * b + 2 * q + (i & 1) < end[i >> 1] ? sc[b][i] * scale : QA_NEG;
+                    top[i >> 1] = fmaxf(top[i >> 1], sc[b][i]);
+                }
+            top[0] = nv_quad_max(top[0]); top[1] = nv_quad_max(top[1]);
+        }
+        if (!q) { part[warp][g] = top[0]; part[warp][g + 8] = top[1]; }
+        __syncthreads();
+        float corr[2], sum[2] = {0.f, 0.f};
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            float mx = mrun[r];
+            #pragma unroll
+            for (int w = 0; w < WP; w++) mx = fmaxf(mx, part[w][g + 8 * r]);
+            corr[r] = expf(mrun[r] - mx);
+            mrun[r] = mx;
+        }
+        #pragma unroll
+        for (int b = 0; b < 4; b++)
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                float p[2];
+                #pragma unroll
+                for (int e = 0; e < 2; e++) p[e] = t0 + 8 * b + 2 * q + e < end[r] ? expf(sc[b][2 * r + e] - mrun[r]) : 0.f;
+                const __half2 f = __floats2half2_rn(p[0], p[1]);
+                ((unsigned*)(ps[g + 8 * r] + warp * 32 + 8 * b))[q] = *(const unsigned*)&f;
+                const float2 as = __half22float2(f);
+                sum[r] += as.x; sum[r] += as.y;
+            }
+        sum[0] = nv_quad_sum(sum[0]); sum[1] = nv_quad_sum(sum[1]);
+        __syncthreads();   // all have read `part`
+        if (!q) { part[warp][g] = sum[0]; part[warp][g + 8] = sum[1]; }
+        __syncthreads();
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            float l = 0.f;
+            #pragma unroll
+            for (int w = 0; w < WP; w++) l += part[w][g + 8 * r];
+            lrun[r] = lrun[r] * corr[r] + l;
+        }
+        #pragma unroll
+        for (int j = 0; j < 4; j++)
+            #pragma unroll
+            for (int i = 0; i < 4; i++) acc[j][i] *= corr[i >> 1];
+        // eight keys of every 32 a lane, and four of the warp's 32 columns
+        uint2 v[8][8];
+        #pragma unroll
+        for (int t = 0; t < 8; t++)
+            #pragma unroll
+            for (int k = 0; k < 8; k++) v[t][k] = *(const uint2*)(cv + (unsigned long long)min(c0 + t * 32 + q * 8 + k, khi - 1u) * kvdim + warp * 32 + g * 4);
+        #pragma unroll
+        for (int t = 0; t < 8; t++) {
+            const uint4 u = *(const uint4*)(ps[g] + t * 32 + q * 8), w = *(const uint4*)(ps[g + 8] + t * 32 + q * 8);
+            const unsigned a[2][4] = {{u.x, w.x, u.y, w.y}, {u.z, w.z, u.w, w.w}};
+            #pragma unroll
+            for (int s = 0; s < 2; s++) {
+                const uint2* n = v[t] + 4 * s;
+                #pragma unroll
+                for (int j = 0; j < 4; j++) {
+                    const unsigned x[4] = {j & 2 ? n[0].y : n[0].x, j & 2 ? n[1].y : n[1].x, j & 2 ? n[2].y : n[2].x, j & 2 ? n[3].y : n[3].x};
+                    const unsigned b0 = j & 1 ? x[0] >> 16 | (x[1] & 0xFFFF0000u) : (x[0] & 0xFFFFu) | x[1] << 16;
+                    const unsigned b1 = j & 1 ? x[2] >> 16 | (x[3] & 0xFFFF0000u) : (x[2] & 0xFFFFu) | x[3] << 16;
+                    nv_mma16(acc[j], a[s], b0, b1);
+                }
+            }
+        }
+        __syncthreads();   // `ps` and `part` are free again
+    }
+    const unsigned long long step = (unsigned long long)rows * nh;
+    #pragma unroll
+    for (int r = 0; r < 2; r++) if (g + 8 * r < M) {
+        const unsigned long long pi = (unsigned long long)(g + 8 * r) * nh + h + z * step;
+        #pragma unroll
+        for (int e = 0; e < 2; e++)
+            *(float4*)(po + pi * HD + warp * 32 + (2 * q + e) * 4) = make_float4(acc[0][2 * r + e], acc[1][2 * r + e], acc[2][2 * r + e], acc[3][2 * r + e]);
+        if (!warp && !q) pml[pi] = make_float2(mrun[r], lrun[r]);
+    }
+
+    // out = sum_z po_z e^(m_z - m) / sum_z l_z e^(m_z - m), then the gate, two rows a warp
+    __threadfence();
+    __syncthreads();
+    if (!threadIdx.x) { last = atomicAdd(cnt + h, 1u) == active - 1u; if (last) cnt[h] = 0u; }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    #pragma unroll 1
+    for (unsigned r = warp; r < M; r += WP) {
+        const unsigned long long p0 = (unsigned long long)r * nh + h;
+        const float2* gate = (const float2*)(src + (unsigned long long)r * rs + h * 2u * HD) + lane + HD / 2;
+        float mx = QA_NEG, den = 0.f, num[8] = {};
+        #pragma unroll 1
+        for (unsigned y = lane; y < active; y += 32u) mx = fmaxf(mx, pml[p0 + y * step].x);
+        #pragma unroll
+        for (int x = 1; x < 32; x += x) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, x));
+        #pragma unroll 1
+        for (unsigned y0 = 0; y0 < active; y0 += 4u) {
+            float2 ml[4], f[4][4];
+            #pragma unroll
+            for (int y = 0; y < 4; y++) {
+                const unsigned long long at = p0 + min(y0 + y, active - 1u) * step;
+                ml[y] = pml[at];
+                #pragma unroll
+                for (int i = 0; i < 4; i++) f[y][i] = ((const float2*)(po + at * HD))[lane + 32 * i];
+            }
+            #pragma unroll
+            for (int y = 0; y < 4; y++) {
+                const float w = y0 + y < active ? expf(ml[y].x - mx) : 0.f;
+                den += ml[y].y * w;
+                #pragma unroll
+                for (int i = 0; i < 4; i++) { num[2 * i] += f[y][i].x * w; num[2 * i + 1] += f[y][i].y * w; }
+            }
+        }
+        const float per = 1.f / den;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const float2 f = gate[32 * i];
+            ((unsigned*)(act + (unsigned long long)r * qdim + h * HD))[lane + 32 * i] = nv_h2(num[2 * i] * per / (1.f + expf(-f.x)), num[2 * i + 1] * per / (1.f + expf(-f.y)));
+        }
+    }
+}
+extern "C" __global__ void __launch_bounds__(256, 1) nv4_attn_step(const float* src, const float* qw, const float* kw, const float2* rot,
+    __half* kc, __half* vc, float* po, float2* pml, const unsigned* ctl, unsigned* cnt, __half* act,
+    unsigned nh, unsigned nkv, unsigned M, unsigned chunk, float eps, float scale) {
+    LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(src); AFTER_WAIT(rot);
+    nv_attn_body(src, qw, kw, rot, kc, vc, po, pml, ctl, cnt, act, nh, nkv, M, M, chunk, eps, scale);
+}
+// The same for a run of rows a sequence, each at its slot's keys: `tab` has a line a row (`kernels::slots`), and the blocks of
+// a run's first row take them all. `kv_slot`: values of a slot's keys. Grid [heads, splits of the whole cache, rows].
+extern "C" __global__ void __launch_bounds__(256, 1) nv4_attn_slots(const float* src, const float* qw, const float* kw, const float2* rot,
+    __half* kc, __half* vc, float* po, float2* pml, const unsigned* tab, unsigned* cnt, __half* act,
+    unsigned nh, unsigned nkv, unsigned kv_slot, unsigned chunk, float eps, float scale) {
+    LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(src); AFTER_WAIT(rot);
+    const unsigned long long r = blockIdx.z;
+    const unsigned* line = tab + r * SLOT_LINE;
+    if (line[11] || blockIdx.y * chunk >= line[1]) return;
+    const unsigned long long kv = (unsigned long long)line[2] * kv_slot;
+    nv_attn_body(src + r * (2u * (nh + nkv) * 256u), qw, kw, rot + 32u * r, kc + kv, vc + kv, po + r * nh * 256u, pml + r * nh,
+                 line, cnt + r * nh, act + r * nh * 256u, nh, nkv, line[1] - line[0], gridDim.z, chunk, eps, scale);
 }
 "#;
 
 pub const NAMES: &[&str] = &[
     "nv4_plain_half", "nv4_norm_half", "nv4_swiglu_half", "nv4_gate_half", "nv4_gated_norm_half",
     "nv4_plain_quant", "nv4_norm_quant", "nv4_swiglu_quant", "nv4_gate_quant", "nv4_gated_norm_quant",
-    "nv4_gemm", "nv4_gemm_wide", "nv4_gemm_wide_h", "nv4_gemm_256", "nv4_gemm_glu", "nv4_swiglu_quant_h", "nv4_few8", "nv4_ring8", "nv4_ring16", "nv4_ring24", "nv4_ring32",
+    "nv4_gemm", "nv4_gemm_wide", "nv4_gemm_wide_h", "nv4_gemm_256", "nv4_gemm_glu", "nv4_swiglu_quant_h", "nv4_few8", "nv4_ring8", "nv4_ring16", "nv4_ring24", "nv4_ring32", "nv4_few8_glu",
 ];
 
 /// Dynamic shared memory of `nv4_gemm` and `nv4_gemm_wide`: buffers x groups of 64 lines x (slices + one of scales) x 1 KB.
@@ -189,14 +438,14 @@ __device__ __forceinline__ void nv_gated_norm(const float* x, const float* w, co
     nv_put<Q>(v, line, k, rs, codes, scales, gs);
 }
 #define NV_STEPS(S, Q) \
-extern "C" __global__ void nv4_plain_##S(const float* x, unsigned char* c, unsigned char* s, int K, int M, float gs) { nv_plain<Q>(x, c, s, K, M, gs); } \
-extern "C" __global__ void nv4_norm_##S(const float* x, const float* w, unsigned char* c, unsigned char* s, int d, float eps, float gs) { nv_norm<Q>(x, w, c, s, d, eps, gs); } \
-extern "C" __global__ void nv4_swiglu_##S(const float* gu, unsigned char* c, unsigned char* s, int ffn, int M, float gs) { nv_swiglu<Q, float>(gu, c, s, ffn, M, gs); } \
-extern "C" __global__ void nv4_gate_##S(const float* at, const float* qf, unsigned char* c, unsigned char* s, int hd, int qdim, int M, int qs, float gs) { nv_gate<Q>(at, qf, c, s, hd, qdim, M, qs, gs); } \
-extern "C" __global__ void nv4_gated_norm_##S(const float* x, const float* w, const float* z, unsigned char* c, unsigned char* s, float eps, int rs, int zs, int M, float gs) { nv_gated_norm<Q>(x, w, z, c, s, eps, rs, zs, M, gs); }
+extern "C" __global__ void nv4_plain_##S(const float* x, unsigned char* c, unsigned char* s, int K, int M, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(x); nv_plain<Q>(x, c, s, K, M, gs); } \
+extern "C" __global__ void nv4_norm_##S(const float* x, const float* w, unsigned char* c, unsigned char* s, int d, float eps, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(x); nv_norm<Q>(x, w, c, s, d, eps, gs); } \
+extern "C" __global__ void nv4_swiglu_##S(const float* gu, unsigned char* c, unsigned char* s, int ffn, int M, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(gu); nv_swiglu<Q, float>(gu, c, s, ffn, M, gs); } \
+extern "C" __global__ void nv4_gate_##S(const float* at, const float* qf, unsigned char* c, unsigned char* s, int hd, int qdim, int M, int qs, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(at); AFTER_WAIT(qf); nv_gate<Q>(at, qf, c, s, hd, qdim, M, qs, gs); } \
+extern "C" __global__ void nv4_gated_norm_##S(const float* x, const float* w, const float* z, unsigned char* c, unsigned char* s, float eps, int rs, int zs, int M, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(x); AFTER_WAIT(z); nv_gated_norm<Q>(x, w, z, c, s, eps, rs, zs, M, gs); }
 NV_STEPS(half, false)
 NV_STEPS(quant, true)
-extern "C" __global__ void nv4_swiglu_quant_h(const __half* gu, unsigned char* c, unsigned char* s, int ffn, int M, float gs) { nv_swiglu<true, __half>(gu, c, s, ffn, M, gs); }
+extern "C" __global__ void nv4_swiglu_quant_h(const __half* gu, unsigned char* c, unsigned char* s, int ffn, int M, float gs) { LET_NEXT_START(); WAIT_FOR_LAST(); AFTER_WAIT(gu); nv_swiglu<true, __half>(gu, c, s, ffn, M, gs); }
 
 __device__ __forceinline__ void nv_ldm(unsigned* r, unsigned p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
@@ -518,6 +767,11 @@ NV_GEMM(nv4_gemm, float, 2, 8, 2)
 NV_GEMM(nv4_gemm_wide, float, 4, 4, 3)
 NV_GEMM(nv4_gemm_wide_h, __half, 4, 4, 3)
 
+// Asks for `n` lines of 128 bytes of a weight's codes, the i-th such share, and of its scales to be in the L2.
+__device__ __forceinline__ void nv_ahead(const unsigned char* c, const unsigned char* s, size_t i, int n) {
+    for (int l = 0; l < n; l++) asm volatile("prefetch.global.L2 [%0];" :: "l"(c + (i * n + l) * 128));
+    for (int l = 0; l < n; l += 8) asm volatile("prefetch.global.L2 [%0];" :: "l"(s + (i * n + l) * 16));
+}
 // 16 rows of W a block, a warp for a part of K. The four lanes of a quad take four slices of the
 // same row; which value sits in which column of the tensor unit is free as long as both operands
 // agree, so a lane keeps its 32 values as they lie in memory. e2m1 x ue4m3 x 2^-7 is exact in f16.
@@ -560,30 +814,47 @@ __device__ __forceinline__ void nv_put(float* o, float old, float v, float scale
 // K is cut into S parts, summed one by one from zero. The parts of all tiles of 128 rows, in order, are dealt to
 // blocks of `nv_ring`, `per` a block; a block's parts of a tile are added in order, then the blocks' sums.
 // One to a few rows: a block takes 16 weight rows, a warp a part of K, and the sums are added as `nv_ring` adds them.
-extern "C" __global__ void __launch_bounds__(32 * 17, 1) nv4_few8(const unsigned char* W, const unsigned char* SW, const float* rowScale, const __half* x, float* y, float4*,
-        int K, int N, int M, int ldy, int accum, int S, int per) {
+template <bool GLU>
+__device__ __forceinline__ void nv_few(const unsigned char* W, const unsigned char* SW, const float* rowScale, const __half* x, float* y, __half* act,
+        const unsigned char* W2, const unsigned char* SW2, int K, int N, int M, int ldy, int accum, int S, int per) {
     __shared__ float part[17][32][4];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int g = lane >> 2, q = lane & 3, steps = K / 256, r0 = blockIdx.x * 16, in = r0 % NV_GL, end = 2 * ((warp + 1) * steps / S);
-    const size_t grp = (size_t)(r0 / NV_GL) * steps;
+    const int g = lane >> 2, q = lane & 3, steps = K / 256, r0 = blockIdx.x * (GLU ? 8 : 16), in = r0 % NV_GL, end = 2 * ((warp + 1) * steps / S);
+    // the second eight rows are the next ones, or the up rows that go with the first; `off`: lines of 16 B between them
+    const int apart = GLU ? N / 2 : 8;
+    const size_t grp = (size_t)(r0 / NV_GL) * steps, off = GLU ? (size_t)(apart / NV_GL) * steps * NV_GL : 8;
     struct Piece { unsigned a[2][4], x[1][4][4]; unsigned short s[2]; };
-    auto load = [&](Piece& p, int it) {
+    // `what`: 1 the weights, 2 the activations, 3 both
+    auto load = [&](Piece& p, int it, int what) {
         int st = it >> 1, sl = (it & 1) * 4 + q;
-        const unsigned char *c = W + ((grp + st) * 8 + sl) * NV_GL * 16 + (in + g) * 16, *z = SW + (grp + st) * NV_GL * 16 + (in + g) * 16 + sl * 2;
-        #pragma unroll
-        for (int i = 0; i < 2; i++) { nv_words(p.a[i], *(const uint4*)(c + i * 128)); p.s[i] = *(const unsigned short*)(z + i * 128); }
-        const uint4* v = (const uint4*)(x + (size_t)g * K + st * 256 + sl * 32);
-        #pragma unroll
-        for (int i = 0; i < 4; i++) nv_words(p.x[0][i], g < M ? v[i] : make_uint4(0, 0, 0, 0));
+        if (what & 1) {
+            const unsigned char *c = W + ((grp + st) * 8 + sl) * NV_GL * 16 + (in + g) * 16, *z = SW + (grp + st) * NV_GL * 16 + (in + g) * 16 + sl * 2;
+            #pragma unroll
+            for (int i = 0; i < 2; i++) { nv_words(p.a[i], *(const uint4*)(c + i * off * (GLU ? 128 : 16))); p.s[i] = *(const unsigned short*)(z + i * off * 16); }
+        }
+        if (what & 2) {
+            const uint4* v = (const uint4*)(x + (size_t)g * K + st * 256 + sl * 32);
+            #pragma unroll
+            for (int i = 0; i < 4; i++) nv_words(p.x[0][i], g < M ? v[i] : make_uint4(0, 0, 0, 0));
+        }
     };
     float acc[1][4] = {};
     Piece cur, nxt;
     int it = 2 * (warp * steps / S);
-    load(cur, it);
+#if OVERLAPS
+    // the first weights are on their way while the launch before this one ends
+    LET_NEXT_START();
+    load(cur, it, 1);
+    WAIT_FOR_LAST();
+    AFTER_WAIT(x);
+    load(cur, it, 2);
+#else
+    load(cur, it, 3);
+#endif
     for (; it < end; it++) {
         // the next piece is always set: with it left undefined after the last step, the compiler
         // dropped three quarters of a load
-        if (it + 1 < end) load(nxt, it + 1); else nxt = cur;
+        if (it + 1 < end) load(nxt, it + 1, 3); else nxt = cur;
         nv_tile<1>(acc, cur.a, cur.s, cur.x);
         cur = nxt;
     }
@@ -591,14 +862,27 @@ extern "C" __global__ void __launch_bounds__(32 * 17, 1) nv4_few8(const unsigned
     for (int i = 0; i < 4; i++) part[warp][lane][i] = acc[0][i];
     __syncthreads();
     if (warp) return;
+    if (GLU) { const int b = blockIdx.x - gridDim.x / 4 * 3; if (b >= 0) nv_ahead(W2, SW2, (size_t)b * 32 + lane, 4); }
     float v[4] = {}, sum[4] = {};
-    for (int s = 0, left = per - r0 / 128 * S % per; s < S; s++, left--) {
+    int left[2] = {per - r0 / 128 * S % per, per - (r0 + apart) / 128 * S % per};
+    for (int s = 0; s < S; s++) {
         #pragma unroll
         for (int i = 0; i < 4; i++) {
-            if (!left) { v[i] += sum[i]; sum[i] = 0; }
+            if (!left[i >> 1]) { v[i] += sum[i]; sum[i] = 0; }
             sum[i] += part[s][lane][i];
         }
-        if (!left) left = per;
+        #pragma unroll
+        for (int i = 0; i < 2; i++) { if (!left[i]) left[i] = per; left[i]--; }
+    }
+    if (GLU) {
+        // as `nv_put` and `nv_swiglu` have it
+        const float sg = rowScale[r0 + g], su = rowScale[apart + r0 + g];
+        #pragma unroll
+        for (int i = 0; i < 2; i++) if (2 * q + i < M) {
+            const float t = (v[i] + sum[i]) * (sg * 128.f), u = (v[i + 2] + sum[i + 2]) * (su * 128.f);
+            act[(size_t)(2 * q + i) * apart + r0 + g] = nv_h(t / (1.f + expf(-t)) * u);
+        }
+        return;
     }
     #pragma unroll
     for (int i = 0; i < 4; i++) {
@@ -608,6 +892,11 @@ extern "C" __global__ void __launch_bounds__(32 * 17, 1) nv4_few8(const unsigned
         nv_put(o, accum ? *o : 0, v[i] + sum[i], rowScale[r], accum);
     }
 }
+
+extern "C" __global__ void __launch_bounds__(32 * 17, 1) nv4_few8(const unsigned char* W, const unsigned char* SW, const float* rowScale, const __half* x, float* y, float4*,
+        int K, int N, int M, int ldy, int accum, int S, int per) { nv_few<false>(W, SW, rowScale, x, y, 0, 0, 0, K, N, M, ldy, accum, S, per); }
+extern "C" __global__ void __launch_bounds__(32 * 17, 1) nv4_few8_glu(const unsigned char* W, const unsigned char* SW, const float* rowScale, const __half* x, __half* act,
+        const unsigned char* W2, const unsigned char* SW2, int K, int N, int M, int S, int per) { nv_few<true>(W, SW, rowScale, x, 0, act, W2, SW2, K, N, M, 0, 0, S, per); }
 
 // One long-lived block an SM. The ninth warp brings pieces of 128 weight rows by 256 of K, and the tokens' activations
 // for them, into two halves of shared memory by turns; eight warps take 16 weight rows each. The activations are read
@@ -631,20 +920,33 @@ __device__ __forceinline__ void nv_ring(const unsigned char* W, const unsigned c
     const unsigned pieces = (last - f0) * steps + stop - st;
     if (warp == WP) {
         if (lane) return;
-        for (unsigned n = 0; n < pieces; n++) {
+        // a piece's weights and what its barrier waits for, the activations with them
+#define NV_WEIGHTS(h, tile, st) \
+            unsigned char* d = ring + h * SB; \
+            const int groups = tile * 128 + 64 < N ? 2 : 1; \
+            nv_bar_expect(full + h, groups * (WB / 2) + M * 512); \
+            for (int i = 0; i < groups; i++) { \
+                const size_t at = (size_t)(tile * 2 + i) * steps + st; \
+                nv_bulk(d + i * (WB / 2), W + at * (PIECE / 2), PIECE / 2, full + h); \
+                nv_bulk(d + i * (WB / 2) + PIECE / 2, SW + at * (SCALES / 2), SCALES / 2, full + h); \
+            }
+#define NV_ACTIVATIONS(d, h, st) for (int t = 0; t < M; t++) nv_bulk(d + WB + t * 512, x + (size_t)t * K + st * 256, 512, full + h);
+        unsigned n = 0;
+#if OVERLAPS
+        // both halves' weights are on their way while the launch before this one ends, which may still write the activations
+        const unsigned early = min(2u, pieces);
+        for (int e = 0; e < (int)early; e++) { const int t1 = tile + (st + e) / steps, s1 = (st + e) % steps; NV_WEIGHTS(e, t1, s1) }
+        WAIT_FOR_LAST();
+        for (; n < early; n++) { NV_ACTIVATIONS(ring + n * SB, n, st) if (++st == steps) { st = 0; tile++; } }
+#endif
+        for (; n < pieces; n++) {
             const int h = n & 1;
             if (n > 1) nv_bar_wait(empty + h, (n / 2 - 1) & 1);
-            unsigned char* d = ring + h * SB;
-            const int groups = tile * 128 + 64 < N ? 2 : 1;
-            nv_bar_expect(full + h, groups * (WB / 2) + M * 512);
-            for (int i = 0; i < groups; i++) {
-                const size_t at = (size_t)(tile * 2 + i) * steps + st;
-                nv_bulk(d + i * (WB / 2), W + at * (PIECE / 2), PIECE / 2, full + h);
-                nv_bulk(d + i * (WB / 2) + PIECE / 2, SW + at * (SCALES / 2), SCALES / 2, full + h);
-            }
-            for (int t = 0; t < M; t++) nv_bulk(d + WB + t * 512, x + (size_t)t * K + st * 256, 512, full + h);
+            NV_WEIGHTS(h, tile, st)
+            NV_ACTIVATIONS(d, h, st)
             if (++st == steps) { st = 0; tile++; }
         }
+        LET_NEXT_START();
         return;
     }
     // where a value of `acc` belongs
@@ -664,6 +966,7 @@ __device__ __forceinline__ void nv_ring(const unsigned char* W, const unsigned c
     };
     auto slot = [&](int b, bool second) { return P + ((size_t)(b * 2 + second) * WP + warp) * 128 + lane; };
     End now, next, first;
+    WAIT_FOR_LAST();   // for `y`, `P` and the counts
     ask(now, tile);
     if (tile < last) ask(next, tile + 1); else next = now;
     float acc[1][MT][4] = {}, sum[4 * MT] = {};

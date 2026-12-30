@@ -16,6 +16,7 @@
 //! same file that disagree are worse than one reader in the wrong crate.
 
 pub mod deepseek41;
+pub mod rope;
 pub mod deepseek41_ref;
 pub mod text_encoder;
 
@@ -53,6 +54,45 @@ impl Act {
             Act::Silu => 0,
             Act::Gelu => 1,
         }
+    }
+}
+
+/// How the routed experts of a mixture-of-experts feed-forward are chosen and combined, as the file's
+/// metadata says (with the usual value where it says nothing).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeSpec {
+    pub experts: usize,
+    /// Experts a token takes.
+    pub used: usize,
+    /// Hidden width of one routed expert.
+    pub ffn: usize,
+    /// Hidden width of the shared expert every token takes, 0 without one.
+    pub ffn_shared: usize,
+    /// The scores go through a sigmoid (with an optional selection bias) instead of a softmax.
+    pub sigmoid: bool,
+    /// The chosen experts' weights are divided by their sum. Softmax over the chosen scores
+    /// ("top-k, then softmax") is the same thing as softmax over all and this.
+    pub norm: bool,
+    /// Factor on the chosen experts' weights.
+    pub scale: f32,
+}
+
+impl MoeSpec {
+    /// The expert feed-forward of a file that declares `expert_count > 0`.
+    pub fn from_gguf(g: &Gguf, arch: &str, dense_ffn: usize) -> Option<MoeSpec> {
+        let key = |k: &str| format!("{arch}.{k}");
+        let experts = g.meta_u32(&key("expert_count")).filter(|&n| n > 0)? as usize;
+        let used = g.meta_u32(&key("expert_used_count")).unwrap_or(2) as usize;
+        // Mixtral keeps its expert width under the dense key
+        let ffn = g.meta_u32(&key("expert_feed_forward_length")).map_or(dense_ffn, |v| v as usize);
+        let ffn_shared = g.meta_u32(&key("expert_shared_feed_forward_length")).map(|v| v as usize)
+            .or_else(|| g.meta_u32(&key("expert_shared_count")).map(|n| n as usize * ffn))
+            .unwrap_or(0);
+        // every family that normalises says so; OLMoE and a few others do not
+        let norm = g.meta_bool(&key("expert_weights_norm")).unwrap_or(arch != "olmoe");
+        let sigmoid = g.meta_u32(&key("expert_gating_func")).is_some_and(|f| f == 2);
+        let scale = g.meta_f32(&key("expert_weights_scale")).filter(|&s| s > 0.0).unwrap_or(1.0);
+        Some(MoeSpec { experts, used, ffn, ffn_shared, sigmoid, norm, scale })
     }
 }
 
@@ -97,6 +137,8 @@ pub struct ArchSpec {
     /// lets a dense-only backend refuse instead of running the shared FFN as if it were the
     /// whole model.
     pub n_experts: u32,
+    /// The routed-expert feed-forward of a file that has one (see [`MoeSpec`]).
+    pub moe: Option<MoeSpec>,
     /// Set for architectures whose graph has recurrent layers, MLA, or a vision tower, so a
     /// dense runner knows to refuse.
     pub non_dense: Option<&'static str>,
@@ -194,13 +236,14 @@ impl ArchSpec {
             qk_norm: has("blk.0.attn_q_norm.weight"),
             // Llama's GGUF weights are permuted so that interleaved-pair rotation reproduces the
             // reference; every other family here is NeoX split-half.
-            rope_neox: arch != "llama",
+            rope_neox: !matches!(arch.as_str(), "llama" | "granite" | "granitemoe"),
             embed_scale: if is_gemma { (d as f32).sqrt() } else { 1.0 },
             // gpt-oss also ships `post_attention_norm`, but as the ordinary pre-FFN norm
             // rather than a sandwich norm, so `load.rs` excludes it by name.
             sandwich: has("blk.0.post_attention_norm.weight") && arch != "gpt-oss",
             act: if is_gemma { Act::Gelu } else { Act::Silu },
             n_experts: g.meta_u32(&key("expert_count")).unwrap_or(0),
+            moe: MoeSpec::from_gguf(g, &arch, ffn),
             non_dense,
             arch,
         })
@@ -214,6 +257,14 @@ impl ArchSpec {
     /// Whether the lm_head shares storage with the embedding table.
     pub fn tied_head(&self) -> bool {
         self.lm_head == "token_embd.weight"
+    }
+
+    /// [`require_dense`](Self::require_dense) for a runner that has the routed-expert feed-forward:
+    /// a file that declares experts is accepted, everything else is checked as for a dense one.
+    pub fn require_dense_or_moe(&self, supported: &[&str]) -> Result<()> {
+        let mut dense = self.clone();
+        dense.n_experts = 0;
+        dense.require_dense(supported)
     }
 
     /// Reject what a plain dense graph would get wrong, naming the feature rather than the model.

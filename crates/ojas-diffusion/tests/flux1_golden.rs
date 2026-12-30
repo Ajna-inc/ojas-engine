@@ -1,4 +1,4 @@
-//! The CPU reference of the FLUX.1 transformer against the reference implementation's module, on the tiny random
+//! The CPU reference of the FLUX.1 transformer against ComfyUI's module, on the tiny random
 //! models `tools/flux1/reference.py` writes (bf16 and E4M3 weights, dev and schnell):
 //! `OJAS_FLUX1_GOLDEN=<dir> cargo test -p ojas-diffusion --release --test flux1_golden -- --nocapture`
 //! Without the variable the test passes without running.
@@ -14,7 +14,7 @@ fn rel_l2(a: &[f32], b: &[f32]) -> f32 {
 }
 
 #[test]
-fn flux1_matches_reference() {
+fn flux1_matches_comfyui() {
     let Ok(dir) = std::env::var("OJAS_FLUX1_GOLDEN") else { return };
     for name in ["flux1_dev", "flux1_dev_fp8", "flux1_schnell", "flux1_schnell_fp8"] {
         let ix = SafeIndex::open_file(format!("{dir}/{name}_model.safetensors")).unwrap();

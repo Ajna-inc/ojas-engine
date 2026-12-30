@@ -413,6 +413,18 @@ extern "C" __global__ void cnn_axis_copy@S@(const @T@* src, @T@* dst, int n, int
         src[((long long)o * src_axis + src_off + a) * inner + k];
 }
 
+// A strided slice of one axis (ONNX Slice with a step): dst[o][a][k] = src[o][start + a*step][k], n = outer*len*inner.
+extern "C" __global__ void cnn_axis_strided@S@(const @T@* src, @T@* dst, int n, int len, int inner, int src_axis,
+                                             int start, int step) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int k = i % inner;
+    int t = i / inner;
+    int a = t % len;
+    int o = t / len;
+    dst[i] = src[((long long)o * src_axis + start + (long long)a * step) * inner + k];
+}
+
 // UpSampleNearest2d.cu `upsample_nearest2d_out_frame` with the legacy
 // `nearest_neighbor_compute_source_index`: src = min(floor(dst*scale), in-1),
 // scale = (float)(1.0 / scale_factor) computed on the host in double.
@@ -510,6 +522,47 @@ extern "C" __global__ void cnn_grid_sample@S@(const @T@* x, const @T@* grid, @T@
         if (vx1 && vy1) acc += LD(xp, (long long)y1 * W + x1) * se;
         ST(yp, 0, acc);
     }
+}
+
+// Deformable convolution (torchvision `deform_conv2d`, ONNX `DeformConv`, group 1), one thread an output value:
+// for every kernel point the bilinear sample of the input at the point moved by its (dy, dx) offset (zero outside
+// the image, a corner outside it counts zero), times its mask value, times the weight; summed in float over the
+// offset groups' channels and the kernel's points, plus the bias. x (N,C,H,W), off (N,G*2*K,Ho,Wo), mask (N,G*K,Ho,Wo)
+// (read only when has_mask), w (Co,C,kh,kw), bias (Co), y (N,Co,Ho,Wo); K = kh*kw; n = N*Co*Ho*Wo.
+extern "C" __global__ void cnn_deform_conv@S@(const @T@* x, const @T@* off, const @T@* mask, const @T@* w, const @T@* bias,
+                                            @T@* y, int n, int C, int H, int W, int Co, int kh, int kw, int Ho, int Wo,
+                                            int sh, int sw, int ph, int pw, int dh, int dw, int G, int has_mask) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    int ox = i % Wo, t = i / Wo, oy = t % Ho;
+    t /= Ho;
+    int co = t % Co, b = t / Co;
+    int K = kh * kw, cg = C / G;
+    long long plane = (long long)H * W, oplane = (long long)Ho * Wo;
+    float acc = LD(bias, co);
+    for (int g = 0; g < G; g++) {
+        for (int p = 0; p < K; p++) {
+            long long oc = ((long long)b * G * 2 * K + g * 2 * K + 2 * p) * oplane + (long long)oy * Wo + ox;
+            float dy = LD(off, oc), dx = LD(off, oc + oplane);
+            float m = has_mask ? LD(mask, ((long long)b * G * K + g * K + p) * oplane + (long long)oy * Wo + ox) : 1.0f;
+            float yy = (float)(oy * sh + (p / kw) * dh - ph) + dy, xx = (float)(ox * sw + (p % kw) * dw - pw) + dx;
+            if (!(yy > -1.0f && yy < (float)H && xx > -1.0f && xx < (float)W)) continue;
+            float fy = floorf(yy), fx = floorf(xx);
+            int y0 = (int)fy, x0 = (int)fx, y1 = y0 + 1, x1 = x0 + 1;
+            float ly = yy - fy, lx = xx - fx, hy = 1.0f - ly, hx = 1.0f - lx;
+            bool vy0 = y0 >= 0, vy1 = y1 < H, vx0 = x0 >= 0, vx1 = x1 < W;
+            for (int ch = g * cg; ch < (g + 1) * cg; ch++) {
+                const @T@* xp = x + ((long long)b * C + ch) * plane;
+                float v = 0.0f;
+                if (vy0 && vx0) v += hy * hx * LD(xp, (long long)y0 * W + x0);
+                if (vy0 && vx1) v += hy * lx * LD(xp, (long long)y0 * W + x1);
+                if (vy1 && vx0) v += ly * hx * LD(xp, (long long)y1 * W + x0);
+                if (vy1 && vx1) v += ly * lx * LD(xp, (long long)y1 * W + x1);
+                acc += LD(w, ((long long)co * C + ch) * K + p) * v * m;
+            }
+        }
+    }
+    ST(y, i, acc);
 }
 
 // y = x·s + t (fused scalar Mul/Add: HGNetV2's learnable affine block), in
@@ -1008,7 +1061,7 @@ __device__ __forceinline__ void cnn_igemm_body(const __half* x, const __half* w,
 // The other activations, one copy: unrolled over a thread's 8 values the whole switch of cnn_act_f was
 // inlined eight times in the generic kernel, which is more code than its loop should have to fetch.
 __device__ __noinline__ float cnn_act_slow(float v, int act) { return cnn_act_f(v, act); }
-// The conv as the reference runtime's own kernels shape it (sm80_xmma ... tilesize256x128x32_stage3_warpsize4x2x1):
+// The conv as TensorRT's own kernels shape it (sm80_xmma ... tilesize256x128x32_stage3_warpsize4x2x1):
 // a 256 x 128 x 32 block, 3 stages of cp.async, 8 warps of 64 x 64, shared rows of 64 bytes with the
 // 16-byte chunks swizzled (chunk ^ ((row >> 1) & 3)): no padding and no bank conflicts, on the copies
 // and on ldmatrix. The fragments of the next k16 step are loaded before the mmas of this one; the copies
@@ -1163,7 +1216,7 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
     // The arithmetic and its rounding are cnn_igemm_body's, per element.
     asm volatile("cp.async.wait_group 0;\n" ::);
     __syncthreads();
-#if defined(OJAS_TN_MATMUL) && !defined(OJAS_TN_OUT16)
+#if defined(OJAS_TN_MATMUL)
     if (!H) {
         // f32 sums and an f32 result: straight from the accumulators, so a sum beyond f16's range stays
         // (the staged tile below is f16). A quad of lanes writes 32 contiguous bytes of a row: whole sectors.
@@ -1179,7 +1232,14 @@ __device__ __forceinline__ void cnn_igemm_tn_impl(const __half* x, const __half*
                     const int n = n0 + wn * 64 + ni * 8 + 2 * Q;
                     if (n >= N) continue;  // N is a multiple of 4: both of a pair or neither
                     float2 b = has_bias ? *(const float2*)((const float*)bias + n) : make_float2(0.f, 0.f);
+#ifdef OJAS_TN_OUT16
+                    // the activation of the f32 sum, rounded to f16 once (the staged tile below would round the sum first)
+                    float v0 = acc[mi][ni][hh * 2] + b.x, v1 = acc[mi][ni][hh * 2 + 1] + b.y;
+                    if (act != 0) { v0 = cnn_act_slow(v0, act); v1 = cnn_act_slow(v1, act); }
+                    *(__half2*)((__half*)y + (long long)m * N + n) = __floats2half2_rn(v0, v1);
+#else
                     *(float2*)((float*)y + (long long)m * N + n) = make_float2(acc[mi][ni][hh * 2] + b.x, acc[mi][ni][hh * 2 + 1] + b.y);
+#endif
                 }
             }
         return;
@@ -1388,6 +1448,285 @@ extern "C" __global__ void __launch_bounds__(64, 1) cnn_igemm32m32k64s5_f16(cons
     const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N, int K, int kpad,
     int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias) {
     cnn_igemm_body<32, 32, 5, 64>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias);
+}
+
+// The conv tiles of 32 x 64 per warp (cnn_cv): the structure of cnn_igemm_tn_impl (3 or 4 stages of
+// cp.async, rows of 64 bytes swizzled by chunk ^ ((row >> 1) & 3), ldmatrix, the next k16 step's
+// fragments loaded before this one's mmas) with the block shape a parameter: BM x BN over WM x WN warps,
+// a K range of its own (split-K: the sums of the parts are added in f32 by cnn_cv_fin_f16), and the
+// sums of every 128 inputs in f16 (H) added into f32 registers, which is rounder than the 256 x 128 tile's
+// f16 adds. SPLIT writes the f32 sums of this block's K range to part[z][M][N] and no more.
+// Grid: the tile columns and rows by `igemm_grid`'s rule, z = the part of K.
+template <int BM, int BN, int ST, bool H, bool SPLIT, bool MT>
+__device__ __forceinline__ void cnn_cv_impl(const __half* x, const __half* w,
+    __half* y, const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N,
+    int K, int kpad, int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias, int splits) {
+    constexpr int WM = BM / 32, WN = BN / 64, TH = 32 * WM * WN, MI = 2, NI = 8, BK = 32;
+    constexpr int AS = BM * 64, BS = BN * 64, IA = BM * 4 / TH, IB = BN * 4 / TH, RS = TH / 4;
+    static_assert(IA >= 1 && IB >= 1, "copies per thread");
+    extern __shared__ __align__(128) unsigned char smem_t[];
+    const unsigned sbase = (unsigned)__cvta_generic_to_shared(smem_t);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp % WM, wn = warp / WM;
+    const bool nfirst = M > N && (M + BM - 1) / BM <= 65535;
+    const int m0 = (nfirst ? blockIdx.y : blockIdx.x) * BM, n0 = (nfirst ? blockIdx.x : blockIdx.y) * BN;
+    const int ch = tid & 3, rr = tid >> 2;
+    const int nkall = (K + BK - 1) / BK;
+    const int kb = SPLIT ? (int)(((long long)blockIdx.z * nkall) / splits) : 0;
+    const int nk = SPLIT ? (int)(((long long)(blockIdx.z + 1) * nkall) / splits) - kb : nkall;
+    const bool dense = !MT && iimg == opix * cin;
+    const __half* asrc[IA]; bool aval[IA]; unsigned adst[IA];
+    #pragma unroll
+    for (int it = 0; it < IA; it++) {
+        int r = rr + it * RS, m = m0 + r;
+        aval[it] = m < M;
+        long long ro = !aval[it] ? 0 : dense ? (long long)m * cin : (long long)(m / opix) * iimg + xoff[m % opix];
+        asrc[it] = x + ro + ch * 8;
+        adst[it] = sbase + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    const __half* bsrc[IB]; int bbytes[IB]; unsigned bdst[IB];
+    #pragma unroll
+    for (int it = 0; it < IB; it++) {
+        int r = rr + it * RS, n = n0 + r;
+        bbytes[it] = n < N ? 16 : 0;
+        bsrc[it] = w + (long long)(n < N ? n : 0) * kpad + ch * 8;
+        bdst[it] = sbase + ST * AS + r * 64 + ((ch ^ ((r >> 1) & 3)) << 4);
+    }
+    #define CV_LOAD(stage, k0) do { \
+        int kk = (k0) + ch * 8, koff = (k0), abytes = kk < K ? 16 : 0; \
+        if (MT) { int tap = kk / cin; koff = toff[tap] + (k0) - tap * cin; } \
+        _Pragma("unroll") \
+        for (int it = 0; it < IA; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(adst[it] + (stage) * AS), "l"(asrc[it] + koff), "r"(aval[it] ? abytes : 0)); \
+        _Pragma("unroll") \
+        for (int it = 0; it < IB; it++) \
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(bdst[it] + (stage) * BS), "l"(bsrc[it] + (k0)), "r"(bbytes[it])); \
+        asm volatile("cp.async.commit_group;\n" ::); \
+    } while (0)
+    float acc[MI][NI][4];
+    unsigned hac[MI][NI][2];
+    #pragma unroll
+    for (int a = 0; a < MI; a++)
+        #pragma unroll
+        for (int b = 0; b < NI; b++) {
+            #pragma unroll
+            for (int c = 0; c < 4; c++) acc[a][b][c] = 0.f;
+            hac[a][b][0] = 0u; hac[a][b][1] = 0u;
+        }
+    #pragma unroll
+    for (int s = 0; s < ST - 1; s++) { if (s < nk) { CV_LOAD(s, (kb + s) * BK); } else { asm volatile("cp.async.commit_group;\n" ::); } }
+    const int xa = ((lane & 15) >> 1) & 3, xb = ((lane & 7) >> 1) & 3;
+    unsigned aaddr[2], baddr[2];
+    #pragma unroll
+    for (int q = 0; q < 2; q++) {
+        aaddr[q] = sbase + (wm * 32 + (lane & 15)) * 64 + (((2 * q + (lane >> 4)) ^ xa) << 4);
+        baddr[q] = sbase + ST * AS + (wn * 64 + (lane >> 4) * 8 + (lane & 7)) * 64 + (((2 * q + ((lane >> 3) & 1)) ^ xb) << 4);
+    }
+    unsigned fa[2][MI][4], fb[2][NI][2];
+    #define CV_FRAGS(buf, stage, q) do { \
+        _Pragma("unroll") \
+        for (int mi = 0; mi < MI; mi++) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fa[buf][mi][0]), "=r"(fa[buf][mi][1]), "=r"(fa[buf][mi][2]), "=r"(fa[buf][mi][3]) : "r"(aaddr[q] + (stage) * AS + mi * 16 * 64)); \
+        _Pragma("unroll") \
+        for (int ni = 0; ni < NI; ni += 2) \
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" \
+                : "=r"(fb[buf][ni][0]), "=r"(fb[buf][ni][1]), "=r"(fb[buf][ni + 1][0]), "=r"(fb[buf][ni + 1][1]) : "r"(baddr[q] + (stage) * BS + ni * 8 * 64)); \
+    } while (0)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+    __syncthreads();
+    CV_FRAGS(0, 0, 0);
+    int cur = 0;
+    #pragma unroll 2
+    for (int kt = 0; kt < nk; ++kt) {
+        #pragma unroll
+        for (int q = 0; q < 2; q++) {
+            if (q == 0) {
+                int nx = kt + ST - 1;
+                if (nx < nk) { CV_LOAD(cur == 0 ? ST - 1 : cur - 1, (kb + nx) * BK); } else { asm volatile("cp.async.commit_group;\n" ::); }
+                CV_FRAGS(1, cur, 1);
+            } else if (kt + 1 < nk) {
+                asm volatile("cp.async.wait_group %0;\n" :: "n"(ST - 2));
+                __syncthreads();
+                CV_FRAGS(0, cur + 1 == ST ? 0 : cur + 1, 0);
+            }
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++) {
+                    if (H) {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                            : "+r"(hac[mi][ni][0]), "+r"(hac[mi][ni][1])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    } else {
+                        asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                            : "+f"(acc[mi][ni][0]), "+f"(acc[mi][ni][1]), "+f"(acc[mi][ni][2]), "+f"(acc[mi][ni][3])
+                            : "r"(fa[q][mi][0]), "r"(fa[q][mi][1]), "r"(fa[q][mi][2]), "r"(fa[q][mi][3]), "r"(fb[q][ni][0]), "r"(fb[q][ni][1]));
+                    }
+                }
+        }
+        cur = cur + 1 == ST ? 0 : cur + 1;
+        if (H && ((kt & 3) == 3 || kt + 1 == nk)) {
+            // the sums of up to 128 inputs, in f16, join the f32 sums
+            #pragma unroll
+            for (int mi = 0; mi < MI; mi++)
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++)
+                    #pragma unroll
+                    for (int hh = 0; hh < 2; hh++) {
+                        __half2 p = *reinterpret_cast<__half2*>(&hac[mi][ni][hh]);
+                        acc[mi][ni][hh * 2] += __low2float(p);
+                        acc[mi][ni][hh * 2 + 1] += __high2float(p);
+                        hac[mi][ni][hh] = 0u;
+                    }
+        }
+    }
+    #undef CV_LOAD
+    #undef CV_FRAGS
+    asm volatile("cp.async.wait_group 0;\n" ::);
+    __syncthreads();
+    const int R = lane >> 2, Q = lane & 3;
+    if (SPLIT) {
+        float* part = (float*)y + (long long)blockIdx.z * M * N;
+        #pragma unroll
+        for (int mi = 0; mi < MI; mi++)
+            #pragma unroll
+            for (int hh = 0; hh < 2; hh++) {
+                const int m = m0 + wm * 32 + mi * 16 + hh * 8 + R;
+                if (m >= M) continue;
+                #pragma unroll
+                for (int ni = 0; ni < NI; ni++) {
+                    const int n = n0 + wn * 64 + ni * 8 + 2 * Q;
+                    if (n >= N) continue;
+                    *(float2*)(part + (long long)m * N + n) = make_float2(acc[mi][ni][hh * 2], acc[mi][ni][hh * 2 + 1]);
+                }
+            }
+        return;
+    }
+    constexpr int EP = BN + 8;
+    __half* et = (__half*)smem_t;
+    #pragma unroll
+    for (int mi = 0; mi < MI; mi++)
+        #pragma unroll
+        for (int hh = 0; hh < 2; hh++)
+            #pragma unroll
+            for (int ni = 0; ni < NI; ni++) {
+                __half2 p = __halves2half2(__float2half(acc[mi][ni][hh * 2]), __float2half(acc[mi][ni][hh * 2 + 1]));
+                *(unsigned*)(et + (wm * 32 + mi * 16 + hh * 8 + R) * EP + wn * 64 + ni * 8 + 2 * Q) = *reinterpret_cast<unsigned*>(&p);
+            }
+    __syncthreads();
+    constexpr int CPR = BN / 8, RP = TH / CPR;
+    const bool dense_out = oimg == opix * N;
+    const int ec = tid % CPR, nc = n0 + ec * 8;
+    float eb[8], ef[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        eb[j] = has_bias && nc + j < N ? __half2float(bias[nc + j]) : 0.f;
+        ef[j] = act == CNN_ACT_FLOOR && nc + j < N ? __half2float(bias[N + nc + j]) : 0.f;
+    }
+    #pragma nounroll
+    for (int r = tid / CPR; r < BM; r += RP) {
+        int m = m0 + r;
+        if (m >= M || nc >= N) continue;
+        long long yo = (dense_out ? (long long)m * N : (long long)(m / opix) * oimg + yoff[m % opix]) + nc;
+        union { uint4 u; __half h[8]; } in, out;
+        in.u = *(const uint4*)(et + r * EP + ec * 8);
+        #pragma unroll
+        for (int j = 0; j < 8; j++) {
+            float v = __half2float(in.h[j]);
+            if (has_bias) v = __half2float(__float2half(v + eb[j]));
+            if (act == CNN_ACT_FLOOR) v = fmaxf(v, ef[j]);
+            else if (act != 0) v = cnn_act_slow(v, act);
+            out.h[j] = __float2half(v);
+        }
+        if (nc + 8 <= N && ((yo | (long long)(size_t)y) & 7) == 0 && (((size_t)y + yo * 2) & 15) == 0) {
+            *(uint4*)(y + yo) = out.u;
+        } else {
+            #pragma unroll
+            for (int j = 0; j < 8; j++) if (nc + j < N) y[yo + j] = out.h[j];
+        }
+    }
+}
+template <int BM, int BN, int ST, bool H, bool SPLIT>
+__device__ __forceinline__ void cnn_cv_body(const __half* x, const __half* w,
+    __half* y, const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N,
+    int K, int kpad, int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias, int splits) {
+    if (ntaps == 1) cnn_cv_impl<BM, BN, ST, H, SPLIT, false>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias, splits);
+    else cnn_cv_impl<BM, BN, ST, H, SPLIT, true>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias, splits);
+}
+#define CNN_CV_ENTRY(BM, BN, ST, H, SPLIT, NAME) \
+extern "C" __global__ void __launch_bounds__((BM / 32) * (BN / 64) * 32, 1) NAME(const __half* x, const __half* w, __half* y, \
+    const int* xoff, const int* yoff, const int* toff, const __half* bias, int M, int N, int K, int kpad, \
+    int opix, int iimg, int oimg, int cin, int ntaps, int act, int has_bias, int splits) { \
+    cnn_cv_body<BM, BN, ST, H, SPLIT>(x, w, y, xoff, yoff, toff, bias, M, N, K, kpad, opix, iimg, oimg, cin, ntaps, act, has_bias, splits); \
+}
+CNN_CV_ENTRY(256, 64, 3, false, false, cnn_cv256x64s3f_f16)
+CNN_CV_ENTRY(256, 64, 3, false, true, cnn_cv256x64s3fp_f16)
+CNN_CV_ENTRY(256, 64, 3, true, false, cnn_cv256x64s3h_f16)
+CNN_CV_ENTRY(256, 64, 3, true, true, cnn_cv256x64s3hp_f16)
+CNN_CV_ENTRY(128, 128, 3, false, false, cnn_cv128x128s3f_f16)
+CNN_CV_ENTRY(128, 128, 3, false, true, cnn_cv128x128s3fp_f16)
+CNN_CV_ENTRY(128, 128, 3, true, false, cnn_cv128x128s3h_f16)
+CNN_CV_ENTRY(128, 128, 3, true, true, cnn_cv128x128s3hp_f16)
+CNN_CV_ENTRY(128, 128, 4, false, false, cnn_cv128x128s4f_f16)
+CNN_CV_ENTRY(128, 128, 4, false, true, cnn_cv128x128s4fp_f16)
+CNN_CV_ENTRY(128, 128, 4, true, false, cnn_cv128x128s4h_f16)
+CNN_CV_ENTRY(128, 128, 4, true, true, cnn_cv128x128s4hp_f16)
+CNN_CV_ENTRY(128, 64, 3, false, false, cnn_cv128x64s3f_f16)
+CNN_CV_ENTRY(128, 64, 3, false, true, cnn_cv128x64s3fp_f16)
+CNN_CV_ENTRY(128, 64, 3, true, false, cnn_cv128x64s3h_f16)
+CNN_CV_ENTRY(128, 64, 3, true, true, cnn_cv128x64s3hp_f16)
+CNN_CV_ENTRY(128, 64, 4, false, false, cnn_cv128x64s4f_f16)
+CNN_CV_ENTRY(128, 64, 4, false, true, cnn_cv128x64s4fp_f16)
+CNN_CV_ENTRY(128, 64, 4, true, false, cnn_cv128x64s4h_f16)
+CNN_CV_ENTRY(128, 64, 4, true, true, cnn_cv128x64s4hp_f16)
+CNN_CV_ENTRY(64, 128, 3, false, false, cnn_cv64x128s3f_f16)
+CNN_CV_ENTRY(64, 128, 3, false, true, cnn_cv64x128s3fp_f16)
+CNN_CV_ENTRY(64, 128, 3, true, false, cnn_cv64x128s3h_f16)
+CNN_CV_ENTRY(64, 128, 3, true, true, cnn_cv64x128s3hp_f16)
+CNN_CV_ENTRY(64, 128, 4, false, false, cnn_cv64x128s4f_f16)
+CNN_CV_ENTRY(64, 128, 4, false, true, cnn_cv64x128s4fp_f16)
+CNN_CV_ENTRY(64, 128, 4, true, false, cnn_cv64x128s4h_f16)
+CNN_CV_ENTRY(64, 128, 4, true, true, cnn_cv64x128s4hp_f16)
+CNN_CV_ENTRY(64, 64, 3, false, false, cnn_cv64x64s3f_f16)
+CNN_CV_ENTRY(64, 64, 3, false, true, cnn_cv64x64s3fp_f16)
+CNN_CV_ENTRY(64, 64, 3, true, false, cnn_cv64x64s3h_f16)
+CNN_CV_ENTRY(64, 64, 3, true, true, cnn_cv64x64s3hp_f16)
+CNN_CV_ENTRY(64, 64, 4, false, false, cnn_cv64x64s4f_f16)
+CNN_CV_ENTRY(64, 64, 4, false, true, cnn_cv64x64s4fp_f16)
+CNN_CV_ENTRY(64, 64, 4, true, false, cnn_cv64x64s4h_f16)
+CNN_CV_ENTRY(64, 64, 4, true, true, cnn_cv64x64s4hp_f16)
+
+// The parts of a split K added in f32 (in order), the conv output rounded to f16, then bias and
+// activation as the tiles do it. A thread to 8 channels; N a multiple of 8.
+extern "C" __global__ void cnn_cv_fin_f16(const float* part, const __half* bias, __half* y, const int* yoff,
+    int M, int N, int splits, int opix, int oimg, int act, int has_bias) {
+    const int cpr = N / 8;
+    long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)M * cpr) return;
+    const int m = (int)(i / cpr), nc = (int)(i % cpr) * 8;
+    float s[8];
+    #pragma unroll
+    for (int j = 0; j < 8; j++) s[j] = 0.f;
+    for (int z = 0; z < splits; z++) {
+        const float4* p = (const float4*)(part + ((long long)z * M + m) * N + nc);
+        float4 a = p[0], b = p[1];
+        s[0] += a.x; s[1] += a.y; s[2] += a.z; s[3] += a.w; s[4] += b.x; s[5] += b.y; s[6] += b.z; s[7] += b.w;
+    }
+    long long yo = (long long)(m / opix) * oimg + yoff[m % opix] + nc;
+    union { uint4 u; __half h[8]; } out;
+    #pragma unroll
+    for (int j = 0; j < 8; j++) {
+        float v = __half2float(__float2half(s[j]));
+        if (has_bias) v = __half2float(__float2half(v + __half2float(bias[nc + j])));
+        if (act == CNN_ACT_FLOOR) v = fmaxf(v, __half2float(bias[N + nc + j]));
+        else if (act != 0) v = cnn_act_slow(v, act);
+        out.h[j] = __float2half(v);
+    }
+    if (((yo | (long long)(size_t)y) & 7) == 0 && (((size_t)y + yo * 2) & 15) == 0) *(uint4*)(y + yo) = out.u;
+    else {
+        #pragma unroll
+        for (int j = 0; j < 8; j++) y[yo + j] = out.h[j];
+    }
 }
 
 // Zero the cells of padded NHWC buffers that no kernel writes, so memory another
@@ -2710,6 +3049,16 @@ pub(crate) fn igemm_grid(m: usize, n: usize, bm: u16, bn: u16) -> [u32; 3] {
     if m > n && rows <= 0xffff { [columns as u32, rows as u32, 1] } else { [rows as u32, columns as u32, 1] }
 }
 
+/// The `cnn_cv` entry of a tile `bm` x `bn` over `bm / 32` x `bn / 64` warps, `stages` of load, sums of 128
+/// inputs in f16 (`half`) or in f32, and whether it writes the f32 parts of a split K.
+pub(crate) fn cv_entry(bm: u16, bn: u16, stages: u16, half: bool, split: bool) -> String {
+    format!("cnn_cv{bm}x{bn}s{stages}{}{}_f16", if half { "h" } else { "f" }, if split { "p" } else { "" })
+}
+
+/// The tiles `cv_entry` has: `(bm, bn, stages)`.
+pub(crate) const CV_TILES: [(u16, u16, u16); 9] =
+    [(256, 64, 3), (128, 128, 3), (128, 128, 4), (128, 64, 3), (128, 64, 4), (64, 128, 3), (64, 128, 4), (64, 64, 3), (64, 64, 4)];
+
 /// The tiled implicit-GEMM entry with an M x N tile of `bm` x `bn`, a K step of `bk` and
 /// `stages` load stages, `mw` m16 rows to a warp (2, or 1).
 pub(crate) fn igemm_entry(bm: u16, bn: u16, bk: u16, stages: u16, mw: u16) -> String {
@@ -2751,6 +3100,7 @@ pub const NAMES: &[&str] = &[
     "cnn_act", "cnn_act_f16",
     "cnn_add", "cnn_add_f16",
     "cnn_axis_copy", "cnn_axis_copy_f16",
+    "cnn_axis_strided", "cnn_axis_strided_f16",
     "cnn_upsample_nearest", "cnn_upsample_nearest_f16",
     "cnn_maxpool", "cnn_maxpool_f16",
     "cnn_softmax", "cnn_softmax_f16",
@@ -2788,6 +3138,7 @@ pub const NAMES: &[&str] = &[
     "cnn_matmul", "cnn_matmul_f16",
     "cnn_layernorm", "cnn_layernorm_f16",
     "cnn_grid_sample", "cnn_grid_sample_f16",
+    "cnn_deform_conv", "cnn_deform_conv_f16",
     "cnn_pad4", "cnn_pad4_f16",
     "cnn_scale_shift_nhwc", "cnn_scale_shift_nhwc_f16",
     "cnn_scale_shift", "cnn_scale_shift_f16",
@@ -2804,6 +3155,7 @@ pub const NAMES: &[&str] = &[
     "cnn_igemm32m32k32s2w16_f16", "cnn_igemm32m32k32s3w16_f16", "cnn_igemm32m32k64s2w16_f16", "cnn_igemm16m32k32s2w16_f16", "cnn_igemm16m32k32s3w16_f16", "cnn_igemm16m32k64s2w16_f16",
     "cnn_igemm128m32k32s3_f16", "cnn_igemm128m32k64s2_f16", "cnn_igemm128m32k64s4_f16", "cnn_igemm64m32k32s3_f16", "cnn_igemm64m32k64s2_f16",
     "cnn_igemm64m32k64s5_f16", "cnn_igemm32m32k32s3_f16", "cnn_igemm32m32k64s2_f16", "cnn_igemm32m32k64s5_f16",
+    "cnn_cv256x64s3f_f16", "cnn_cv256x64s3fp_f16", "cnn_cv256x64s3h_f16", "cnn_cv256x64s3hp_f16", "cnn_cv128x128s3f_f16", "cnn_cv128x128s3fp_f16", "cnn_cv128x128s3h_f16", "cnn_cv128x128s3hp_f16", "cnn_cv128x128s4f_f16", "cnn_cv128x128s4fp_f16", "cnn_cv128x128s4h_f16", "cnn_cv128x128s4hp_f16", "cnn_cv128x64s3f_f16", "cnn_cv128x64s3fp_f16", "cnn_cv128x64s3h_f16", "cnn_cv128x64s3hp_f16", "cnn_cv128x64s4f_f16", "cnn_cv128x64s4fp_f16", "cnn_cv128x64s4h_f16", "cnn_cv128x64s4hp_f16", "cnn_cv64x128s3f_f16", "cnn_cv64x128s3fp_f16", "cnn_cv64x128s3h_f16", "cnn_cv64x128s3hp_f16", "cnn_cv64x128s4f_f16", "cnn_cv64x128s4fp_f16", "cnn_cv64x128s4h_f16", "cnn_cv64x128s4hp_f16", "cnn_cv64x64s3f_f16", "cnn_cv64x64s3fp_f16", "cnn_cv64x64s3h_f16", "cnn_cv64x64s3hp_f16", "cnn_cv64x64s4f_f16", "cnn_cv64x64s4fp_f16", "cnn_cv64x64s4h_f16", "cnn_cv64x64s4hp_f16", "cnn_cv_fin_f16",
     "cnn_dwconv2_nhwc_f16", "cnn_dwconv8_nhwc_f16", "cnn_pwdw_f16", "cnn_deform_attn_f16",
     "cnn_crop_resize_u8", "cnn_frame_rgb8",
     "cnn_det_filter_f16",

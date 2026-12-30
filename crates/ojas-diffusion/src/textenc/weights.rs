@@ -1,4 +1,4 @@
-//! An encoder's weight file, as the reference implementation ships it: matrices in BF16/F16, or int8 with a
+//! An encoder's weight file, as ComfyUI ships it: matrices in BF16/F16, or int8 with a
 //! scale per output row and a Hadamard rotation of the input.
 
 use anyhow::{ensure, Context, Result};
@@ -122,7 +122,13 @@ pub fn hadamard256(x: &mut [f32]) {
 
 impl Weights {
     pub fn open(path: &str) -> Result<Weights> {
+        Weights::open_prefixed(path, "")
+    }
+
+    /// An encoder whose tensors a checkpoint keeps under `prefix` (`text_encoders.t5xxl.transformer.`).
+    pub fn open_prefixed(path: &str, prefix: &str) -> Result<Weights> {
         let st = SafeIndex::open_file(path).with_context(|| format!("opening {path}"))?;
+        let st = if prefix.is_empty() { st } else { st.without_prefix(prefix) };
         let umt5 = st.contains("shared.weight");
         let prefix = if st.contains("model.language_model.norm.weight") || st.contains("model.language_model.layers.0.self_attn.q_proj.weight") {
             "model.language_model."
@@ -161,7 +167,7 @@ impl Weights {
             ensure!(table[0] == 32 && q[0] % table[1] == 0, "a relative bias of {table:?}");
             (table[1], table[1], q[0] / table[1])
         } else if gemma == Some(Gemma::Two) {
-            // The reference implementation's Gemma-2 configuration: heads of 256
+            // ComfyUI's Gemma-2 configuration: heads of 256
             ensure!(q[0] % 256 == 0 && k[0] % 256 == 0, "projections of {} and {} rows with heads 256 wide", q[0], k[0]);
             (q[0] / 256, k[0] / 256, 256)
         } else {
@@ -266,7 +272,7 @@ impl Weights {
         if self.st.dtype(&weight)? != "I8" {
             return Ok(Kind::Float);
         }
-        let conf: serde_json::Value = serde_json::from_slice(&self.st.read_raw(&format!("{name}.reference_quant"))?)?;
+        let conf: serde_json::Value = serde_json::from_slice(&self.st.read_raw(&format!("{name}.comfy_quant"))?)?;
         ensure!(conf["format"] == "int8_tensorwise", "{name}: quantization {conf}");
         let rotated = conf["convrot"].as_bool().unwrap_or(false);
         ensure!(!rotated || conf["convrot_groupsize"].as_u64().unwrap_or(256) == 256, "{name}: {conf}");

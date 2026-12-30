@@ -55,7 +55,7 @@ impl TextEncoderSpec {
     pub fn is_local(&self, layer: usize) -> bool {
         match &self.layout {
             Layout::Split(s) => self.window > 0 && s.layers.get(layer).is_some_and(|l| l.local),
-            Layout::Post => false,
+            Layout::Post | Layout::Nomic => false,
             Layout::Fused => self.swa_pattern > 0 && self.window > 0 && !(layer as u32).is_multiple_of(self.swa_pattern),
         }
     }
@@ -64,7 +64,7 @@ impl TextEncoderSpec {
     pub fn head_dims(&self) -> Vec<u32> {
         let mut v: Vec<u32> = match &self.layout {
             Layout::Split(s) => s.layers.iter().map(|l| l.hd).collect(),
-            Layout::Fused | Layout::Post => vec![self.hd],
+            Layout::Fused | Layout::Post | Layout::Nomic => vec![self.hd],
         };
         v.sort_unstable();
         v.dedup();
@@ -126,6 +126,17 @@ pub enum Layout {
     /// final norm. Positions are rows of `position_embd.weight`, row 0 for the first
     /// token: a conversion drops the rows a padding offset leaves unused.
     Post,
+    /// nomic-bert: the BERT block's post-norm residual structure with rotary positions
+    /// (no position table), one fused bias-free `attn_qkv`, and a SwiGLU MLP over
+    /// separate `ffn_gate` and `ffn_up`:
+    ///
+    /// ```text
+    /// x = norm(x + attn_output(attention(rope(qkv(x)))))
+    /// x = norm(x + ffn_down(silu(ffn_gate(x)) * ffn_up(x)))
+    /// ```
+    ///
+    /// over `norm(token + type)`; the rotation is the NEOX one at `rope.freq_base`.
+    Nomic,
 }
 
 /// A decoder-style stack run bidirectionally: per block
@@ -191,6 +202,10 @@ impl TextEncoderSpec {
     /// truncated or foreign file fails with a key name rather than inside graph
     /// construction.
     pub fn from_gguf(g: &Gguf) -> Result<TextEncoderSpec> {
+        if g.tensors.contains_key("blk.0.ffn_gate.weight") && g.tensors.contains_key("blk.0.layer_output_norm.weight")
+            && g.tensors.contains_key("blk.0.attn_qkv.weight") {
+            return Self::nomic_from_gguf(g);
+        }
         if g.tensors.contains_key("position_embd.weight") && g.tensors.contains_key("blk.0.layer_output_norm.weight") {
             return Self::post_from_gguf(g);
         }
@@ -259,6 +274,40 @@ impl TextEncoderSpec {
             d, layers, n_head, hd, ffn, eps, rope_base, rope_base_local,
             window: sliding / 2, swa_pattern, max_positions, marker_head,
             pooling: pooling(g)?, dense: dense(g, d)?, layout: Layout::Fused,
+        })
+    }
+
+    /// nomic-bert.
+    fn nomic_from_gguf(g: &Gguf) -> Result<TextEncoderSpec> {
+        let arch = g.arch();
+        let mu = |k: &str| g.meta_u32(&format!("{arch}.{k}"));
+        let dims = |t: &str| g.tensors.get(t).map(|i| i.dims.clone()).ok_or_else(|| anyhow!("{arch}: missing {t}"));
+        let (layers, d, n_head, ffn) = (mu("block_count").unwrap_or(0), mu("embedding_length").unwrap_or(0),
+                                        mu("attention.head_count").unwrap_or(0), mu("feed_forward_length").unwrap_or(0));
+        ensure!(d > 0 && layers > 0 && n_head > 0 && ffn > 0 && d % n_head == 0,
+            "{arch}: incomplete encoder metadata (embd={d} blocks={layers} heads={n_head} ffn={ffn})");
+        let hd = d / n_head;
+        ensure!(hd % 32 == 0 && hd <= 512, "{arch}: head_dim {hd} is not supported by the bidirectional attention kernels");
+        let (wide, mlp) = (d as u64, ffn as u64);
+        for l in 0..layers {
+            for (t, want) in [("attn_qkv", vec![wide, 3 * wide]), ("attn_output", vec![wide, wide]), ("ffn_gate", vec![wide, mlp]),
+                              ("ffn_up", vec![wide, mlp]), ("ffn_down", vec![mlp, wide])] {
+                let name = format!("blk.{l}.{t}.weight");
+                let got = dims(&name)?;
+                ensure!(got == want, "{arch}: {name} is {got:?}, expected {want:?}");
+            }
+            for t in ["attn_output_norm", "layer_output_norm"] {
+                for kind in ["weight", "bias"] { dims(&format!("blk.{l}.{t}.{kind}"))?; }
+            }
+        }
+        for t in ["token_embd.weight", "token_embd_norm.weight", "token_embd_norm.bias"] { dims(t)?; }
+        let rope_base = g.meta_f32(&format!("{arch}.rope.freq_base")).unwrap_or(1000.0);
+        Ok(TextEncoderSpec {
+            d, layers, n_head, hd, ffn,
+            eps: g.meta_f32(&format!("{arch}.attention.layer_norm_epsilon")).unwrap_or(1e-12),
+            rope_base, rope_base_local: rope_base, window: 0, swa_pattern: 0,
+            max_positions: mu("context_length").unwrap_or(2048),
+            marker_head: None, pooling: pooling(g)?, dense: dense(g, d)?, layout: Layout::Nomic,
         })
     }
 

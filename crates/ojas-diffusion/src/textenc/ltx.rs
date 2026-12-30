@@ -1,9 +1,9 @@
-//! LTX 2.3's feature extractor: what the reference implementation's `DualLinearProjection` makes of the Gemma 3 12B states that its
+//! LTX 2.3's feature extractor: what ComfyUI's `DualLinearProjection` makes of the Gemma 3 12B states that its
 //! `LTXAVTEModel` reads at every layer. Each token's state at each of the stack's 49 outputs (the embeddings, the
 //! layers, the last one after the final norm) goes to unit RMS over the hidden width, the 49 states of a channel sit
 //! side by side (channel major, layer fastest), and two linear layers turn the `49 * width` numbers into the video
 //! connector's input (4096) and the audio connector's (2048), each input first scaled by `sqrt(out / width)`. The
-//! rows the reference implementation keeps are the trailing ones the attention mask lets through; the connectors (the same ones LTX-2.5
+//! rows ComfyUI keeps are the trailing ones the attention mask lets through; the connectors (the same ones LTX-2.5
 //! runs, `crate::ltx::connector`) read the result.
 
 use anyhow::{ensure, Context, Result};
@@ -78,7 +78,7 @@ pub fn gain(out: usize, width: usize) -> f32 {
 }
 
 /// `[rows][video + audio]`: the video connector's input then the audio connector's, per row (the layout of the
-/// conditioning the reference implementation's `unprocessed_ltxav_embeds` carries).
+/// conditioning ComfyUI's `unprocessed_ltxav_embeds` carries).
 pub fn project(p: &Projection, states: &[f32], rows: usize, layers: usize, width: usize) -> Result<Vec<f32>> {
     ensure!(states.len() == rows * layers * width && p.video.k == layers * width && p.audio.k == p.video.k, "states of {} values for {rows} rows of {layers} x {width} and projections of {} inputs", states.len(), p.video.k);
     let x = normalised(states, rows, layers, width);
@@ -93,7 +93,7 @@ pub fn project(p: &Projection, states: &[f32], rows: usize, layers: usize, width
     Ok(v.chunks_exact(p.video.n).zip(a.chunks_exact(p.audio.n)).flat_map(|(v, a)| v.iter().chain(a).copied()).collect())
 }
 
-/// The trailing `attended` rows of `[rows][..]` values: what the reference implementation keeps of a left-padded prompt.
+/// The trailing `attended` rows of `[rows][..]` values: what ComfyUI keeps of a left-padded prompt.
 pub fn attended_rows(values: &[f32], rows: usize, attended: usize) -> &[f32] {
     let width = values.len() / rows;
     &values[(rows - attended.min(rows)) * width..]

@@ -185,7 +185,7 @@ mod tests {
         }
     }
 
-    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against the reference implementation's `cldm`.
+    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against ComfyUI's `cldm`.
     #[test]
     #[ignore = "needs the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn controlnets_match_the_published_module() {

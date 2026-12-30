@@ -2,7 +2,7 @@
 //! pyramid of feature maps, each level of the way down joined to its twin on the way up.
 //!
 //! The network is built from the tensor names of its file, as [`crate::vae`]'s are, and runs
-//! over a [`Backend`]: [`cpu`] here is the reference, checked against the reference framework, and
+//! over a [`Backend`]: [`cpu`] here is the reference, checked against PyTorch, and
 //! `ojas_cuda::unet` the device. Written from CompVis' latent-diffusion and OpenAI's
 //! guided-diffusion (both MIT). A batch of latents is a [`Shape`]'s frames.
 //!
@@ -343,7 +343,7 @@ pub struct Input<'a> {
     pub vector: Option<&'a [f32]>,
 }
 
-/// What a ControlNet or a T2I-adapter adds to the UNet's features, as the reference implementation applies it: after
+/// What a ControlNet or a T2I-adapter adds to the UNet's features, as ComfyUI applies it: after
 /// each input block, after the middle block, and to each skip an output block joins. Every
 /// entry is `[batch][channels][height][width]` of the feature it joins, or `None`.
 #[derive(Default)]

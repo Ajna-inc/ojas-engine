@@ -173,4 +173,68 @@ mod tests {
             }
         }
     }
+
+    /// The two families of the dense runner through NVRTC for the cards it runs on and the next one, to machine code and
+    /// no further: no card is needed. A quick check of what `every_source_compiles_for_the_other_architecture` does for all.
+    #[test]
+    #[ignore = "needs libnvrtc (CUDA_PATH)"]
+    fn dense_runner_families_compile_for_both_architectures() {
+        let include = crate::device::include_paths();
+        let mut failed = Vec::new();
+        for arch in ["sm_86", "sm_120a"] {
+            for family in ["gemm_q", "dense"] {
+                let source = kernels::family_source(family).expect("a family");
+                match crate::compile_cubin(source, arch, &include) {
+                    Ok(binary) => eprintln!("ok {family} {arch} ({} bytes)", binary.len()),
+                    Err(e) => failed.push(format!("{family} {arch}: {e:#}")),
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The `deepseek41_attn` family (tensor-core attention, indexer, top-k) through NVRTC for the card it runs on and the
+    /// next one, to machine code and no further: no card is needed.
+    #[test]
+    #[ignore = "needs libnvrtc (CUDA_PATH)"]
+    fn deepseek41_attention_compiles_for_both_architectures() {
+        let include = crate::device::include_paths();
+        let mut failed = Vec::new();
+        for arch in ["sm_86", "sm_120a"] {
+            let source = kernels::family_source("deepseek41_attn").expect("a family");
+            match crate::compile_cubin(source, arch, &include) {
+                Ok(binary) => eprintln!("ok deepseek41_attn {arch} ({} bytes)", binary.len()),
+                Err(e) => failed.push(format!("deepseek41_attn {arch}: {e:#}")),
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// Every source of a pack through NVRTC for another card's architecture (`OJAS_COMPILE_ARCH`, "sm_120a" by default),
+    /// to its machine code and no further: nothing is loaded and no card is needed, so a branch can be checked for the
+    /// architecture it cannot yet run on. Run it again with `OJAS_CUDA_OVERLAP=1` for the launches that overlap.
+    #[test]
+    #[ignore = "needs libnvrtc (CUDA_PATH); takes minutes"]
+    fn every_source_compiles_for_the_other_architecture() {
+        let arch = std::env::var("OJAS_COMPILE_ARCH").unwrap_or_else(|_| "sm_120a".into());
+        let include = crate::device::include_paths();
+        let all = sources();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let Some((name, source)) = all.get(i) else { break };
+                    match crate::compile_cubin(source, &arch, &include) {
+                        Ok(binary) => eprintln!("ok {name} ({} bytes)", binary.len()),
+                        Err(e) => { eprintln!("FAILED {name}"); failed.lock().unwrap().push(format!("{name}: {e:#}")) }
+                    }
+                });
+            }
+        });
+        let failed = failed.into_inner().unwrap();
+        eprintln!("{} sources for {arch}, {} failed", all.len(), failed.len());
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
 }

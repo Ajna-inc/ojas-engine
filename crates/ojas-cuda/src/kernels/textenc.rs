@@ -50,7 +50,7 @@ extern "C" __global__ void __launch_bounds__(256) te_attention(const float* q, c
 
 // Gemma's attention: q is [rows][heads][hd] (rotated), k and v [rows][kv_heads][hd]. Query
 // `row` reads keys lo..hi: up to its own position and below `real` (the rows from `real` on are
-// masked, which is the reference implementation's end of the prompt), from `start` (the rows before it are left
+// masked, which is ComfyUI's end of the prompt), from `start` (the rows before it are left
 // padding, whose own queries read the padding before them) and, with `window`, at most the
 // last `window` of them. The logits are scaled by `scale`. One block per (row, head).
 extern "C" __global__ void __launch_bounds__(256) te_gemma_attention(const float* q, const float* k,

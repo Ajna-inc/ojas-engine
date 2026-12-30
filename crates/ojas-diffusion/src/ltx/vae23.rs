@@ -1,8 +1,8 @@
 //! The convolutional video autoencoder of LTX 2.3 (`CausalVideoAutoencoder`) on the host: pixel norm, residual
 //! blocks of causal 3-D convolutions, depth-to-space upsamplers in the decoder and space-to-depth downsamplers in the
-//! encoder, with the frames of a clip handled whole (the reference implementation's decoder cuts a clip into chunks and carries the
+//! encoder, with the frames of a clip handled whole (ComfyUI's decoder cuts a clip into chunks and carries the
 //! convolutions' history across them; the result is the same as running the clip in one piece, which is what this
-//! does). Written from the reference implementation's `ldm/lightricks/vae/causal_video_autoencoder.py` and checked against it.
+//! does). Written from ComfyUI's `comfy/ldm/lightricks/vae/causal_video_autoencoder.py` and checked against it.
 //!
 //! A clip is `[channels][frames][height][width]`, pixels in `-1..=1`, a latent has 128 channels.
 //!

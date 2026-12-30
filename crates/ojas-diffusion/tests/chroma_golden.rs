@@ -1,11 +1,11 @@
-//! The CPU reference against the reference implementation's own `Chroma` on the tiny model of `tools/chroma/reference.py`
+//! The CPU reference against ComfyUI's own `Chroma` on the tiny model of `tools/chroma/reference.py`
 //! (`OJAS_CHROMA_GOLDEN` is the directory it wrote). Skipped without it.
 use ojas_diffusion::chroma::Model;
 use ojas_diffusion::rel_l2;
 use ojas_formats::safetensors::{SafeIndex, SafeTensors};
 
 #[test]
-fn chroma_matches_reference() {
+fn chroma_matches_comfyui() {
     let Ok(dir) = std::env::var("OJAS_CHROMA_GOLDEN") else { return };
     for name in ["chroma", "chroma_fp8"] {
         let model = Model::load(&SafeIndex::open_file(&format!("{dir}/{name}_model.safetensors")).unwrap()).unwrap();

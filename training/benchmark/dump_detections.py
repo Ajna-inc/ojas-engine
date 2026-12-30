@@ -69,6 +69,17 @@ PRESETS = {
     "ours_mix2_s": dict(family="deim", repo=f"{TRAIN}/DEIM",
                         config=f"{TRAIN}/DEIM/configs/uvh/step2_deim_dfine_s.yml", num_classes=16,
                         weights=f"{TRAIN}/out/cloud_field_mix2_s/workspace/out/field_mix2_s/best_stg1.pth", offset=0),
+    # India 1: field (vehicles + people) + fixed UVH-26 + BMD-45, from mix 1
+    "ours_india1_s": dict(family="deim", repo=f"{TRAIN}/DEIM",
+                          config=f"{TRAIN}/DEIM/configs/uvh/step2_deim_dfine_s.yml", num_classes=16,
+                          weights=f"{TRAIN}/out/cloud_india1_s/workspace/out/india1_s/best_stg1.pth", offset=0),
+    # Night 2: India 1 10 M fine-tuned on night / rare-class weighted data (deim/night2_s_local.yml)
+    "ours_night2_s": dict(family="deim", repo=f"{TRAIN}/DEIM",
+                          config=f"{TRAIN}/DEIM/configs/uvh/step2_deim_dfine_s.yml", num_classes=16,
+                          weights=f"{TRAIN}/out/night2_s_local/best_stg1.pth", offset=0),
+    "ours_india1": dict(family="deim", repo=f"{TRAIN}/DEIM",
+                        config=f"{TRAIN}/DEIM/configs/uvh/step3b_ojas_n32_p3.yml", num_classes=16,
+                        weights=f"{TRAIN}/out/india1_local/best_stg1.pth", offset=0),
     "ours_mix1": dict(family="deim", repo=f"{TRAIN}/DEIM",
                       config=f"{TRAIN}/DEIM/configs/uvh/step3b_ojas_n32_p3.yml", num_classes=16,
                       weights=f"{TRAIN}/out/field_mix1_local/best_stg1.pth", offset=0),

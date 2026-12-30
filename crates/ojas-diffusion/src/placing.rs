@@ -263,7 +263,7 @@ pub fn place(file: &LoraFile, sites: &Sites, aliases: &[Alias]) -> Result<Vec<Pl
         let k = sites[weight].1;
         let (n, wide) = update::size(adapter).with_context(|| format!("{module} cannot be applied"))?;
         ensure!((n, wide) == (rows, k), "{module} is made for a {n}x{wide} weight, {name} is {rows}x{k}: the adapter is for another model");
-        // like the reference implementation: as many entries as rows in the first dimension is a magnitude a row
+        // like ComfyUI: as many entries as rows in the first dimension is a magnitude a row
         let by_row = m.module.dora.as_ref().is_some_and(|d| d.shape.first() == Some(&rows));
         if let Some(d) = &m.module.dora {
             let want = if by_row { rows } else { k };

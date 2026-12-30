@@ -6,8 +6,8 @@
 //! its positionals.
 //!
 //! Only the second pass rejects unknown flags: the first must tolerate the
-//! second's, or the order flags are typed in would matter. Names follow
-//! the reference engine wherever one exists.
+//! second's, or the order flags are typed in would matter. Names are
+//! the ones common to GGUF tools wherever one exists.
 
 use crate::backend::Device;
 use anyhow::{Context, Result};
@@ -159,7 +159,7 @@ impl Default for RunOpts {
             trust: None,
             vision_device: None,
             port_set: false,
-            // The reference engine's defaults, so the same flags give comparable output.
+            // The usual defaults of GGUF tools, so the same flags give comparable output.
             sample: SampleOpts { temperature: 0.8, top_p: 0.95, top_k: 40, repeat_penalty: 1.1, repeat_window: 64, seed: 42 },
             host: "127.0.0.1".into(),
             port: 8080,
@@ -245,7 +245,7 @@ impl RunOpts {
 /// Precedence is flag > env > default. Every boolean has both polarities, so a
 /// flag can turn off what the environment turned on.
 ///
-/// Flag names (the reference engine's where one exists) and the env vars they override:
+/// Flag names (the usual ones where one exists) and the env vars they override:
 ///   -c/--ctx-size N     context length            (OJAS_CTX)
 ///   --mmap/--no-mmap    zero-copy weight mapping  (OJAS_NO_MMAP)
 ///   --mlock/--no-mlock  pin the resident skeleton (OJAS_NO_SKEL_LOCK)
@@ -264,7 +264,7 @@ impl RunOpts {
 /// but they are what is in circulation, and ojas's two booleans do not map onto
 /// that mode enum.
 ///
-/// `--top-k` is sampling top-k, as in the reference engine. MoE expert-routing top-K is a
+/// `--top-k` is sampling top-k, the usual meaning. MoE expert-routing top-K is a
 /// different quantity, spelled `--top-k-experts`, so neither can stand in for the
 /// other.
 pub fn take_engine_flags(args: &mut Vec<String>) -> Result<EngineConfig> {
@@ -282,7 +282,7 @@ pub fn take_engine_flags(args: &mut Vec<String>) -> Result<EngineConfig> {
                 let v = take(&mut i)?;
                 cfg.ctx = Some(v.parse().with_context(|| format!("{a}: bad integer {v:?}"))?);
             }
-            // MiB in, GB stored — the reference engine's unit, so numbers transfer.
+            // MiB in, GB stored — MiB is the flag's usual unit, so numbers transfer.
             "-cram" | "--cache-ram" => {
                 let v = take(&mut i)?;
                 let mib: f64 = v.parse().with_context(|| format!("{a}: bad number {v:?}"))?;
@@ -311,6 +311,7 @@ pub fn take_engine_flags(args: &mut Vec<String>) -> Result<EngineConfig> {
                 let v = take(&mut i)?;
                 cfg.parallel = Some(v.parse::<usize>().with_context(|| format!("{a}: bad integer {v:?}"))?.max(1));
             }
+            "--kv" => cfg.kv_int8 = match take(&mut i)?.as_str() { "f16" => false, "int8" => true, v => anyhow::bail!("{a}: f16 or int8, not {v:?}") },
             "--prefix-cache-dir" => cfg.prefix_cache_dir = Some(take(&mut i)?.into()),
             "--prefix-cache-readonly" => cfg.prefix_cache_readonly = true,
             "--prefix-cache-disk-int8" => cfg.prefix_cache_disk_int8 = true,
@@ -334,7 +335,7 @@ pub fn take_engine_flags(args: &mut Vec<String>) -> Result<EngineConfig> {
             "--warmup" => cfg.prewarm = true,
             "--no-warmup" => cfg.prewarm = false,
             "-md" | "--model-draft" | "--spec-draft-model" => cfg.mtp = Some(take(&mut i)?),
-            // The reference engine's name for the same file. An engine flag, not a runtime
+            // The usual name for the same file. An engine flag, not a runtime
             // one: only the loader acts on it, and every command that loads a
             // multimodal model needs it, not just one subcommand.
             "--mmproj" => cfg.mmproj = Some(take(&mut i)?),
@@ -517,7 +518,7 @@ pub fn take_run_flags(args: &mut Vec<String>) -> Result<RunOpts> {
             "--token-file" => o.token_file = Some(take(&mut i)?),
             "--trust" => o.trust = Some(take(&mut i)?),
             "--vision-device" => o.vision_device = Some(take(&mut i)?),
-            // The reference engine's offload control. Ojas does not split a model across
+            // The usual flag name for GPU layers. Ojas does not split a model across
             // devices, so the only distinction it can honour is none-vs-some:
             // 0 means run on the CPU, anything else leaves the choice alone.
             "-ngl" | "--n-gpu-layers" | "--gpu-layers" => {
@@ -605,7 +606,7 @@ mod tests {
     }
 
     #[test]
-    fn cache_ram_is_mib_like_llama_cpp() {
+    fn cache_ram_is_mib() {
         let mut a = argv(&["ojas", "--cache-ram", "2048", "run"]);
         assert_eq!(take_engine_flags(&mut a).unwrap().expert_cache_gb, 2.0);
     }
@@ -682,7 +683,7 @@ mod tests {
         }
     }
 
-    /// `--top-k` is sampling, as in the reference engine; expert routing keeps its own flag.
+    /// `--top-k` is sampling, the usual meaning; expert routing keeps its own flag.
     #[test]
     fn top_k_is_sampling_and_experts_have_their_own_flag() {
         let (cfg, opts, _) = parse(argv(&["ojas", "--top-k", "40", "--top-k-experts", "6", "run"])).unwrap();
@@ -690,7 +691,7 @@ mod tests {
         assert_eq!(cfg.top_k, Some(6), "--top-k-experts must reach MoE routing");
     }
 
-    /// The reference engine's pair: -b is the logical chunk, -ub the physical pass. They are
+    /// The usual pair: -b is the logical chunk, -ub the physical pass. They are
     /// separate knobs here too — -ub also sizes the streamed expert-gather scratch.
     #[test]
     fn batch_and_ubatch_are_separate() {
@@ -733,7 +734,7 @@ mod tests {
         assert!(warm.sampling().is_some());
     }
 
-    /// `-ngl 0` is how users of other GGUF tools say "CPU"; anything else must not pin a
+    /// `-ngl 0` is the common way to say "CPU"; anything else must not pin a
     /// device, or `-ngl 99` would override an explicit `--device`.
     #[test]
     fn ngl_zero_means_cpu_and_nonzero_leaves_the_choice() {

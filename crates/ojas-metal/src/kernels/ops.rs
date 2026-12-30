@@ -422,8 +422,8 @@ kernel void rope_m(device float* v [[buffer(0)]], constant uint& hd [[buffer(1)]
 //   0 OFF     `mpos` is never dereferenced and every expression below is the scalar
 //             one, so the result is bit-identical to the pre-M-RoPE kernel.
 //   1 MROPE   contiguous sections  [t t t t | h h | w w]      (qwen2-vl, glm4v)
-//   2 IMROPE  interleaved sections [t h w t h w ...], the qwen35 mode: the reference engine maps
-//             the Qwen3.5 architecture to the IMROPE rope type, and
+//   2 IMROPE  interleaved sections [t h w t h w ...], the qwen35 mode: its GGUF
+//             files are written for ggml's IMROPE rope type, and
 //             [11,11,10,0] is the count of sectors {0,3..30} / {1,4..31} / {2,5..29}
 //             over j in [0,32).
 //   3 VISION  contiguous sections, but theta restarts at each section boundary
@@ -627,7 +627,7 @@ pub const MROPE_OFF: u32 = 0;
 /// Contiguous sections `[t t t t | h h | w w]` — qwen2-vl, glm4v (GGML_ROPE_TYPE_MROPE).
 pub const MROPE_SECTIONS: u32 = 1;
 /// Interleaved sections `[t h w t h w …]` — qwen3-vl and qwen35
-/// (GGML_ROPE_TYPE_IMROPE; the reference engine its model loader).
+/// (GGML_ROPE_TYPE_IMROPE).
 pub const MROPE_INTERLEAVED: u32 = 2;
 /// Contiguous sections with theta restarting per section — the ViT parameterization
 /// (GGML_ROPE_TYPE_VISION; `ggml.h:1934`). Not degenerate with plain rope.

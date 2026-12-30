@@ -34,8 +34,8 @@ pub struct SsmConfig {
     /// split only takes effect once a token carries a position whose (t,h,w) disagree —
     /// an image span; text positions make every section select the same number, and
     /// `ojas-metal/tests/rope_sections.rs` asserts that reproduces the scalar kernel
-    /// bit-for-bit. qwen35 is IMROPE (interleaved [t h w t h w …], the reference engine
-    /// its model loader), not the contiguous qwen2-vl layout; the kernel takes
+    /// bit-for-bit. qwen35 is IMROPE (interleaved [t h w t h w …], the rope type
+    /// its GGUF files are written for), not the contiguous qwen2-vl layout; the kernel takes
     /// that as `ojas_metal::kernels::ops::MROPE_INTERLEAVED`.
     #[allow(dead_code)]  // read by the M-RoPE dispatch once the image path is wired
     mrope_sections: [u32; 4],

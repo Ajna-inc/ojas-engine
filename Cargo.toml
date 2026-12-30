@@ -23,6 +23,7 @@ members = [
     "crates/ojas-vision",
     "crates/ojas-learn",
     "crates/ojas-ffi",
+    "crates/ojas-comfy-server",
 ]
 
 [workspace.package]

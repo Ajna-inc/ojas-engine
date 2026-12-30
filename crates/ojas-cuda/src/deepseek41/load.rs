@@ -98,6 +98,21 @@ impl Ds41Layout {
         self.tensors.get(name).ok_or_else(|| anyhow!("deepseek41: tensor {name} is not part of the model"))
     }
 
+    /// Paths of the shards, in shard order.
+    pub fn shard_paths(&self) -> Vec<std::path::PathBuf> {
+        self.gguf.shard_paths()
+    }
+
+    /// The reader, for the small tensors the runner reads whole or by row.
+    pub fn gguf_mut(&mut self) -> &mut Gguf {
+        &mut self.gguf
+    }
+
+    /// The Engram token map (`engram.token_map`), when the file has one.
+    pub fn token_map(&self) -> Option<Vec<i64>> {
+        self.gguf.int_arr(&format!("{}.engram.token_map", arch::ARCH)).cloned()
+    }
+
     /// Read a small tensor's raw file bytes. Refuses expert tensors and the Engram table:
     /// those are streamed, never read whole.
     pub fn read_raw(&mut self, name: &str) -> Result<Vec<u8>> {

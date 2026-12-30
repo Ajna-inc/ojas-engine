@@ -27,6 +27,7 @@
 // Elsewhere `serve` refuses before loading one, and the code past the refusal is never
 // reached.
 #![cfg_attr(not(any(target_os = "macos", feature = "cuda")), allow(dead_code, unused_variables, unused_imports))]
+#![allow(unreachable_code)]
 
 use super::images::{part, Part};
 use super::{health, ready, send, send_err, send_json, serve_http_batches, set_shared_headers, Conn, Front, Identity, Loading};
@@ -34,7 +35,7 @@ use crate::flags::RunOpts;
 use anyhow::{Context, Result};
 use ojas_decision::Image;
 use ojas_formats::gguf::{Gguf, Meta};
-use ojas_tokenize::Bpe;
+use ojas_tokenize::{Bpe, WordPiece};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
@@ -144,6 +145,29 @@ impl Specials {
 
     pub(super) fn wrap(&self, text: impl Iterator<Item = u32>) -> Vec<u32> {
         self.bos.into_iter().chain(text).chain(self.eos).collect()
+    }
+}
+
+/// How a file's texts become ids: merges, or WordPiece, which frames every text with
+/// its own `[CLS]` and `[SEP]`.
+pub(super) enum Tok {
+    Merges(Bpe, Specials),
+    WordPiece(WordPiece),
+}
+
+impl Tok {
+    pub(super) fn from_gguf(g: &Gguf) -> Result<Tok> {
+        match WordPiece::from_gguf(g) {
+            Some(w) => Ok(Tok::WordPiece(w)),
+            None => Ok(Tok::Merges(Bpe::from_gguf(g), Specials::from_gguf(g)?)),
+        }
+    }
+
+    pub(super) fn ids(&self, text: &str) -> Vec<u32> {
+        match self {
+            Tok::Merges(bpe, specials) => specials.wrap(bpe.encode(text).into_iter().map(|t| t as u32)),
+            Tok::WordPiece(w) => w.encode_framed(text),
+        }
     }
 }
 
@@ -367,8 +391,7 @@ struct Header {
     arch: String,
     /// `pooling_type`: 1 mean, 2 first token, 3 last token.
     pooling: i64,
-    tok: Bpe,
-    specials: Specials,
+    tok: Tok,
     name: String,
     /// The longest input of a causal decoder, which keeps keys and values for the
     /// positions it has seen: the context it is loaded with. A bidirectional encoder
@@ -385,11 +408,10 @@ impl Header {
         // The encoder would load, and the merge tokenizer would hand it the wrong ids.
         anyhow::ensure!(ojas_tokenize::Unigram::from_gguf(&g).is_none(),
             "{arch}: embeddings over a unigram vocabulary (tokenizer.ggml.model = \"t5\") are not served");
-        let tok = Bpe::from_gguf(&g);
-        let specials = Specials::from_gguf(&g)?;
+        let tok = Tok::from_gguf(&g)?;
         let name = served_name(match g.meta.get("general.name") { Some(Meta::Str(s)) => Some(s), _ => None }, path);
         let trained = g.meta_u32(&format!("{arch}.context_length")).map_or(context, |n| n as usize);
-        Ok(Header { g, arch, pooling, tok, specials, name, causal_context: context.min(trained).max(1) })
+        Ok(Header { g, arch, pooling, tok, name, causal_context: context.min(trained).max(1) })
     }
 }
 
@@ -482,8 +504,7 @@ mod metal {
 
     struct MetalEncoder<'a> {
         dec: DecoderGpu<'a>,
-        tok: Bpe,
-        specials: Specials,
+        tok: Tok,
         /// A bidirectional encoder, which pools on the GPU and takes many sequences a
         /// pass; otherwise a causal decoder read at its last token.
         packed: bool,
@@ -499,7 +520,7 @@ mod metal {
         }
 
         fn tokens(&self, text: &str) -> Vec<u32> {
-            self.specials.wrap(self.tok.encode(text).into_iter().map(|t| t as u32))
+            self.tok.ids(text)
         }
 
         fn embed(&self, items: &[Item]) -> Result<Vec<Vec<f32>>> {
@@ -523,7 +544,7 @@ mod metal {
         anyhow::ensure!(matches!(opts.device, Device::Auto | Device::Metal),
             "embedding models run on Metal; --device {:?} cannot serve one", opts.device);
         let t = std::time::Instant::now();
-        let Header { mut g, arch, pooling, tok, specials, name, causal_context } = Header::read(path, context)?;
+        let Header { mut g, arch, pooling, tok, name, causal_context } = Header::read(path, context)?;
         let causal = g.meta_bool(&format!("{arch}.attention.causal")) != Some(false);
         let max_seq = if causal { causal_context } else { 64 };
         g.sidecars = false;
@@ -533,7 +554,7 @@ mod metal {
         let packed = dec.has_text_encoder();
         anyhow::ensure!(packed || pooling == 3,
             "{arch}: {} pooling over a causal decoder is not implemented; only last-token pooling is", pooling_name(pooling));
-        let enc = MetalEncoder { dec, tok, specials, packed };
+        let enc = MetalEncoder { dec, tok, packed };
         anyhow::ensure!(enc.width() > 0 && enc.max_tokens() > 0, "{arch}: the encoder reports no width or context");
         let identity = Identity::finish(hashing)?;
         set_shared_headers(opts, &identity);
@@ -546,19 +567,20 @@ mod metal {
 mod cuda {
     use super::*;
     use ojas_core::Model;
-    use ojas_cuda::{CudaBert, CudaSsm};
+    use ojas_cuda::{CudaBert, CudaDecEmbed, CudaSsm};
 
     /// A bidirectional encoder, which takes many sequences a pass, or a causal decoder
     /// read at its last token.
     enum Net {
         Packed(CudaBert),
         Causal(CudaSsm),
+        /// A qwen2 or qwen3 decoder, many sequences a pass.
+        Dense(CudaDecEmbed),
     }
 
     struct CudaEncoder {
         net: Net,
-        tok: Bpe,
-        specials: Specials,
+        tok: Tok,
     }
 
     impl Encoder for CudaEncoder {
@@ -566,6 +588,7 @@ mod cuda {
             match &self.net {
                 Net::Packed(enc) => enc.embedding_width(),
                 Net::Causal(dec) => dec.hidden_dim(),
+                Net::Dense(dec) => dec.width(),
             }
         }
 
@@ -573,11 +596,12 @@ mod cuda {
             match &self.net {
                 Net::Packed(enc) => enc.max_positions(),
                 Net::Causal(dec) => dec.context_capacity(),
+                Net::Dense(dec) => dec.max_positions(),
             }
         }
 
         fn tokens(&self, text: &str) -> Vec<u32> {
-            self.specials.wrap(self.tok.encode(text).into_iter().map(|t| t as u32))
+            self.tok.ids(text)
         }
 
         fn embed(&self, items: &[Item]) -> Result<Vec<Vec<f32>>> {
@@ -585,6 +609,7 @@ mod cuda {
             match &self.net {
                 Net::Packed(enc) => embed_in_passes(&seqs, |pass| enc.embed_text(pass)),
                 Net::Causal(dec) => seqs.iter().map(|s| dec.last_hidden(s)).collect(),
+                Net::Dense(dec) => embed_in_passes(&seqs, |pass| dec.last_hidden(pass)),
             }
         }
     }
@@ -592,22 +617,84 @@ mod cuda {
     pub(super) fn serve(path: &str, opts: &RunOpts, context: usize, front: Front, loading: Loading,
                         hashing: std::thread::JoinHandle<Result<Identity>>) -> Result<()> {
         let t = std::time::Instant::now();
-        let Header { mut g, arch, pooling, tok, specials, name, causal_context } = Header::read(path, context)?;
+        let Header { mut g, arch, pooling, tok, name, causal_context } = Header::read(path, context)?;
         let net = if ojas_cuda::bert::is_text_encoder(&g) {
             Net::Packed(CudaBert::load(0, &mut g).with_context(|| format!("loading {path} as an embedding model"))?)
         } else {
             anyhow::ensure!(pooling == 3,
                 "{arch}: {} pooling over a causal decoder is not implemented; only last-token pooling is", pooling_name(pooling));
-            anyhow::ensure!(arch == "qwen35",
-                "no CUDA embedding decoder for architecture {arch:?} (only qwen35)");
-            Net::Causal(CudaSsm::load(&mut g, causal_context).with_context(|| format!("loading {path} as an embedding model"))?)
+            anyhow::ensure!(matches!(arch.as_str(), "qwen35" | "qwen2" | "qwen3"),
+                "no CUDA embedding decoder for architecture {arch:?} (qwen35, qwen3 and qwen2 only)");
+            if arch == "qwen35" {
+                Net::Causal(CudaSsm::load(&mut g, causal_context).with_context(|| format!("loading {path} as an embedding model"))?)
+            } else {
+                Net::Dense(CudaDecEmbed::load(0, &mut g, causal_context.min(8192)).with_context(|| format!("loading {path} as an embedding model"))?)
+            }
         };
-        let packed = matches!(net, Net::Packed(_));
-        let enc = CudaEncoder { net, tok, specials };
+        let packed = matches!(net, Net::Packed(_) | Net::Dense(_));
+        let enc = CudaEncoder { net, tok };
         anyhow::ensure!(enc.width() > 0 && enc.max_tokens() > 0, "{arch}: the encoder reports no width or context");
         let identity = Identity::finish(hashing)?;
         set_shared_headers(opts, &identity);
         let about = About { name, kind: "embedding", backend: "cuda", pooling: pooling_name(pooling), packed, load_s: t.elapsed().as_secs_f64() };
+        serve_encoder(&enc, &about, opts, &front, loading, &identity)
+    }
+}
+
+/// The CPU backend: the post-norm encoders (BERT, bge, e5, nomic-bert) and the qwen
+/// decoders read at their last token. One input at a time.
+mod cpu {
+    use super::*;
+    use ojas_cpu::cpu_encoder::CpuEncoder;
+    use ojas_cpu::cpu_qwen::CpuQwen;
+
+    enum Net {
+        Encoder(CpuEncoder),
+        Decoder(CpuQwen),
+    }
+
+    struct CpuBackend {
+        net: Net,
+        tok: Tok,
+        width: usize,
+        max_tokens: usize,
+    }
+
+    impl Encoder for CpuBackend {
+        fn width(&self) -> usize { self.width }
+
+        fn max_tokens(&self) -> usize { self.max_tokens }
+
+        fn tokens(&self, text: &str) -> Vec<u32> { self.tok.ids(text) }
+
+        fn embed(&self, items: &[Item]) -> Result<Vec<Vec<f32>>> {
+            token_seqs(items)?.iter().map(|s| match &self.net {
+                Net::Encoder(e) => e.embed(s),
+                Net::Decoder(d) => d.last_hidden(s),
+            }).collect()
+        }
+    }
+
+    pub(super) fn serve(path: &str, opts: &RunOpts, context: usize, front: Front, loading: Loading,
+                        hashing: std::thread::JoinHandle<Result<Identity>>) -> Result<()> {
+        let t = std::time::Instant::now();
+        let Header { mut g, arch, pooling, tok, name, causal_context } = Header::read(path, context)?;
+        let (net, width, max_tokens) = if ojas_arch::text_encoder::is_text_encoder(&g) {
+            let e = CpuEncoder::load(&mut g).with_context(|| format!("loading {path} as an embedding model"))?;
+            let (w, m) = (e.width(), e.spec().max_positions as usize);
+            (Net::Encoder(e), w, m)
+        } else {
+            anyhow::ensure!(pooling == 3 && matches!(arch.as_str(), "qwen2" | "qwen3"),
+                "{arch}: on the CPU, embeddings come from post-norm encoders and from qwen2 and qwen3 read at their last token");
+            let d = CpuQwen::load(&mut g).with_context(|| format!("loading {path} as an embedding model"))?;
+            let w = ojas_core::Model::hidden_dim(&d);
+            (Net::Decoder(d), w, causal_context)
+        };
+        let packed = false;
+        let enc = CpuBackend { net, tok, width, max_tokens };
+        let identity = Identity::finish(hashing)?;
+        set_shared_headers(opts, &identity);
+        let about = About { name, kind: "embedding", backend: "cpu", pooling: pooling_name(pooling), packed, load_s: t.elapsed().as_secs_f64() };
         serve_encoder(&enc, &about, opts, &front, loading, &identity)
     }
 }
@@ -663,6 +750,10 @@ pub(crate) fn serve_image_text(path: &str, opts: &RunOpts, front: Front, loading
 /// answers its probes until the model is in. `context` bounds a causal encoder's input.
 pub(crate) fn serve(path: &str, opts: &RunOpts, context: usize, front: Front, loading: Loading,
                     hashing: std::thread::JoinHandle<Result<Identity>>) -> Result<()> {
+    if opts.device == crate::backend::Device::Cpu
+        || (opts.device == crate::backend::Device::Auto && cfg!(not(any(target_os = "macos", feature = "cuda")))) {
+        return cpu::serve(path, opts, context, front, loading, hashing);
+    }
     // CUDA when asked for, and for `auto` where there is no Metal.
     #[cfg(feature = "cuda")]
     if opts.device == crate::backend::Device::Cuda || (cfg!(not(target_os = "macos")) && opts.device == crate::backend::Device::Auto) {
@@ -671,9 +762,9 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, context: usize, front: Front, lo
     #[cfg(target_os = "macos")]
     return metal::serve(path, opts, context, front, loading, hashing);
     #[cfg(all(not(target_os = "macos"), feature = "cuda"))]
-    anyhow::bail!("embedding models run on CUDA in this build; --device {:?} cannot serve one", opts.device);
+    anyhow::bail!("embedding models run on CUDA or the CPU in this build; --device {:?} cannot serve one", opts.device);
     #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
-    anyhow::bail!("embedding models are served on macOS (Metal) only in this build")
+    anyhow::bail!("embedding models run on the CPU in this build; --device {:?} cannot serve one", opts.device)
 }
 
 #[cfg(test)]

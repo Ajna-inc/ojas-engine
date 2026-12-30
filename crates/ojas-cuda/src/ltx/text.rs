@@ -477,13 +477,13 @@ mod tests {
         }
     }
 
-    /// LTX 2.3's feature extractor and connectors on the card against the reference implementation's (`tools/ltx/text23_reference.py`: its folder
+    /// LTX 2.3's feature extractor and connectors on the card against ComfyUI's (`tools/ltx/text23_reference.py`: its folder
     /// is `OJAS_LTX23_TEXT_REF`, the one of `tools/gemma/reference.py` `OJAS_GEMMA_REF`); the Gemma states are the host
-    /// reference's (checked against the reference implementation in `ojas-diffusion`, and on the card in `textenc`):
+    /// reference's (checked against ComfyUI in `ojas-diffusion`, and on the card in `textenc`):
     /// `cargo test -p ojas-cuda --release --lib -- --ignored ltx23_text --nocapture`
     #[test]
     #[ignore]
-    fn ltx23_text_features_and_connectors_match_reference_on_the_card() {
+    fn ltx23_text_features_and_connectors_match_comfyui_on_the_card() {
         use ojas_diffusion::ltx::LtxConfig;
         use ojas_diffusion::textenc::{prompt, reference, weights::Weights, Target, Tokenizer};
         let (Ok(dir), Ok(gemma)) = (std::env::var("OJAS_LTX23_TEXT_REF"), std::env::var("OJAS_GEMMA_REF")) else { return };

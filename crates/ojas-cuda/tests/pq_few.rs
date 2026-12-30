@@ -84,6 +84,10 @@ fn block_factors_are_read_through_pq_factors() {
             let code = line.split("//").next().unwrap().replace(' ', "");
             if code.contains("pq_factors(floa") || code.contains("pq_factors(constfloa") { continue; }
             let code = code.replace("float2*meta", "");
+            // moving the base of a row's factors to the row's own first block is no read of them: rows start at a multiple of
+            // eight blocks (`nz / 32` is four a head, `qdim / 32` eight a head, the experts' activations are rows of multiples of 256 values), which is
+            // where `pq_factors` groups begin, so the layout is kept
+            let code = ["meta+r*(nz/32)", "meta+r0*(qdim/32u)", "x.meta+values/32"].iter().fold(code, |c, p| c.replace(p, ""));
             // handing the factors of a row's place on (`meta + r * n`) steps no factor itself: the callee reads them
             let code = code.replace("meta+r*", "").replace("meta+r0*", "");
             let direct = ["meta+", "meta[", "*meta", "*)meta"].iter().any(|p| code.contains(p));
@@ -234,4 +238,52 @@ fn speed() {
             println!("type {ty:>2} [{n}x{k}]: one row {one:.3} ms = {:.0} GB/s | 1/2/4/8/9/12/16 rows {} ms", bytes / one / 1e6, t.join(" "));
         }
     }
+}
+
+/// Two rows in the structure of one row (`pq_line2_`) against the tensor-core forms and the rows alone, on the
+/// real weights of a file (`OJAS_Q4_GGUF`, layers `OJAS_Q4_LAYERS`, "0,3"): the input and output projections of the state-space layers
+/// and the query, key, value and output projections of the others, for 20 random inputs.
+#[test]
+#[ignore]
+fn few_rows_in_line_keep_the_bits_on_real_weights() {
+    use ojas_cuda::pq::set_line_few;
+    let Ok(path) = std::env::var("OJAS_Q4_GGUF") else { println!("no OJAS_Q4_GGUF: not run"); return };
+    let mut f = ojas_formats::gguf::Gguf::open(&path).unwrap();
+    let g = gpu();
+    for l in std::env::var("OJAS_Q4_LAYERS").unwrap_or("0,3".into()).split(',') {
+        let name = |s: &str| format!("blk.{l}.{s}.weight");
+        let sets: Vec<Vec<String>> = if f.tensors.contains_key(&name("ssm_out")) {
+            vec![vec![name("attn_qkv_gate"), name("ssm_beta_alpha")], vec![name("ssm_out")]]
+        } else {
+            vec![vec![name("attn_q"), name("attn_k"), name("attn_v")], vec![name("attn_output")]]
+        };
+        for names in sets {
+            let grp = PqGroup::load(&g, &mut f, &names).unwrap().expect("a planar form");
+            let (k, n): (usize, usize) = (grp[0].k, grp.iter().map(|p| p.n).sum());
+            let act = PqAct::alloc(&g, 16 * k).unwrap();
+            for seed in 1..=20u32 {
+                let x = acts(8 * k, seed);
+                for accum in [false, true] {
+                    let run = |m: usize, on: bool, from: usize| {
+                        set_line_few(Some(on));
+                        let (xd, yd) = (g.upload(&x[from * k..(from + m) * k]), g.upload(&vec![0.25f32; m * n]));
+                        go(&g, &grp, &xd, &act, &yd, m, n, accum);
+                        let mut o = vec![0f32; m * n];
+                        g.read(&yd, &mut o);
+                        o.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    };
+                    let alone: Vec<Vec<u32>> = (0..4).map(|r| run(1, false, r)).collect();
+                    for m in 2..=4usize {
+                        let (tiles, line) = (run(m, false, 0), run(m, true, 0));
+                        for r in 0..m {
+                            assert!(tiles[r * n..(r + 1) * n] == alone[r][..], "{names:?} tiles, m {m} row {r}");
+                            assert!(line[r * n..(r + 1) * n] == alone[r][..], "{names:?} in-line, m {m} row {r} seed {seed} accum {accum}");
+                        }
+                    }
+                }
+            }
+            println!("layer {l} {names:?}: [{n} x {k}] same bits");
+        }
+    }
+    set_line_few(None);
 }

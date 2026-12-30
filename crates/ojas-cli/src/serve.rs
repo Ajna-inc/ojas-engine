@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-mod messages;
+mod anthropic;
 mod classify;
 mod completion;
 mod conn;
@@ -37,6 +37,7 @@ mod logprobs;
 mod speech;
 mod metrics;
 mod ocr_route;
+mod rerank_llm;
 mod tools;
 mod voice;
 mod ws;
@@ -515,6 +516,9 @@ pub fn serve(model: &str, opts: &RunOpts, context: usize) -> Result<()> {
         return crate::decide::serve(model, opts, front, loading, hashing);
     }
     // Before the embedding check: a reranker may declare rank pooling.
+    if rerank_llm::is_llm_reranker(model) {
+        return rerank_llm::serve(model, opts, context, front, loading, hashing);
+    }
     if classify::is_classifier_model(model) {
         return classify::serve(model, opts, front, loading, hashing);
     }
@@ -843,7 +847,7 @@ fn serve_other(stream: &mut Conn, req: &Request, path: &str, model: &dyn Model, 
             send_json(stream, "200 OK", &json!({"object": "list", "data": [entry]}))
         }
         ("POST", "/v1/messages/count_tokens") => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(body) => match messages::convert(&body, &ctx.opts.system) {
+            Ok(body) => match anthropic::convert(&body, &ctx.opts.system) {
                 Ok(c) => {
                     let n = ctx.bpe.encode(c.body["prompt"].as_str().unwrap_or_default()).len();
                     send_json(stream, "200 OK", &json!({"input_tokens": n}))

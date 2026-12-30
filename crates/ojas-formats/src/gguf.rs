@@ -704,6 +704,9 @@ impl Gguf {
         }
     }
 
+    /// The open file of a part, for what [`Gguf::read_at`] has no call for (advice to the system on what is read next).
+    pub fn file(&self, part: usize) -> &std::fs::File { &self.files[part] }
+
     /// (part, absolute file offset, raw byte length, ggml_type) — for zero-copy mmap streaming
     /// (no read). None if the type has no fixed raw size this reader supports.
     pub fn tensor_meta(&self, name: &str) -> Option<(usize, u64, u64, u32)> {

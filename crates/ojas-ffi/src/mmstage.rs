@@ -330,7 +330,7 @@ pub unsafe extern "C" fn ojas_mm_stage_run(p: *mut OjasMmStage, values: *const f
 
 /// The text stage on token ids (the places of a picture's rows hold any id): `count` pictures, each with the
 /// index of its first row, its patch grid (`grid[3 * i..]` = t h w) and its patches `[t h w][1536]` (the
-/// preprocessing of the reference implementation). Returns `rows * width` values; the shape, values, adaLN tags and whether the
+/// preprocessing of ComfyUI). Returns `rows * width` values; the shape, values, adaLN tags and whether the
 /// prompt cache answered are read with the other calls.
 ///
 /// # Safety
@@ -446,7 +446,7 @@ pub unsafe extern "C" fn ojas_mm_dit_step(
     })
 }
 
-/// The sampler's whole noise schedule (`n` sigmas, decreasing, as the reference implementation's `sample_sigmas`), for the stage of a model whose
+/// The sampler's whole noise schedule (`n` sigmas, decreasing, as ComfyUI's `sample_sigmas`), for the stage of a model whose
 /// output heads are stacked (MiniMax-H3-Image): each step reads which of the heads' grid intervals it spans from it.
 /// `n` 0 clears it. A stage of a single-head model ignores it.
 ///

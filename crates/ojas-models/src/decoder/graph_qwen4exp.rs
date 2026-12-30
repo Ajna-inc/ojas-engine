@@ -181,7 +181,7 @@ impl<'a> DecoderGpu<'a> {
 
         if do_head {
             if let Some(mc) = self.sp.mtp {
-                // The reference engine hands the MTP block the "hidden state before final output
+                // The MTP block takes the "hidden state before final output
                 // norm". Which tensor that is depends on the width of nextn.hnorm: a
                 // per-stream gamma wants the residual streams themselves, a d-wide one
                 // wants the collapse the mixer produces.

@@ -76,6 +76,10 @@ pub struct QRun<'a> {
 pub enum Control {
     Z(ZControl),
     Qwen(QControl),
+    Flux(crate::flux1::Flux1Control),
+    QwenV1(crate::qwen_image_v1::QwenImage1Control),
+    Sd3(crate::sd3::Sd3Control),
+    Hydit(crate::hydit::HunyuanControl),
 }
 
 impl Control {
@@ -83,6 +87,10 @@ impl Control {
         match self {
             Control::Z(c) => &c.info,
             Control::Qwen(c) => &c.info,
+            Control::Flux(c) => c.info(),
+            Control::QwenV1(c) => c.info(),
+            Control::Sd3(c) => c.info(),
+            Control::Hydit(c) => c.info(),
         }
     }
 }
@@ -94,6 +102,10 @@ impl LtxGpu<'_> {
         let control = match info.family {
             Family::ZImage => Control::Z(self.load_z_control(&mut g, info)?),
             Family::QwenImage21 => Control::Qwen(self.load_qwen_control(&mut g, info)?),
+            Family::Flux1 => Control::Flux(self.load_flux1_control_with(info)?),
+            Family::QwenImage => Control::QwenV1(self.load_qwen_image_v1_control_with(info)?),
+            Family::Sd3 => Control::Sd3(self.load_sd3_control_with(info)?),
+            Family::HunyuanDit => Control::Hydit(self.load_hydit_control_with(info)?),
         };
         self.sync()?;
         Ok(control)
@@ -198,19 +210,19 @@ mod tests {
     use ojas_diffusion::rel_l2;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// What the reference script writes: `python scripts/control_reference.py <the reference implementation> <dir>`.
+    /// What the reference script writes: `python scripts/control_reference.py <ComfyUI> <dir>`.
     fn folder() -> Option<String> {
         std::env::var("OJAS_CONTROL_REF").ok()
     }
 
     const BAR: f64 = 2e-2;
 
-    /// Z-Image: the reference implementation's own control patch against ours, for the three kinds of file, two
+    /// Z-Image: ComfyUI's own control patch against ours, for the three kinds of file, two
     /// sizes (one whose tokens do not fill a multiple of 32), both strengths, and none.
     /// `cargo test -p ojas-cuda --release -- --ignored z_image_control --nocapture`
     #[test]
     #[ignore = "needs a CUDA device and OJAS_CONTROL_REF"]
-    fn z_image_control_matches_reference() {
+    fn z_image_control_matches_comfyui() {
         let Some(dir) = folder() else { return };
         let dir = format!("{dir}/zimage");
         let mut gpu = CudaGpu::new(0).unwrap();
@@ -235,7 +247,7 @@ mod tests {
                 let moved = rel_l2(&run(1.0), &plain);
                 for (strength, key) in [(1.0, "s1.0"), (0.6, "s0.6")] {
                     let error = rel_l2(&run(strength), &get(key));
-                    eprintln!("z-image {kind} {case} ({h}x{w}) strength {strength}: rel-L2 {error:.5} against the reference implementation (no control {base:.5}; control moves the step by {moved:.2})");
+                    eprintln!("z-image {kind} {case} ({h}x{w}) strength {strength}: rel-L2 {error:.5} against ComfyUI (no control {base:.5}; control moves the step by {moved:.2})");
                     assert!(error < BAR, "{kind} {case} {strength}: {error}");
                 }
             }
@@ -247,7 +259,7 @@ mod tests {
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_control --nocapture`
     #[test]
     #[ignore = "needs a CUDA device and OJAS_CONTROL_REF"]
-    fn qwen_image_control_matches_reference() {
+    fn qwen_image_control_matches_comfyui() {
         let Some(dir) = folder() else { return };
         let dir = format!("{dir}/qwen");
         let mut gpu = CudaGpu::new(0).unwrap();
@@ -280,7 +292,7 @@ mod tests {
                 let moved = rel_l2(&run(1.0), &plain);
                 for (strength, key) in [(1.0, "s1.0"), (0.6, "s0.6")] {
                     let error = rel_l2(&run(strength), &get(key));
-                    eprintln!("qwen-image {kind} {case} strength {strength}: rel-L2 {error:.5} against the reference implementation (no control {base:.5}; control moves the step by {moved:.2})");
+                    eprintln!("qwen-image {kind} {case} strength {strength}: rel-L2 {error:.5} against ComfyUI (no control {base:.5}; control moves the step by {moved:.2})");
                     assert!(error < BAR, "{kind} {case} {strength}: {error}");
                 }
             }

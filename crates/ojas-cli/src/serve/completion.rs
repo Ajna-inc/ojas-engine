@@ -9,7 +9,7 @@
 //! or not at all holds up only its own request, never the thread decoding for
 //! everyone.
 
-use super::messages;
+use super::anthropic;
 use super::logprobs::{self, Logprobs};
 use super::tools::{self, ToolReply};
 use super::{error_response, json_response, metrics, now, output_format, prompt_docs, prompt_ids, prompt_marks,
@@ -140,7 +140,7 @@ impl Outbox {
     /// prompt pass as a dead connection.
     fn keep_alive(&self) {
         let (tx, quiet, gone) = (self.tx_ping.clone(), Arc::clone(&self.quiet), Arc::clone(&self.gone));
-        let ping = messages::event("ping", &json!({"type": "ping"}));
+        let ping = anthropic::event("ping", &json!({"type": "ping"}));
         let _ = std::thread::Builder::new().name("http-ping".into()).spawn(move || {
             let mut waited = 0;
             while !quiet.load(Ordering::Relaxed) && !gone.load(Ordering::Relaxed) {
@@ -180,7 +180,7 @@ pub(crate) struct Reply {
     logprobs: Option<Logprobs>,
     alive: bool,
     /// Set for a Messages API request: how to turn the text into content blocks.
-    anth: Option<messages::Shape>,
+    anth: Option<anthropic::Shape>,
     /// Set for a chat request with tools: how to find the calls in the text.
     tools: Option<ToolReply>,
     /// Set for an OCR request: how to turn the model's markup into a page.
@@ -203,7 +203,7 @@ pub(crate) fn start(stream: Conn, ctx: &Ctx, body: &Value, chat: bool, oai: bool
     let began = std::time::Instant::now();
     let converted;
     let (body, anth, tools) = if body.get(super::MESSAGES_MARK).is_some() {
-        match messages::convert(body, &opts.system) {
+        match anthropic::convert(body, &opts.system) {
             Ok(c) => { converted = c.body; (&converted, Some(c.shape), None) }
             Err(e) => return refuse(stream, &e),
         }
@@ -320,8 +320,8 @@ impl Reply {
         if !self.streaming { return; }
         self.alive = self.out.send(sse_head(&self.headers()));
         if self.anth.is_some() {
-            let start = messages::message(&self.id, &self.model_name, Vec::new(), "", self.prompt_tokens, 0);
-            self.alive &= self.out.send(messages::event("message_start", &json!({"type": "message_start", "message": start})));
+            let start = anthropic::message(&self.id, &self.model_name, Vec::new(), "", self.prompt_tokens, 0);
+            self.alive &= self.out.send(anthropic::event("message_start", &json!({"type": "message_start", "message": start})));
             self.out.keep_alive();
             return;
         }
@@ -385,7 +385,7 @@ impl Reply {
         if self.anth.is_some() {
             // Buffered: blocks are cut from the whole text. A ping keeps a long reply's connection warm.
             if self.streaming && self.out_ids.len().is_multiple_of(ALIVE_EVERY) {
-                self.alive = self.out.send(messages::event("ping", &json!({"type": "ping"})));
+                self.alive = self.out.send(anthropic::event("ping", &json!({"type": "ping"})));
             } else if self.out_ids.len().is_multiple_of(ALIVE_EVERY) {
                 self.alive = self.out.connected();
             }
@@ -497,11 +497,11 @@ impl Reply {
             let stop_reason = if !parsed.calls.is_empty() { "tool_use" }
                 else if gen.finish == FinishReason::Length { "max_tokens" }
                 else if self.text_stream.stopped() { "stop_sequence" } else { "end_turn" };
-            let content = messages::blocks(&parsed, &id.replace("cmpl-", ""));
+            let content = anthropic::blocks(&parsed, &id.replace("cmpl-", ""));
             if self.streaming {
-                if self.alive { self.out.send(messages::stream_events(&content, stop_reason, n_out)); }
+                if self.alive { self.out.send(anthropic::stream_events(&content, stop_reason, n_out)); }
             } else {
-                let m = messages::message(id, model, content, stop_reason, self.prompt_tokens, n_out);
+                let m = anthropic::message(id, model, content, stop_reason, self.prompt_tokens, n_out);
                 self.out.send(json_response("200 OK", &m, &headers));
             }
             return;
@@ -595,7 +595,7 @@ impl Reply {
         if self.anth.is_some() {
             self.out.hush();
             let ev = json!({"type": "error", "error": {"type": kind, "message": msg}});
-            self.out.send(messages::event("error", &ev));
+            self.out.send(anthropic::event("error", &ev));
             return;
         }
         let ev = if !self.oai {

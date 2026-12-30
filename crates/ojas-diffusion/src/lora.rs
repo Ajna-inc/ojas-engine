@@ -1,7 +1,7 @@
 //! Low-rank and related weight adapters: reading, key resolution and a CPU reference.
 //!
 //! Supported kinds: LoRA (also with a `lora_mid` tensor), LoKr, LoHa, and full differences
-//! (`.diff`, `.diff_b`, `.set_weight`). The maths follows the adapter classes in the reference implementation's
+//! (`.diff`, `.diff_b`, `.set_weight`). The maths follows the adapter classes in ComfyUI's
 //! `weight_adapter` package: for a weight `W [n][k]`, strength `s`,
 //! `W' = W + s * alpha/rank * delta`, where `delta` is `up * down` (LoRA), a Kronecker product
 //! (LoKr) or a Hadamard product of two low-rank products (LoHa). A missing `alpha` means a
@@ -10,7 +10,7 @@
 //!
 //! Everything here is f32 on the CPU. A device kernel is checked against these functions, and
 //! the golden files under `tests/data` were produced by `tools/lora/reference.py` from the
-//! The reference implementation code itself.
+//! ComfyUI code itself.
 
 use anyhow::{anyhow, bail, Result};
 use ojas_formats::safetensors::SafeIndex;
@@ -82,7 +82,7 @@ fn mm(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
 }
 
 /// `out[p][r][s] = sum_{i,j} t[i][j][s] * b[j][r] * a[i][p]` (the Tucker core expansion in
-/// The reference implementation's `"i j k l, j r, i p -> p r k l"`), returned flattened as `[p][r * s]`.
+/// ComfyUI's `"i j k l, j r, i p -> p r k l"`), returned flattened as `[p][r * s]`.
 fn tucker(t: &Tensor, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     let (ii, jj, s) = (t.dim(0)?, t.dim(1)?, t.spatial());
     let (p, r) = (a.dim(1)?, b.dim(1)?);
@@ -609,6 +609,8 @@ impl LoraFile {
                 kohya.insert(format!("lora_unet__{flat}"), w);
                 kohya.insert(format!("lycoris_{flat}"), w);
                 kohya.insert(format!("lora_transformer_{flat}"), w);
+                // Cosmos files keep the whole model under `net.`
+                kohya.insert(format!("lora_unet_net_{flat}"), w);
             }
         }
         const DROP: &[&str] = &["diffusion_model.", "model.diffusion_model.", "transformer.", "base_model.model.", "unet."];
@@ -617,6 +619,9 @@ impl LoraFile {
         for (prefix, module) in &self.modules {
             let mut cands = vec![prefix.as_str()];
             cands.extend(DROP.iter().filter_map(|d| prefix.strip_prefix(d)));
+            // Cosmos files keep the whole model under `net.`
+            let inner: Vec<&str> = cands.iter().filter_map(|c| c.strip_prefix("net.")).collect();
+            cands.extend(inner);
             let hit = cands
                 .iter()
                 .find_map(|c| known.get(format!("{c}.weight").as_str()).map(|w| w.to_string()))
@@ -823,7 +828,7 @@ mod tests {
     }
 
     #[test]
-    fn matches_reference_golden_deltas() {
+    fn matches_comfyui_golden_deltas() {
         let lora = LoraFile::open(data_dir().join("lora_cases.safetensors")).unwrap();
         let gold = SafeIndex::open_file(data_dir().join("lora_golden.safetensors")).unwrap();
         let mut names: Vec<&String> = gold.names().collect();

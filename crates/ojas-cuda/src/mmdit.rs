@@ -35,10 +35,11 @@ impl LtxGpu<'_> {
         let (k, n) = (l.w.k, l.w.n);
         let y = self.alloc(m * n)?;
         match &l.w.w {
-            // int8 rows are rotated and quantised from the start of their buffer
+            // int8 rows are rotated and quantised from where they start
             Repr::S8 { .. } => {
-                ensure!(at == 0, "an int8 product from inside a buffer");
-                self.mm(x, l, &y, m)?;
+                let rows = self.rows_int8((x, at), m, k)?;
+                self.mm_int8(&rows, l, &y, m)?;
+                self.lora_add(&l.lora, (x, at), (&y, n), k, m)?;
             }
             Repr::F16(w) if m >= LARGE_M && k % 32 == 0 => {
                 let rows = self.gpu.alloc_uninit((m * k).div_ceil(2))?;

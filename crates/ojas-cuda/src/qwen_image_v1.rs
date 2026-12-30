@@ -4,7 +4,7 @@
 //! picture tokens, then each reference's). `ojas_diffusion::qwen_image_v1` holds the host
 //! side and the CPU reference.
 //!
-//! Weights stay as the file has them: `F8_E4M3` (the files the reference implementation ships have it in every
+//! Weights stay as the file has them: `F8_E4M3` (the files ComfyUI ships have it in every
 //! tensor, with no scales), BF16 or F16. An fp8 weight is widened to f16 just before the
 //! product that reads it, as for Wan, so the model takes its file's size on the card: 20.4 GB for
 //! the fp8 files.
@@ -48,12 +48,35 @@ struct Block {
 pub struct QwenImage1 {
     config: Config,
     time: [HostLin; 2],
-    norm_out: HostLin,
+    /// Absent in a ControlNet's file, which has no output layers.
+    norm_out: Option<HostLin>,
     txt_norm: CuBuf,
     txt_in: Lin,
     img_in: Lin,
-    proj_out: Lin,
+    proj_out: Option<Lin>,
     blocks: Vec<Block>,
+}
+
+/// A ControlNet's outputs for one step on the device: one buffer for each of its blocks (`[target picture tokens][dim]`, f32), each
+/// repeated to cover the main model's 60 blocks.
+pub struct QwenImage1ControlOut {
+    outs: Vec<CuBuf>,
+    repeat: usize,
+}
+
+/// Qwen-Image's union ControlNet (`QwenImageControlNetModel`) on the device: its own short stack of blocks, run on the picture plus
+/// the hint, and one linear after each block.
+pub struct QwenImage1Control {
+    net: QwenImage1,
+    embed: Lin,
+    outs: Vec<Lin>,
+    info: ojas_diffusion::control::ControlInfo,
+}
+
+impl QwenImage1Control {
+    pub fn info(&self) -> &ojas_diffusion::control::ControlInfo {
+        &self.info
+    }
 }
 
 impl QwenImage1 {
@@ -63,12 +86,18 @@ impl QwenImage1 {
 
     pub(crate) fn small(&mut self) -> Vec<adapt::Small<'_>> {
         let [a, b] = &mut self.time;
-        let all = [("time_text_embed.timestep_embedder.linear_1", a), ("time_text_embed.timestep_embedder.linear_2", b), ("norm_out.linear", &mut self.norm_out)];
-        all.map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).into()
+        let mut all = vec![("time_text_embed.timestep_embedder.linear_1", a), ("time_text_embed.timestep_embedder.linear_2", b)];
+        if let Some(n) = &mut self.norm_out {
+            all.push(("norm_out.linear", n));
+        }
+        all.into_iter().map(|(name, l)| adapt::Small { name, held: adapt::Held::Host(&mut l.w) }).collect()
     }
 
     pub(crate) fn parts(&mut self) -> Vec<adapt::Part<'_>> {
-        let mut out: Vec<adapt::Part> = vec![adapt::Part::new("txt_in", &mut self.txt_in), adapt::Part::new("img_in", &mut self.img_in), adapt::Part::new("proj_out", &mut self.proj_out)];
+        let mut out: Vec<adapt::Part> = vec![adapt::Part::new("txt_in", &mut self.txt_in), adapt::Part::new("img_in", &mut self.img_in)];
+        if let Some(l) = &mut self.proj_out {
+            out.push(adapt::Part::new("proj_out", l));
+        }
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let p = format!("transformer_blocks.{i}");
             let img = [("img_mod.1", &mut b.img.modulation), ("attn.to_q", &mut b.img.q), ("attn.to_k", &mut b.img.k), ("attn.to_v", &mut b.img.v), ("attn.to_out.0", &mut b.img.out), ("img_mlp.net.0.proj", &mut b.img.up), ("img_mlp.net.2", &mut b.img.down)];
@@ -116,11 +145,21 @@ impl LtxGpu<'_> {
         let rows = rows.unwrap_or(0..all);
         ensure!(rows.end <= all, "{wname}: rows {rows:?} of {all}");
         let n = rows.len();
-        ensure!(n % 4 == 0 && k % 32 == 0, "{wname} is {n}x{k}");
+        ensure!(n % 4 == 0, "{wname} is {n}x{k}");
         let dtype = f.ix.dtype(&wname)?.to_string();
         let size = if dtype == "F8_E4M3" { 1 } else { ojas_formats::safetensors::dtype_size(&dtype).context("a weight of an unknown type")? };
         let raw = f.ix.read_raw(&wname)?;
         let raw = &raw[rows.start * k * size..rows.end * k * size];
+        // an inner dimension that is not a multiple of 32 (OmniGen2's 2520) is padded with zero columns: the product then wants
+        // its input rows padded the same way (`narrow` is the file's width, `k` the padded one)
+        let (narrow, k) = (k, k.next_multiple_of(32));
+        let padded;
+        let raw = if k == narrow {
+            raw
+        } else {
+            padded = raw.chunks_exact(narrow * size).flat_map(|r| r.iter().copied().chain(std::iter::repeat(0u8).take((k - narrow) * size))).collect::<Vec<u8>>();
+            &padded[..]
+        };
         let w = match dtype.as_str() {
             "F8_E4M3" => Weight::E4m3 { bytes: self.gpu.upload_bytes(raw)?, scale: ojas_diffusion::wan::weight_scale(f.ix, &f.name(name))? },
             "F16" => Weight::F16(self.gpu.upload_bytes(raw)?),
@@ -130,7 +169,7 @@ impl LtxGpu<'_> {
         };
         let bias = if f.has(&format!("{name}.bias")) { f.f32(&format!("{name}.bias"))?[rows.clone()].to_vec() } else { vec![0.0; n] };
         // OJAS_GEMM_EXACT=1 keeps every product's sums in f32
-        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow: k, exact: exact || crate::conv::exact_sums(), lora: vec![] })
+        Ok(Lin { w, bias: self.f32(&bias)?, n, k, narrow, exact: exact || crate::conv::exact_sums(), lora: vec![] })
     }
 
     fn qi_stream(&self, f: &Named, p: &str, who: [&str; 6], modulation: &str, mlp: &str) -> Result<Stream> {
@@ -161,30 +200,58 @@ impl LtxGpu<'_> {
     pub fn load_qwen_image_v1(&self, path: &str) -> Result<QwenImage1> {
         let ix = SafeIndex::open_file(path)?;
         let f = Named { ix: &ix, prefix: Named::prefix_of(&ix) };
-        let config = Config::read(&f)?;
+        let model = self.qi_net(&f, true)?;
+        self.sync()?;
+        Ok(model)
+    }
+
+    /// The blocks and the first layers; the output layers too when `output` (a ControlNet's file has none).
+    fn qi_net(&self, f: &Named, output: bool) -> Result<QwenImage1> {
+        let config = Config::read(f)?;
         let host_lin = |name: &str| -> Result<HostLin> {
             let shape = f.shape(&format!("{name}.weight"))?;
             let bias = if f.has(&format!("{name}.bias")) { Some(f.f32(&format!("{name}.bias"))?) } else { None };
             Ok(HostLin { w: f.f32(&format!("{name}.weight"))?, bias, k: shape[1], n: shape[0] })
         };
-        let model = QwenImage1 {
+        Ok(QwenImage1 {
             config,
             time: [host_lin("time_text_embed.timestep_embedder.linear_1")?, host_lin("time_text_embed.timestep_embedder.linear_2")?],
-            norm_out: host_lin("norm_out.linear")?,
+            norm_out: if output { Some(host_lin("norm_out.linear")?) } else { None },
             txt_norm: self.f32(&f.f32("txt_norm.weight")?)?,
-            txt_in: self.qi_lin(&f, "txt_in", true)?,
-            img_in: self.qi_lin(&f, "img_in", true)?,
-            proj_out: self.qi_lin(&f, "proj_out", true)?,
-            blocks: (0..config.layers).map(|i| self.qi_block(&f, i).with_context(|| format!("loading transformer_blocks.{i}"))).collect::<Result<_>>()?,
-        };
+            txt_in: self.qi_lin(f, "txt_in", true)?,
+            img_in: self.qi_lin(f, "img_in", true)?,
+            proj_out: if output { Some(self.qi_lin(f, "proj_out", true)?) } else { None },
+            blocks: (0..config.layers).map(|i| self.qi_block(f, i).with_context(|| format!("loading transformer_blocks.{i}"))).collect::<Result<_>>()?,
+        })
+    }
+
+    /// A ControlNet file (`info` read from its header) on the device.
+    pub fn load_qwen_image_v1_control_with(&self, info: &ojas_diffusion::control::ControlInfo) -> Result<QwenImage1Control> {
+        let ix = SafeIndex::open_file(&info.path)?;
+        let f = Named { ix: &ix, prefix: Named::prefix_of(&ix) };
+        let net = self.qi_net(&f, false)?;
+        let embed = self.qi_lin(&f, "controlnet_x_embedder", true)?;
+        let outs = (0..info.blocks).map(|i| self.qi_lin(&f, &format!("controlnet_blocks.{i}"), true)).collect::<Result<Vec<_>>>()?;
         self.sync()?;
-        Ok(model)
+        Ok(QwenImage1Control { net, embed, outs, info: info.clone() })
     }
 
     /// `x` (f32, `rows` of `l.k`) through `l`.
     pub(crate) fn qi_mm(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
-        let half = self.wan_half(x, 0, rows * l.k)?;
+        let half = self.qi_half(x, rows, l)?;
         self.wan_mm(&half, rows, l)
+    }
+
+    /// The f32 rows `x` (as wide as the file's matrix, `l.narrow`) as the f16 rows the product reads (`l.k` wide, the extra
+    /// columns zero when the file's width was not a multiple of 32).
+    pub(crate) fn qi_half(&self, x: &CuBuf, rows: usize, l: &Lin) -> Result<CuBuf> {
+        if l.k == l.narrow {
+            return self.wan_half(x, 0, rows * l.k);
+        }
+        let total = rows * l.k;
+        let out = self.gpu.alloc_bytes(total * 2)?;
+        self.k("pixart_pad_heads_half", &[(x, 0), (&out, 0)], &[l.narrow as u32, l.k as u32, 1, rows as u32, l.narrow as u32, 0, total as u32], [blocks(total, 256) as u32, 1, 1], [256, 1, 1])?;
+        Ok(out)
     }
 
     /// LayerNorm of the rows of `x`, modulated by `modulation`'s row `row` (`scale` and `shift` are
@@ -400,6 +467,42 @@ impl LtxGpu<'_> {
 
     /// The velocity of the target latent at a noise level, `[channels][height][width]`.
     pub fn qwen_image_v1_step(&self, m: &QwenImage1, x: &Step) -> Result<Vec<f32>> {
+        self.qwen_image_v1_step_controlled(m, x, &[])
+    }
+
+    /// [`Self::qwen_image_v1_step`] with ControlNets' outputs, each scaled by its strength, added to the target's rows after the main
+    /// blocks they cover.
+    pub fn qwen_image_v1_step_controlled(&self, m: &QwenImage1, x: &Step, controls: &[(&QwenImage1ControlOut, f32)]) -> Result<Vec<f32>> {
+        let c = m.config;
+        let d = c.dim;
+        let (img, target, now) = self.qi_stack(m, x, None, controls, None)?;
+        let (norm_out, proj_out) = (m.norm_out.as_ref().context("a ControlNet's file has no output layers")?, m.proj_out.as_ref().context("a ControlNet's file has no output layers")?);
+        let emb = norm_out.apply(&now);
+        let (scale, shift) = (self.f32(&emb[..d])?, self.f32(&emb[d..])?);
+        let normed = self.alloc(target * d)?;
+        self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, target as u32, EPS.to_bits()], [target as u32, 1, 1], [256, 1, 1])?;
+        let out = self.qi_mm(&normed, target, proj_out)?;
+        let out = self.download(&out, target * c.channels * 4)?;
+        self.profile.report(self.gpu, "qwen-image step");
+        Ok(host::unpatch(&out, c.channels, x.target.height, x.target.width))
+    }
+
+    /// A ControlNet's outputs for a step: `hint` is a latent `[channels][height][width]` of the target's size, `x` the target with no
+    /// references.
+    pub fn qwen_image_v1_control_outputs(&self, ctl: &QwenImage1Control, x: &Step, hint: &[f32]) -> Result<QwenImage1ControlOut> {
+        ensure!(x.references.is_empty(), "a Qwen-Image ControlNet takes the target alone");
+        ensure!(hint.len() == x.target.latent.len(), "a hint of {} values for a latent of {}", hint.len(), x.target.latent.len());
+        let mut taps = Vec::new();
+        let (_, target, _) = self.qi_stack(&ctl.net, x, Some((&ctl.embed, hint)), &[], Some(&mut taps))?;
+        let outs = taps.iter().zip(&ctl.outs).map(|(t, l)| self.qi_mm(t, target, l)).collect::<Result<Vec<_>>>()?;
+        self.sync()?;
+        Ok(QwenImage1ControlOut { outs, repeat: host::MAIN_LAYERS.div_ceil(ctl.outs.len().max(1)) })
+    }
+
+    /// The streams' first rows and the blocks: the picture rows after the last block, how many of them are the target's, and the
+    /// noise level's conditioning. With `hint` the hint's embedding joins the picture's (a ControlNet); `taps` takes a copy of the
+    /// target's rows after each block.
+    fn qi_stack(&self, m: &QwenImage1, x: &Step, hint: Option<(&Lin, &[f32])>, controls: &[(&QwenImage1ControlOut, f32)], mut taps: Option<&mut Vec<CuBuf>>) -> Result<(CuBuf, usize, Vec<f32>)> {
         let c = m.config;
         host::check(&c, x)?;
         let d = c.dim;
@@ -421,6 +524,11 @@ impl LtxGpu<'_> {
             tokens.extend(host::patches(p.latent, c.channels, p.height, p.width));
         }
         let img = self.qi_mm(&self.f32(&tokens)?, ni, &m.img_in)?;
+        if let Some((embed, hint)) = hint {
+            let add = self.qi_mm(&self.f32(&host::patches(hint, c.channels, x.target.height, x.target.width))?, ni, embed)?;
+            let ones = self.f32(&vec![1.0; d])?;
+            self.k("dit_addcmul", &[(&img, 0), (&add, 0), (&ones, 0)], &[d as u32, ni as u32, (ni * d) as u32], [blocks(ni * d, 256), 1, 1], [256, 1, 1])?;
+        }
 
         // the noise level's conditioning, and level zero's for references that count as clean
         let level = |sigma: f32| -> Vec<f32> {
@@ -448,6 +556,17 @@ impl LtxGpu<'_> {
         for (i, b) in m.blocks.iter().enumerate() {
             self.tick(i, m.blocks.len())?;
             self.qi_block_forward(b, &c, &frame, &img, &txt, &cond, cond_rows, &cond_txt)?;
+            for (out, strength) in controls {
+                if let Some(add) = out.outs.get(i / out.repeat) {
+                    let scale = self.f32(&vec![*strength; d])?;
+                    self.k("dit_addcmul", &[(&img, 0), (add, 0), (&scale, 0)], &[d as u32, target as u32, (target * d) as u32], [blocks(target * d, 256), 1, 1], [256, 1, 1])?;
+                }
+            }
+            if let Some(t) = taps.as_deref_mut() {
+                let copy = self.alloc(target * d)?;
+                self.mmdit_copy((&img, 0, d), (&copy, 0, d), d, target)?;
+                t.push(copy);
+            }
             if trace {
                 let (hi, ht) = (self.download(&img, frame.images * d)?, self.download(&txt, frame.text * d)?);
                 let stat = |v: &[f32]| (v.iter().filter(|x| !x.is_finite()).count(), v.iter().filter(|x| x.is_finite()).fold(0f32, |a, x| a.max(x.abs())));
@@ -455,14 +574,7 @@ impl LtxGpu<'_> {
             }
         }
 
-        let emb = m.norm_out.apply(&now);
-        let (scale, shift) = (self.f32(&emb[..d])?, self.f32(&emb[d..])?);
-        let normed = self.alloc(target * d)?;
-        self.k("dit_norm_adaln", &[(&img, 0), (&scale, 0), (&shift, 0), (&normed, 0)], &[d as u32, target as u32, EPS.to_bits()], [target as u32, 1, 1], [256, 1, 1])?;
-        let out = self.qi_mm(&normed, target, &m.proj_out)?;
-        let out = self.download(&out, target * c.channels * 4)?;
-        self.profile.report(self.gpu, "qwen-image step");
-        Ok(host::unpatch(&out, c.channels, x.target.height, x.target.width))
+        Ok((img, target, now))
     }
 }
 
@@ -473,7 +585,7 @@ mod tests {
     use ojas_diffusion::qwen_image_v1::Picture;
     use ojas_formats::safetensors::SafeTensors;
 
-    /// The device pass against the reference implementation's on the tiny model (`OJAS_QWEN_IMAGE1_REF`, written by
+    /// The device pass against ComfyUI's on the tiny model (`OJAS_QWEN_IMAGE1_REF`, written by
     /// `tools/qwen_image/reference.py`):
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_step --nocapture`
     #[test]
@@ -497,8 +609,36 @@ mod tests {
             let step = Step { target: Picture { latent: &x, height: h, width: w, at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &references, zero_references: case == "zero" };
             let ours = ltx.qwen_image_v1_step(&model, &step).unwrap();
             let error = ojas_diffusion::rel_l2(&ours, &get("out"));
-            eprintln!("{case}: rel-L2 {error:.5} against the reference implementation");
+            eprintln!("{case}: rel-L2 {error:.5} against ComfyUI");
             assert!(error < 2e-2, "{case}: {error}");
+        }
+    }
+
+    /// ControlNet outputs and the model with them against ComfyUI's (`OJAS_QWEN_CONTROL_REF`, written by
+    /// `tools/qwen_image/reference_control.py`):
+    /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_control --nocapture`
+    #[test]
+    #[ignore]
+    fn qwen_image_v1_control_matches_comfyui() {
+        let Ok(dir) = std::env::var("OJAS_QWEN_CONTROL_REF") else { return };
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let ltx = LtxGpu::for_wan(&mut gpu).unwrap();
+        let model = ltx.load_qwen_image_v1(&format!("{dir}/weights.safetensors")).unwrap();
+        let info = ojas_diffusion::control::ControlInfo::read(&format!("{dir}/control.safetensors")).unwrap();
+        let control = ltx.load_qwen_image_v1_control_with(&info).unwrap();
+        let st = SafeTensors::open(&format!("{dir}/io.safetensors")).unwrap();
+        for case in 0..2 {
+            let get = |n: &str| st.f32(&format!("{case}.{n}")).unwrap();
+            let s = st.shape(&format!("{case}.x")).unwrap().to_vec();
+            let (x, context, hint) = (get("x"), get("context"), get("hint"));
+            let step = Step { target: Picture { latent: &x, height: s[1], width: s[2], at: [0; 3] }, sigma: get("sigma")[0], context: &context, references: &[], zero_references: false };
+            let out = ltx.qwen_image_v1_control_outputs(&control, &step, &hint).unwrap();
+            let first = ltx.download(&out.outs[0], get("in.0").len()).unwrap();
+            let e_out = ojas_diffusion::rel_l2(&first, &get("in.0"));
+            let ours = ltx.qwen_image_v1_step_controlled(&model, &step, &[(&out, 0.7)]).unwrap();
+            let e = ojas_diffusion::rel_l2(&ours, &get("out"));
+            eprintln!("case {case}: control output {e_out:.2e}, model with control {e:.2e}");
+            assert!(e_out < 2e-2 && e < 2e-2, "case {case}: {e_out} {e}");
         }
     }
 
@@ -630,7 +770,7 @@ mod tests {
         eprintln!("all shapes agree");
     }
 
-    /// A released file's pass against the reference implementation's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
+    /// A released file's pass against ComfyUI's dump (`tools/qwen_image/real.py`): `OJAS_QWEN_IMAGE1_FILE` and
     /// `OJAS_QWEN_IMAGE1_DUMP` (the directory). `OJAS_QWEN_IMAGE1_EXACT=1` keeps every product's sums in f32.
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_v1_real --nocapture`
     #[test]
@@ -653,7 +793,7 @@ mod tests {
             let t = std::time::Instant::now();
             let out = ltx.qwen_image_v1_step(&model, &step).unwrap();
             let e = ojas_diffusion::rel_l2(&out, &get("out"));
-            eprintln!("step {:.3} s, rel-L2 {e:.4} against the reference implementation", t.elapsed().as_secs_f64());
+            eprintln!("step {:.3} s, rel-L2 {e:.4} against ComfyUI", t.elapsed().as_secs_f64());
         }
     }
 }

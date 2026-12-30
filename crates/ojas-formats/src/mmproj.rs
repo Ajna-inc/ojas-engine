@@ -42,7 +42,7 @@ const REQUIRED_U32: [&str; 7] = [
 /// Pick the mmproj to load: an explicit path if one was given, else the single
 /// `*mmproj*.gguf` sitting next to the model.
 ///
-/// The naming convention is the reference engine's (`mmproj-model-f16.gguf`,
+/// The naming convention is that of published GGUF repositories (`mmproj-model-f16.gguf`,
 /// `surya-2-mmproj.gguf`) and the file lives beside the decoder rather than in
 /// a subdirectory, which is the one way this differs from [`crate::mtp::discover`].
 /// Ambiguity is refused, never resolved by sort order.

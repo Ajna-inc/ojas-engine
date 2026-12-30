@@ -275,7 +275,7 @@ mod tests {
         assert!(runs("").is_empty());
     }
 
-    /// The weighted windows `tools/unet/clip_tokens.py` writes if it is given the reference implementation.
+    /// The weighted windows `tools/unet/clip_tokens.py` writes if it is given ComfyUI.
     #[test]
     #[ignore = "needs the folder tools/unet/clip_tokens.py writes (OJAS_CLIP_REF)"]
     fn weighted_windows_match_the_reference() {

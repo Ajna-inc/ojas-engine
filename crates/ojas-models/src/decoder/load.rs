@@ -1916,7 +1916,7 @@ impl<'a> DecoderGpu<'a> {
             // A provisional exclusion, not a measured safety boundary.
             //
             // Measured on an M2 Max (96 GiB, 77 GB recommended working set) against the
-            // 90 GB Flash checkpoint: a 32 GiB pool reproduces the reference engine's output exactly,
+            // 90 GB Flash checkpoint: a 32 GiB pool reproduces a reference engine's output exactly,
             // while a 48 GiB pool intermittently produces different tokens for the same
             // prompt. The cause is not established — the expert bytes reaching the GPU and
             // the routing decisions were both verified correct in failing runs, and the
@@ -2139,7 +2139,7 @@ impl<'a> DecoderGpu<'a> {
                     Some(buf(gpu, n_layers * moe.map(|m| m.n_expert as usize).unwrap_or(1)))
                 } else { None },
                 // Routing ids, laid out per layer as [n_tokens][n_used] — the shape
-                // the reference engine's mul_mat_id takes ([n_expert_used, n_tokens]). The stride is
+                // ggml's mul_mat_id takes ([n_expert_used, n_tokens]). The stride is
                 // MAXM, the most rows a batched forward can present (not 2, which only
                 // covers MTP verify).
                 moe_idx: buf(gpu, moe.map(|m| m.n_used as usize * MAXM * (n_layers + 1)).unwrap_or(1)),
@@ -2162,7 +2162,7 @@ impl<'a> DecoderGpu<'a> {
                 mtp_h: buf(gpu, if mtp.is_some() { MAXM * d * hc_mult.max(1) as usize } else { 1 }),
                 // Row i is the hidden the draft needs at batch row i, i.e. the target's
                 // hidden one position earlier; row MAXM carries the last one to the
-                // next batch, which is what the reference engine calls pending_h.
+                // next batch, the pending hidden state.
                 mtp_hprev: buf(gpu, if mtp.is_some() { (MAXM + 1) * d * hc_mult.max(1) as usize } else { 1 }),
                 mtp_cat: buf(gpu, if mtp.is_some() { MAXM * 2 * d * hc_mult.max(1) } else { 1 }),
                 mtp_chain: buf(gpu, if mtp.is_some() { d * hc_mult.max(1) as usize } else { 1 }),

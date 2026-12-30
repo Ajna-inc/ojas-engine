@@ -74,7 +74,7 @@ impl<'a> CudaVae<'a> {
 
     /// Over a device others use too, whose families `cnn`, `vae`, `unet` and `attn_bidir` are
     /// compiled. The large products sum in f16 (`Tile::Half`), the tensor cores' full rate:
-    /// SDXL's released weights stay as near the reference framework as the published half-precision run.
+    /// SDXL's released weights stay as near PyTorch as the published half-precision run.
     /// `OJAS_UNET_SUMS=f32` or `narrow` sums in f32.
     pub(crate) fn for_unet(gpu: &'a CudaGpu) -> Result<Self> {
         CudaVae::shared(gpu, Tile::asked("OJAS_UNET_SUMS", Tile::Half)?)
@@ -321,7 +321,7 @@ mod tests {
         eprintln!("worst {worst:.2e}");
     }
 
-    /// The tiny networks of `tools/unet/reference.py` against the reference framework (`OJAS_UNET_REF`).
+    /// The tiny networks of `tools/unet/reference.py` against PyTorch (`OJAS_UNET_REF`).
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn the_networks_match_the_reference() {
@@ -360,7 +360,7 @@ mod tests {
         }
     }
 
-    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against the reference implementation's `cldm`.
+    /// The small ControlNets of `tools/unet/reference.py` in both of their layouts against ComfyUI's `cldm`.
     #[test]
     #[ignore = "needs a CUDA device and the folder tools/unet/reference.py writes (OJAS_UNET_REF)"]
     fn controlnets_match_the_published_module() {
@@ -559,6 +559,175 @@ mod tests {
         assert!(run(&b).unwrap().iter().any(|v| !v.is_finite()), "nothing passed f16's range, so the test shows nothing");
         assert!(b.finite(run).unwrap().iter().all(|&v| v == 64.0));
         assert_eq!(b.tile, Tile::Wide);
+    }
+
+    /// (name, cin, cout, kernel, stride, input side, times per evaluation) of SD 1.5's UNet convolutions at 64x64 latents.
+    fn conv_layers() -> Vec<(&'static str, usize, usize, usize, usize, usize, usize)> {
+        vec![
+            ("in", 8, 320, 3, 1, 64, 1),
+            ("3x3 320@64", 320, 320, 3, 1, 64, 8),
+            ("down 320", 320, 320, 3, 2, 64, 1),
+            ("320->640@32", 320, 640, 3, 1, 32, 1),
+            ("640@32", 640, 640, 3, 1, 32, 8),
+            ("down 640", 640, 640, 3, 2, 32, 1),
+            ("640->1280@16", 640, 1280, 3, 1, 16, 1),
+            ("1280@16", 1280, 1280, 3, 1, 16, 8),
+            ("down 1280", 1280, 1280, 3, 2, 16, 1),
+            ("1280@8", 1280, 1280, 3, 1, 8, 9),
+            ("2560->1280@8", 2560, 1280, 3, 1, 8, 3),
+            ("up 1280@16", 1280, 1280, 3, 1, 16, 1),
+            ("2560->1280@16", 2560, 1280, 3, 1, 16, 2),
+            ("1920->1280@16", 1920, 1280, 3, 1, 16, 1),
+            ("up 1280@32", 1280, 1280, 3, 1, 32, 1),
+            ("1920->640@32", 1920, 640, 3, 1, 32, 1),
+            ("1280->640@32", 1280, 640, 3, 1, 32, 1),
+            ("960->640@32", 960, 640, 3, 1, 32, 1),
+            ("up 640@64", 640, 640, 3, 1, 64, 1),
+            ("960->320@64", 960, 320, 3, 1, 64, 1),
+            ("640->320@64", 640, 320, 3, 1, 64, 2),
+            ("1x1 2560->1280@8", 2560, 1280, 1, 1, 8, 3),
+            ("1x1 1920->1280@16", 1920, 1280, 1, 1, 16, 1),
+            ("1x1 1280->640@32", 1280, 640, 1, 1, 32, 1),
+            ("1x1 960->640@32", 960, 640, 1, 1, 32, 1),
+            ("1x1 960->320@64", 960, 320, 1, 1, 64, 1),
+            ("1x1 640->320@64", 640, 320, 1, 1, 64, 2),
+            ("1x1 320->320@64", 320, 320, 1, 1, 64, 4),
+            ("1x1 640@32", 640, 640, 1, 1, 32, 4),
+            ("1x1 1280@16", 1280, 1280, 1, 1, 16, 4),
+            ("SDXL 640@128", 640, 640, 3, 1, 128, 1),
+            ("SDXL 1280@64", 1280, 1280, 3, 1, 64, 1),
+            ("SDXL 1920->640@64", 1920, 640, 3, 1, 64, 1),
+        ]
+    }
+
+    /// Every convolution shape of SD 1.5's UNet at batch 2 (and SDXL's widest): milliseconds and TFLOPS.
+    #[test]
+    #[ignore = "needs a CUDA device; prints times"]
+    fn conv_cost() {
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let b = CudaVae::with_unet(&mut gpu).unwrap();
+        let shapes = conv_layers();
+        let (mut total_ms, mut total_flop) = (0.0, 0.0);
+        for (name, cin, cout, k, stride, h, count) in shapes {
+            let pad = k / 2;
+            let def = || ConvDef { weight: noise(cout * cin * k * k, 16).iter().map(|v| v / ((cin * k * k) as f32).sqrt()).collect(), dims: [cout, cin, 1, k, k], bias: noise(cout, 17), stride, stride_t: 1, centred: true };
+            let c = b.conv_def(def()).unwrap();
+            let x = b.upload(&noise(2 * h * h * cin, 1), Shape::new(2, h, h, cin)).unwrap();
+            let mut runs: Vec<f64> = (0..7).map(|_| {
+                let start = std::time::Instant::now();
+                for _ in 0..10 { b.conv(&x, &c, None).unwrap(); }
+                let y = b.conv(&x, &c, None).unwrap();
+                b.gpu().read_bytes(&y.buf, 0, &mut [0u8; 4]).unwrap();
+                start.elapsed().as_secs_f64() * 1000.0 / 11.0
+            }).collect();
+            runs.sort_by(f64::total_cmp);
+            let ms = runs[3];
+            let oh = (h + 2 * pad - k) / stride + 1;
+            let flop = 2.0 * (2 * oh * oh) as f64 * cout as f64 * (cin * k * k) as f64;
+            eprintln!("{name:>14} {cin:>4} -> {cout:>4} k{k} s{stride} @{h:>2}  m={:>5}: {ms:.3} ms  {:.1} TFLOPS  x{count}", 2 * oh * oh, flop / ms / 1e9);
+            total_ms += ms * count as f64;
+            total_flop += flop * count as f64;
+        }
+        eprintln!("sum {total_ms:.2} ms, {:.1} TFLOPS", total_flop / total_ms / 1e9);
+    }
+
+    /// Every `cnn_cv` tile and split of K, on convolutions of the UNet and autoencoder shapes (3 x 3 and 1 x 1, strides 1
+    /// and 2, one and two images, 8 x 8 to 64 x 64, 4 to 2560 channels), against the host's convolution and against the
+    /// older tiles: the f32-sum tiles to 5e-4 of the host, the f16-sum ones to 1.2e-3 (the older f16-sum tile gives up to 1.3e-3 on its own shapes, and its bar is 3e-3).
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn the_conv_tiles_agree() {
+        use crate::vae::CV_FORCE;
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let mut b = CudaVae::with_unet(&mut gpu).unwrap();
+        let mut checked = 0;
+        // (cin, cout, kernel, stride, side, images)
+        for (cin, cout, k, stride, h, n) in [
+            (4, 320, 3, 1, 64, 1), (8, 320, 3, 1, 64, 2), (320, 320, 3, 1, 64, 1), (320, 320, 3, 2, 64, 2), (320, 640, 3, 1, 32, 2),
+            (640, 640, 3, 1, 32, 1), (640, 640, 3, 2, 32, 2), (1280, 1280, 3, 1, 16, 2), (1280, 1280, 3, 2, 16, 1), (1280, 1280, 3, 1, 8, 1),
+            (2560, 1280, 3, 1, 8, 2), (1920, 640, 3, 1, 32, 1), (960, 320, 3, 1, 64, 1), (640, 8, 3, 1, 24, 2), (128, 3, 3, 1, 40, 1),
+            (2560, 1280, 1, 1, 8, 2), (960, 320, 1, 1, 64, 2), (320, 320, 1, 1, 64, 1), (1280, 640, 1, 1, 32, 2), (640, 4, 1, 1, 16, 2),
+        ] {
+            let def = || ConvDef { weight: noise(cout * cin * k * k, 16).iter().map(|v| v / ((cin * k * k) as f32).sqrt()).collect(), dims: [cout, cin, 1, k, k], bias: noise(cout, 17), stride, stride_t: 1, centred: true };
+            let shape = Shape::new(n, h, h, cin);
+            let x: Vec<f32> = noise(shape.len(), 1).iter().map(|v| half::f16::from_f32(*v).to_f32()).collect();
+            let (c, hc) = (b.conv_def(def()).unwrap(), Cpu.conv_def(def()).unwrap());
+            let want = Cpu.download(&Cpu.conv(&Cpu.upload(&x, shape).unwrap(), &hc, None).unwrap()).unwrap();
+            let dx = b.upload(&x, shape).unwrap();
+            let mut tiles: Vec<Option<Option<(u16, u16, u16, u16)>>> = vec![None, Some(None)];
+            for (bm, bn, st) in crate::kernels::cnn::CV_TILES {
+                for sp in [1u16, 3, 8] {
+                    if usize::from(sp) * 32 <= cin * k * k { tiles.push(Some(Some((bm, bn, st, sp)))); }
+                }
+            }
+            for sums in [Tile::Wide, Tile::Half] {
+                b.tile = sums;
+                CV_FORCE.with(|f| f.set(Some(None)));
+                let old = rel_l2(&b.download(&b.conv(&dx, &c, None).unwrap()).unwrap(), &want);
+                for t in &tiles {
+                    CV_FORCE.with(|f| f.set(*t));
+                    let got = rel_l2(&b.download(&b.conv(&dx, &c, None).unwrap()).unwrap(), &want);
+                    let bar = if sums == Tile::Wide { 5e-4 } else if matches!(t, Some(Some(_))) { 1.2e-3 } else { 3e-3 };
+                    assert!(got < bar, "{cin} to {cout} k{k} s{stride} @{h} x{n} {sums:?} {t:?}: {got:.2e}, older tile {old:.2e}");
+                    checked += 1;
+                }
+                eprintln!("{cin} to {cout} k{k} s{stride} @{h} x{n} {sums:?}: older tile {old:.2e} from the host");
+            }
+        }
+        CV_FORCE.with(|f| f.set(None));
+        eprintln!("{checked} runs");
+    }
+
+    /// Every tile of `cnn_cv` and each split of K on every convolution of `conv_layers`, against the
+    /// tile the rule picks: milliseconds. Prints the best per layer.
+    #[test]
+    #[ignore = "needs a CUDA device; prints times"]
+    fn conv_sweep() {
+        use crate::vae::CV_FORCE;
+        let mut gpu = CudaGpu::new(0).unwrap();
+        let mut b = CudaVae::with_unet(&mut gpu).unwrap();
+        if let Ok(t) = std::env::var("SWEEP_TILE") {
+            b.tile = Tile::asked("SWEEP_TILE", Tile::Half).unwrap_or(Tile::Half);
+            let _ = t;
+        }
+        let only = std::env::var("SWEEP_ONLY").ok();
+        for (name, cin, cout, k, stride, h, _count) in conv_layers() {
+            if only.as_ref().is_some_and(|o| !name.contains(o.as_str())) {
+                continue;
+            }
+            let pad = k / 2;
+            let def = || ConvDef { weight: noise(cout * cin * k * k, 16).iter().map(|v| v / ((cin * k * k) as f32).sqrt()).collect(), dims: [cout, cin, 1, k, k], bias: noise(cout, 17), stride, stride_t: 1, centred: true };
+            let c = b.conv_def(def()).unwrap();
+            let x = b.upload(&noise(2 * h * h * cin, 1), Shape::new(2, h, h, cin)).unwrap();
+            let oh = (h + 2 * pad - k) / stride + 1;
+            let flop = 2.0 * (2 * oh * oh) as f64 * cout as f64 * (cin * k * k) as f64;
+            let mut time = |force: Option<Option<(u16, u16, u16, u16)>>| -> f64 {
+                CV_FORCE.with(|f| f.set(force));
+                let mut runs: Vec<f64> = (0..5).map(|_| {
+                    let start = std::time::Instant::now();
+                    for _ in 0..10 { b.conv(&x, &c, None).unwrap(); }
+                    let y = b.conv(&x, &c, None).unwrap();
+                    b.gpu().read_bytes(&y.buf, 0, &mut [0u8; 4]).unwrap();
+                    start.elapsed().as_secs_f64() * 1000.0 / 11.0
+                }).collect();
+                runs.sort_by(f64::total_cmp);
+                runs[2]
+            };
+            let old = time(Some(None));
+            let rule = time(None);
+            let mut best = (f64::MAX, (0, 0, 0, 0));
+            let kk = cin * k * k;
+            for (bm, bn, st) in crate::kernels::cnn::CV_TILES {
+                for sp in [1u16, 2, 3, 4, 6, 8, 12, 16] {
+                    if usize::from(sp) * 32 > kk { continue; }
+                    let t = time(Some(Some((bm, bn, st, sp))));
+                    eprintln!("CSV,{name},{},{cout},{kk},{bm},{bn},{st},{sp},{t:.4},{old:.4}", 2 * oh * oh);
+                    if t < best.0 { best = (t, (bm, bn, st, sp)); }
+                }
+            }
+            eprintln!("{name:>18} m={:>5}: old {old:.3} ({:.0} TF)  rule {rule:.3}  best {:.3} ms ({:.0} TF) {:?}", 2 * oh * oh, flop / old / 1e9, best.0, flop / best.0 / 1e9, best.1);
+        }
+        CV_FORCE.with(|f| f.set(None));
     }
 
     /// Milliseconds of each tile over the rows a picture's levels have, for `WIDE_PIXELS`.

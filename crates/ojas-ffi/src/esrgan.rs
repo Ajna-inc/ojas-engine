@@ -153,7 +153,7 @@ pub unsafe extern "C" fn ojas_upscaler_info(p: *mut OjasUpscaler, scale: *mut us
 
 /// A picture `[height][width][3]`, 0..1, to `[height * scale][width * scale][3]`, not clamped.
 /// The picture is cut into tiles of `tile` pixels (0: 512) overlapping by `overlap` (blended
-/// with ramps as the reference implementation's tiled upscale does) so that device memory does not grow with the
+/// with ramps as ComfyUI's tiled upscale does) so that device memory does not grow with the
 /// picture.
 ///
 /// # Safety

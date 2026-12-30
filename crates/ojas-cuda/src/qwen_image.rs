@@ -379,7 +379,7 @@ mod tests {
         (num / b.iter().map(|y| y * y).sum::<f32>()).sqrt()
     }
 
-    /// The device pass against the reference implementation's on the tiny model (`OJAS_QWEN_IMAGE_REF`, written by
+    /// The device pass against ComfyUI's on the tiny model (`OJAS_QWEN_IMAGE_REF`, written by
     /// `scripts/qwen_image21_reference.py`):
     /// `cargo test -p ojas-cuda --release -- --ignored qwen_image_step --nocapture`
     #[test]
@@ -407,7 +407,7 @@ mod tests {
             let theirs = get("out");
             let cpu = host::reference(&mut g, &step).unwrap();
             let (error, against_cpu) = (rel_l2(&ours, &theirs), rel_l2(&ours, &cpu));
-            eprintln!("{case}: rel-L2 {error:.5} against the reference implementation, {against_cpu:.5} against the CPU");
+            eprintln!("{case}: rel-L2 {error:.5} against ComfyUI, {against_cpu:.5} against the CPU");
             assert!(error < 2e-2, "{case}: {error}");
         }
     }

@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | `gdn_step`      | `q35_unpack4`, `ssm_ab`, `conv1d_prefill`, `deltanet_fused`, `pq_gated_rmsnorm_quant2` | `[heads]`, 1024 |
 //! | `gdn_step_keep` | the same for rows that may be taken back: they are kept beside the state, which is written every few launches | as above |
+//! | `gdn_step_q4`, `gdn_step_keep_q4` | the same with a sigmoid on the gate and either order of the last two rows of the projection (`mode`): the Qwen4 family's | as above |
 //! | `gdn_step_settle` | the write of the kept rows into the state | as above |
 //! | `q35_attn_step_h` | `q35_unpack4`, `q35_qk_prep_h`, `q35_attn_256_h`, `q35_attn_merge`, `pq_gate_quant2` | `[ceil(M / R), kv heads, splits]`, R <= 4 rows of 32 * group |
 //! | `step_norm_quant` | `pq_rmsnorm_quant2` | `[M]`, d / 8 threads |
@@ -67,9 +68,12 @@ __device__ __forceinline__ void gs_learn(float (&ls)[4][4], const float (&k)[4],
 // KEEP: the state is read as it was some rows ago, brought up to date by the kept rows
 // (seg[4] of them), and the new rows' updates are kept in their turn; it is written only when
 // there would be no room for them (seg[5]). The taps are in `cstate` at first (seg[6]), then kept.
+// Where kept rows lie: a line of `row` floats for each one's key and errors, its decay at `kg`; the taps' lines at
+// `kx`, those before the first new row from line `taps` on. A slot's new rows may go elsewhere than its last.
+struct gs_place { const float *k, *kg, *kx; float *to, *gto, *xto; int row, grow, taps, xat; bool lead; };
 __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src, float* state, float* cstate, const float* cw, const float* dt,
-    const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt, float* kept,
-    int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
+    const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt, const gs_place& at_,
+    int Hk, int Hv, int conv_slot, int ssm_slot, float eps, int mode) {
     constexpr int S = 128, K = 4, taps = K - 1;
     __shared__ __align__(16) float cv[GS_ROWS][3 * S];      // a row's q, k and v after the convolution
     __shared__ __align__(16) float room[GS_ROWS][2 * S];    // the kept rows; then the new rows' answers and errors
@@ -78,9 +82,6 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
     const int n_ch = (2 * Hk + Hv) * S, nz = Hv * S, rs = n_ch + nz + 2 * Hv;
     const int P = KEEP ? (int)seg[4] : 0, at = KEEP && !seg[5] ? P : 0;      // kept rows; where the new ones go
     const bool write = KEEP && seg[5], fresh = !KEEP || seg[6];
-    if (KEEP) kept += (long long)h * GS_KEPT;
-    float* kg = kept + GS_ROWS * 2 * S;
-    float* kx = kg + GS_ROWS;
     cstate += (long long)seg[2] * conv_slot;
     float* sb = state + (long long)seg[2] * ssm_slot + (long long)(h * S + warp * 4) * S;
     float ls[4][4];
@@ -92,9 +93,9 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
         #pragma unroll
         for (int i = 0; i < 2 * GS_ROWS * S / 1024; i++) {
             const int e = i * 1024 + tid;
-            if (e < P * 2 * S) room[0][e] = kept[e];
+            if (e < P * 2 * S) room[0][e] = at_.k[e / (2 * S) * at_.row + e % (2 * S)];
         }
-        if (tid < P) og[tid] = kg[tid];
+        if (tid < P) og[tid] = at_.kg[tid * at_.grow];
     }
 
     float ring[taps];
@@ -106,13 +107,13 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
         #pragma unroll
         for (int j = 0; j < K; j++) w[j] = cw[c * K + j];
         #pragma unroll
-        for (int j = 0; j < taps; j++) ring[j] = fresh ? cstate[j * n_ch + c] : kx[(P + j) * 3 * S + tid];
+        for (int j = 0; j < taps; j++) ring[j] = fresh ? cstate[j * n_ch + c] : at_.kx[(at_.taps + j) * 3 * S + tid];
         // all rows' loads at once, held in shared memory until their turn
         #pragma unroll
         for (int t = 0; t < GS_ROWS; t++) if (t < M) cv[t][tid] = src[(long long)t * rs + c];
-        if (KEEP && (fresh || write))
+        if (KEEP && at_.lead)
             #pragma unroll
-            for (int j = 0; j < taps; j++) kx[j * 3 * S + tid] = ring[j];
+            for (int j = 0; j < taps; j++) at_.xto[j * 3 * S + tid] = ring[j];
         #pragma unroll 1
         for (int t = 0; t < M; t++) {
             const float xin = cv[t][tid];
@@ -123,7 +124,7 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
             for (int j = 0; j + 1 < taps; j++) ring[j] = ring[j + 1];
             ring[taps - 1] = xin;
             cv[t][tid] = acc / (1.0f + expf(-acc));
-            if (KEEP) kx[(taps + at + t) * 3 * S + tid] = xin;
+            if (KEEP) at_.xto[(taps + at_.xat + t) * 3 * S + tid] = xin;
         }
         // a value head's taps are this block's alone
         if (!KEEP && part == 2)
@@ -132,8 +133,9 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
     } else if (tid - 3 * S < M) {
         const int t = tid - 3 * S;
         const float* row = src + (long long)t * rs + n_ch + nz;
-        const float x = row[h] + dt[h], sp = x > 20.0f ? x : logf(1.0f + expf(x));
-        gb[t][0] = expf(sp * a[h]); gb[t][1] = 1.0f / (1.0f + expf(-row[Hv + h]));
+        // the rows after the values: alpha then beta, or with `mode & 2` beta then alpha
+        const float x = row[(mode & 2) ? Hv + h : h] + dt[h], sp = x > 20.0f ? x : logf(1.0f + expf(x));
+        gb[t][0] = expf(sp * a[h]); gb[t][1] = 1.0f / (1.0f + expf(-row[(mode & 2) ? h : Hv + h]));
     }
     __syncthreads();
     // the key head's have been read by all that share it when the last of them is here
@@ -151,9 +153,9 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
         #pragma unroll
         for (int j = 0; j < 4; j++) {
             x[32 * j] = v[j] * n;
-            if (KEEP && isk) kept[(at + t) * 2 * S + 32 * j + lane] = v[j] * n;
+            if (KEEP && isk) at_.to[(at + t) * at_.row + 32 * j + lane] = v[j] * n;
         }
-        if (KEEP && isk && lane == 0) kg[at + t] = gb[t][0];
+        if (KEEP && isk && lane == 0) at_.gto[(at + t) * at_.grow] = gb[t][0];
     }
     if (KEEP) {
         #pragma unroll 1
@@ -205,7 +207,7 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
 
     if (KEEP && warp >= GS_ROWS && warp - GS_ROWS < M) {
         const int t = warp - GS_ROWS;
-        ((float4*)(kept + ((at + t) * 2 + 1) * S))[lane] = ((const float4*)(room[t] + S))[lane];
+        ((float4*)(at_.to + (at + t) * at_.row + S))[lane] = ((const float4*)(room[t] + S))[lane];
     }
     // the head's norm, gate and quantiser, a warp a row
     if (warp >= M) return;
@@ -219,19 +221,36 @@ __device__ __forceinline__ void gdn_step_body(const bool KEEP, const float* src,
     const float zv[4] = {zq.x, zq.y, zq.z, zq.w}, wv[4] = {wq.x, wq.y, wq.z, wq.w}, xv[4] = {xq.x, xq.y, xq.z, xq.w};
     float v[4];
     #pragma unroll
-    for (int e = 0; e < 4; e++) v[e] = xv[e] * inv * wv[e] * (zv[e] / (1.0f + expf(-zv[e])));
+    for (int e = 0; e < 4; e++) v[e] = xv[e] * inv * wv[e] * (((mode & 1) ? 1.0f : zv[e]) / (1.0f + expf(-zv[e])));
     pq_store_quad<2>(v, true, ((long long)warp * nz + h * S) / 32 + (lane >> 3), hi, lo, meta);
 }
 
 extern "C" __global__ void __launch_bounds__(1024) gdn_step(const float* src, float* state, float* cstate, const float* cw, const float* dt,
     const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt,
     int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
-    gdn_step_body(false, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, cnt, nullptr, Hk, Hv, conv_slot, ssm_slot, eps);
+    gdn_step_body(false, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, cnt, gs_place{}, Hk, Hv, conv_slot, ssm_slot, eps, 0);
 }
 extern "C" __global__ void __launch_bounds__(1024) gdn_step_keep(const float* src, float* state, float* cstate, const float* cw, const float* dt,
     const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, float* kept,
     int Hk, int Hv, int conv_slot, int ssm_slot, float eps) {
-    gdn_step_body(true, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, nullptr, kept, Hk, Hv, conv_slot, ssm_slot, eps);
+    kept += (long long)blockIdx.x * GS_KEPT;
+    float *kg = kept + GS_ROWS * 256, *kx = kg + GS_ROWS;
+    const gs_place p = {kept, kg, kx, kept, kg, kx, 256, 1, (int)seg[4], seg[5] ? 0 : (int)seg[4], seg[6] || seg[5]};
+    gdn_step_body(true, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, nullptr, p, Hk, Hv, conv_slot, ssm_slot, eps, 0);
+}
+// The same with a sigmoid in place of the silu on the gate (mode & 1) and the order of the last rows (mode & 2).
+extern "C" __global__ void __launch_bounds__(1024) gdn_step_q4(const float* src, float* state, float* cstate, const float* cw, const float* dt,
+    const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, unsigned* cnt,
+    int Hk, int Hv, int conv_slot, int ssm_slot, float eps, int mode) {
+    gdn_step_body(false, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, cnt, gs_place{}, Hk, Hv, conv_slot, ssm_slot, eps, mode);
+}
+extern "C" __global__ void __launch_bounds__(1024) gdn_step_keep_q4(const float* src, float* state, float* cstate, const float* cw, const float* dt,
+    const float* a, const float* nw, signed char* hi, signed char* lo, float2* meta, const unsigned* seg, float* kept,
+    int Hk, int Hv, int conv_slot, int ssm_slot, float eps, int mode) {
+    kept += (long long)blockIdx.x * GS_KEPT;
+    float *kg = kept + GS_ROWS * 256, *kx = kg + GS_ROWS;
+    const gs_place p = {kept, kg, kx, kept, kg, kx, 256, 1, (int)seg[4], seg[5] ? 0 : (int)seg[4], seg[6] || seg[5]};
+    gdn_step_body(true, src, state, cstate, cw, dt, a, nw, hi, lo, meta, seg, nullptr, p, Hk, Hv, conv_slot, ssm_slot, eps, mode);
 }
 // The state and the taps after the first seg[4] rows that `gdn_step_keep` kept, for a reader that
 // knows nothing of them. Only for taps that are no longer in `cstate`.
@@ -536,4 +555,4 @@ extern "C" __global__ void __launch_bounds__(768) q35_attn_step_h(const float* s
 }
 "#;
 
-pub const NAMES: &[&str] = &["gdn_step", "gdn_step_keep", "gdn_step_settle", "q35_rope_rows", "step_norm_quant", "q35_attn_step_h"];
+pub const NAMES: &[&str] = &["gdn_step", "gdn_step_keep", "gdn_step_settle", "gdn_step_q4", "gdn_step_keep_q4", "q35_rope_rows", "step_norm_quant", "q35_attn_step_h"];
