@@ -410,12 +410,81 @@ impl Speech {
     }
 }
 
+/// A speech model, whichever family: the Whisper encoder-decoder, or a `tinyasr` pack.
+enum Engine {
+    Whisper(Speech),
+    Tiny(crate::tinyasr_cmd::Tiny),
+}
+
+impl Engine {
+    fn load(path: &str, device: crate::backend::Device) -> Result<Engine> {
+        if crate::tinyasr_cmd::is_pack(path) {
+            return Ok(Engine::Tiny(crate::tinyasr_cmd::Tiny::load(path, device)?));
+        }
+        Ok(Engine::Whisper(Speech::load(path, device)?))
+    }
+
+    fn name(&self) -> &str {
+        match self { Engine::Whisper(s) => &s.name, Engine::Tiny(t) => &t.name }
+    }
+
+    fn backend(&self) -> &'static str {
+        match self { Engine::Whisper(s) => s.backend(), Engine::Tiny(t) => if t.card.is_some() { "cuda" } else { "cpu" } }
+    }
+
+    fn languages(&self) -> Vec<String> {
+        match self {
+            Engine::Whisper(s) => s.markers.languages.iter().map(|(code, _)| code.clone()).collect(),
+            Engine::Tiny(t) => t.langs.clone(),
+        }
+    }
+
+    fn has_mixed(&self) -> bool {
+        matches!(self, Engine::Whisper(s) if s.mixed.is_some())
+    }
+
+    /// What the banner says about the network.
+    fn shape(&self) -> String {
+        match self {
+            Engine::Whisper(s) => format!("{} encoder + {} decoder layers, width {}", s.shape.0, s.shape.1, s.shape.2),
+            Engine::Tiny(t) => match &t.card {
+                Some(card) => format!("zipformer transducer, int4, encoder on {card}, {} thread(s)", t.threads),
+                None => format!("zipformer transducer, int4, {} thread(s)", t.threads),
+            },
+        }
+    }
+
+    fn transcribe(&self, audio: &[u8], o: &Options, deadline: Option<Instant>) -> Result<Output, Refusal> {
+        let tiny = match self {
+            Engine::Whisper(s) => return s.transcribe(audio, o, deadline),
+            Engine::Tiny(t) => t,
+        };
+        use crate::tinyasr_cmd::Stop;
+        if audio.is_empty() { return Err(bad("the request carries no audio")); }
+        let decoded = wav::decode(audio).map_err(|e| match e {
+            wav::AudioError::Unsupported(m) => ("415 Unsupported Media Type", m),
+            wav::AudioError::Invalid(m) => ("400 Bad Request", m),
+        })?;
+        if decoded.samples.is_empty() { return Err(bad("the WAV file holds no samples")); }
+        if o.mixed || o.language.as_deref() == Some("mixedcode") { return Err(bad("this model has no mixed-code mode")); }
+        let pcm = wav::resample(&decoded.samples, decoded.rate, SAMPLE_RATE as u32);
+        let (language, sentences) = tiny.run(&pcm, o.language.as_deref(), deadline).map_err(|e| match e {
+            Stop::OutOfTime => ("504 Gateway Timeout", OUT_OF_TIME.to_string()),
+            Stop::Language(m) => bad(m),
+        })?;
+        let pieces = sentences.into_iter().map(|(start, end, text)| Piece {
+            seek: start, start, end, text, tokens: Vec::new(), temperature: 0.0, avg_logprob: 0.0, no_speech_prob: 0.0,
+        }).collect();
+        Ok(Output { language: Some(language), duration: pcm.len() as f32 / SAMPLE_RATE as f32, pieces })
+    }
+}
+
 /// `ojas transcribe <model> <audio>`: speech to text for one clip (a WAV file, or raw little-endian f32
 /// samples at 16 kHz in a `.f32` file) with the model loaded as `serve` loads it. `OJAS_STT_REPEAT=n`
 /// times n further warm passes and reports their median.
 pub(crate) fn transcribe_file(path: &str, clip: &str, opts: &RunOpts) -> Result<()> {
     let t0 = Instant::now();
-    let speech = Speech::load(path, opts.device)?;
+    let speech = Engine::load(path, opts.device)?;
     let load = t0.elapsed().as_secs_f64();
     let bytes = std::fs::read(clip).with_context(|| clip.to_string())?;
     let o = Options { language: opts.tts_lang.clone(), mixed: false, prompt: String::new(), format: Format::Text, temperature: 0.0, timeout: None };
@@ -473,21 +542,20 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading,
     anyhow::ensure!(matches!(opts.device, Device::Auto | Device::Cpu | Device::Cuda),
         "speech models run on the CPU or on CUDA; --device {:?} cannot serve one", opts.device);
     let t = std::time::Instant::now();
-    let speech = Speech::load(path, opts.device)?;
+    let speech = Engine::load(path, opts.device)?;
     let load_s = t.elapsed().as_secs_f64();
     let identity = Identity::finish(hashing)?;
     set_shared_headers(opts, &identity);
-    eprintln!("  {} | speech model | {} | {} encoder + {} decoder layers, width {} | {} languages | loaded in {load_s:.1}s",
-        speech.name, if speech.backend() == "cuda" { "cuda" } else { "cpu" },
-        speech.shape.0, speech.shape.1, speech.shape.2, speech.markers.languages.len().max(1));
+    eprintln!("  {} | speech model | {} | {} | {} languages | loaded in {load_s:.1}s",
+        speech.name(), if speech.backend() == "cuda" { "cuda" } else { "cpu" }, speech.shape(), speech.languages().len().max(1));
     eprintln!("  {} sha256 {} | engine {}", identity.file, identity.sha256, super::REVISION);
     eprintln!("  listening on {}  (one request at a time; {})", front.url(), front.auth.describe());
     eprintln!("  POST /v1/audio/transcriptions  GET /health  GET /ready  GET /v1/models  GET /props  GET /metrics");
     let props = json!({
-        "model": speech.name, "kind": "speech", "backend": speech.backend(), "sample_rate": SAMPLE_RATE,
+        "model": speech.name(), "kind": "speech", "backend": speech.backend(), "sample_rate": SAMPLE_RATE,
         "window_seconds": WINDOW / SAMPLE_RATE, "audio": ["wav"],
-        "languages": speech.markers.languages.iter().map(|(code, _)| code.as_str()).collect::<Vec<_>>(),
-        "modes": if speech.mixed.is_some() { vec!["default", "mixedcode"] } else { vec!["default"] },
+        "languages": speech.languages(),
+        "modes": if speech.has_mixed() { vec!["default", "mixedcode"] } else { vec!["default"] },
         "response_formats": ["json", "text", "verbose_json", "srt", "vtt"], "load_seconds": load_s,
     });
     let mut metrics = Metrics::default();
@@ -524,7 +592,7 @@ pub(crate) fn serve(path: &str, opts: &RunOpts, front: Front, loading: Loading,
                 ("GET", "/health") => health(&mut stream),
                 ("GET", "/ready") => ready(&mut stream),
                 ("GET", "/v1/models") => {
-                    let mut entry = json!({"id": speech.name, "object": "model", "owned_by": "ojas"});
+                    let mut entry = json!({"id": speech.name(), "object": "model", "owned_by": "ojas"});
                     identity.describe(&mut entry);
                     send_json(&mut stream, "200 OK", &json!({"object": "list", "data": [entry]}))
                 }

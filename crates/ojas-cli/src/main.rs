@@ -24,6 +24,7 @@ mod tts_llm;
 mod speech_dev;
 mod tts_mio;
 mod tts_rumik;
+mod tinyasr_cmd;
 mod video;
 mod vserve;
 mod vision;

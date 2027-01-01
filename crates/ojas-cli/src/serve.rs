@@ -512,6 +512,9 @@ pub fn serve(model: &str, opts: &RunOpts, context: usize) -> Result<()> {
         return speech::serve(model, opts, front, loading);
     }
     let hashing = Identity::start(model);
+    if crate::tinyasr_cmd::is_pack(model) {
+        return transcribe::serve(model, opts, front, loading, hashing);
+    }
     if crate::decide::is_decision_model(model) {
         return crate::decide::serve(model, opts, front, loading, hashing);
     }
