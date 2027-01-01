@@ -23,6 +23,8 @@ ojas-tokenize = { path = "../ojas-tokenize" }
 serde_json = { workspace = true }
 # The text encoder's shape (`ojas_arch::text_encoder`), shared with Metal.
 ojas-arch = { path = "../ojas-arch" }
+# The TinyASR speech recogniser: its encoder weights (`tinyasr::export`) are what `tinyasr` runs on the card.
+tinyasr = { path = "../../third_party/tinyasr" }
 # The decision models' backend traits, implemented here on `CudaSsm` and `CudaBert`.
 ojas-decision = { path = "../ojas-decision" }
 tracing = { workspace = true }
@@ -36,6 +38,7 @@ libc = { workspace = true }
 ojas-gpu-rm = { path = "../ojas-gpu-rm" }
 
 [dev-dependencies]
+flate2 = { workspace = true }
 # wan_clip: the starting picture in, the frames out
 image = { workspace = true }
 ojas-core = { path = "../ojas-core" }

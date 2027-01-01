@@ -72,6 +72,7 @@ mod miocodec_kernels;
 mod mimi_kernels;
 pub mod snac;
 mod snac_kernels;
+pub mod tinyasr;
 pub mod tts;
 pub mod tts_llm;
 mod tts_llm_kernels;

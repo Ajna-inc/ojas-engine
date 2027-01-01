@@ -57,6 +57,7 @@ pub mod slots;
 pub mod spec;
 pub mod ssm;
 pub mod step;
+pub mod tinyasr;
 pub mod unet;
 pub mod vae;
 pub mod esr;
@@ -155,6 +156,7 @@ const SPLIT: &[(&str, &str, &[&str])] = &[
     ("minimax", minimax::BODY, minimax::NAMES),
     ("wan", wan::BODY, wan::NAMES),
     ("whisper", whisper::BODY, whisper::NAMES),
+    ("tinyasr", tinyasr::BODY, tinyasr::NAMES),
     ("lora", lora::BODY, lora::NAMES),
     ("spec", spec::BODY, spec::NAMES),
     ("replay", replay::BODY, replay::NAMES),
@@ -239,6 +241,8 @@ pub(crate) fn dynamic_shared(entry: &str) -> u32 {
     match entry {
         "wh_gemm_resid" | "wh_gemm_gelu_h" | "wh_gemm_qkv" | "wh_gemm_h" | "wh_gemm_pos"
             => whisper::GEMM_SHARED,
+        "ta_gemm_h" | "ta_gemm_swl" | "ta_gemm_swr" | "ta_gemm_f32" | "ta_gemm_resid" | "ta_gemm_resid_h" => tinyasr::GEMM_SHARED,
+        "ta_gemm_h_s" | "ta_gemm_swl_s" | "ta_gemm_swr_s" | "ta_gemm_f32_s" | "ta_gemm_resid_s" | "ta_gemm_resid_h_s" => tinyasr::GEMM_SHARED_S,
         "wh_gemm8_f32" | "wh_gemm8_gelu_h" | "wh_gemm8_qkv" | "wh_gemm8_kv" => whisper::GEMM8_SHARED,
         "nv4_gemm" => nv4::GEMM_SHARED[0],
         "nv4_gemm_wide" | "nv4_gemm_wide_h" | "nv4_gemm_256" | "nv4_gemm_glu" => nv4::GEMM_SHARED[1],
