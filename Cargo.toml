@@ -24,6 +24,7 @@ members = [
     "crates/ojas-learn",
     "crates/ojas-ffi",
     "crates/ojas-comfy-server",
+    "third_party/tinyasr",
 ]
 
 [workspace.package]

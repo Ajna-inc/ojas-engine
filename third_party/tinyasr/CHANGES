@@ -1,0 +1,11 @@
+Changes to the upstream sources (Apache-2.0, section 4b), relative to UPSTREAM:
+
+- Cargo.toml: the [profile.release] table is dropped (a workspace member cannot set one); the README is not included.
+- src/direct.rs (new) and one `mod direct;` line in src/lib.rs: `Models::recognize_utterance`, one-pass recognition of a single
+  utterance for callers that end-point the speech themselves (no voice-activity model, no end-of-turn check).
+- src/kernels.rs: `Linear::dense`, appended at the end: a layer's weights as f32 (n x k).
+- src/model.rs: `pub mod gpu;`, a field `enc_hook` on `Model` (None unless a host sets it), and a check of it at the top of
+  `Model::encode_full`.
+- src/model/gpu.rs (new file): the encoder's weights as plain arrays (`encoder_weights`), `set_encoder_hook`, and
+  `encode_trace`, which runs the full-context encoder keeping what passes between its steps.
+- src/lib.rs: `pub use model::gpu as export;` and `Models::{encoder_weights, set_encoder_hook}`.

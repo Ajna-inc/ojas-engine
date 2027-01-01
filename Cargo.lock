@@ -841,6 +841,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "flate2",
  "half",
  "image",
  "libc",
@@ -861,6 +862,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "tinyasr",
  "tracing",
  "unicode-normalization",
  "windows-sys 0.61.2",
@@ -917,6 +919,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cudarc",
+ "flate2",
  "half",
  "image",
  "libc",
@@ -934,6 +937,7 @@ dependencies = [
  "ojas-vision",
  "serde_json",
  "sha2",
+ "tinyasr",
  "tracing",
 ]
 
@@ -1613,6 +1617,10 @@ dependencies = [
  "weezl",
  "zune-jpeg",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinyvec"
