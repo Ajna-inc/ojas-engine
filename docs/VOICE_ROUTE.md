@@ -14,7 +14,8 @@ ojas serve <chat model>.gguf --voice-stt <speech model>.gguf --voice-tts <speech
 * `<chat model>.gguf`: any GGUF the CUDA decoder already runs (Qwen3 0.6B Q8_0 for tests; a Qwen3.8
   27B Q4_K_M runs too, see the memory table). The reply prompt closes the model's thinking block for
   the Qwen3 family, so the first sound is not delayed by reasoning text.
-* `--voice-stt`: a Whisper GGUF (`whisper-small`, `whisper-large-v3-turbo`).
+* `--voice-stt`: a Whisper GGUF (`whisper-small`, `whisper-large-v3-turbo`), or a `tinyasr` pack (`.tzf` or `.tzf.gz`, read as published, on the host;
+  the voice-activity model `silero_vad.onnx(.gz)` sits beside it). A pack with several languages hears the one `--voice-language` names, else its first.
 * `--voice-tts`: a Kokoro directory, or a Veena or Svara directory (the codec sits beside it as `snac_24khz`).
 * The single-model modes of `ojas serve` are unchanged; the voice route is on only when `--voice-stt` is given.
 * Over TLS the route is refused (the socket is read and written from separate threads; put TLS in front of it).

@@ -303,7 +303,13 @@ mod run {
             .map_or(0.0, |kb| kb / 1024.0)
     }
 
-    struct Listen {
+    /// The speech-to-text stage: the Whisper model on the card, or a `tinyasr` pack on the host.
+    enum Listen {
+        Card(Card),
+        Pack(crate::tinyasr_cmd::Tiny),
+    }
+
+    struct Card {
         bpe: ojas_tokenize::Bpe,
         model: ojas_cuda::CudaWhisper,
         langs: Vec<u32>,
@@ -312,6 +318,12 @@ mod run {
 
     fn load_listener(path: &str) -> Result<Listen> {
         use ojas_cpu::whisper_decode::SpeechModel;
+        if crate::tinyasr_cmd::is_pack(path) {
+            let mut tiny = crate::tinyasr_cmd::Tiny::load(path, crate::backend::Device::Auto)?;
+            // the voice route end-points the speech itself: one pass per utterance
+            tiny.set_direct(std::env::var("OJAS_TINYASR_DIRECT").map_or(true, |v| v != "0"));
+            return Ok(Listen::Pack(tiny));
+        }
         let mut g = ojas_formats::gguf::Gguf::open(path).with_context(|| format!("opening {path}"))?;
         let bpe = ojas_tokenize::Bpe::from_gguf(&g);
         let model = ojas_cuda::CudaWhisper::load(0, &mut g).with_context(|| format!("loading {path} as a speech model on the card"))?;
@@ -322,10 +334,28 @@ mod run {
             let name = bpe.decode(id as usize);
             name.strip_prefix("<|")?.strip_suffix("|>").map(|c| (c.to_string(), id))
         }).collect();
-        Ok(Listen { bpe, model, langs, lang_ids })
+        Ok(Listen::Card(Card { bpe, model, langs, lang_ids }))
     }
 
     impl Listen {
+        fn hear(&self, pcm: &[f32], language: Option<&str>) -> Result<String> {
+            match self {
+                Listen::Card(c) => c.hear(pcm, language),
+                Listen::Pack(t) => {
+                    // A pack with several languages hears its first when the session names none.
+                    let language = language.or_else(|| t.langs.first().map(String::as_str));
+                    let deadline = Some(Instant::now() + Duration::from_millis(2500) + Duration::from_secs_f32(pcm.len() as f32 / STT_RATE as f32 * 0.5));
+                    match t.run(pcm, language, deadline) {
+                        Ok((_, sentences)) => Ok(sentences.into_iter().map(|(_, _, text)| text).collect::<Vec<_>>().join(" ").trim().to_string()),
+                        Err(crate::tinyasr_cmd::Stop::OutOfTime) => Ok(String::new()),
+                        Err(crate::tinyasr_cmd::Stop::Language(m)) => anyhow::bail!("{m}"),
+                    }
+                }
+            }
+        }
+    }
+
+    impl Card {
         fn hear(&self, pcm: &[f32], language: Option<&str>) -> Result<String> {
             use ojas_cpu::whisper_decode::{transcribe_on, DecodeOpts, SpeechModel};
             let mt = self.model.meta();
